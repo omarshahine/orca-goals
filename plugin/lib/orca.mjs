@@ -1,0 +1,105 @@
+// Typed calls to the orca CLI. Always --json; branch on error.code.
+// The runner is injectable so tests never touch a real Orca.
+import { execFile } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { HOST, displayCommand, isShellScript, orcaCandidates, pathFor, shq } from './platform.mjs'
+
+export { shq }
+
+// Orca's CLI, as an absolute path when one is known. Inside a bot session
+// Orca sets ORCA_CLI_COMMAND to its own CLI; that is the one that answers for
+// the bot (bot item show). On Windows a .cmd or .bat launcher is skipped: it
+// needs a shell to run, and execRunner refuses it (fail closed).
+export function findOrca(env = process.env, { platform = HOST.platform, exists = existsSync, execPath = process.execPath, resourcesPath = process.resourcesPath } = {}) {
+  if (env.ORCA_GOALS_ORCA_BIN) return env.ORCA_GOALS_ORCA_BIN
+  const cli = env.ORCA_CLI_COMMAND
+  if (typeof cli === 'string' && pathFor(platform).isAbsolute(cli) && !isShellScript(cli, platform) && exists(cli)) return cli
+  for (const p of orcaCandidates({ platform, env, execPath, resourcesPath })) if (exists(p)) return p
+  // A bare name: execFile searches PATH (orca, or orca.exe on Windows).
+  return 'orca'
+}
+
+export class OrcaError extends Error {
+  constructor(code, message, data) {
+    super(`${code}: ${message}`)
+    this.name = 'OrcaError'
+    this.code = code
+    this.data = data
+  }
+}
+
+export function execRunner(bin = findOrca(), timeoutMs = 20000, platform = HOST.platform) {
+  return (args) =>
+    new Promise((resolve) => {
+      if (isShellScript(bin, platform)) {
+        resolve({ code: 1, stdout: '', stderr: `orca-goals runs Orca's CLI without a shell; ${bin} is a script. Point ORCA_GOALS_ORCA_BIN at orca.exe.` })
+        return
+      }
+      execFile(bin, args, { timeout: timeoutMs, maxBuffer: 32 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
+        resolve({ code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, stdout: String(stdout), stderr: String(stderr) })
+      })
+    })
+}
+
+export function createOrca(runner = execRunner()) {
+  async function call(args) {
+    const res = await runner([...args, '--json'])
+    let parsed
+    try {
+      parsed = JSON.parse(res.stdout)
+    } catch {
+      throw new OrcaError('bad_output', `orca ${args.slice(0, 2).join(' ')} printed no JSON (exit ${res.code})`)
+    }
+    if (!parsed.ok) {
+      const e = parsed.error || {}
+      throw new OrcaError(e.code || 'unknown', e.message || 'orca failed', e.data)
+    }
+    return parsed.result
+  }
+
+  return {
+    call,
+    async listBots() {
+      return (await call(['bot', 'list'])).bots || []
+    },
+    // all: also earlier Home Chats Orca closed when a new one started (hidden
+    // by default). The digest reads them; an approval needs an open chat.
+    async botChats(bot, { all = false } = {}) {
+      return (await call(['bot', 'chats', '--bot', bot, ...(all ? ['--all'] : [])])).chats || []
+    },
+    async botTools(bot) {
+      return call(['bot', 'tools', '--bot', bot])
+    },
+    async listAutomations() {
+      const r = await call(['automations', 'list'])
+      return Array.isArray(r) ? r : r.automations || []
+    },
+    async createAutomation(args) {
+      return (await call(['automations', 'create', ...args])).automation
+    },
+    async editAutomation(id, args) {
+      return call(['automations', 'edit', id, ...args])
+    },
+    // One item of the calling bot and its events (`orca bot item show`).
+    async itemShow(n, after = null) {
+      return call(['bot', 'item', 'show', String(n), ...(after ? ['--after', after] : [])])
+    },
+    // A chat's conversation, newest entries last (`orca agent read`). Agent
+    // neutral: it reads Claude, Codex and Copilot chats alike.
+    async agentRead(sessionId, limit = 100) {
+      return call(['agent', 'read', `orca_session_id:${sessionId}`, '--limit', String(limit)])
+    },
+    async runAutomation(id) {
+      return call(['automations', 'run', id])
+    },
+    async addBotTool(bot, command, name) {
+      return call(['bot', 'tools', 'add', command, '--name', name, '--bot', bot])
+    },
+  }
+}
+
+// An orca command line as the owner would type it on this host (POSIX shell on a
+// Mac, PowerShell on Windows).
+export function commandLine(args, platform = HOST.platform) {
+  return displayCommand(args, platform)
+}

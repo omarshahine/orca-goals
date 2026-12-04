@@ -1,0 +1,426 @@
+// Proposal tools (R4, R17, R18, R29): proposal_write and proposal_decide.
+// A proposal is a file the owner reads and approves in chat. Nothing here ever writes
+// SOUL.md, skills/ or ~/.orca-goals/USER-CORE.md: the bot applies an approved
+// proposal itself, at the owner's request, and then records it with proposal_decide.
+//
+// Layout:
+//   proposals/soul/YYYY-MM-DD.md          a SOUL.md change
+//   proposals/user-core/YYYY-MM-DD.md     a change to the shared USER-CORE.md
+//   proposals/skills/<name>/SKILL.md      the skill exactly as it would go live
+//   proposals/skills/<name>/PROPOSAL.md   status, date, bot and the evidence it repeats
+//
+// the owner's decisions are authoritative in the bot's versioned state
+// (mind/state, compare-and-swap, no lock): state.proposals[<key>] holds each
+// proposal's status and a revision number. A refresh and a decision each
+// commit there first, and every reader takes the state record over a file's
+// frontmatter, so a refresh that raced a decision can never undo it. After a
+// commit the writer re-renders the status file from the newest record, so the
+// files converge on whatever won.
+//
+// Phase 1 kept a skill proposal's status and evidence inside SKILL.md, with no
+// PROPOSAL.md. Those are read as proposals too, and migrated to the two-file
+// layout when they are refreshed or decided.
+import { existsSync, lstatSync, readdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { readText, writeInHome, yamlScalar } from '../files.mjs'
+import { resolveWritable } from '../guard.mjs'
+import { localDate } from '../paths.mjs'
+import { readState, updateState } from '../state.mjs'
+
+export const KINDS = ['soul', 'user-core', 'skill']
+export const DECISIONS = ['applied', 'rejected']
+export const SKILL_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/
+const DATE = /\b(\d{4}-\d{2}-\d{2})\b/
+const CITE = /\[(chat|item|memory|digest|journal|run|report):[^\]\s][^\]]*\]/
+const MAX_EVIDENCE = 40
+
+function str(v, name, max = 200000) {
+  if (typeof v !== 'string' || !v.trim()) throw new Error(`${name} is required`)
+  if (v.length > max) throw new Error(`${name} is too long`)
+  return v
+}
+
+const nl = (s) => (s.endsWith('\n') ? s : s + '\n')
+
+// Minimal frontmatter: "---\nkey: value\n---\n". Values may be JSON-quoted
+// (what yamlScalar writes) or bare.
+export function parseFrontmatter(text) {
+  const m = /^---\n([\s\S]*?)\n---\n?/.exec(text || '')
+  if (!m) return { data: {}, body: text || '' }
+  const data = {}
+  for (const line of m[1].split('\n')) {
+    const kv = /^([A-Za-z_][\w-]*):\s*(.*)$/.exec(line)
+    if (!kv) continue
+    let v = kv[2].trim()
+    if (v.startsWith('"')) {
+      try {
+        v = JSON.parse(v)
+      } catch {}
+    }
+    data[kv[1]] = v
+  }
+  return { data, body: text.slice(m[0].length) }
+}
+
+export function renderFrontmatter(data) {
+  const lines = Object.entries(data).map(([k, v]) => `${k}: ${typeof v === 'string' && /^[\w./:@+-]*$/.test(v) && v !== '' ? v : yamlScalar(v)}`)
+  return `---\n${lines.join('\n')}\n---\n`
+}
+
+// Evidence that a skill repeats: each line has a date (not in the future) and a
+// citation, and the lines span at least two different days.
+export function checkEvidence(evidence, today) {
+  if (!Array.isArray(evidence)) throw new Error('evidence must be a list of dated lines')
+  if (evidence.length > MAX_EVIDENCE) throw new Error(`at most ${MAX_EVIDENCE} evidence lines`)
+  const lines = []
+  for (const e of evidence) {
+    if (typeof e !== 'string' || !e.trim()) continue
+    const line = e.trim().replace(/\s*\n\s*/g, ' ')
+    if (line.length > 1000) throw new Error('an evidence line is too long')
+    const d = DATE.exec(line)
+    if (!d) throw new Error(`evidence line has no date (YYYY-MM-DD): ${line.slice(0, 80)}`)
+    if (d[1] > today) throw new Error(`evidence line is dated in the future: ${line.slice(0, 80)}`)
+    if (!CITE.test(line)) throw new Error(`evidence line has no citation like [chat:<id> YYYY-MM-DD] or [run:<report>]: ${line.slice(0, 80)}`)
+    lines.push({ date: d[1], line })
+  }
+  if (lines.length < 2) throw new Error('a skill proposal needs at least two dated evidence lines showing the work repeats')
+  if (new Set(lines.map((l) => l.date)).size < 2) throw new Error('the evidence must show the work on at least two different days')
+  return lines.map((l) => l.line)
+}
+
+function uniqueRel(home, base, ext, env) {
+  let rel = `${base}${ext}`
+  for (let i = 2; existsSync(resolveWritable(home, rel, env)); i++) rel = `${base}-${i}${ext}`
+  return rel
+}
+
+// Where a proposal's status lives, from the path the bot names. Returns
+// { rel, kind, name } or throws. Only paths under proposals/ are accepted.
+export function proposalStatusFile(path) {
+  if (typeof path !== 'string') throw new Error('path is required')
+  const p = path.trim().replace(/\/+$/, '')
+  let m = /^proposals\/(soul|user-core)\/(\d{4}-\d{2}-\d{2}[a-z0-9-]*)\.md$/.exec(p)
+  if (m) return { rel: p, kind: m[1], name: m[2], key: `${m[1]}/${m[2]}.md` }
+  m = /^proposals\/skills\/([a-z0-9][a-z0-9-]{0,63})(?:\/(?:SKILL|PROPOSAL)\.md)?$/.exec(p)
+  if (m) return skillRef(m[1])
+  throw new Error('path must be a proposal under proposals/soul/, proposals/user-core/ or proposals/skills/<name>')
+}
+
+function isDir(p) {
+  try {
+    return lstatSync(p).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+export function skillRef(name) {
+  return { rel: `proposals/skills/${name}/PROPOSAL.md`, kind: 'skill', name, key: `skills/${name}` }
+}
+
+// A phase 1 skill proposal: SKILL.md carries the status frontmatter and an
+// "## Evidence it repeats" section, and there is no PROPOSAL.md. Null otherwise.
+export function readLegacySkill(home, name) {
+  if (readText(join(home, 'proposals', 'skills', name, 'PROPOSAL.md'), null) !== null) return null
+  return parseLegacySkillFile(home, name)
+}
+
+// SKILL.md still in the phase 1 shape (status frontmatter), whether or not a
+// PROPOSAL.md exists yet. A migration interrupted after PROPOSAL.md was written
+// leaves exactly that, and migrateLegacySkill finishes it.
+function parseLegacySkillFile(home, name) {
+  const text = readText(join(home, 'proposals', 'skills', name, 'SKILL.md'), null)
+  if (text === null) return null
+  const { data, body } = parseFrontmatter(text)
+  if (!data.status) return null
+  const at = body.search(/^## Evidence it repeats\s*$/m)
+  const evidence = at < 0 ? [] : body.slice(at).split('\n').slice(1).map((l) => l.replace(/^\s*[-*]\s+/, '').trim()).filter((l) => l && !l.startsWith('#'))
+  return { data, skillBody: (at < 0 ? body : body.slice(0, at)).replace(/^\n+/, '').replace(/\n+$/, '\n'), evidence }
+}
+
+// Status from the files alone: the status file's frontmatter, else a phase 1 SKILL.md.
+function fileStatus(home, ref) {
+  const text = readText(join(home, ref.rel), null)
+  if (text !== null) return parseFrontmatter(text).data
+  if (ref.kind === 'skill') {
+    const legacy = readLegacySkill(home, ref.name)
+    if (legacy) return legacy.data
+  }
+  return null
+}
+
+// The proposal's current status. The state record wins over any file.
+// Returns null when there is no such proposal.
+export function proposalStatus(home, ref, state) {
+  const rec = state && state.proposals ? state.proposals[ref.key] : undefined
+  const file = fileStatus(home, ref)
+  if (!rec && !file) return null
+  if (rec) return { status: rec.status, date: rec.date ?? file?.date ?? null, decided: rec.decided ?? null, owner_words: rec.owner_words ?? null, rev: rec.rev || 0 }
+  return { status: file.status || 'proposed', date: file.date ?? null, decided: file.decided ?? null, owner_words: file.owner_words ?? null, rev: 0 }
+}
+
+function renderSkillProposal({ name, desc, meta, lines, live, bot }) {
+  const dir = `proposals/skills/${name}`
+  return [
+    renderFrontmatter(meta),
+    `# Proposed skill: ${name}`,
+    '',
+    desc,
+    '',
+    live ? `A live skill named \`${name}\` already exists; this proposal would replace it.\n` : null,
+    '## Evidence it repeats',
+    '',
+    ...(lines.length ? lines.map((l) => `- ${l}`) : ['- (none recorded)']),
+    '',
+    '## To apply',
+    '',
+    `Say yes in ${bot}'s chat. ${bot} copies \`${dir}/SKILL.md\` to \`skills/${name}/SKILL.md\` and records it with \`proposal_decide\`. Say no and it is marked rejected and never proposed again.`,
+    '',
+  ]
+    .filter((l) => l !== null)
+    .join('\n')
+}
+
+// Move a phase 1 skill proposal to the two-file layout, keeping its status,
+// decision and evidence. A no-op for anything else.
+export function migrateLegacySkill(home, name, env = process.env) {
+  const legacy = parseLegacySkillFile(home, name)
+  if (!legacy) return false
+  const { data, skillBody, evidence } = legacy
+  const dir = `proposals/skills/${name}`
+  const title = firstHeading(skillBody)
+  const desc = data.description || title || name
+  // PROPOSAL.md first: once it exists the old SKILL.md is no longer read as a
+  // status, and the status stays in force even if the next write fails. A
+  // PROPOSAL.md left by an interrupted migration is kept; only SKILL.md is
+  // finished.
+  if (readText(join(home, dir, 'PROPOSAL.md'), null) === null) {
+    const meta = { status: data.status || 'proposed', kind: 'skill', name, date: data.date || null, bot: data.bot || null, migrated: 'phase 1' }
+    if (data.decided) meta.decided = data.decided
+    if (data.owner_words) meta.owner_words = data.owner_words
+    writeInHome(home, `${dir}/PROPOSAL.md`, renderSkillProposal({ name, desc, meta, lines: evidence, live: isDir(join(home, 'skills', name)), bot: data.bot || 'the bot' }), env)
+  }
+  writeInHome(home, `${dir}/SKILL.md`, renderFrontmatter({ name, description: desc }) + '\n' + nl(skillBody || `# ${name}\n`), env)
+  return true
+}
+
+const recordOf = (home, ref, env) => (readState(home, env).proposals || {})[ref.key]
+
+// Make the status file say what the newest state record says, and stamp it
+// with that record's revision (rev). Convergent: after each write it re-reads
+// the state and renders again if a newer record committed meanwhile, so the
+// last writer to finish always leaves the newest record on disk. It never
+// replaces a file stamped with a newer revision than the record it holds.
+// Any caller can run it: a write, a decision (also a repeated one), and the
+// panel's refresh, so a projection a crash left behind is repaired on the
+// next touch. An interrupted phase 1 migration is finished here too.
+export function materialize(home, ref, env = process.env) {
+  if (ref.kind === 'skill') migrateLegacySkill(home, ref.name, env)
+  let skipped = null
+  for (let i = 0; i < 20; i++) {
+    const rec = recordOf(home, ref, env)
+    if (!rec) return false
+    const text = readText(join(home, ref.rel), null)
+    if (text === null) return false
+    const { data, body } = parseFrontmatter(text)
+    if (Number(data.rev) > rec.rev) {
+      // The file is newer than what we read: read the state again. If the
+      // state still says the same older revision (it fell back past a corrupt
+      // version), leave the file alone rather than render an older record.
+      if (skipped === rec.rev) return false
+      skipped = rec.rev
+      continue
+    }
+    const next = { ...data, status: rec.status, rev: rec.rev }
+    delete next.decided
+    delete next.owner_words
+    if (rec.decided) next.decided = rec.decided
+    if (rec.owner_words) next.owner_words = rec.owner_words
+    const out = renderFrontmatter(next) + body
+    if (out !== text) writeInHome(home, ref.rel, out, env)
+    const now = recordOf(home, ref, env)
+    if (now && now.rev === rec.rev) return true
+  }
+  throw new Error(`could not bring ${ref.rel} up to date with the state`)
+}
+
+// Bring every proposal file of a bot home up to date with the state. For the
+// panel's refresh; cheap when nothing is out of date.
+export function repairProposals(home, env = process.env) {
+  const recs = readState(home, env).proposals || {}
+  let repaired = 0
+  for (const key of Object.keys(recs)) {
+    let ref
+    try {
+      ref = proposalStatusFile(`proposals/${key}`)
+    } catch {
+      continue
+    }
+    const before = readText(join(home, ref.rel), null)
+    const legacy = ref.kind === 'skill' && parseLegacySkillFile(home, ref.name)
+    materialize(home, ref, env)
+    if (legacy || readText(join(home, ref.rel), null) !== before) repaired++
+  }
+  return repaired
+}
+
+function terminal(cur, name) {
+  if (!cur) return
+  if (cur.status === 'rejected') throw new Error(`The owner rejected the skill "${name}" on ${cur.decided || 'an earlier day'}; do not propose it again`)
+  if (cur.status === 'applied') throw new Error(`the skill "${name}" was already applied; propose a change under a new name`)
+}
+
+export function proposalTools({ bot, home, env = process.env, clock = () => new Date() }) {
+  const proposal_write = {
+    name: 'proposal_write',
+    description:
+      'Write a proposal for the owner to approve. kind "soul" proposes a SOUL.md change, "user-core" a change to ~/.orca-goals/USER-CORE.md. kind "skill" proposes a new skill crystallized from repeated work: give name (kebab-case), description (one line, when to use it), markdown (the SKILL.md body) and at least two evidence lines, each dated YYYY-MM-DD with a citation, on at least two different days. It writes proposals/skills/<name>/SKILL.md and PROPOSAL.md, never skills/. Nothing is applied until the owner says yes in chat.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: KINDS },
+        name: { type: 'string', description: 'skill name, kebab-case (skill only)' },
+        description: { type: 'string', description: 'one line: what the skill does and when to use it (skill only)' },
+        markdown: { type: 'string' },
+        evidence: { type: 'array', items: { type: 'string' }, description: 'dated, cited evidence lines that show the work repeats (skill only)' },
+      },
+      required: ['kind', 'markdown'],
+    },
+    handler: ({ kind, name, description, markdown, evidence }) => {
+      const md = str(markdown, 'markdown')
+      const d = localDate(clock())
+      if (kind === 'soul' || kind === 'user-core') {
+        const rel = uniqueRel(home, `proposals/${kind}/${d}`, '.md', env)
+        writeInHome(home, rel, renderFrontmatter({ status: 'proposed', kind, date: d, bot }) + '\n' + nl(md), env)
+        return { written: rel }
+      }
+      if (kind !== 'skill') throw new Error('kind must be soul, user-core or skill')
+      if (typeof name !== 'string' || !SKILL_NAME.test(name)) throw new Error('skill name must be kebab-case: lowercase letters, digits and dashes')
+      const desc = str(description, 'description', 1000).trim().replace(/\s*\n\s*/g, ' ')
+      const lines = checkEvidence(evidence, d)
+      const ref = skillRef(name)
+      // Repair a projection an earlier crash left behind before deciding.
+      if (recordOf(home, ref, env)) materialize(home, ref, env)
+      terminal(proposalStatus(home, ref, readState(home, env)), name)
+      // Claim this revision in the versioned state first. A decision that
+      // committed before this read makes the update throw; one that commits
+      // after it gets a higher revision and wins in materialize below.
+      let rev = 0
+      updateState(
+        home,
+        (s) => {
+          const cur = proposalStatus(home, ref, s)
+          terminal(cur, name)
+          rev = (cur ? cur.rev : 0) + 1
+          const proposals = { ...(s.proposals || {}) }
+          proposals[ref.key] = { status: 'proposed', rev, date: d }
+          return { ...s, proposals }
+        },
+        env,
+      )
+      const dir = `proposals/skills/${name}`
+      const live = isDir(join(home, 'skills', name))
+      const body = md.replace(/^---\n[\s\S]*?\n---\n?/, '').replace(/^\n+/, '')
+      writeInHome(home, `${dir}/SKILL.md`, renderFrontmatter({ name, description: desc }) + '\n' + nl(body), env)
+      const meta = { status: 'proposed', kind: 'skill', name, date: d, bot, rev }
+      if (live) meta.replaces = `skills/${name}`
+      writeInHome(home, ref.rel, renderSkillProposal({ name, desc, meta, lines, live, bot }), env)
+      materialize(home, ref, env)
+      return { written: [`${dir}/SKILL.md`, ref.rel] }
+    },
+  }
+
+  const proposal_decide = {
+    name: 'proposal_decide',
+    description:
+      'Record the owner\'s decision on a proposal, only after they said yes or no in chat. path is the proposal (for a skill, proposals/skills/<name>). decision "applied" means you already made the change at their request (for a skill, skills/<name>/SKILL.md must exist); "rejected" keeps the proposal as rejected so it is never proposed again. owner_words quotes what the owner said.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        decision: { type: 'string', enum: DECISIONS },
+        owner_words: { type: 'string', description: "the owner's words, quoted from the chat" },
+      },
+      required: ['path', 'decision', 'owner_words'],
+    },
+    handler: ({ path, decision, owner_words }) => {
+      if (!DECISIONS.includes(decision)) throw new Error('decision must be applied or rejected')
+      const words = str(owner_words, 'owner_words', 2000).trim()
+      const ref = proposalStatusFile(path)
+      if (decision === 'applied' && ref.kind === 'skill' && !existsSync(join(home, 'skills', ref.name, 'SKILL.md'))) {
+        throw new Error(`copy proposals/skills/${ref.name}/SKILL.md to skills/${ref.name}/SKILL.md first, at the owner's request, then record it`)
+      }
+      const decided = localDate(clock())
+      let repeat = false
+      updateState(
+        home,
+        (s) => {
+          repeat = false
+          const cur = proposalStatus(home, ref, s)
+          if (!cur) throw new Error(`no proposal at ${ref.rel}`)
+          // The same decision again commits nothing; it only finishes the
+          // files below (a crash after the commit leaves them behind).
+          if (cur.status === decision) {
+            repeat = true
+            return s
+          }
+          if (cur.status !== 'proposed') throw new Error(`this proposal is already ${cur.status}`)
+          const proposals = { ...(s.proposals || {}) }
+          proposals[ref.key] = { status: decision, rev: cur.rev + 1, date: cur.date, decided, owner_words: words }
+          return { ...s, proposals }
+        },
+        env,
+      )
+      materialize(home, ref, env)
+      return { updated: ref.rel, status: decision, ...(repeat ? { repeated: true } : {}) }
+    },
+  }
+
+  return [proposal_write, proposal_decide]
+}
+
+function stateOf(home) {
+  try {
+    return existsSync(join(home, 'mind', 'state')) ? readState(home) : {}
+  } catch {
+    return {}
+  }
+}
+
+// Read-only list of proposals still waiting for the owner, for the panel. The
+// state record, when there is one, decides the status.
+export function pendingProposals(home, state = stateOf(home)) {
+  const out = []
+  for (const kind of ['soul', 'user-core']) {
+    const dir = join(home, 'proposals', kind)
+    for (const f of list(dir)) {
+      if (!/^\d{4}-\d{2}-\d{2}[a-z0-9-]*\.md$/.test(f)) continue
+      const ref = proposalStatusFile(`proposals/${kind}/${f}`)
+      const cur = proposalStatus(home, ref, state)
+      if (!cur || cur.status !== 'proposed') continue
+      const { body } = parseFrontmatter(readText(join(dir, f), ''))
+      out.push({ path: ref.rel, kind, title: firstHeading(body) || f.replace(/\.md$/, ''), date: cur.date || f.slice(0, 10) })
+    }
+  }
+  const skills = join(home, 'proposals', 'skills')
+  for (const name of list(skills)) {
+    if (!SKILL_NAME.test(name) || !isDir(join(skills, name))) continue
+    const cur = proposalStatus(home, skillRef(name), state)
+    if (!cur || cur.status !== 'proposed') continue
+    out.push({ path: `proposals/skills/${name}`, kind: 'skill', title: name, date: cur.date || null })
+  }
+  return out.sort((a, b) => String(b.date).localeCompare(String(a.date)))
+}
+
+function firstHeading(md) {
+  const m = /^#\s+(.+)$/m.exec(md || '')
+  return m ? m[1].trim() : null
+}
+
+function list(dir) {
+  try {
+    return readdirSync(dir).sort()
+  } catch {
+    return []
+  }
+}

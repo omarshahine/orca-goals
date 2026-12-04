@@ -1,0 +1,254 @@
+// Test helpers: a fake bot home in a temp folder and a fake orca CLI.
+// Everything here is synthetic. No real bot content ever enters the tests.
+import fs, { appendFileSync, mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
+import { claudeProjectDir } from '../lib/paths.mjs'
+import { HOST } from '../lib/platform.mjs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+export const BOT_ID = '00000000-0000-4000-8000-000000000001'
+export const OTHER_ID = '00000000-0000-4000-8000-000000000002'
+
+export function fakeWorld({ bot = 'Testbot' } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'orca-goals-test-'))
+  const env = {
+    ORCA_GOALS_BOTS_ROOT: join(root, 'bots'),
+    ORCA_GOALS_SHARED_ROOT: join(root, 'shared'),
+    ORCA_GOALS_CLAUDE_PROJECTS: join(root, 'claude-projects'),
+  }
+  const home = join(env.ORCA_GOALS_BOTS_ROOT, bot.toLowerCase())
+  mkdirSync(join(home, 'skills', 'example'), { recursive: true })
+  mkdirSync(join(home, 'memory'), { recursive: true })
+  writeFileSync(join(home, 'bot.json'), JSON.stringify({ id: BOT_ID, name: bot, agent: 'claude' }))
+  writeFileSync(join(home, 'AGENTS.md'), '# Testbot\n')
+  writeFileSync(join(home, 'CLAUDE.md'), '@AGENTS.md\n')
+  writeFileSync(join(home, 'SOUL.md'), 'I am a test bot.\n')
+  writeFileSync(join(home, 'MEMORY.md'), '- 2026-11-01 The owner likes tea. [memory:memory/tea.md]\n')
+  writeFileSync(join(home, 'skills', 'example', 'SKILL.md'), '---\nname: example\n---\n')
+  // Point the module-level env helpers at the fake world too.
+  Object.assign(process.env, env)
+  return { root, env, home, bot }
+}
+
+export function fakeOrca({ automations = [], chats = [], tools = { own: [] } } = {}) {
+  let n = 0
+  const calls = []
+  // items: item number -> events, as `orca bot item show <n> --json` returns them.
+  // reads: chat id -> `orca agent read` result, for bots on Codex or Copilot.
+  const state = { automations: structuredClone(automations), chats, tools: structuredClone(tools), items: {}, itemError: null, missingItems: new Set(), reads: {}, chatsError: null }
+  const flag = (args, f) => {
+    const i = args.indexOf(f)
+    return i >= 0 ? args[i + 1] : undefined
+  }
+  const api = {
+    calls,
+    state,
+    async listAutomations() {
+      return structuredClone(state.automations)
+    },
+    // Like Orca: a closed (earlier Home) chat is listed only with all.
+    async botChats(bot, { all = false } = {}) {
+      calls.push(['bot', 'chats', '--bot', String(bot), ...(all ? ['--all'] : [])])
+      if (state.chatsError) throw new Error(state.chatsError)
+      return structuredClone(state.chats.filter((c) => all || c.closed !== true))
+    },
+    async agentRead(id, limit) {
+      calls.push(['agent', 'read', `orca_session_id:${id}`, '--limit', String(limit)])
+      if (!state.reads[id]) throw new Error(`not_found: no session ${id}`)
+      return structuredClone(state.reads[id])
+    },
+    async botTools() {
+      return structuredClone(state.tools)
+    },
+    async editAutomation(id, args) {
+      return api.call(['automations', 'edit', id, ...args])
+    },
+    async itemShow(n, after = null) {
+      return api.call(['bot', 'item', 'show', String(n), ...(after ? ['--after', after] : [])])
+    },
+    // An item of this bot, as the bot creates it in chat.
+    addItem(n) {
+      state.items[n] ||= []
+      return n
+    },
+    // A comment on an item. Orca sets the actor; the default is the owner.
+    comment(item, text, { actor = { kind: 'owner' }, at = '2026-11-30T10:05:00', kind = 'commented' } = {}) {
+      const events = (state.items[item] ||= [])
+      const e = { id: `e${1000 + Object.values(state.items).flat().length}`, kind, actor, data: { text }, at: String(new Date(at).getTime()) }
+      events.push(e)
+      return e
+    },
+    async runAutomation(id) {
+      calls.push(['automations', 'run', id])
+      return {}
+    },
+    async call(args) {
+      calls.push(args)
+      if (args[0] === 'automations' && args[1] === 'create') {
+        const a = {
+          id: `auto-${++n}`,
+          name: flag(args, '--name'),
+          prompt: flag(args, '--prompt'),
+          precheck: flag(args, '--precheck') ?? null,
+          rrule: flag(args, '--trigger'),
+          enabled: !args.includes('--disabled'),
+          bot: { botId: BOT_ID, runsIn: flag(args, '--runs-in'), resultsTo: flag(args, '--results-to') },
+          model: flag(args, '--model'),
+          effort: flag(args, '--effort'),
+          item: flag(args, '--item') ? Number(flag(args, '--item')) : null,
+        }
+        state.automations.push(a)
+        return { automation: a }
+      }
+      if (args[0] === 'automations' && args[1] === 'edit') {
+        const a = state.automations.find((x) => x.id === args[2])
+        if (args.includes('--disabled')) a.enabled = false
+        if (args.includes('--enabled')) a.enabled = true
+        if (flag(args, '--prompt')) a.prompt = flag(args, '--prompt')
+        if (flag(args, '--precheck')) a.precheck = flag(args, '--precheck')
+        if (flag(args, '--trigger')) a.rrule = flag(args, '--trigger')
+        if (flag(args, '--agent') === 'bot') {
+          a.model = null
+          a.effort = null
+          if (a.bot) delete a.bot.agentSetup
+        }
+        if (flag(args, '--model')) a.model = flag(args, '--model')
+        if (flag(args, '--effort')) a.effort = flag(args, '--effort')
+        return { automation: a }
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'show') {
+        calls.push(args)
+        if (state.itemError) throw new Error(state.itemError)
+        const n = args[3]
+        // Any item exists (with no events yet) unless a test removed it.
+        if (!state.missingItems.has(n)) state.items[n] ||= []
+        if (!state.items[n]) throw Object.assign(new Error(`not_found: no item ${n}`), { code: 'not_found' })
+        const all = state.items[n]
+        const i = args.indexOf('--after')
+        const start = i >= 0 ? all.findIndex((e) => e.id === args[i + 1]) + 1 : 0
+        // Two events per page, so tests also walk nextCursor.
+        const page = all.slice(start, start + 2)
+        return { item: { id: Number(n), title: `Item ${n}` }, events: structuredClone(page), nextCursor: start + 2 < all.length ? page.at(-1).id : null }
+      }
+      if (args[0] === 'automations' && args[1] === 'remove') {
+        state.automations = state.automations.filter((x) => x.id !== args[2])
+        return {}
+      }
+      if (args[0] === 'bot' && args[1] === 'tools' && args[2] === 'add') {
+        // Orca splits the command and lists its arguments joined by spaces,
+        // unquoted (`orca bot tools` detail).
+        state.tools.own.push({ name: flag(args, '--name'), detail: orcaSplit(args[3]).join(' ') })
+        return {}
+      }
+      if (args[0] === 'bot' && args[1] === 'tools' && args[2] === 'rm') {
+        state.tools.own = state.tools.own.filter((t) => t.name !== args[3])
+        return {}
+      }
+      throw new Error(`fake orca: unexpected ${args.join(' ')}`)
+    },
+  }
+  return api
+}
+
+// A stand-in for the orca object Orca passes to activate().
+export function fakeHost(settings) {
+  const handlers = {}
+  const requests = {}
+  const status = []
+  const posts = []
+  const host = {
+    commands: { register: (id, fn) => (handlers[id] = fn) },
+    panels: { handle: (name, fn) => (requests[name] = fn), post: (event, payload) => posts.push({ event, payload }) },
+    host: {
+      call: async (method, params) => {
+        if (method === 'settings.get') return { settings }
+        if (method === 'statusBar.update') return status.push(params)
+        throw new Error(`unexpected ${method}`)
+      },
+    },
+    log: () => {},
+  }
+  return { host, handlers, requests, status, posts }
+}
+
+// A fake Claude Code session transcript for one bot session, like the ones
+// Orca bot chats and runs write. The approval check reads only its title (to
+// refuse background runs); approvals come from Orca item events.
+export function fakeSession(w, { id = `sess-${Math.random().toString(36).slice(2, 10)}`, title = 'Home' } = {}) {
+  const dir = claudeProjectDir(w.home, w.env)
+  mkdirSync(dir, { recursive: true })
+  const file = join(dir, `${id}.jsonl`)
+  writeFileSync(file, JSON.stringify({ type: 'custom-title', customTitle: title, sessionId: id }) + '\n')
+  let n = 0
+  const add = (rec) => appendFileSync(file, JSON.stringify({ sessionId: id, uuid: `${id}-u${++n}`, ...rec }) + '\n')
+  return {
+    id,
+    file,
+    env: { ...process.env, ...w.env, CLAUDE_CODE_SESSION_ID: id },
+    add,
+  }
+}
+
+// Call a gated tool the way a chat does: first call, the owner comments the phrase
+// on the item, second call. Returns the second result.
+export async function withApproval(call, orca, item, at) {
+  const first = await call()
+  if (!first || !first.needs_approval) throw new Error(`expected a request for approval, got ${JSON.stringify(first)}`)
+  orca.comment(item, first.phrase, at ? { at } : {})
+  return call()
+}
+
+// Why the symlink tests cannot run here, or false when they can. Windows
+// creates symlinks only with the symlink privilege (Developer Mode, or an
+// elevated shell); without it fs.symlinkSync fails with EPERM, and the
+// tests that plant a symlink to check the guard skip with this reason instead
+// of failing before they test anything.
+export function symlinkSkipReason({ platform = process.platform, symlink = (t, p) => fs.symlinkSync(t, p) } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'orca-goals-test-symlink-'))
+  try {
+    symlink(join(dir, 'target'), join(dir, 'link'))
+    return false
+  } catch (err) {
+    if (platform === 'win32' && err && err.code === 'EPERM') return 'needs the Windows symlink privilege: turn on Developer Mode (Settings > System > For developers) or run the tests in an elevated shell'
+    throw err
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+export const SYMLINK_SKIP = symlinkSkipReason()
+
+// How Orca splits a `bot tools add` command (checked against Orca's own
+// tokenizer): POSIX-style quotes on a Mac, where a backslash escapes the next
+// character outside single quotes; on Windows its literal mode, where a
+// backslash is a plain character and only quotes group.
+export function orcaSplit(command, platform = HOST.platform) {
+  const out = []
+  let cur = ''
+  let any = false
+  let q = null
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]
+    if (q) {
+      if (ch === q) q = null
+      else if (ch === '\\' && q === '"' && platform !== 'win32' && i + 1 < command.length) cur += command[++i]
+      else cur += ch
+    } else if (ch === "'" || ch === '"') {
+      q = ch
+      any = true
+    } else if (ch === '\\' && platform !== 'win32' && i + 1 < command.length) {
+      cur += command[++i]
+      any = true
+    } else if (/\s/.test(ch)) {
+      if (cur || any) out.push(cur)
+      cur = ''
+      any = false
+    } else {
+      cur += ch
+      any = true
+    }
+  }
+  if (q) throw new Error(`fake orca: unbalanced quote in ${command}`)
+  if (cur || any) out.push(cur)
+  return out
+}

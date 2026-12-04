@@ -1,0 +1,15 @@
+// Every tool the orca-goals MCP server offers a bot (KTD5). One session object
+// per server process (one bot chat or run): goal_create needs a goal_search in
+// the same session. Whether the session is a chat with the owner, and whether they
+// approved an action, comes from the launch and their own messages
+// (lib/approval.mjs), never from the caller.
+import { dreamTools } from './dream.mjs'
+import { goalTools } from './goals.mjs'
+import { proposalTools } from './proposals.mjs'
+import { studyTools } from './study.mjs'
+
+export function allTools(opts) {
+  const session = opts.session || {}
+  const o = { ...opts, session }
+  return [...dreamTools(o), ...goalTools(o), ...studyTools(o), ...proposalTools(o)]
+}

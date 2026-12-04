@@ -1,0 +1,181 @@
+// Precheck logic (R20, R23, KTD6, KTD7). Exit 0 runs the job, 1 skips it.
+// It refreshes the cron.d mirrors on every call, then skips a quiet day.
+import { join } from 'node:path'
+import { collectFromOrca, readBudget, readConcurrency, writeDigest } from './digest.mjs'
+import { appendInHome, botAgentOf, readJson, readText, writeInHome } from './files.mjs'
+import { writeMirrors } from './mirror.mjs'
+import { JOB_PREFIX } from './paths.mjs'
+import { readState, updateState } from './state.mjs'
+import { goalItems, publishAllGoalStatus, readGoal } from './tools/goals.mjs'
+import { leadRecords, publishLeads } from './tools/study.mjs'
+
+// Jobs gated on chat activity, each with its own watermark and digest.
+export const ACTIVITY_JOBS = ['dream', 'study', 'skill-review']
+export const JOBS = [...ACTIVITY_JOBS, 'goal-checkin']
+
+// The weekly job reads one week of chats at most, even on its first run.
+export const LOOKBACK_MS = { 'skill-review': 7 * 86400000 }
+// A bot read through Orca (Codex, Copilot) pays one `orca agent read` per
+// chat, so on a first run (watermark 0) or after a long gap the nightly jobs
+// look back two days at most. A Claude bot reads local transcripts and keeps
+// LOOKBACK_MS.
+export const ORCA_LOOKBACK_MS = { dream: 2 * 86400000, study: 2 * 86400000, 'skill-review': 7 * 86400000 }
+// Jobs with their own digest file; Dream keeps the plain nightly one.
+const OWN_DIGEST = new Set(['study', 'skill-review'])
+
+export function botIdOf(home) {
+  const b = readJson(join(home, 'bot.json'), null)
+  return b && typeof b.id === 'string' ? b.id : null
+}
+
+// Latest activity across the bot's chats, leaving out orca-goals' own runs.
+export function latestActivity(chats) {
+  let max = 0
+  for (const c of chats) {
+    if (typeof c.title === 'string' && c.title.startsWith(JOB_PREFIX)) continue
+    if (typeof c.lastActivityAt === 'number' && c.lastActivityAt > max) max = c.lastActivityAt
+  }
+  return max
+}
+
+// Logging goes through the guard like every other write. If the guard refuses
+// (a link where the log should be), nothing is written anywhere.
+export function log(home, line) {
+  try {
+    appendInHome(home, 'mind/logs/precheck.log', `${new Date().toISOString()} ${line}\n`)
+    return true
+  } catch {
+    return false
+  }
+}
+
+// Where a backfill keeps its digest (relative to the bot home) until its run
+// succeeds. Each precheck after it builds the day's digest from this copy plus
+// the chats read since, so a retried precheck never adds the same text twice.
+const backfillRel = (job) => `mind/digest/backfill-${job}.md`
+
+// The backfill this job has not consumed yet (its digest still waits for a
+// successful run), or null.
+function pendingBackfill(state, job, watermark, home) {
+  const bf = (state.backfill || {})[job]
+  if (!bf || typeof bf.pending !== 'number' || bf.pending <= watermark) return null
+  const text = readText(join(home, ...backfillRel(job).split('/')), null)
+  return typeof text === 'string' ? { ...bf, text } : null
+}
+
+// clock: the real time, for the read budget (now may be a test's fixed date).
+// backfill: { sinceMs } for a one-time read of every human chat since then,
+// with no time budget (run by hand, outside Orca's 60 s precheck limit). It
+// writes the digest and records it, so the next precheck reads only the chats
+// after it. onProgress(done, total) reports each chat read.
+export async function runPrecheck({ bot, job, goal = null, home, orca, now = new Date(), env = process.env, force = false, clock = Date.now, backfill = null, onProgress = null }) {
+  const started = clock()
+  if (!JOBS.includes(job)) throw new Error(`unknown job: ${job}`)
+  const botId = botIdOf(home)
+  if (!botId) throw new Error('bot.json has no id')
+  const state = readState(home, env)
+  if (state.paused && !force) return { run: false, reason: 'paused' }
+
+  const automations = await orca.listAutomations()
+  const mirrors = writeMirrors(home, botId, automations, { goalItems: goalItems(home, env), env })
+  // Re-render the projections from the newest state, so a copy left stale by
+  // a crashed writer is repaired at the next run.
+  try {
+    if (Object.keys(leadRecords(readState(home, env))).length) publishLeads(home, env)
+    publishAllGoalStatus(home, env)
+  } catch (err) {
+    log(home, `projection refresh failed: ${err && err.message}`)
+  }
+
+  // A goal check-in runs on the schedule the owner agreed, while its goal is open
+  // and linked to an item. It is not gated on chat activity: its inputs are
+  // mail and other sources the run reads itself.
+  if (job === 'goal-checkin') {
+    if (typeof goal !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(goal)) throw new Error('goal-checkin needs --goal <slug>')
+    const g = readGoal(home, goal, env)
+    if (!g || g.flags.includes('unregistered')) return { run: false, reason: `no goal ${goal}`, mirrors }
+    if (g.status !== 'active') return { run: false, reason: `goal ${goal} is ${g.status}`, mirrors }
+    if (!g.item) return { run: false, reason: `goal ${goal} has no item`, mirrors }
+    // A scheduled run needs a schedule the owner still wants. An explicit Run now
+    // (force) may check in on an open, linked goal without one.
+    if (!g.checkin && !force) return { run: false, reason: `goal ${goal} has no check-in schedule`, mirrors }
+    return { run: true, reason: force ? 'forced' : 'scheduled check-in', mirrors }
+  }
+
+  // Activity in a Home Chat Orca has since closed counts too (--all).
+  const chats = await orca.botChats(bot, { all: true })
+  const activity = latestActivity(chats)
+  const watermark = state.watermarks[job] || 0
+  // A Claude bot's chats are Claude Code transcripts on this machine; any
+  // other agent's are read through Orca (agent neutral).
+  const agent = botAgentOf(home) || 'claude'
+  if (backfill && agent === 'claude') throw new Error('backfill is for bots read through Orca (Codex, Copilot); a Claude bot reads its transcripts directly')
+  if (activity <= watermark && !force && !backfill) return { run: false, reason: 'no new activity', mirrors }
+
+  const readAt = (state.readAt || {})[job] || null
+  const bf = agent === 'claude' || backfill ? null : pendingBackfill(state, job, watermark, home)
+  const lookback = agent === 'claude' ? LOOKBACK_MS[job] : ORCA_LOOKBACK_MS[job]
+  let since = lookback ? Math.max(watermark, now.getTime() - lookback) : watermark
+  // A group of chats with the same last activity that the size cap is still
+  // working through (readAt) is finished first, however old.
+  if (agent !== 'claude' && readAt && readAt.at === watermark + 1) since = watermark
+  if (backfill) since = backfill.sinceMs
+  // After a backfill only the chats past it are read; its digest has the rest.
+  if (bf) since = Math.max(watermark, bf.pending)
+  const ownAutomations = automations.filter((a) => !a || !a.bot || !a.bot.botId || a.bot.botId === botId)
+  const sessions =
+    agent === 'claude'
+      ? null
+      : await collectFromOrca(orca, bot, since, {
+          skip: bf ? null : readAt,
+          chats,
+          automations: ownAutomations,
+          deadline: backfill ? Infinity : started + readBudget(env),
+          concurrency: readConcurrency(env),
+          clock,
+          onProgress,
+        })
+  // The budget ran out before any chat was read: there is nothing to digest,
+  // so skip and try again next time (the watermark stays).
+  if (sessions && sessions.deferred && sessions.readCount === 0 && !bf) return { run: false, reason: `read budget spent, ${sessions.deferred} chat(s) unread`, mirrors }
+  const digest = writeDigest(home, since, { now, env, name: OWN_DIGEST.has(job) ? job : null, sessions, base: bf ? bf.text : null })
+  // The watermark moves only when the run reports success (run_report), so a
+  // failed run's day is picked up by the next digest. What is not in this
+  // digest (a chat Orca could not read or the time budget left, text the size
+  // cap left out, or what the backfill held back) keeps the watermark just
+  // below its earliest activity, so the next digest reads it again.
+  const unreadFrom = sessions && typeof sessions.unreadFrom === 'number' ? sessions.unreadFrom : null
+  const holds = [unreadFrom, digest.omittedFrom, bf ? bf.holdFrom : null].filter((t) => typeof t === 'number')
+  const pending = holds.length ? Math.max(watermark, Math.min(activity, ...holds.map((t) => t - 1))) : activity
+  // When the hold falls inside a group of chats with the same last activity
+  // (the watermark stops just below it), remember which of them this digest
+  // read, so the next one skips them and reads the rest of the group.
+  const boundary = pending + 1
+  const readHere = (digest.read || []).filter((r) => r.at === boundary).map((r) => r.id)
+  const before = readAt && readAt.at === boundary && Array.isArray(readAt.ids) ? readAt.ids : []
+  const pendingRead = holds.length && readHere.length ? { at: boundary, ids: [...new Set([...before, ...readHere])] } : null
+  const holdFrom = holds.length ? Math.min(...holds) : null
+  if (backfill) writeInHome(home, backfillRel(job), readText(digest.path, ''), env)
+  const record = backfill ? { pending, holdFrom, at: now.getTime() } : null
+  updateState(
+    home,
+    (s) => ({
+      ...s,
+      pendingActivity: { ...s.pendingActivity, [job]: pending },
+      pendingRead: { ...(s.pendingRead || {}), [job]: pendingRead },
+      ...(backfill ? { backfill: { ...(s.backfill || {}), [job]: record } } : {}),
+    }),
+    env,
+  )
+  const reason = backfill ? 'backfill' : bf ? 'after backfill' : activity <= watermark ? 'forced' : 'new activity'
+  return { run: true, reason, mirrors, digest, activity, pending, pendingRead, sessions: sessions ? { read: sessions.readCount, skipped: sessions.skipped, deferred: sessions.deferred, automationRuns: sessions.automationRuns } : null }
+}
+
+// A backfill window: "30d", "48h" or an ISO date. Returns the start in ms.
+export function parseSince(text, now = Date.now()) {
+  const m = /^(\d{1,4})([dh])$/.exec(String(text).trim())
+  if (m) return now - Number(m[1]) * (m[2] === 'd' ? 86400000 : 3600000)
+  const t = Date.parse(text)
+  if (Number.isFinite(t) && t < now) return t
+  throw new Error(`bad --since: ${text} (use 30d, 48h or an ISO date)`)
+}

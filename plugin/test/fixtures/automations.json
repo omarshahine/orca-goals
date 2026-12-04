@@ -1,0 +1,7 @@
+[
+  { "id": "aaaaaaaa-0000-4000-8000-000000000001", "name": "orca-goals: dream", "rrule": "FREQ=DAILY;BYHOUR=4;BYMINUTE=0", "once": null, "enabled": true, "timezone": "America/Los_Angeles", "precheck": "node precheck.mjs --bot Testbot --job dream", "bot": { "botId": "00000000-0000-4000-8000-000000000001", "runsIn": "new", "resultsTo": "none" } },
+  { "id": "aaaaaaaa-0000-4000-8000-000000000002", "name": "Weekly example", "rrule": "0 7 * * 1", "once": null, "enabled": true, "precheck": null, "bot": { "botId": "00000000-0000-4000-8000-000000000001", "runsIn": "new", "resultsTo": "chat" } },
+  { "id": "aaaaaaaa-0000-4000-8000-000000000003", "name": "Goal check-in example", "rrule": null, "once": { "by": 1800000000000 }, "enabled": false, "precheck": null, "item": 7, "bot": { "botId": "00000000-0000-4000-8000-000000000001", "runsIn": "chat", "resultsTo": "chat" } },
+  { "id": "aaaaaaaa-0000-4000-8000-000000000004", "name": "Other bot job", "rrule": "0 9 * * *", "once": null, "enabled": true, "precheck": null, "bot": { "botId": "00000000-0000-4000-8000-000000000002", "runsIn": "new", "resultsTo": "chat" } },
+  { "id": "aaaaaaaa-0000-4000-8000-000000000005", "name": "Project job, no bot", "rrule": "0 9 * * *", "once": null, "enabled": true, "precheck": null, "bot": null }
+]

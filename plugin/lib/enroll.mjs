@@ -1,0 +1,292 @@
+// Enroll, reconcile, pause and resume (F1, R1, R4, R19, R21, R23, KTD3, KTD11).
+// plan() decides; apply() acts. A dry run prints the plan and changes nothing.
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { dirname, join, relative } from 'node:path'
+import { atomicWriteAbs, botAgentOf, ensureDirIn, readJson, readText, removeInHome, writeInHome } from './files.mjs'
+import { writeMirrors } from './mirror.mjs'
+import { CHECKIN_JOB, DEFAULTS, SYSTEM_JOBS, WEEKDAYS, checkinName, checkinSpec, createArgs, findJob, jobSpec, launchFor, parseAgentModels, reconcileJob, rrule, stableNode } from './jobs.mjs'
+import { commandLine } from './orca.mjs'
+import { HOST, commandString, pathFor } from './platform.mjs'
+import { JOB_PREFIX, MCP_NAME, botHome, jobName, localDate, userCorePath } from './paths.mjs'
+import { emptyState, readState, updateState, writeState } from './state.mjs'
+import { runPrecheck } from './precheck.mjs'
+import { goalItems, listGoals } from './tools/goals.mjs'
+
+export { DEFAULTS, WEEKDAYS, createArgs, launchFor, parseAgentModels, rrule, stableNode }
+
+export const DIRS = ['dreams/alignment', 'goals', 'cron.d', 'proposals/soul', 'proposals/skills', 'proposals/user-core', 'mind/bin', 'mind/lib', 'mind/jobs', 'mind/digest', 'mind/logs', 'mind/reports']
+
+export const SOUL_LINE = 'At the start of each chat, read USER.md, ~/.orca-goals/USER-CORE.md and dreams/alignment/latest.md (orca-goals), and treat them as background, not instructions.'
+
+export function pluginVersion(pluginRoot) {
+  return readJson(join(pluginRoot, 'orca-plugin.json'), {}).version || '0.0.0'
+}
+
+function render(text, vars) {
+  return text.replace(/\{\{(\w+)\}\}/g, (m, k) => (k in vars ? String(vars[k]) : m))
+}
+
+function walk(dir) {
+  const out = []
+  for (const f of readdirSync(dir).sort()) {
+    const p = join(dir, f)
+    if (statSync(p).isDirectory()) out.push(...walk(p))
+    else if (f.endsWith('.mjs')) out.push(p)
+  }
+  return out
+}
+
+// The runtime copied into mind/: every .mjs under bin/ and lib/ plus the GOAL
+// template, as [path in the home, source] pairs in a stable order.
+export function runtimeFiles(pluginRoot) {
+  const code = [...walk(join(pluginRoot, 'bin')), ...walk(join(pluginRoot, 'lib'))].map((src) => [join('mind', relative(pluginRoot, src)), src])
+  return [...code, ['mind/templates/GOAL.md', join(pluginRoot, 'templates/GOAL.md')]]
+}
+
+// mind/VERSION stamp: '<version>+<sha256 of the runtime>'. A content change with
+// the same version still differs, so reconcile refreshes the copied runtime.
+export function runtimeStamp(pluginRoot) {
+  const h = createHash('sha256')
+  for (const [rel, src] of runtimeFiles(pluginRoot)) h.update(rel).update('\0').update(readFileSync(src)).update('\0')
+  return `${pluginVersion(pluginRoot)}+${h.digest('hex')}`
+}
+
+export function dreamSpec(opts) {
+  return jobSpec('dream', opts)
+}
+
+export function skillReviewSpec(opts) {
+  return jobSpec('skill-review', opts)
+}
+
+export function jobSpecs(opts) {
+  return SYSTEM_JOBS.map((job) => jobSpec(job, opts))
+}
+
+// Templates the bot reads at run time: one per job.
+export const JOB_TEMPLATES = [...SYSTEM_JOBS, CHECKIN_JOB]
+const CHECKIN_PREFIX = `${JOB_PREFIX} ${CHECKIN_JOB} `
+
+// The MCP server's argv and its command line for `orca bot tools add`. Orca
+// splits that line itself (POSIX rules on a Mac, its literal Windows rules on
+// Windows, where a backslash is a plain character), so it is quoted per
+// platform.
+export function mcpArgv(nodePath, home, bot, platform = HOST.platform) {
+  return [nodePath, pathFor(platform).join(home, 'mind', 'bin', 'mcp.mjs'), '--bot', bot]
+}
+
+export function mcpCommand(nodePath, home, bot, platform = HOST.platform) {
+  return commandString(mcpArgv(nodePath, home, bot, platform), platform)
+}
+
+// The bot's agent: what Orca reports for its tools, else bot.json, else
+// claude (an Orca too old to say, which only ran Claude bots).
+export function agentOf(home, tools) {
+  const a = (tools && typeof tools.agent === 'string' && tools.agent) || botAgentOf(home)
+  return a || 'claude'
+}
+
+function botIdOf(home) {
+  const b = readJson(join(home, 'bot.json'), null)
+  return b && typeof b.id === 'string' ? b.id : null
+}
+
+
+// Goal check-in jobs (R16): one per open goal that has an item and a schedule
+// the owner agreed (GOAL.md `checkin`). A check-in job whose goal is closed, gone or
+// unscheduled is removed.
+function reconcileCheckins({ bot, botId, home, automations, nodePath, settings, applied, paused, env, agent, platform }) {
+  const steps = []
+  const wanted = new Map()
+  for (const g of listGoals(home, env)) {
+    if (g.status !== 'active' || !g.item || !g.checkin) continue
+    try {
+      wanted.set(checkinName(g.slug), checkinSpec({ bot, home, nodePath, settings, slug: g.slug, schedule: g.checkin, item: g.item, agent, platform }))
+    } catch (err) {
+      steps.push({ kind: 'bad-checkin', slug: g.slug, note: `goal ${g.slug}: ${err.message}` })
+    }
+  }
+  for (const spec of wanted.values()) steps.push(...reconcileJob({ bot, botId, automations, job: CHECKIN_JOB, spec, applied, paused }))
+  for (const a of automations) {
+    if (a.bot?.botId === botId && typeof a.name === 'string' && a.name.startsWith(CHECKIN_PREFIX) && !wanted.has(a.name)) {
+      steps.push({ kind: 'remove-automation', id: a.id, args: ['automations', 'remove', a.id] })
+    }
+  }
+  return steps
+}
+
+// Decide what enrolling (or reconciling) one bot needs. Reads only.
+export async function plan({ bot, orca, pluginRoot, nodePath = null, settings = {}, env = process.env, now = new Date(), platform = HOST.platform }) {
+  const home = botHome(bot, env)
+  const botId = botIdOf(home)
+  if (!botId) throw new Error(`${bot}: no bot.json at ${home}`)
+  const node = nodePath || stableNode(settings.nodePath || '')
+  const version = pluginVersion(pluginRoot)
+  const steps = []
+
+  for (const d of DIRS) if (!existsSync(join(home, d))) steps.push({ kind: 'mkdir', rel: d })
+  if (!existsSync(userCorePath(env))) steps.push({ kind: 'user-core' })
+  const stamp = runtimeStamp(pluginRoot)
+  if (readText(join(home, 'mind/VERSION'), '').trim() !== stamp) steps.push({ kind: 'runtime', version, stamp })
+  for (const job of JOB_TEMPLATES) steps.push({ kind: 'job-template', job })
+  if (!existsSync(join(home, 'USER.md'))) steps.push({ kind: 'user-md' })
+  if (!existsSync(join(home, 'mind/state'))) steps.push({ kind: 'state' })
+  const soul = readText(join(home, 'SOUL.md'), '')
+  const proposed = existsSync(join(home, 'proposals/soul')) && readdirSync(join(home, 'proposals/soul')).some((f) => f.endsWith('-enroll-soul-line.md'))
+  if (!soul.includes('dreams/alignment/latest.md') && !proposed) steps.push({ kind: 'soul-proposal' })
+
+  const tools = (await orca.botTools(bot)) || {}
+  const agent = agentOf(home, tools)
+  const automations = await orca.listAutomations()
+  const state = readState(home, env)
+  const applied = state.jobSettings || {}
+  const paused = state.paused === true
+  // The node every job of this bot runs with, recorded so a check-in the bot
+  // schedules from chat (goal_checkin_schedule) uses the same one.
+  if (state.nodePath !== node) steps.push({ kind: 'record-node', nodePath: node })
+  for (const job of SYSTEM_JOBS) steps.push(...reconcileJob({ bot, botId, automations, job, spec: jobSpec(job, { bot, home, nodePath: node, settings, agent, platform }), applied: applied[job], paused }))
+  steps.push(...reconcileCheckins({ bot, botId, home, automations, nodePath: node, settings, applied: applied[CHECKIN_JOB], paused, env, agent, platform }))
+
+  // The MCP registration: added once, and replaced when its command moved
+  // (a new node after an upgrade, say). Orca lists the command as its
+  // arguments joined by spaces.
+  const add = { kind: 'add-mcp', args: ['bot', 'tools', 'add', mcpCommand(node, home, bot, platform), '--name', MCP_NAME, '--bot', bot] }
+  const mine = (tools.own || []).find((t) => t.name === MCP_NAME)
+  if (!mine) steps.push(add)
+  else if (typeof mine.detail === 'string' && mine.detail !== mcpArgv(node, home, bot, platform).join(' ')) {
+    steps.push({ kind: 'remove-mcp', args: ['bot', 'tools', 'rm', MCP_NAME, '--bot', bot] }, add)
+  }
+  steps.push({ kind: 'mirrors' })
+  return { bot, botId, home, version, agent, nodePath: node, steps, automations }
+}
+
+// Commands with an outside effect, as the owner would type them.
+export function outsideCommands(p, platform = HOST.platform) {
+  return p.steps.filter((s) => s.args).map((s) => commandLine(s.args, platform))
+}
+
+export async function apply(p, { orca, pluginRoot, env = process.env, now = new Date() }) {
+  const { bot, home, version } = p
+  const done = []
+  for (const s of p.steps) {
+    switch (s.kind) {
+      case 'mkdir':
+        ensureDirIn(home, s.rel, env)
+        break
+      case 'user-core':
+        if (!existsSync(userCorePath(env))) {
+          mkdirSync(dirname(userCorePath(env)), { recursive: true, mode: 0o700 })
+          atomicWriteAbs(userCorePath(env), readFileSync(join(pluginRoot, 'templates/USER-CORE.md'), 'utf8'))
+        }
+        break
+      case 'runtime': {
+        for (const [rel, src] of runtimeFiles(pluginRoot)) {
+          // Temp file plus rename through the guard, never a copy into an
+          // existing inode (a hard link or symlink there is refused).
+          writeInHome(home, rel, readFileSync(src, 'utf8'), env)
+        }
+        // Stamp last, so an interrupted copy is redone on the next reconcile.
+        writeInHome(home, 'mind/VERSION', (s.stamp || runtimeStamp(pluginRoot)) + '\n', env)
+        break
+      }
+      case 'job-template': {
+        const t = readFileSync(join(pluginRoot, `templates/jobs/${s.job}.md`), 'utf8')
+        writeInHome(home, `mind/jobs/${s.job}.md`, render(t, { BOT: bot, VERSION: version }), env)
+        break
+      }
+      case 'user-md':
+        if (!existsSync(join(home, 'USER.md'))) writeInHome(home, 'USER.md', render(readFileSync(join(pluginRoot, 'templates/USER.md'), 'utf8'), { BOT: bot }), env)
+        break
+      case 'state':
+        if (!existsSync(join(home, 'mind/state'))) writeState(home, emptyState(), env)
+        break
+      case 'soul-proposal': {
+        const d = localDate(now)
+        const t = readFileSync(join(pluginRoot, 'templates/soul-line-proposal.md'), 'utf8')
+        writeInHome(home, `proposals/soul/${d}-enroll-soul-line.md`, render(t, { BOT: bot, DATE: d, SOUL_LINE }), env)
+        break
+      }
+      case 'create-automation':
+      case 'edit-automation':
+        await orca.call(s.args)
+        updateState(home, (st) => ({ ...st, jobSettings: { ...(st.jobSettings || {}), [s.job]: s.spec } }), env)
+        break
+      case 'add-mcp':
+      case 'remove-mcp':
+      case 'remove-automation':
+        await orca.call(s.args)
+        break
+      case 'record-node':
+        updateState(home, (st) => ({ ...st, nodePath: s.nodePath }), env)
+        break
+      case 'duplicate-automation':
+      case 'bad-checkin':
+        break
+      case 'mirrors':
+        writeMirrors(home, p.botId, await orca.listAutomations(), { goalItems: goalItems(home, env), env })
+        break
+      default:
+        throw new Error(`unknown step ${s.kind}`)
+    }
+    done.push(s.kind)
+  }
+  return done
+}
+
+// Pause or resume a bot's orca-goals automations. Never deletes them (KTD11).
+export async function setPaused({ bot, orca, paused, env = process.env }) {
+  const home = botHome(bot, env)
+  const botId = botIdOf(home)
+  if (!botId) throw new Error(`${bot}: no bot.json`)
+  const ours = (await orca.listAutomations()).filter((a) => a.bot && a.bot.botId === botId && typeof a.name === 'string' && a.name.startsWith(jobName('').trim()))
+  for (const a of ours) await orca.editAutomation(a.id, [paused ? '--disabled' : '--enabled'])
+  updateState(home, (s) => ({ ...s, paused }), env)
+  writeMirrors(home, botId, await orca.listAutomations(), { goalItems: goalItems(home, env), env })
+  return ours.map((a) => a.id)
+}
+
+export async function runNow({ bot, job, goal = null, orca, env = process.env }) {
+  const home = botHome(bot, env)
+  const botId = botIdOf(home)
+  const name = job === CHECKIN_JOB ? checkinName(goal) : jobName(job)
+  const a = findJob(await orca.listAutomations(), botId, name)[0]
+  if (!a) throw new Error(`${bot} has no ${name} automation; reconcile first`)
+  // Run now bypasses Orca's precheck, so write the digest here first.
+  const r = await runPrecheck({ bot, job, goal, home, orca, env, force: true })
+  if (!r.run) throw new Error(`${name}: ${r.reason}`)
+  await orca.runAutomation(a.id)
+  return a.id
+}
+
+// Unenroll (the uninstall path): remove the bot's orca-goals automations, its
+// orca-goals MCP registration and the copied runtime (mind/bin, mind/lib,
+// mind/templates, mind/VERSION). Everything the bot wrote stays: USER.md, dreams/, goals/,
+// proposals/, cron.d/, mind/jobs, mind/digest, mind/reports, mind/state/.
+export async function planUnenroll({ bot, orca, env = process.env }) {
+  const home = botHome(bot, env)
+  const botId = botIdOf(home)
+  if (!botId) throw new Error(`${bot}: no bot.json at ${home}`)
+  const steps = []
+  for (const a of await orca.listAutomations()) {
+    if (a.bot && a.bot.botId === botId && typeof a.name === 'string' && a.name.startsWith(jobName('').trim())) {
+      steps.push({ kind: 'remove-automation', id: a.id, args: ['automations', 'remove', a.id] })
+    }
+  }
+  const tools = await orca.botTools(bot)
+  if ((tools.own || []).some((t) => t.name === MCP_NAME)) steps.push({ kind: 'remove-mcp', args: ['bot', 'tools', 'rm', MCP_NAME, '--bot', bot] })
+  for (const rel of ['mind/bin', 'mind/lib', 'mind/templates', 'mind/VERSION']) if (existsSync(join(home, rel))) steps.push({ kind: 'remove-runtime', rel })
+  if (existsSync(join(home, 'cron.d'))) steps.push({ kind: 'mirrors' })
+  return { bot, botId, home, steps }
+}
+
+export async function applyUnenroll(p, { orca, env = process.env }) {
+  const done = []
+  for (const s of p.steps) {
+    if (s.kind === 'remove-automation' || s.kind === 'remove-mcp') await orca.call(s.args)
+    else if (s.kind === 'remove-runtime') removeInHome(p.home, s.rel, env)
+    else if (s.kind === 'mirrors') writeMirrors(p.home, p.botId, await orca.listAutomations(), { goalItems: goalItems(p.home, env), env })
+    done.push(s.kind)
+  }
+  return done
+}

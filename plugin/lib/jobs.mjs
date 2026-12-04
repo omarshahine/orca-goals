@@ -1,0 +1,231 @@
+// Automation specs for every orca-goals job (R19, R21, KTD9). enroll/reconcile
+// and the goal tools build the same spec, so a check-in job the bot creates in
+// chat is exactly the one reconcile would create.
+import { HOST, commandString, pathFor, resolveNode } from './platform.mjs'
+import { jobName } from './paths.mjs'
+
+// model and effort are for Claude bots. agentModels sets other agents, as
+// "copilot=gpt-6.1-sol:high, codex=gpt-6.1-terra:medium"; an agent it does
+// not name runs background jobs on the bot's own model and effort.
+export const DEFAULTS = { model: 'sonnet', effort: 'medium', agentModels: '', nodePath: '', dreamTime: '04:00', studyTime: '04:30', skillReviewDay: 'SU', skillReviewTime: '05:00' }
+
+export const WEEKDAYS = ['MO', 'TU', 'WE', 'TH', 'FR', 'SA', 'SU']
+
+// System jobs, one automation per bot each (R19): nightly Dream and Study,
+// weekly skill review (KD6). Goal check-ins are per goal.
+export const SYSTEM_JOBS = ['dream', 'study', 'skill-review']
+export const CHECKIN_JOB = 'goal-checkin'
+export const SLUG = /^[a-z0-9][a-z0-9-]{0,63}$/
+
+// A node that survives upgrades (see resolveNode): an explicit path first,
+// then a fixed install path (Homebrew on a Mac, Program Files on Windows),
+// the running node, then PATH. Throws when there is none.
+export function stableNode(explicit = '', opts = {}) {
+  return resolveNode({ explicit, ...opts })
+}
+
+const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$/
+const EFFORT = /^[a-z][a-z-]{0,15}$/
+
+// "copilot=gpt-6.1-sol:high, codex=gpt-6.1-terra" -> { copilot: {model, effort}, codex: {model, effort: null} }
+export function parseAgentModels(text) {
+  const out = {}
+  for (const part of String(text || '').split(',').map((x) => x.trim()).filter(Boolean)) {
+    const m = /^([a-z][a-z0-9-]{0,31})=([^:\s]+)(?::([^:\s]+))?$/.exec(part)
+    if (!m || !MODEL_ID.test(m[2]) || (m[3] && !EFFORT.test(m[3]))) throw new Error(`bad agent model "${part}"; use agent=model or agent=model:effort`)
+    out[m[1]] = { model: m[2], effort: m[3] || null }
+  }
+  return out
+}
+
+// The model and effort a background job of a bot on this agent passes to
+// `orca automations create`. Claude takes the Background model and effort
+// settings (Claude aliases such as sonnet). Codex, Copilot and every other
+// agent take only what agentModels names for them, because a Claude alias is
+// not a model they know; with no entry the run keeps the bot's own model.
+export function launchFor(agent, settings = {}) {
+  const s = { ...DEFAULTS }
+  for (const [k, v] of Object.entries(settings || {})) if (v !== undefined && v !== null) s[k] = v
+  const named = parseAgentModels(s.agentModels)[agent]
+  let launch = { model: null, effort: null }
+  if (named) launch = named
+  else if (agent === 'claude') launch = { model: s.model || DEFAULTS.model, effort: s.effort || null }
+  if (launch.model && !MODEL_ID.test(launch.model)) throw new Error(`bad model ${launch.model}`)
+  if (launch.effort && !EFFORT.test(launch.effort)) throw new Error(`bad effort ${launch.effort}`)
+  return { model: launch.model || null, effort: launch.model ? launch.effort || null : null }
+}
+
+// Daily at time, or weekly on day (MO..SU) at time.
+export function rrule(time, day = null) {
+  const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(time || '')
+  if (!m) throw new Error(`bad time ${time}; use HH:MM`)
+  if (day === null) return `FREQ=DAILY;BYHOUR=${Number(m[1])};BYMINUTE=${Number(m[2])}`
+  if (!WEEKDAYS.includes(day)) throw new Error(`bad day ${day}; use one of ${WEEKDAYS.join(', ')}`)
+  return `FREQ=WEEKLY;BYDAY=${day};BYHOUR=${Number(m[1])};BYMINUTE=${Number(m[2])}`
+}
+
+// The schedules a goal check-in may use: daily or weekly RRULEs as Orca
+// accepts them, with no DTSTART, UNTIL or COUNT.
+const DAILY = /^FREQ=DAILY;BYHOUR=([01]?\d|2[0-3]);BYMINUTE=([0-5]?\d)$/
+const WEEKLY = /^FREQ=WEEKLY;BYDAY=((?:MO|TU|WE|TH|FR|SA|SU)(?:,(?:MO|TU|WE|TH|FR|SA|SU)){0,6});BYHOUR=([01]?\d|2[0-3]);BYMINUTE=([0-5]?\d)$/
+export function checkSchedule(s) {
+  if (typeof s !== 'string' || !(DAILY.test(s) || WEEKLY.test(s))) {
+    throw new Error('schedule must be an RRULE like FREQ=DAILY;BYHOUR=9;BYMINUTE=0 or FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=0')
+  }
+  return s
+}
+
+// The precheck command line. Orca runs it through the host's shell (sh on a
+// Mac, cmd.exe on Windows), so it is quoted for that platform.
+//
+// cmd.exe rule (cmd /?, checked on Windows host): with /S, when the first
+// character after /C is a quote, cmd strips that quote and the last quote
+// on the line. Orca spawns a precheck with Node's shell option, which runs
+// `cmd.exe /d /s /c "<command>"` and so adds the pair that gets stripped; a
+// bare `cmd /d /s /c <command>` would strip the quotes around a node path such
+// as "C:\Program Files\nodejs\node.exe" and fail. A command that starts with a
+// quote is therefore prefixed with `call`, which runs the program and returns
+// its exit code, so the line never starts with a quote and works both ways.
+export function precheckCommand({ nodePath, home, bot, job, goal = null, platform = HOST.platform }) {
+  const script = pathFor(platform).join(home, 'mind', 'bin', 'precheck.mjs')
+  const line = commandString([nodePath, script, '--bot', bot, '--job', job, ...(goal ? ['--goal', goal] : [])], platform)
+  return platform === 'win32' && line.startsWith('"') ? `call ${line}` : line
+}
+
+const TRIGGERS = {
+  dream: (s) => rrule(s.dreamTime),
+  study: (s) => rrule(s.studyTime),
+  // Weekly (KD6): Sunday 05:00 by default, after the night's Dream and Study.
+  'skill-review': (s) => rrule(s.skillReviewTime, s.skillReviewDay),
+}
+
+// agent is the bot's agent (claude, codex, copilot...). launch, when given,
+// is the {model, effort} to use as is (a check-in the bot creates reuses what
+// reconcile applied); otherwise it comes from the settings for that agent.
+export function jobSpec(job, { bot, home, nodePath, settings, agent = 'claude', launch = null, platform = HOST.platform }) {
+  const s = { ...DEFAULTS, ...settings }
+  if (!Object.hasOwn(TRIGGERS, job)) throw new Error(`unknown system job: ${job}`)
+  const l = launch || launchFor(agent, s)
+  return {
+    job,
+    name: jobName(job),
+    prompt: `Run the ${job} job: read and follow mind/jobs/${job}.md.`,
+    precheck: precheckCommand({ nodePath, home, bot, job, platform }),
+    rrule: TRIGGERS[job](s),
+    agent,
+    model: l.model,
+    effort: l.effort,
+  }
+}
+
+export function checkinName(slug) {
+  return jobName(`${CHECKIN_JOB} ${slug}`)
+}
+
+// A goal's check-in job: linked to the goal's item with --item (R16).
+export function checkinSpec({ bot, home, nodePath, settings, slug, schedule, item, agent = 'claude', launch = null, platform = HOST.platform }) {
+  if (!SLUG.test(slug)) throw new Error(`bad goal slug: ${slug}`)
+  if (!Number.isInteger(item) || item < 1) throw new Error('a check-in job needs the goal item number')
+  const s = { ...DEFAULTS, ...settings }
+  const l = launch || launchFor(agent, s)
+  return {
+    job: CHECKIN_JOB,
+    name: checkinName(slug),
+    prompt: `Run the ${CHECKIN_JOB} job for goal ${slug}: read and follow mind/jobs/${CHECKIN_JOB}.md.`,
+    precheck: precheckCommand({ nodePath, home, bot, job: CHECKIN_JOB, goal: slug, platform }),
+    rrule: checkSchedule(schedule),
+    agent,
+    model: l.model,
+    effort: l.effort,
+    item,
+  }
+}
+
+// What orca-goals records as applied for a job: the agent and its launch.
+export function launchRecord(spec) {
+  return { agent: spec.agent ?? null, model: spec.model ?? null, effort: spec.effort ?? null }
+}
+
+// A job created while the bot is paused starts disabled, so Resume is the
+// only way any of its jobs run again (KTD11).
+// --model and --effort only when the agent has a launch (launchFor); without
+// them the run uses the bot's own model.
+export function createArgs(bot, spec, { disabled = false } = {}) {
+  const args = ['automations', 'create', '--name', spec.name, '--bot', bot, '--trigger', spec.rrule, '--prompt', spec.prompt, '--precheck', spec.precheck, '--runs-in', 'new', '--results-to', 'none']
+  if (spec.model) args.push('--model', spec.model, ...(spec.effort ? ['--effort', spec.effort] : []))
+  if (spec.item != null) args.push('--item', String(spec.item))
+  if (disabled) args.push('--disabled')
+  return args
+}
+
+export function findJob(automations, botId, name) {
+  return automations.filter((a) => a.bot && a.bot.botId === botId && a.name === name)
+}
+
+// Steps that make one named automation match its spec: create it, edit what
+// drifted, or (when the item changed, which edit cannot do) remove and recreate.
+// Orca lists a precheck as {command, timeoutSeconds}; older builds as the
+// command string.
+export function precheckOf(a) {
+  const p = a && a.precheck
+  return p && typeof p === 'object' ? p.command ?? null : p ?? null
+}
+
+// The agent, model and effort an automation runs on as Orca lists it
+// (bot.agentSetup), falling back to what orca-goals last applied when Orca
+// lists none of it.
+export function launchOf(a, applied = {}) {
+  const setup = a?.bot?.agentSetup || null
+  const model = a?.model ?? a?.bot?.model ?? setup?.launch?.model
+  const effort = a?.effort ?? a?.bot?.effort ?? setup?.launch?.options?.effort
+  if (model === undefined && effort === undefined && !setup) return { agent: applied?.agent ?? null, model: applied?.model ?? null, effort: applied?.effort ?? null, listed: false }
+  return { agent: setup?.agent ?? null, model: model ?? null, effort: effort ?? null, listed: true }
+}
+
+export function reconcileJob({ bot, botId, automations, job, spec, applied = {}, paused = false }) {
+  const steps = []
+  const found = findJob(automations, botId, spec.name)
+  const settingsOf = launchRecord(spec)
+  if (found.length === 0) return [{ kind: 'create-automation', job, spec: settingsOf, args: createArgs(bot, spec, { disabled: paused }) }]
+  const a = found[0]
+  const item = a.item ?? a.bot?.item ?? null
+  if (spec.item != null && item !== spec.item) {
+    steps.push({ kind: 'remove-automation', id: a.id, args: ['automations', 'remove', a.id] })
+    steps.push({ kind: 'create-automation', job, spec: settingsOf, args: createArgs(bot, spec, { disabled: paused }) })
+  } else {
+    const args = []
+    if (a.prompt !== spec.prompt) args.push('--prompt', spec.prompt)
+    if (precheckOf(a) !== spec.precheck) args.push('--precheck', spec.precheck)
+    if (a.rrule !== spec.rrule) args.push('--trigger', spec.rrule)
+    const cur = launchOf(a, applied)
+    // A run pinned to another agent than the bot's (the bot moved from
+    // Claude to Copilot, say) follows the bot again.
+    const otherAgent = Boolean(cur.agent && spec.agent && cur.agent !== spec.agent)
+    let clear = false
+    if (spec.model) {
+      // With no effort in the spec the run takes the agent's default effort,
+      // whatever Orca lists for it, unless orca-goals pinned one before
+      // (applied.effort): an edit naming only the model keeps the old effort,
+      // so that one is cleared first (`--agent bot`), then the model is set.
+      // The record then says no effort, so the next reconcile is quiet.
+      const pinnedBefore = Boolean(applied && applied.effort)
+      clear = !otherAgent && !spec.effort && pinnedBefore
+      const effortDrift = spec.effort ? (cur.effort ?? null) !== spec.effort : clear
+      if (clear || otherAgent || cur.model !== spec.model || effortDrift) {
+        args.push(...(otherAgent ? ['--agent', spec.agent] : []), '--model', spec.model, ...(spec.effort ? ['--effort', spec.effort] : []))
+      }
+    } else if (otherAgent || cur.model) {
+      // No launch for this agent: drop the pinned model so the run uses the
+      // bot's own (`--agent bot` clears it).
+      args.push('--agent', 'bot')
+    }
+    // Match the bot's pause state, e.g. a check-in created enabled while the
+    // bot was paused (KTD11).
+    if (typeof a.enabled === 'boolean' && a.enabled === paused) args.push(paused ? '--disabled' : '--enabled')
+    if (clear) steps.push({ kind: 'edit-automation', id: a.id, job, spec: { ...settingsOf, model: null, effort: null }, args: ['automations', 'edit', a.id, '--agent', 'bot'] })
+    if (args.length) steps.push({ kind: 'edit-automation', id: a.id, job, spec: settingsOf, args: ['automations', 'edit', a.id, ...args] })
+  }
+  for (const extra of found.slice(1)) steps.push({ kind: 'duplicate-automation', id: extra.id, note: `remove by hand: orca automations remove ${extra.id}` })
+  return steps
+}
+

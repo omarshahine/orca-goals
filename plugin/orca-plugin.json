@@ -1,0 +1,171 @@
+{
+  "manifestVersion": 2,
+  "id": "orca-goals",
+  "name": "orca-goals",
+  "version": "1.0.0",
+  "description": "A background mind for Orca bots: nightly Dreaming and Studying, owner-approved goals with check-ins, a USER.md portrait of the owner, weekly skill review, read-only cron.d mirrors and a review panel, all as markdown in each bot's home.",
+  "author": {
+    "name": "orca-goals contributors"
+  },
+  "repository": "https://github.com/omarshahine/orca-goals",
+  "license": "MIT",
+  "execution": "trusted-worker",
+  "engines": {
+    "orca": ">=1.4.283"
+  },
+  "main": "worker.mjs",
+  "capabilities": [
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "id": "reconcile",
+        "title": "orca-goals: Enroll or reconcile bots"
+      },
+      {
+        "id": "pause",
+        "title": "orca-goals: Pause background mind"
+      },
+      {
+        "id": "resume",
+        "title": "orca-goals: Resume background mind"
+      },
+      {
+        "id": "dream-now",
+        "title": "orca-goals: Run Dream now"
+      },
+      {
+        "id": "study-now",
+        "title": "orca-goals: Run Study now"
+      },
+      {
+        "id": "unenroll",
+        "title": "orca-goals: Unenroll bots (remove jobs and runtime, keep files)"
+      },
+      {
+        "id": "skill-review-now",
+        "title": "orca-goals: Run Skill review now"
+      },
+      {
+        "id": "refresh-status",
+        "title": "orca-goals: Refresh the awaiting count"
+      },
+      {
+        "id": "show-panel",
+        "title": "orca-goals: Show or hide the background mind panel",
+        "action": "sidebar.right.toggle"
+      }
+    ],
+    "settings": [
+      {
+        "key": "bots",
+        "title": "Bots",
+        "description": "Comma-separated bot names on this host, or @enrolled to manage bots already enrolled. Empty selects none.",
+        "type": "string",
+        "default": "@enrolled",
+        "maxLength": 400
+      },
+      {
+        "key": "model",
+        "title": "Background model",
+        "description": "Model for background runs (Dream, Study, goal check-ins) of Claude bots. Other agents use Other agent models.",
+        "type": "string",
+        "default": "sonnet",
+        "maxLength": 80
+      },
+      {
+        "key": "effort",
+        "title": "Background effort",
+        "type": "string",
+        "default": "medium",
+        "enum": [
+          "low",
+          "medium",
+          "high"
+        ],
+        "description": "Reasoning effort for Claude bots' background runs."
+      },
+      {
+        "key": "agentModels",
+        "title": "Other agent models",
+        "description": "Model and effort for bots on other agents, as agent=model or agent=model:effort, comma-separated (copilot=gpt-6.1-sol:high). An agent not listed runs background jobs on the bot's own model.",
+        "type": "string",
+        "default": "",
+        "maxLength": 400
+      },
+      {
+        "key": "nodePath",
+        "title": "Node path",
+        "description": "Absolute path to the node that runs prechecks and the orca-goals MCP server. Empty finds one (Homebrew or Program Files, then PATH).",
+        "type": "string",
+        "default": "",
+        "maxLength": 400
+      },
+      {
+        "key": "dreamTime",
+        "title": "Dream time",
+        "description": "Daily Dream time, HH:MM in this host's time zone. Default 04:00, after Orca's own memory upkeep.",
+        "type": "string",
+        "default": "04:00",
+        "maxLength": 5
+      },
+      {
+        "key": "studyTime",
+        "title": "Study time",
+        "description": "Daily Study time, HH:MM in this host's time zone. Default 04:30, after Dream.",
+        "type": "string",
+        "default": "04:30",
+        "maxLength": 5
+      },
+      {
+        "key": "skillReviewDay",
+        "title": "Skill review day",
+        "description": "Day of the weekly Skill review.",
+        "type": "string",
+        "default": "SU",
+        "enum": [
+          "MO",
+          "TU",
+          "WE",
+          "TH",
+          "FR",
+          "SA",
+          "SU"
+        ]
+      },
+      {
+        "key": "skillReviewTime",
+        "title": "Skill review time",
+        "description": "Weekly Skill review time, HH:MM in this host's time zone. Default 05:00, after the night's Dream.",
+        "type": "string",
+        "default": "05:00",
+        "maxLength": 5
+      }
+    ],
+    "panels": [
+      {
+        "id": "mind",
+        "title": "Background mind on this host",
+        "icon": "lightbulb",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "awaiting",
+        "text": "Mind",
+        "icon": "lightbulb",
+        "tone": "neutral",
+        "tooltip": "orca-goals: things awaiting you on this host",
+        "command": "show-panel"
+      }
+    ]
+  }
+}

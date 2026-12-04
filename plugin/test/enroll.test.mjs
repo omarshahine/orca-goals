@@ -1,0 +1,173 @@
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { appendFileSync, cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { test } from 'node:test'
+import { apply, outsideCommands, plan, runNow, runtimeStamp, setPaused, SOUL_LINE } from '../lib/enroll.mjs'
+import { userCorePath } from '../lib/paths.mjs'
+import { readState } from '../lib/state.mjs'
+import { fakeOrca, fakeWorld } from './helpers.mjs'
+
+const pluginRoot = fileURLToPath(new URL('..', import.meta.url))
+const R2 = ['AGENTS.md', 'CLAUDE.md', 'bot.json', 'SOUL.md', 'MEMORY.md', 'skills/example/SKILL.md']
+const fingerprint = (home) => Object.fromEntries(R2.map((f) => [f, createHash('sha256').update(readFileSync(join(home, f))).digest('hex') + statSync(join(home, f)).mtimeMs]))
+
+async function enroll(bot, orca, opts = {}) {
+  const p = await plan({ bot, orca, pluginRoot, nodePath: '/usr/local/bin/node', ...opts })
+  await apply(p, { orca, pluginRoot, now: new Date('2026-11-30T09:00:00') })
+  return p
+}
+
+test('a dry plan changes nothing and lists the outside commands', async () => {
+  const { home, bot } = fakeWorld()
+  const orca = fakeOrca()
+  const before = readdirSync(home).sort()
+  // The command lines are the macOS ones (POSIX quoting), on any host.
+  const p = await plan({ bot, orca, pluginRoot, nodePath: '/usr/local/bin/node', platform: 'darwin' })
+  assert.deepEqual(readdirSync(home).sort(), before)
+  assert.equal(orca.calls.length, 0)
+  const cmds = outsideCommands(p, 'darwin')
+  assert.equal(cmds.length, 4)
+  assert.match(cmds[0], /^orca automations create --name 'orca-goals: dream' --bot Testbot --trigger 'FREQ=DAILY;BYHOUR=4;BYMINUTE=0' .*--runs-in new --results-to none --model sonnet --effort medium$/)
+  assert.match(cmds[1], /^orca automations create --name 'orca-goals: study' --bot Testbot --trigger 'FREQ=DAILY;BYHOUR=4;BYMINUTE=30' .*--job study' --runs-in new --results-to none --model sonnet --effort medium$/)
+  assert.match(cmds[2], /^orca automations create --name 'orca-goals: skill-review' --bot Testbot --trigger 'FREQ=WEEKLY;BYDAY=SU;BYHOUR=5;BYMINUTE=0' .*--precheck '.*--job skill-review' --runs-in new --results-to none --model sonnet --effort medium$/)
+  // POSIX quoting of a Windows home path (a test on a Windows host) nests quotes.
+  if (process.platform !== 'win32') assert.match(cmds[3], /^orca bot tools add '\/usr\/local\/bin\/node .*mind\/bin\/mcp\.mjs --bot Testbot' --name orca-goals --bot Testbot$/)
+  else assert.match(cmds[3], /^orca bot tools add .*mcp\.mjs.* --bot Testbot' --name orca-goals --bot Testbot$/)
+})
+
+test('enroll builds the layout, runtime, templates and proposals without touching R2 files (F1)', async () => {
+  const { home, bot } = fakeWorld()
+  const before = fingerprint(home)
+  const orca = fakeOrca()
+  await enroll(bot, orca)
+  for (const d of ['dreams/alignment', 'goals', 'cron.d', 'proposals/soul', 'mind/bin/precheck.mjs', 'mind/bin/mcp.mjs', 'mind/lib/tools/dream.mjs', 'mind/lib/tools/goals.mjs', 'mind/lib/tools/study.mjs', 'mind/templates/GOAL.md', 'mind/jobs/dream.md', 'mind/jobs/study.md', 'mind/jobs/goal-checkin.md', 'mind/state', 'USER.md']) {
+    assert.ok(existsSync(join(home, d)), d)
+  }
+  const stamp = readFileSync(join(home, 'mind/VERSION'), 'utf8').trim()
+  assert.equal(stamp, runtimeStamp(pluginRoot))
+  assert.match(stamp, new RegExp(`^${JSON.parse(readFileSync(join(pluginRoot, 'orca-plugin.json'))).version.replace(/\./g, '\\.')}\\+[0-9a-f]{64}$`))
+  assert.match(readFileSync(join(home, 'mind/jobs/dream.md'), 'utf8'), /You are Testbot/)
+  assert.match(readFileSync(join(home, 'proposals/soul/2026-11-30-enroll-soul-line.md'), 'utf8'), new RegExp(SOUL_LINE.slice(0, 40).replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')))
+  assert.ok(existsSync(userCorePath()))
+  assert.deepEqual(fingerprint(home), before)
+  assert.equal(readdirSync(join(home, 'cron.d')).length, 3)
+  assert.match(readFileSync(join(home, 'mind/jobs/skill-review.md'), 'utf8'), /You are Testbot/)
+  const [a, b] = orca.state.automations
+  assert.equal(a.precheck, `/usr/local/bin/node ${join(home, 'mind/bin/precheck.mjs')} --bot Testbot --job dream`)
+  assert.equal(b.precheck, `/usr/local/bin/node ${join(home, 'mind/bin/precheck.mjs')} --bot Testbot --job study`)
+  assert.deepEqual([b.name, b.model, b.effort, b.bot.runsIn, b.bot.resultsTo], ['orca-goals: study', 'sonnet', 'medium', 'new', 'none'])
+})
+
+test('enroll twice creates one automation per job and one MCP entry', async () => {
+  const { bot } = fakeWorld()
+  const orca = fakeOrca()
+  await enroll(bot, orca)
+  const p2 = await enroll(bot, orca)
+  assert.deepEqual(orca.state.automations.map((a) => a.name), ['orca-goals: dream', 'orca-goals: study', 'orca-goals: skill-review'])
+  assert.equal(orca.state.tools.own.length, 1)
+  assert.deepEqual(outsideCommands(p2), [])
+})
+
+test('reconcile recreates a deleted automation and repairs a drifted precheck', async () => {
+  const { bot } = fakeWorld()
+  const orca = fakeOrca()
+  await enroll(bot, orca)
+  orca.state.automations[0].precheck = 'true'
+  let p = await enroll(bot, orca)
+  assert.equal(p.steps.find((s) => s.kind === 'edit-automation').args[3], '--precheck')
+  orca.state.automations.length = 0
+  p = await enroll(bot, orca)
+  assert.equal(p.steps.filter((s) => s.kind === 'create-automation').length, 3)
+  assert.equal(orca.state.automations.length, 3)
+})
+
+test('existing USER.md, USER-CORE.md and an applied SOUL line are kept', async () => {
+  const { home, bot } = fakeWorld()
+  const orca = fakeOrca()
+  await enroll(bot, orca)
+  const user = readFileSync(join(home, 'USER.md'), 'utf8')
+  const p = await enroll(bot, orca)
+  assert.equal(readFileSync(join(home, 'USER.md'), 'utf8'), user)
+  assert.ok(!p.steps.some((s) => ['user-md', 'user-core', 'soul-proposal', 'runtime'].includes(s.kind)))
+})
+
+function pluginCopy() {
+  const root = mkdtempSync(join(tmpdir(), 'orca-goals-plugin-'))
+  for (const f of ['orca-plugin.json', 'bin', 'lib', 'templates']) cpSync(join(pluginRoot, f), join(root, f), { recursive: true })
+  return root
+}
+
+test('reconcile refreshes the runtime when a copied file changes but the version does not', async () => {
+  const { home, bot } = fakeWorld()
+  const orca = fakeOrca()
+  const root = pluginCopy()
+  const run = async () => {
+    const p = await plan({ bot, orca, pluginRoot: root, nodePath: '/usr/local/bin/node' })
+    await apply(p, { orca, pluginRoot: root, now: new Date('2026-11-30T09:00:00') })
+    return p
+  }
+  await run()
+  assert.ok(!(await run()).steps.some((s) => s.kind === 'runtime'), 'unchanged runtime plans no runtime step')
+  appendFileSync(join(root, 'lib/approval.mjs'), '\n// review fix\n')
+  const p = await run()
+  assert.ok(p.steps.some((s) => s.kind === 'runtime'), 'changed file plans a runtime step')
+  assert.equal(readFileSync(join(home, 'mind/lib/approval.mjs'), 'utf8'), readFileSync(join(root, 'lib/approval.mjs'), 'utf8'))
+  assert.equal(readFileSync(join(home, 'mind/VERSION'), 'utf8').trim(), runtimeStamp(root))
+  assert.ok(!(await run()).steps.some((s) => s.kind === 'runtime'))
+  appendFileSync(join(root, 'templates/GOAL.md'), '\n')
+  assert.ok((await run()).steps.some((s) => s.kind === 'runtime'), 'GOAL template change plans a runtime step')
+})
+
+test('a home stamped with the bare version (pre-0.3.1) gets a runtime step', async () => {
+  const { home, bot } = fakeWorld()
+  const orca = fakeOrca()
+  await enroll(bot, orca)
+  writeFileSync(join(home, 'mind/VERSION'), JSON.parse(readFileSync(join(pluginRoot, 'orca-plugin.json'))).version + '\n')
+  const p = await plan({ bot, orca, pluginRoot, nodePath: '/usr/local/bin/node' })
+  assert.ok(p.steps.some((s) => s.kind === 'runtime'))
+})
+
+test('pause disables and resume enables, never deletes (KTD11)', async () => {
+  const { home, bot } = fakeWorld()
+  const orca = fakeOrca()
+  await enroll(bot, orca)
+  assert.deepEqual(await setPaused({ bot, orca, paused: true }), ['auto-1', 'auto-2', 'auto-3'])
+  assert.deepEqual(orca.state.automations.map((a) => a.enabled), [false, false, false])
+  assert.equal(readState(home).paused, true)
+  await setPaused({ bot, orca, paused: false })
+  assert.deepEqual(orca.state.automations.map((a) => a.enabled), [true, true, true])
+  assert.equal(orca.state.automations.length, 3)
+})
+
+test('run now writes the digest first, then runs the automation', async () => {
+  const { home, bot } = fakeWorld()
+  const orca = fakeOrca({ chats: [] })
+  await enroll(bot, orca)
+  await runNow({ bot, job: 'dream', orca })
+  assert.deepEqual(orca.calls.at(-1).slice(0, 2), ['automations', 'run'])
+  assert.equal(readdirSync(join(home, 'mind/digest')).length, 1)
+})
+
+test('custom model, effort and time flow into the automation (R21)', async () => {
+  const { bot } = fakeWorld()
+  const orca = fakeOrca()
+  await enroll(bot, orca, { settings: { model: 'haiku', effort: 'low', dreamTime: '05:30', studyTime: '05:45', skillReviewDay: 'WE', skillReviewTime: '06:15' } })
+  const [d, st, r] = orca.state.automations
+  assert.deepEqual([d.model, d.effort, d.rrule], ['haiku', 'low', 'FREQ=DAILY;BYHOUR=5;BYMINUTE=30'])
+  assert.deepEqual([st.name, st.model, st.effort, st.rrule], ['orca-goals: study', 'haiku', 'low', 'FREQ=DAILY;BYHOUR=5;BYMINUTE=45'])
+  assert.deepEqual([r.name, r.model, r.effort, r.rrule], ['orca-goals: skill-review', 'haiku', 'low', 'FREQ=WEEKLY;BYDAY=WE;BYHOUR=6;BYMINUTE=15'])
+})
+
+test('stableNode prefers a fixed path over the versioned one', async () => {
+  const { stableNode } = await import('../lib/enroll.mjs')
+  // An explicit Node path wins; a missing one is refused.
+  assert.equal(stableNode(process.execPath), process.execPath)
+  assert.throws(() => stableNode('/nonexistent/node'), /Node path/)
+  // Fixed install paths come before the running (possibly versioned) node.
+  const exists = (p) => p === '/usr/local/bin/node' || p === '/opt/x/Cellar/node/26/bin/node'
+  assert.equal(stableNode('', { platform: 'darwin', exists, execPath: '/opt/x/Cellar/node/26/bin/node', env: {} }), '/usr/local/bin/node')
+  assert.equal(stableNode('', { platform: 'darwin', exists: (p) => p === '/opt/x/Cellar/node/26/bin/node', execPath: '/opt/x/Cellar/node/26/bin/node', env: {} }), '/opt/x/Cellar/node/26/bin/node')
+})

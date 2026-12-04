@@ -1,0 +1,87 @@
+// `orca plugin test` runs this with Orca's test kit; the worker is faked.
+import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
+import { emptyBot, pausedBot, pendingBot } from './fixtures'
+import * as panelModule from './panel'
+
+let panel: TestPanel | undefined
+afterEach(() => panel?.unmount())
+
+test('shows what awaits the owner for a bot with a lead, a proposal and a goal without an item', async () => {
+  const host = mockHost({ requests: { 'mind.overview': () => pendingBot } })
+  panel = await mount(panelModule, { host })
+  assert.ok(panel.find({ text: /3 awaiting/ }))
+  assert.ok(panel.find({ type: 'Heading', text: 'Background mind on this host' }))
+  assert.ok(panel.find({ type: 'Badge', text: '3 awaiting on this host' }))
+  assert.ok(panel.find({ text: /This list stays the same when you switch chats; paired hosts have their own bot data/ }))
+  assert.ok(panel.find({ type: 'ListItem', label: 'Learning an example language' }))
+  assert.ok(panel.find({ type: 'ListItem', label: 'Skill: weekly-summary' }))
+  assert.ok(panel.find({ type: 'ListItem', label: 'Read more' }))
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.refusals, [])
+})
+
+test('an empty host explains enrollment without implying the open chat is selected', async () => {
+  const host = mockHost({ requests: { 'mind.overview': () => ({ bots: [], awaiting: 0, at: 0 }) } })
+  panel = await mount(panelModule, { host })
+  assert.ok(panel.find({ type: 'EmptyState', label: 'No enrolled bots to show on this host' }))
+  assert.ok(panel.find({ type: 'Badge', text: '0 awaiting on this host' }))
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.refusals, [])
+})
+
+test('configured but unenrolled bots show the host enrollment guidance and keep their section', async () => {
+  const host = mockHost({ requests: { 'mind.overview': () => emptyBot } })
+  panel = await mount(panelModule, { host })
+  assert.ok(panel.find({ type: 'EmptyState', label: 'No enrolled bots to show on this host' }))
+  assert.ok(panel.find({ type: 'Collapsible', label: 'Testbot' }))
+  assert.ok(panel.find({ type: 'Callout', label: 'Not enrolled' }))
+  assert.deepEqual(panel.errors, [])
+})
+
+test('Resume on a paused bot asks the worker to resume it', async () => {
+  const calls: unknown[] = []
+  let current = pausedBot
+  const host = mockHost({
+    requests: {
+      'mind.overview': () => current,
+      'mind.pause': (input: { bot: string; paused: boolean }) => {
+        calls.push(input)
+        current = { ...pausedBot, bots: pausedBot.bots.map((b) => (b.bot === input.bot ? { ...b, paused: input.paused } : b)) }
+        return { paused: input.paused, automations: 2 }
+      }
+    }
+  })
+  panel = await mount(panelModule, { host })
+  assert.ok(panel.find({ text: 'Paused' }))
+  assert.ok(panel.find({ text: /no bot home/ }))
+  await panel.press({ role: 'button', text: 'Resume' })
+  assert.deepEqual(calls, [{ bot: 'Testbot', paused: false }])
+  assert.ok(panel.find({ text: /Testbot resumed: 2 automations enabled/ }))
+  assert.ok(panel.find({ role: 'button', text: 'Pause' }))
+  assert.deepEqual(panel.errors, [])
+})
+
+test('Run Skill review now asks the worker to run that job', async () => {
+  const calls: unknown[] = []
+  const host = mockHost({
+    requests: {
+      'mind.overview': () => pendingBot,
+      'mind.run': (input: { bot: string; job: string }) => {
+        calls.push(input)
+        return { started: 'auto-2' }
+      }
+    }
+  })
+  panel = await mount(panelModule, { host })
+  await panel.press({ role: 'button', text: 'Run Skill review now' })
+  assert.deepEqual(calls, [{ bot: 'Testbot', job: 'skill-review' }])
+  assert.ok(panel.find({ text: /Skill review started for Testbot/ }))
+})
+
+test('a goal check-in row shows its own last run, a failed one, for a slug with digits', async () => {
+  const host = mockHost({ requests: { 'mind.overview': () => pendingBot } })
+  panel = await mount(panelModule, { host })
+  assert.ok(panel.find({ text: /failed 2026-11-30/ }))
+  assert.ok(panel.find({ text: /ok 2026-11-29/ }))
+  assert.deepEqual(panel.errors, [])
+})

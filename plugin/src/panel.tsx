@@ -1,0 +1,229 @@
+// The background mind panel (R27): one section per bot with its latest dream,
+// STUDYING.md, leads and proposals awaiting the owner, goals with their item, and job
+// health from the cron.d mirrors. Buttons run a job now or pause a bot. All data
+// comes from the worker, which reads the bot homes; the panel never writes files.
+import {
+  atom,
+  Badge,
+  Button,
+  Callout,
+  Collapsible,
+  EmptyState,
+  Heading,
+  IconButton,
+  List,
+  ListItem,
+  Markdown,
+  plugin,
+  read,
+  RelativeTime,
+  Row,
+  set,
+  Spinner,
+  Stack,
+  Table,
+  Text,
+  type PanelContext
+} from 'orca'
+import type { BotView, Overview } from './protocol'
+
+const view = atom<Overview | null>(null)
+const failure = atom<string | null>(null)
+const busy = atom<string | null>(null)
+const notice = atom<string | null>(null)
+
+function message(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
+async function load(refreshMirrors: boolean): Promise<void> {
+  try {
+    set(view, await plugin.request('mind.overview', { refreshMirrors }, { timeoutMs: 60000 }))
+    set(failure, null)
+  } catch (err) {
+    set(failure, message(err))
+  }
+}
+
+async function act(key: string, run: () => Promise<string>): Promise<void> {
+  set(busy, key)
+  try {
+    set(notice, await run())
+  } catch (err) {
+    set(notice, `Failed: ${message(err)}`)
+  } finally {
+    set(busy, null)
+  }
+  await load(false)
+}
+
+const runJob = (bot: string, job: 'dream' | 'study' | 'skill-review', label: string) =>
+  act(`${bot}:${job}`, async () => {
+    await plugin.request('mind.run', { bot, job }, { timeoutMs: 60000 })
+    return `${label} started for ${bot}. Its files appear here when the run finishes.`
+  })
+
+const pause = (bot: string, paused: boolean) =>
+  act(`${bot}:pause`, async () => {
+    const r = await plugin.request('mind.pause', { bot, paused })
+    return `${bot} ${r.paused ? 'paused' : 'resumed'}: ${r.automations} automations ${r.paused ? 'disabled' : 'enabled'}.`
+  })
+
+export function setup(ctx: PanelContext): void {
+  ctx.subscriptions.push(plugin.on('mind.changed', () => void load(false)))
+  void load(true)
+}
+
+function Awaiting({ b }: { b: BotView }) {
+  const leads = b.leads ?? []
+  const proposals = b.proposals ?? []
+  const orphans = (b.goals ?? []).filter((g) => g.noItem)
+  if (!leads.length && !proposals.length && !orphans.length) return <Text muted size="sm">Nothing awaiting the owner.</Text>
+  return (
+    <List label={`Awaiting the owner (${b.awaiting})`}>
+      {leads.map((l) => (
+        <ListItem key={`lead:${l.id}`} icon="lightbulb" title={l.title} description={`Lead to confirm or reject${l.confidence ? `, ${l.confidence} confidence` : ''}. goals/LEADS.md`} />
+      ))}
+      {proposals.map((p) => (
+        <ListItem key={`proposal:${p.path}`} icon="file-text" title={p.kind === 'skill' ? `Skill: ${p.title}` : `${p.kind === 'soul' ? 'SOUL.md' : 'USER-CORE.md'}: ${p.title}`} description={`Proposal${p.date ? ` from ${p.date}` : ''}. ${p.path}`} />
+      ))}
+      {orphans.map((g) => (
+        <ListItem key={`goal:${g.slug}`} icon="flag" title={g.title} description={`Goal with no linked item. goals/${g.slug}/STATUS.md`} />
+      ))}
+    </List>
+  )
+}
+
+function Goals({ b }: { b: BotView }) {
+  const goals = b.goals ?? []
+  if (!goals.length) return null
+  return (
+    <Table
+      label="Goals"
+      columns={[
+        { key: 'goal', label: 'Goal' },
+        { key: 'item', label: 'Item', width: 'xs' },
+        { key: 'status', label: 'Status', width: 'sm' }
+      ]}
+      rows={goals.map((g) => ({
+        key: g.slug,
+        cells: { goal: g.title, item: g.item ? `#${g.item}` : 'none', status: g.blocked ? `${g.status}, blocked` : g.checkin ? `${g.status}, check-ins on` : g.status }
+      }))}
+    />
+  )
+}
+
+function Jobs({ b }: { b: BotView }) {
+  const jobs = b.jobs ?? []
+  const runs = b.lastRuns ?? {}
+  if (!jobs.length) return <Text muted size="sm">No automations mirrored in cron.d yet.</Text>
+  return (
+    <Table
+      label="Jobs"
+      columns={[
+        { key: 'name', label: 'Job' },
+        { key: 'state', label: 'State', width: 'xs' },
+        { key: 'last', label: 'Last run', width: 'sm' }
+      ]}
+      rows={jobs.map((j) => {
+        // The worker matches each job to its newest report by one shared key
+        // (lib/reports.mjs); older overviews only had lastRuns by key.
+        const run = j.lastRun ?? (j.key ? runs[j.key] : undefined)
+        return {
+          key: j.id,
+          cells: { name: j.name, state: j.enabled ? 'on' : 'off', last: run ? `${run.status} ${run.date}` : j.ours ? 'none yet' : '' }
+        }
+      })}
+    />
+  )
+}
+
+function BotSection({ b, open }: { b: BotView; open: boolean }) {
+  const working = read(busy)
+  if (!b.ok) {
+    return (
+      <Collapsible title={b.bot} description="not found" defaultOpen={open}>
+        <Callout tone="warning" title={b.bot}>
+          {b.error ?? 'Not available'}
+        </Callout>
+      </Collapsible>
+    )
+  }
+  const state = [b.awaiting ? `${b.awaiting} awaiting` : 'nothing awaiting', b.paused ? 'paused' : null, b.enrolled ? null : 'not enrolled'].filter(Boolean).join(', ')
+  return (
+    <Collapsible title={b.bot} description={state} defaultOpen={open || b.awaiting > 0 || b.paused === true || !b.enrolled}>
+      <Stack gap="sm">
+        {!b.enrolled ? (
+          <Callout tone="neutral" title="Not enrolled">
+            Run "orca-goals: Enroll or reconcile bots" from the palette.
+          </Callout>
+        ) : null}
+        {b.mirrorError ? (
+          <Callout tone="warning" title="Mirrors not refreshed">
+            {b.mirrorError}
+          </Callout>
+        ) : null}
+        <Row gap="xs" wrap>
+          {b.paused ? <Badge tone="warning">Paused</Badge> : <Badge tone="success">Running</Badge>}
+          {b.messagedToday ? <Badge tone="neutral">Messaged today</Badge> : null}
+          {b.version ? <Badge tone="neutral">{`v${b.version}`}</Badge> : null}
+        </Row>
+        <Row gap="xs" wrap>
+          <Button size="sm" icon="play" disabled={!b.enrolled || working !== null} onPress={() => runJob(b.bot, 'dream', 'Dream')}>
+            Run Dream now
+          </Button>
+          <Button size="sm" icon="play" disabled={!b.enrolled || working !== null} onPress={() => runJob(b.bot, 'study', 'Study')}>
+            Run Study now
+          </Button>
+          <Button size="sm" icon="play" disabled={!b.enrolled || working !== null} onPress={() => runJob(b.bot, 'skill-review', 'Skill review')}>
+            Run Skill review now
+          </Button>
+          <Button size="sm" variant="outline" tone={b.paused ? 'accent' : 'neutral'} icon={b.paused ? 'play' : 'pause'} disabled={!b.enrolled || working !== null} onPress={() => pause(b.bot, !b.paused)}>
+            {b.paused ? 'Resume' : 'Pause'}
+          </Button>
+        </Row>
+        <Awaiting b={b} />
+        <Goals b={b} />
+        <Jobs b={b} />
+        <Collapsible title="Latest dream" description={b.dream ? (b.dream.date ?? 'undated') : 'none yet'} disabled={!b.dream}>
+          {b.dream?.markdown ? <Markdown content={b.dream.markdown} /> : <Text muted>No dream yet.</Text>}
+        </Collapsible>
+        <Collapsible title="Studying" description={b.studying ? 'goals/STUDYING.md' : 'none yet'} disabled={!b.studying}>
+          {b.studying ? <Markdown content={b.studying} /> : <Text muted>No STUDYING.md yet.</Text>}
+        </Collapsible>
+      </Stack>
+    </Collapsible>
+  )
+}
+
+export default function Panel() {
+  const o = read(view)
+  const err = read(failure)
+  const note = read(notice)
+  return (
+    <Stack gap="md">
+      <Row justify="between" align="center">
+        <Heading level={2}>Background mind on this host</Heading>
+        <Row gap="xs" align="center">
+          {o ? <Badge tone={o.awaiting ? 'accent' : 'neutral'}>{`${o.awaiting} awaiting on this host`}</Badge> : null}
+          <IconButton icon="refresh" label="Refresh" tooltip="Refresh files and cron.d mirrors" onPress={() => load(true)} />
+        </Row>
+      </Row>
+      <Text muted size="sm">Bots managed on this host. This list stays the same when you switch chats; paired hosts have their own bot data.</Text>
+      {err ? (
+        <Callout tone="danger" title="Could not read the bots">
+          {err}
+        </Callout>
+      ) : null}
+      {note ? <Callout tone={note.startsWith('Failed') ? 'danger' : 'success'}>{note}</Callout> : null}
+      {!o && !err ? <Spinner label="Reading bot homes" /> : null}
+      {o && !o.bots.some((b) => b.enrolled) ? <EmptyState icon="bot" title="No enrolled bots to show on this host" description="Choose local bot names in the orca-goals Bots setting, then run Enroll or reconcile bots." /> : null}
+      {o ? o.bots.map((b) => <BotSection key={b.bot} b={b} open={o.bots.length === 1} />) : null}
+      {o ? (
+        <Text muted size="xs">
+          Read <RelativeTime at={o.at} />. Approve leads and proposals in the bot's chat; this panel only reads.
+        </Text>
+      ) : null}
+    </Stack>
+  )
+}

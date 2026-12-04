@@ -1,0 +1,181 @@
+// Host platform helpers: command lines, the node and orca executables, and
+// the shell a bot runs commands in. Every function takes the platform (and
+// the path module, env or exists check) as an argument, so tests can run the
+// Windows branch on a Mac with path.win32 and synthetic inputs.
+import fs, { accessSync, constants, existsSync, statSync } from 'node:fs'
+import path from 'node:path'
+
+// The host platform, read at call time. Tests set HOST.platform to 'win32'
+// to run the Windows branches on a Mac, and swap fsOps to inject the errors
+// Windows gives (EPERM, EBUSY) into the state commit and atomic rename.
+export const HOST = { platform: process.platform, sleep: null }
+// Calls go through the fs object at call time, so a test that patches
+// fs.renameSync still sees every rename.
+export const fsOps = {
+  link: (...a) => fs.linkSync(...a),
+  rename: (...a) => fs.renameSync(...a),
+  readFile: (...a) => fs.readFileSync(...a),
+}
+
+export function pathFor(platform = HOST.platform) {
+  return platform === 'win32' ? path.win32 : path.posix
+}
+
+// POSIX shell quoting: single quotes, ' as '\''.
+export function shq(s) {
+  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : `'${String(s).replace(/'/g, `'\\''`)}'`
+}
+
+// One argument of a command line that both cmd.exe (an automation precheck
+// runs through `cmd.exe /d /s /c`) and Orca's own Windows tokenizer (`orca bot
+// tools add` splits in its literal mode, where a backslash is just a
+// character) read back as the same string. Double quotes only; anything those
+// two parsers would read differently is refused rather than escaped:
+// a double quote, %VAR% expansion, a caret (`call` doubles carets), a line
+// break, NUL, and a trailing backslash inside quotes (MSVCRT reads \" as a
+// literal quote).
+export function winq(s) {
+  s = String(s)
+  if (/["%^\r\n\0]/.test(s)) throw new Error(`cannot put ${JSON.stringify(s)} on a Windows command line`)
+  if (/^[A-Za-z0-9_@+=:,./\\-]+$/.test(s)) return s
+  if (s.endsWith('\\')) throw new Error(`cannot quote a Windows argument that ends in a backslash: ${s}`)
+  return `"${s}"`
+}
+
+export function quoteArg(s, platform = HOST.platform) {
+  return platform === 'win32' ? winq(s) : shq(s)
+}
+
+// argv as one command line for the platform's command interpreter.
+export function commandString(argv, platform = HOST.platform) {
+  return argv.map((a) => quoteArg(a, platform)).join(' ')
+}
+
+export function isNodeExe(p, platform = HOST.platform) {
+  if (typeof p !== 'string' || !p) return false
+  const base = pathFor(platform).basename(p).toLowerCase()
+  return platform === 'win32' ? base === 'node.exe' : base === 'node'
+}
+
+function pathDirs(env, platform) {
+  const raw = (platform === 'win32' ? env.PATH ?? env.Path ?? env.path : env.PATH) || ''
+  return raw.split(platform === 'win32' ? ';' : ':').filter(Boolean)
+}
+
+// The node that prechecks and the MCP server run with. Inside Orca's plugin
+// worker process.execPath is Orca itself (Electron run as node), which only
+// acts as node with ELECTRON_RUN_AS_NODE set, so it is used only when it is a
+// real node. Order: an explicit path (the "Node path" setting or --node), a
+// fixed install path that survives upgrades, the running node, then PATH.
+// A file the platform can run: a regular file with an execute bit on POSIX,
+// a regular .exe on Windows (a folder, a script or a missing path is not).
+export function isExecutableFile(file, platform = HOST.platform) {
+  try {
+    const st = statSync(file)
+    if (!st.isFile()) return false
+    if (platform === 'win32') return /\.exe$/i.test(file)
+    accessSync(file, constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function resolveNode({ explicit = '', platform = HOST.platform, env = process.env, execPath = process.execPath, exists = existsSync, executable = (f) => isExecutableFile(f, platform) } = {}) {
+  const p = pathFor(platform)
+  if (explicit) {
+    // Checked before any job is planned, so a folder (the Node install
+    // directory instead of node.exe) never replaces working prechecks.
+    if (!p.isAbsolute(explicit) || !exists(explicit) || !executable(explicit)) throw new Error(`Node path ${explicit} is not an absolute path to a node executable file`)
+    return explicit
+  }
+  const fixed =
+    platform === 'win32'
+      ? [p.join(`${env.SYSTEMDRIVE || env.SystemDrive || 'C:'}\\`, 'Program Files', 'nodejs', 'node.exe'), ...(env.NVM_SYMLINK ? [p.join(env.NVM_SYMLINK, 'node.exe')] : [])]
+      : ['/opt/homebrew/bin/node', '/usr/local/bin/node', '/usr/bin/node']
+  for (const c of fixed) if (exists(c)) return c
+  if (isNodeExe(execPath, platform) && exists(execPath)) return execPath
+  const exe = platform === 'win32' ? 'node.exe' : 'node'
+  for (const d of pathDirs(env, platform)) {
+    if (!p.isAbsolute(d)) continue
+    const c = p.join(d, exe)
+    if (exists(c)) return c
+  }
+  throw new Error('no node found for the orca-goals precheck and MCP server: set the orca-goals "Node path" setting (or --node) to an absolute node path')
+}
+
+// Orca's CLI. A bot session gets ORCA_CLI_COMMAND; the plugin worker runs
+// inside Orca (process.execPath is Orca's own executable), so the bundled
+// launcher sits in its resources. On Windows the launcher is orca.exe; a .cmd
+// or .bat shim is never used, because running it needs a shell and its own
+// quoting (fail closed instead).
+export function orcaCandidates({ platform = HOST.platform, env = process.env, execPath = process.execPath, resourcesPath = process.resourcesPath } = {}) {
+  const p = pathFor(platform)
+  const out = []
+  if (platform === 'win32') {
+    if (resourcesPath) out.push(p.join(resourcesPath, 'bin', 'orca.exe'))
+    if (execPath) out.push(p.join(p.dirname(execPath), 'resources', 'bin', 'orca.exe'))
+    if (env.LOCALAPPDATA) out.push(p.join(env.LOCALAPPDATA, 'Programs', 'orca', 'resources', 'bin', 'orca.exe'))
+  } else if (platform === 'darwin') {
+    if (resourcesPath) out.push(p.join(resourcesPath, 'bin', 'orca'))
+    out.push('/Applications/Orca.app/Contents/Resources/bin/orca')
+  } else {
+    if (resourcesPath) out.push(p.join(resourcesPath, 'bin', 'orca-ide'))
+  }
+  return out
+}
+
+export function isShellScript(file, platform = HOST.platform) {
+  return platform === 'win32' && /\.(cmd|bat)$/i.test(String(file))
+}
+
+// The shell a bot runs a command line in: Copilot and Codex on Windows use
+// PowerShell; everywhere else a POSIX shell.
+export function botShell(platform = HOST.platform) {
+  return platform === 'win32' ? 'powershell' : 'bash'
+}
+
+// PowerShell single quotes: literal, ' as ''. For a command the bot runs, a
+// double quote is replaced (keepQuotes false), because Windows PowerShell 5.1
+// drops it when passing arguments to a native program.
+export function psq(s, { keepQuotes = false } = {}) {
+  let t = String(s).replace(/[\r\n]+/g, ' ')
+  if (!keepQuotes) t = t.replace(/"/g, "'")
+  return /^[A-Za-z0-9_@+=:,./\\-]+$/.test(t) ? t : `'${t.replace(/'/g, "''")}'`
+}
+
+// A command the bot runs itself, through Orca's own CLI when the session
+// names one. args excludes the leading "orca".
+export function botCommandLine(args, shell = botShell()) {
+  if (shell === 'powershell') return `& $(if ($env:ORCA_CLI_COMMAND) { $env:ORCA_CLI_COMMAND } else { 'orca' }) ${args.map((a) => psq(a)).join(' ')}`
+  return `"\${ORCA_CLI_COMMAND:-orca}" ${args.map(shq).join(' ')}`
+}
+
+// A command shown to the owner (a report, a dry run). On Windows it is written for
+// PowerShell 7, the shell they would paste it into there.
+export function displayCommand(args, platform = HOST.platform) {
+  return ['orca', ...args].map((a) => (platform === 'win32' ? psq(a, { keepQuotes: true }) : shq(a))).join(' ')
+}
+
+// Wait ms without yielding (state commits and renames are synchronous).
+export function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+}
+
+// Errors Windows reports while another process (an antivirus scanner, the
+// search indexer, a reader without share-delete) holds a file briefly.
+export const TRANSIENT = new Set(['EPERM', 'EBUSY', 'EACCES'])
+
+// Run fn, retrying a few times with a short backoff while it fails with a
+// transient Windows error. On other platforms, and for other errors, it throws
+// at once, so macOS behavior is unchanged.
+export function retryTransient(fn, { platform = HOST.platform, tries = 6, delayMs = 15, sleep = HOST.sleep || sleepSync } = {}) {
+  for (let i = 0; ; i++) {
+    try {
+      return fn()
+    } catch (err) {
+      if (platform !== 'win32' || !err || !TRANSIENT.has(err.code) || i >= tries - 1) throw err
+      sleep(delayMs * (i + 1))
+    }
+  }
+}

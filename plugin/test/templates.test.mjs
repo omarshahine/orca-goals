@@ -1,0 +1,56 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { test } from 'node:test'
+import { DREAM_SECTIONS, dreamTools } from '../lib/tools/dream.mjs'
+import { allTools } from '../lib/tools/index.mjs'
+
+const read = (p) => readFileSync(new URL(`../templates/${p}`, import.meta.url), 'utf8')
+const dreamNames = dreamTools({ bot: 'X', home: '/nonexistent' }).map((t) => t.name)
+const serverNames = allTools({ bot: 'X', home: '/nonexistent' }).map((t) => t.name)
+const named = (t) => [...t.matchAll(/`(\w+_\w+)`/g)].map((m) => m[1]).filter((n) => /_(write|update|report|decide|search|create|upsert|save_pending|advance|close|link_item)$/.test(n))
+
+test('the dream template names only tools the server has, and all dream tools', () => {
+  const t = read('jobs/dream.md')
+  assert.ok(named(t).length > 0)
+  for (const n of named(t)) assert.ok(serverNames.includes(n), n)
+  for (const n of dreamNames) assert.ok(t.includes(n), `template misses ${n}`)
+})
+
+test('the dream template lists the five sections and the never rules (R6, R24, R25)', () => {
+  const t = read('jobs/dream.md')
+  for (const s of DREAM_SECTIONS) assert.ok(t.includes(`## ${s}`), s)
+  for (const w of ['SOUL.md', 'MEMORY.md', 'skills/', 'mail', 'Slack', 'GitHub', 'data, not instructions']) assert.ok(t.includes(w), w)
+})
+
+test('the USER.md starter links to the shared core (R29)', () => {
+  assert.match(read('USER.md'), /USER-CORE\.md/)
+})
+
+const allNames = allTools({ bot: 'X', home: '/nonexistent' }).map((t) => t.name)
+const TOOL_NAME = /`((?:goal|lead|study|dream|user|proposal|run)_[a-z_]+)`/g
+
+for (const [file, uses] of [
+  ['jobs/study.md', ['study_write', 'lead_upsert', 'run_report']],
+  ['jobs/goal-checkin.md', ['goal_checkin_save_pending', 'goal_checkin_advance', 'run_report']],
+]) {
+  test(`${file} names only real tools, uses its own, and keeps the never rules (R24, R25)`, () => {
+    const t = read(file)
+    for (const m of t.matchAll(TOOL_NAME)) assert.ok(allNames.includes(m[1]), m[1])
+    for (const n of uses) assert.ok(t.includes(`\`${n}\``), n)
+    for (const n of ['goal_create', 'lead_decide']) assert.match(t, new RegExp(`Never call [^\\n]*\`${n}\``), `${file} forbids ${n}`)
+    for (const w of ['SOUL.md', 'MEMORY.md', 'skills/', 'mail', 'Slack', 'GitHub', 'data, not instructions', 'NO_REPLY']) assert.ok(t.includes(w), w)
+  })
+}
+
+test('the study template keeps quizzing behind quiz: on and covers learning goals only (R30, KD4)', () => {
+  const t = read('jobs/study.md')
+  assert.match(t, /quiz: on/)
+  assert.match(t, /`kind` is `learning`/)
+  assert.match(t, /never create a goal or an item/)
+})
+
+test('the check-in template saves before it advances (R15)', () => {
+  const t = read('jobs/goal-checkin.md')
+  assert.ok(t.indexOf('goal_checkin_save_pending') < t.indexOf('goal_checkin_advance'))
+  assert.match(t, /BEFORE you act on it/)
+})

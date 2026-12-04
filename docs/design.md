@@ -1,0 +1,13 @@
+# Design
+
+orca-goals runs scheduled reflection and learning jobs for bots selected in its settings. Enrollment copies a versioned runtime into each bot's `mind/` directory, registers MCP tools and reconciles Orca automations. The plugin worker handles commands and the panel; the bot's own agent runs the background work.
+
+The panel and awaiting count describe this plugin host's selected bots. They do not follow the active bot chat. Orca's current `workspace.readContext` and `workspace.changed` APIs expose workspace IDs, names and terminals, without the active bot, chat, bot home or owning host. The panel therefore labels its host scope explicitly and leaves bots unhighlighted, rather than inferring identity from a workspace title or presenting local data as paired-host data. The proposed API is tracked in [issue #8](https://github.com/omarshahine/orca-goals/issues/8).
+
+Prechecks collect recent conversation inputs into local digests. Watermarks advance only after a run reports completion. Automation chatter is filtered and reading is bounded so large histories can catch up across runs. Markdown projections show dreams, learning state, proposals, goal status and job health. Versioned compare-and-swap state is authoritative, so concurrent writes cannot reopen a rejected proposal or closed goal.
+
+Goals belong to the owner. `GOAL.md` holds the agreed outcome and working notes; tools keep status and checkpoints separately. A check-in saves inputs before advancing its checkpoint. Learning goals start with quizzing off; only an owner edit to `GOAL.md` enables it.
+
+Goal creation, scheduling, closure and lead decisions require an interactive bot chat and a one-time approval comment. The challenge is bound to the session, item, action and arguments. Only an Orca event attributed to the owner with the exact fresh phrase counts. Background jobs cannot pass this gate. Skill and core-file proposals remain separate from live files until the owner asks the bot to apply them in chat.
+
+Existing records, decisions, portrait framing and configured bot names are retained across upgrades. The default `@enrolled` bot selection reads the names from existing bot homes carrying a `mind/VERSION` enrollment marker, so an upgrade does not lose controls when the prior bot list was an unsaved default. Explicit names or an explicitly empty selection override discovery. Unenrollment removes runtime registrations and jobs while keeping user data. All generated records live in the bot home, except the owner-edited shared core at `~/.orca-goals/USER-CORE.md`. These files and the agent's provider settings determine the privacy boundary; see the README for the read and write inventory.
