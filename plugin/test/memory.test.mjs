@@ -66,7 +66,7 @@ test('owner controls require a bound answer and enrollment honors the per-bot of
  orca.comment(7, request.phrase, { at: new Date(now.getTime() + 1000).toISOString() })
  await tools.memory_control({ item: 7, operation: 'exclude', id: 'tea' })
  assert.equal(tools.memory_search({}).claims.length, 0)
- updateState(w.home, s => ({ ...s, jobSettings: { dream: { agent: 'claude', model: 'fixture-model', effort: 'high' } } }), w.env)
+ updateState(w.home, s => ({ ...s, memoryUpkeep: { enabled: false }, jobSettings: { dream: { agent: 'claude', model: 'fixture-model', effort: 'high' } } }), w.env)
  const enable = await tools.memory_control({ item: 7, operation: 'enable' })
  const ask = orca.comment(7, enable.question, { actor: { kind: 'bot', botId: BOT_ID }, at: new Date(now.getTime() + 1000).toISOString() })
  ask.data.ask = { context: enable.context, questions: [{ prompt: enable.question, options: enable.options.map(label => ({ label })) }] }
@@ -269,4 +269,70 @@ test('tool reconciliation uses saved plugin agentModels instead of a stale appli
  assert.equal((await tools.memory_control({ operation: 'enable', item: 7 })).enabled, true)
  const created = orca.state.automations.find(a => a.name === 'orca-goals: memory-upkeep')
  assert.equal(created.model, 'fixture-codex'); assert.equal(created.effort, 'high')
+})
+
+for (const operation of ['correct', 'exclude']) test(`${operation} approval survives unrelated upkeep writes but rejects a changed target`, async () => {
+ const { allTools } = await import('../lib/tools/index.mjs')
+ const { fakeOrca, fakeSession, BOT_ID } = await import('./helpers.mjs')
+ for (const targetChanges of [false, true]) {
+  const w = fakeWorld(); const chat = fakeSession(w); const orca = fakeOrca()
+  const tools = Object.fromEntries(allTools({ ...w, env: chat.env, orca, clock: () => now }).map(t => [t.name, t.handler]))
+  tools.memory_update({ claims: [claim()] })
+  const args = { operation, id: 'tea', item: 7, ...(operation === 'correct' ? { claim: claim('fixed', { text: 'Coffee is preferred.', date: '2026-12-05', source: '[item:7]' }) } : {}) }
+  const first = await tools.memory_control(args)
+  const ask = orca.comment(7, first.question, { actor: { kind: 'bot', botId: BOT_ID }, at: new Date(now.getTime() + 1000).toISOString() })
+  ask.data.ask = { context: first.context, questions: [{ prompt: first.question, options: first.options.map(label => ({ label })) }] }
+  tools.memory_update({ claims: [targetChanges ? claim('tea', { text: 'Target changed while the ask waited.', date: '2026-12-05', source: '[item:8]' }) : claim('unrelated', { text: 'An unrelated upkeep fact.' })] })
+  const answer = orca.comment(7, 'Approve', { at: new Date(now.getTime() + 2000).toISOString() }); answer.data.answers = ask.id
+  const result = await tools.memory_control(args)
+  if (targetChanges) {
+   assert.equal(result.needs_approval, true); assert.notEqual(result.phrase, first.phrase)
+   assert.match(result.context, /Target changed while the ask waited/)
+   assert.equal(tools.memory_get({ id: 'tea' }).claim.text, 'Target changed while the ask waited.')
+  } else {
+   assert.equal(result.needs_approval, undefined)
+   assert.equal(tools.memory_get({ id: 'tea' }).claim, null)
+   if (operation === 'correct') assert.equal(tools.memory_get({ id: 'fixed' }).claim.text, 'Coffee is preferred.')
+  }
+ }
+})
+
+test('default enable and failed disable retries reconcile without new approvals and clear setup warnings', async () => {
+ const { allTools } = await import('../lib/tools/index.mjs')
+ const { fakeOrca, fakeSession } = await import('./helpers.mjs')
+ const { updateState, readState } = await import('../lib/state.mjs')
+ const w = fakeWorld(); const chat = fakeSession(w); const orca = fakeOrca()
+ const tools = Object.fromEntries(allTools({ ...w, env: chat.env, orca, clock: () => now }).map(t => [t.name, t.handler]))
+ updateState(w.home, s => ({ ...s, memoryUpkeepError: 'Old setup error' }), w.env)
+ assert.equal((await tools.memory_control({ operation: 'enable', item: 7 })).enabled, true)
+ assert.equal(readState(w.home, w.env).memoryUpkeepError, null)
+ const first = await tools.memory_control({ operation: 'disable', item: 7 })
+ orca.comment(7, first.phrase, { at: new Date(now.getTime() + 1000).toISOString() })
+ const call = orca.call; let fail = true
+ orca.call = async args => { if (args[0] === 'automations' && args[1] === 'remove' && fail) { fail = false; throw new Error('Synthetic removal failure') } return call(args) }
+ await assert.rejects(tools.memory_control({ operation: 'disable', item: 7 }), /Synthetic removal/)
+ assert.equal(readState(w.home, w.env).memoryUpkeep.enabled, false)
+ assert.equal((await tools.memory_control({ operation: 'disable', item: 7 })).enabled, false)
+ assert.equal(orca.state.automations.length, 0)
+})
+
+test('upkeep creation honors its configured node path when no runtime node is recorded', async () => {
+ const { allTools } = await import('../lib/tools/index.mjs')
+ const { fakeOrca } = await import('./helpers.mjs')
+ const { updateState } = await import('../lib/state.mjs')
+ const { chmodSync } = await import('node:fs')
+ const w = fakeWorld(); const orca = fakeOrca(); const nodePath = join(w.root, 'configured-node.exe')
+ writeFileSync(nodePath, 'Synthetic executable fixture, never executed.\n'); chmodSync(nodePath, 0o755)
+ updateState(w.home, s => ({ ...s, upkeepSettings: { nodePath } }), w.env)
+ const tools = Object.fromEntries(allTools({ ...w, orca }).map(t => [t.name, t.handler]))
+ assert.equal((await tools.memory_control({ operation: 'enable', item: 7 })).enabled, true)
+ assert.ok(orca.state.automations[0].precheck.includes(nodePath))
+})
+
+test('a changed target is fenced atomically after an approval has already been obtained', () => {
+ const w = fakeWorld(); updateMemory(w.home, { claims: [claim()] }, w.env, now)
+ const token = explainMemory(w.home, 'tea', w.env, now).claimToken
+ updateMemory(w.home, { claims: [claim('tea', { text: 'New target text.', date: '2026-12-05', source: '[item:8]' })] }, w.env, now)
+ assert.throws(() => updateMemory(w.home, { exclude: 'tea', expected_claims: { tea: token } }, w.env, now, { item: 7, event: 'owner-event' }), /target memory claim changed/)
+ assert.equal(searchMemory(w.home, {}, w.env, now).claims[0].text, 'New target text.')
 })
