@@ -26,6 +26,8 @@ import { botCommandLine } from '../platform.mjs'
 import { localDate } from '../paths.mjs'
 import { publish } from '../projection.mjs'
 import { readState, updateState } from '../state.mjs'
+import { cadenceCompleted, cadenceOccurrence } from '../cadence.mjs'
+import { seedRetirementInbox } from '../inbox.mjs'
 import { pruneClosedGoalHealth } from '../health.mjs'
 
 export const GOAL_KINDS = ['learning', 'project', 'habit']
@@ -162,12 +164,14 @@ function renderStatus(home, slug, state) {
     `- Check-in schedule: ${r.checkin || 'none'}`,
     `- Last check-in: ${r.lastCheckin || 'never'}`,
     `- Checkpoint revision: ${r.checkpointRevision || 0}`,
+    `- Consecutive quiet scheduled checks: ${r.quietCadences || 0}`,
+    ...(r.cadenceResult ? [`- Last cadence result: ${new Date(r.cadenceResult.at).toISOString()} (${r.cadenceResult.result.status})`] : []),
   ]
   if (r.blocked) lines.push(`- Blocked: ${r.blocked} Next step: ${r.nextStep}`)
   lines.push('', '## Current state', '', r.currentState || `Created ${r.created}. Nothing checked in yet.`, '', '## Checkpoint', '', r.checkpoint || 'None yet. A check-in moves it only after saving each input under hidden_files/pending/.', '')
   const ap = r.approvals && typeof r.approvals === 'object' ? r.approvals : {}
   const keys = Object.keys(ap)
-  if (keys.length) lines.push('## The owner approved', '', ...keys.map((k) => `- ${k}: "${ap[k].phrase}" (the owner's comment ${ap[k].event} on item #${ap[k].item}, ${ap[k].at})`), '')
+  if (keys.length) lines.push('## The owner approved', '', ...keys.map((k) => `- ${k}: "${ap[k].phrase || ap[k].answer}" (the owner's ${ap[k].askEvent ? `answer to ask ${ap[k].askEvent},` : 'comment'} ${ap[k].event} on item #${ap[k].item}, ${ap[k].at})`), '')
   return lines.join('\n')
 }
 
@@ -226,7 +230,7 @@ function checkinEvents(home, slug, state, warnings) {
 }
 
 // The committed journal repairs files before another result can replace it.
-function recoverCheckin(home, slug, env) {
+export function recoverCheckin(home, slug, env) {
   const commit = goalRecord(readState(home, env), slug)?.checkinCommit
   if (!commit || commit.complete) return
   requireFolder(home, slug)
@@ -454,7 +458,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
         (st) => {
           const r = goalRecord(st, g.slug)
           if (!r || r.status !== 'active') throw new Error(`goal ${g.slug} is closed`)
-          return withGoal(st, g.slug, { ...r, checkin: schedule, approvals: { ...(r.approvals || {}), scheduled: ok.evidence } })
+          return withGoal(st, g.slug, { ...r, checkin: schedule, ...(r.checkin !== schedule ? { cadenceRevision: (r.cadenceRevision || 0) + 1, cadenceStartsAt: clock().getTime(), quietCadences: 0, retirementEpoch: (r.retirementEpoch || 0) + 1, checkpointRevision: (r.checkpointRevision || 0) + 1 } : {}), approvals: { ...(r.approvals || {}), scheduled: ok.evidence } })
         },
         env,
       )
@@ -497,9 +501,9 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
   }
 
   session.checkins ||= new Map()
-  const bindCheckin = g => {
+  const bindCheckin = (g, cadence = null) => {
     if (!session.checkins.has(g.slug)) {
-      const snapshot = { revision: g.checkpointRevision, run_id: randomUUID(), goalHash: createHash('sha256').update(readText(join(home, 'goals', g.slug, 'GOAL.md'), '') || '').digest('hex') }
+      const snapshot = { ...(cadence ? { cadence } : {}), revision: g.checkpointRevision, run_id: randomUUID(), goalHash: createHash('sha256').update(readText(join(home, 'goals', g.slug, 'GOAL.md'), '') || '').digest('hex') }
       updateState(home, st => {
         const rec = goalRecord(st, g.slug)
         if (rec?.status !== 'active' || (rec.checkpointRevision || 0) !== snapshot.revision) throw new Error('stale check-in snapshot; begin again')
@@ -512,14 +516,21 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
   }
   const goal_checkin_begin = {
     name: 'goal_checkin_begin',
-    description: 'Read the current checkpoint and revision before gathering check-in inputs. Repairs files from an interrupted committed result. Pass its revision and run_id unchanged to goal_checkin_advance.',
-    inputSchema: { type: 'object', properties: { slug: { type: 'string' } }, required: ['slug'] },
-    handler: ({ slug }) => {
+    description: 'Read the current checkpoint and revision before gathering check-in inputs. Repairs files from an interrupted committed result. Scheduled jobs pass cadence: true; a completed occurrence returns completed: true without starting another result. Omit cadence for an ad hoc check-in. Pass its revision and run_id unchanged to goal_checkin_advance.',
+    inputSchema: { type: 'object', properties: { slug: { type: 'string' }, cadence: { type: 'boolean', description: 'Scheduled jobs use true for one result per due occurrence. Omit for an ad hoc check-in.' } }, required: ['slug'] },
+    handler: ({ slug, cadence = false }) => {
       let g = activeGoal(home, slug, env)
       recoverCheckin(home, g.slug, env)
       g = activeGoal(home, slug, env)
       session.checkins.delete(g.slug)
-      return { slug: g.slug, checkpoint: g.checkpoint, ...bindCheckin(g), recovery_warnings: goalRecord(readState(home, env), g.slug)?.checkinRecoveryWarnings || [] }
+      const state = readState(home, env)
+      const rec = goalRecord(state, g.slug)
+      let occurrence = cadence ? cadenceOccurrence(rec, clock()) : null
+      const forced = state.health?.[`goal-checkin ${g.slug}`]
+      if (cadence && forced?.status === 'awaiting_report' && forced.metrics?.force) occurrence = { key: forced.id, scope: `manual:${forced.id}`, at: forced.started, manual: true }
+      if (cadenceCompleted(rec, occurrence)) return { completed: true, ...(occurrence.manual ? rec.manualCadenceResult : rec.cadenceResult).result }
+      if (cadence && rec.checkin && !occurrence) return { completed: true, reason: 'No occurrence is due yet' }
+      return { slug: g.slug, checkpoint: g.checkpoint, ...bindCheckin(g, occurrence), recovery_warnings: goalRecord(readState(home, env), g.slug)?.checkinRecoveryWarnings || [] }
     },
   }
 
@@ -571,10 +582,11 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
         note: { type: 'string', description: 'optional line for notes.md' },
         reason: { type: 'string', description: 'blocked only' },
         next_step: { type: 'string', description: 'blocked only' },
+        no_change: { type: 'boolean', description: 'True only after a successful read-only check found no change. Counts consecutive quiet scheduled results toward an owner-approved retirement proposal.' },
       },
       required: ['slug', 'status'],
     },
-    handler: ({ slug, status, checkpoint, inputs, current_state, note, reason, next_step, expected_revision, run_id }) => {
+    handler: ({ slug, status, checkpoint, inputs, current_state, note, reason, next_step, expected_revision, run_id, no_change = false }) => {
       const g = activeGoal(home, slug, env)
       recoverCheckin(home, g.slug, env)
       const bound = run_id === undefined ? bindCheckin(activeGoal(home, slug, env)) : { revision: expected_revision, run_id }
@@ -590,7 +602,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       const why = status === 'blocked' ? text(reason, 'reason', 2000) : null
       const nextStep = status === 'blocked' ? text(next_step, 'next_step', 2000) : null
       const memo = status === 'advanced' && typeof note === 'string' && note.trim() ? note.trim().replace(/\n+/g, ' ') : null
-      const signature = createHash('sha256').update(JSON.stringify([status, cp, cs, ids, why, nextStep, memo, revision])).digest('hex')
+      const signature = createHash('sha256').update(JSON.stringify([status, cp, cs, ids, why, nextStep, memo, revision, ...(no_change ? [true] : [])])).digest('hex')
       const now = clock()
       let result
       let expectedGoalHash = null
@@ -616,6 +628,9 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
         if (createHash('sha256').update(readText(join(home, 'goals', g.slug, 'GOAL.md'), '') || '').digest('hex') !== expectedGoalHash) throw new Error('GOAL.md changed during check-in; begin again')
         if ((rec.checkpointRevision || 0) !== revision) throw new Error('stale check-in revision; begin again before reviewing inputs')
         if (rec.checkinCommit && !rec.checkinCommit.complete) throw new Error('recover the previous check-in before committing another result')
+        const occurrence = snapshot.cadence
+        if (occurrence && !occurrence.manual && occurrence.scope !== JSON.stringify([rec.checkin, rec.cadenceRevision || 0])) throw new Error('stale cadence; begin again')
+        if (cadenceCompleted(rec, occurrence)) throw new Error('stale cadence: this occurrence already has a result')
         const unsaved = ids.filter(input => inputState(home, g.slug, input) === 'unsaved')
         if (unsaved.length) throw new Error(`save these inputs with goal_checkin_save_pending before advancing: ${unsaved.join(', ')}`)
         const closed = ids.filter(input => inputState(home, g.slug, input) === 'pending')
@@ -624,6 +639,19 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
         const next = { ...rec, checkinSnapshots: snapshots, checkpointRevision: revision + 1, lastCheckin: localDate(now) }
         if (status === 'advanced') { next.checkpoint = cp; if (cs) next.currentState = cs; delete next.blocked; delete next.nextStep }
         else { next.blocked = why; next.nextStep = nextStep }
+        if (occurrence) {
+          next[occurrence.manual ? 'manualCadenceResult' : 'cadenceResult'] = { ...occurrence, run_id: id, result }
+          if (!occurrence.manual) {
+            const quiet = status === 'advanced' && no_change
+            next.quietCadences = quiet ? (rec.quietGoalHash === snapshot.goalHash ? rec.quietCadences || 0 : 0) + 1 : 0
+            next.quietGoalHash = snapshot.goalHash
+            if (!quiet || rec.quietGoalHash !== snapshot.goalHash) next.retirementEpoch = (rec.retirementEpoch || 0) + 1
+          }
+        }
+        if ((!occurrence || occurrence.manual) && (status === 'blocked' || !no_change)) {
+          next.quietCadences = 0
+          next.retirementEpoch = (rec.retirementEpoch || 0) + 1
+        }
         next.checkinCommit = { id, signature, inputs: ids, note: memo, reason: why, nextStep, at: now.toISOString(), date: localDate(now), result, complete: false }
         return withGoal(st, g.slug, next)
       }, env, { ...stateHooks, beforeCommit: attempt => {
@@ -632,6 +660,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       } })
       recoverCheckin(home, g.slug, env)
       session.checkins.delete(g.slug)
+      seedRetirementInbox(home, env, now)
       return result
     },
   }

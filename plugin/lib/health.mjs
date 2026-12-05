@@ -38,7 +38,7 @@ export async function trackedPrecheck(opts, run) {
   try {
     const result = await run()
     const status = result.run ? 'awaiting_report' : result.blocked ? 'blocked' : result.sessions?.deferred > 0 ? 'unread_backlog' : 'quiet_skip'
-    const facts = recordPrecheck(home, job, goal, { ...base, status, reason: result.reason, elapsedMs: Date.now() - started, metrics: { ...(result.sessions || {}), digestBytes: result.digest ? Buffer.byteLength(readText(result.digest.path, ''), 'utf8') : 0, omittedFrom: result.digest?.omittedFrom ?? null, backlogCharacters: result.digest?.backlog?.characters ?? 0, oldestUnread: result.digest?.backlog?.oldest ?? null, oldestUnreadBasis: result.digest?.backlog?.oldestBasis ?? null, historyGaps: result.digest?.gaps ?? 0, coverageBatch: result.digest?.coverage ?? null } }, env)
+    const facts = recordPrecheck(home, job, goal, { ...base, status, reason: result.reason, elapsedMs: Date.now() - started, metrics: { force: opts.force === true, ...(result.sessions || {}), digestBytes: result.digest ? Buffer.byteLength(readText(result.digest.path, ''), 'utf8') : 0, omittedFrom: result.digest?.omittedFrom ?? null, backlogCharacters: result.digest?.backlog?.characters ?? 0, oldestUnread: result.digest?.backlog?.oldest ?? null, oldestUnreadBasis: result.digest?.backlog?.oldestBasis ?? null, historyGaps: result.digest?.gaps ?? 0, coverageBatch: result.digest?.coverage ?? null } }, env)
     return { ...result, precheck: facts }
   } catch (err) {
     err.precheck = recordPrecheck(home, job, goal, { ...base, status: /consent|approval/i.test(err.message) ? 'consent_failure' : /timeout|timed out/i.test(err.message) ? 'timeout' : 'failed_precheck', reason: err.message, elapsedMs: Date.now() - started }, env)

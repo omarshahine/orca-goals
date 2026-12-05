@@ -1,11 +1,12 @@
 import { defaultOrca, requireChat } from '../approval.mjs'
-import { deliverInbox, enqueueProposal, resolveDecision, seedLeadInbox } from '../inbox.mjs'
+import { deliverInbox, enqueueProposal, resolveDecision, seedLeadInbox, seedRetirementInbox } from '../inbox.mjs'
 import { readState } from '../state.mjs'
 import { publishLeads } from './study.mjs'
 import { pendingProposals, proposalStatusFile } from './proposals.mjs'
 
 export function seedDecisionInbox(home, env, now) {
   seedLeadInbox(home, env, now)
+  seedRetirementInbox(home, env, now)
   for (const proposal of pendingProposals(home, readState(home, env))) {
     const ref = proposalStatusFile(proposal.path)
     enqueueProposal(home, ref.rel, ref.key, env, now)
@@ -35,13 +36,13 @@ export function inboxTools({ bot, home, env = process.env, clock = () => new Dat
     },
     {
       name: 'decision_resolve',
-      description: 'In a chat with the owner, record their authenticated answer to a delivered inbox item ask. Supply only its inbox id; the tool reads the owner event itself. Not now snoozes for seven days. Confirmation starts discussion only, with no goal creation, proposal application or memory removal.',
+      description: 'In a chat with the owner, record their authenticated answer to a delivered inbox item ask. Supply only its inbox id; the tool reads the owner event itself. Not now snoozes for seven days. Confirmation starts discussion only, except Approve on a retirement question closes that goal and removes its scheduled check-in. No goal creation, proposal application or memory removal.',
       inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
       handler: async ({ id }) => {
         await requireChat(home, env, { bot, orca: cli() })
         const result = await resolveDecision({ home, id, env, orca: cli(), now: clock() })
         publishLeads(home, env)
-        return { ...result, next: 'Discuss confirmed suggestions with the owner. Further actions need their own approval.' }
+        return { ...result, next: result.goal_status === 'closed' ? 'The owner approved retirement. The goal is closed; its files remain.' : 'Discuss confirmed suggestions with the owner. Further actions need their own approval.' }
       },
     },
   ]

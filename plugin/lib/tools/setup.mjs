@@ -254,7 +254,7 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
           const result = await gate({ home, env, clock, orca: cli(), item: g.item, verb: action, target: slug, params: { slug, action, cadence: g.checkin }, describe: `${action} the standing goal ${g.title}; saved cadence ${g.checkin}`, commit: (s, evidence) => {
             const current = s.goals?.[slug]
             if (!current || current.status !== g.status || current.checkin !== g.checkin) throw new Error('goal changed before approval')
-            return { ...s, goals: { ...s.goals, [slug]: { ...current, status: wanted, checkpointRevision: (current.checkpointRevision || 0) + 1, approvals: { ...current.approvals, [action]: evidence } } } }
+            return { ...s, goals: { ...s.goals, [slug]: { ...current, status: wanted, quietCadences: 0, retirementEpoch: (current.retirementEpoch || 0) + 1, checkpointRevision: (current.checkpointRevision || 0) + 1, approvals: { ...current.approvals, [action]: evidence } } } }
           } })
           if (!result.approved) return approvalRequest(result)
         }
