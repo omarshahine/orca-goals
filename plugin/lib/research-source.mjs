@@ -19,6 +19,14 @@ export async function readResearchSource({ home, env, session, bot, orca, clock 
   session.researchSourceBusy ||= new Set()
   const busyKey = `${key}:${source}`
   if (session.researchSourceBusy.has(busyKey)) throw new Error('source read already in progress')
+  // Do not shrink the normal per-record ceiling to the session's last scraps.
+  // Keep the unconsumed position; a new session restarts this selected source.
+  if (256000 - budget.characters < 64000) {
+    const result = { status: 'partial', reason: 'session budget; continue next session', records: [], characters: 0, omitted: [], scopeHash: prior?.scopeHash ?? null, nextCursor: prior?.nextCursor ?? 0 }
+    const normalized = normalizeResearchSource(result, prior)
+    session.researchSources[key][source] = normalized
+    return { ...result, total_records: normalized.observations.length, can_continue: false }
+  }
   session.researchSourceBusy.add(busyKey)
   budget.calls++
   const allowance = { characters: Math.min(64000, 256000 - budget.characters), records: Math.min(100, 1000 - budget.records) }

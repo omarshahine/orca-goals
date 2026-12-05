@@ -207,7 +207,7 @@ export async function reuseResearch(home, env, now, { bot, orca } = {}) {
    for (const [index, scope] of g.sources.entries()) {
     let chain = null, characters = 0, records = 0
     do {
-     if (reads >= 20 || Date.now() >= deadline || characters >= 256000 || records >= 1000) break
+     if (reads >= 20 || Date.now() >= deadline || 256000 - characters < 64000 || records >= 1000) break
      reads++
      const scoped = createSourceReader({ bot, orca, maxCharacters: Math.min(64000, 256000 - characters), maxRecords: Math.min(100, 1000 - records), deadlineMs: Math.max(1, Math.min(5000, deadline - Date.now())), authorize: () => researchGoals(home, env).find(x => x.slug === g.slug)?.inputHash === g.inputHash ? { service: scope.service, account: scope.account ?? null, resources: [scope.resource] } : null })
      const result = await scoped.read({ service: scope.service, resource: scope.resource, ...(chain ? { cursor: chain.nextCursor } : {}) })

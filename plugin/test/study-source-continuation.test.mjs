@@ -144,3 +144,25 @@ for (const code of ['timeout', 'rate_limited']) test(`a ${code} continuation ret
  assert.equal(last.status, 'complete'); assert.equal(last.total_records, 120)
  assert.equal(w.t.research_write(outcome(batch, [first.records[0].citation, last.records.at(-1).citation])).status, 'brief')
 })
+
+test('a depleted session preserves an ordinary unread record instead of omitting it', async () => {
+ const w = world(), batch = w.t.research_begin({}).batch, args = { batch, slug: 'project', source: 0 }
+ let reads = 0, bodySize = 900
+ w.orca.call = async argv => {
+  if (argv.join(' ') === 'bot connectors') return { bot: w.bot, services: [{ source: 'google', signedIn: true, actsAs: 'owner' }] }
+  reads++
+  return { account, messages: Array.from({ length: 100 }, (_, i) => ({ ref: `gmail:msg:ordinary${i}`, body: 'x'.repeat(bodySize) })), nextOffset: 100 }
+ }
+ let spent = 0, prior
+ do { prior = await w.t.research_source_read(args); spent += prior.characters } while (256000 - spent >= 64000)
+ assert.equal(prior.omitted.length, 0)
+ bodySize = 60000
+ assert.ok(256000 - spent < bodySize, 'the next ordinary record exceeds only the depleted allowance')
+ const before = reads, stopped = await w.t.research_source_read({ ...args, next: true })
+ assert.equal(reads, before, 'a depleted budget does not fetch and discard another ordinary record')
+ assert.equal(stopped.can_continue, false); assert.equal(stopped.status, 'partial')
+ assert.match(stopped.reason, /continue next session/)
+ assert.deepEqual(stopped.nextCursor, prior.nextCursor)
+ assert.equal(stopped.omitted.length, 0)
+ assert.throws(() => w.t.research_write(outcome(batch, [prior.records[0].citation])), /source unavailable or incomplete/)
+})

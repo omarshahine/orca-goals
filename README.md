@@ -42,7 +42,7 @@ Compatible new Ideas can share one item post, with a separate question and answe
 - Learning-topic records and `goals/STUDYING.md`: mastery bands, next-review dates, retrieval prompts, prerequisites and misconceptions. Research reading cannot prove the owner mastered a topic. The owner’s `quiz: on` flag is required before quizzing in chat.
 - `goals/LEADS.md`: inferred standing-goal leads with confidence, cited evidence and confirm/reject conditions. A lead never creates or runs a goal by itself.
 
-Research is on by default. The owner can switch only this phase off through `research_control` and its item question; learning review and check-ins keep their own controls. Research uses fair batches and leaves deferred goals due. Partial source reads can continue with `research_source_read` and `next: true` within the selected batch/session. Earlier citations remain available; a remainder alone cannot masquerade as complete. Source work is bounded to 32 calls, 256,000 characters and 1,000 returned records per session. Over-budget, omitted, changed, unknown-completeness or unavailable input stays blocked/deferred; a new session starts that selected source again.
+Research is on by default. The owner can switch only this phase off through `research_control` and its item question; learning review and check-ins keep their own controls. Research uses fair batches and leaves deferred goals due. Partial source reads can continue with `research_source_read` and `next: true` within the selected batch/session. Earlier citations remain available; a remainder alone cannot masquerade as complete. Source work is bounded to 32 calls, 256,000 characters and 1,000 returned records per session. If less than the normal 64,000-character read allowance remains, collection stops with its cursor and a continue-next-session reason, without marking unread records omitted. Over-budget, omitted, changed, unknown-completeness or unavailable input stays blocked/deferred; a new session starts that selected source again.
 
 Study does not execute action adapters or advance a goal’s action/check-in checkpoint. Paused, closed and deleted goals are excluded. Owner notes and instructions remain protected. A due review with nothing actionable stays visibly blocked until its evidence, topics or schedule changes, rather than producing an empty nightly update.
 
@@ -77,6 +77,14 @@ Goal workspaces keep `GOAL.md`, `notes.md`, `files/`, `hidden_files/` and `crons
 Pause stops scheduled work while retaining cadence. Stop closes the goal. Completion records an outcome; one level of subgoals is supported without inventing child success. Mute holds new goal-owned notifications while work continues, and does not invalidate an already-posted question. Parent and child permissions remain separate. Repeated no-change check-ins may propose retirement; only the owner can approve it.
 
 Goals are read-only by default. Outward actions require a separately approved, expiring grant for each supported kind and exact scope. The current adapters cover GitHub issue comments and allowed labels on exact issues, with account, budget and idempotency checks. A goal, idea, source citation or skill proposal grants none of that authority.
+
+### Owner tool reference
+
+If chat-to-goal setup is interrupted, `goal_setup_status` lists saved candidates and progress. Resume with the same candidate ID; saved approval survives a new owner chat and recovery avoids duplicate items/jobs. An unapproved plan is immutable: use `goal_setup_cancel`, then draft its replacement.
+
+`goal_action_status` shows grants and recent intents. After an uncertain provider write, `goal_action_recover` reads provider evidence to settle the outcome and never repeats the write. If evidence cannot settle it, the owner can approve `goal_action_abandon`; abandonment retains the audit trail and keeps the allowance spent, without repeating or undoing the action. `goal_action_revoke` uses the owner question flow to block future dispatches. Already-sent requests cannot be recalled.
+
+`topic_read` returns stable topic IDs, revisions, history and paged evidence; `include_archived: true` includes retired topics. `topic_upsert` creates or updates a topic at its current revision. `topic_archive` retires a topic with its live revision and a reason, keeping its history. Omitting it from `study_write` does not archive it, and a legacy snapshot cannot reopen it. New cited evidence for an archived topic is retained with a warning.
 
 ## Panel and delivery
 
@@ -216,6 +224,6 @@ The Orca suite includes panel tests. On Windows, use double quotes around the No
 
 ## Scope and further detail
 
-The one known Muse input gap is connected-app-only signals for memory, relationships and Ideas. The next PR will add owner-selected per-bot read scopes, off by default and approved through item questions, with bounded resumable collection and independent job coverage. It will not auto-connect accounts or widen action permissions. There is no such collector today.
+The one known gap against the reference behavior is connected-app-only signals for memory, relationships and Ideas. The next PR will add owner-selected per-bot read scopes, off by default and approved through item questions, with bounded resumable collection and independent job coverage. It will not auto-connect accounts or widen action permissions. There is no such collector today.
 
 See [the job comparison and Studying trace](docs/job-alignment.md) for the verified behavior and planned gap, and [the design and interface reference](docs/design.md) for storage, tool contracts, compatibility and delivery details. Existing follow-up issues remain separate from this alignment work.

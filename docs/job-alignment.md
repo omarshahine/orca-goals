@@ -1,8 +1,8 @@
-# Muse job alignment
+# Six-job reference alignment
 
 Audit baseline: `04e0180`, including the merged parity implementation. The table describes the final alignment behavior and synthetic proof, not live-host validation. Code paths in this trace are under `plugin/` unless otherwise stated.
 
-| Job | Muse behavior | Current behavior and evidence | Match / gap |
+| Job | Reference behavior | Current behavior and evidence | Match / gap |
 | --- | --- | --- | --- |
 | Memory upkeep | Hourly when new signals arrive; maintain useful memory. | Hourly at minute 15, enabled for enrolled bots unless switched off. Conversation digest receipts drive bounded updates to `mind/memory/world.md`, `experience.md` and `opinions.md`. Core memory stays owner-owned. See `precheck.mjs`, `tools/memory.mjs` and `templates/jobs/memory-upkeep.md`. | Schedule, bank and controls match. Gap: connected-app-only changes are not collected as signals. |
 | Relationships | Hourly cited person and group pages. | Hourly at minute 30, using digest evidence and cited bank claims. Writes people/group pages and indexes under `mind/relationships/`; identity changes use owner decisions. See `tools/relationships.mjs` and `templates/jobs/relationships.md`. | Pages, identities and schedule match. Gap: connected-app-only changes are not collected as signals. |
