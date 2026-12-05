@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { mkdirSync, readFileSync, writeFileSync, unlinkSync, existsSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync, unlinkSync, existsSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { allTools } from '../lib/tools/index.mjs'
 import { readState, updateState } from '../lib/state.mjs'
@@ -236,4 +236,101 @@ test('source account configuration cannot introduce a CLI flag or request connec
  await assert.rejects(w.t.research_source_read({ batch: b.batch, slug: 'goal-0', source: 0 }), /not selected/)
  assert.throws(() => w.t.research_write(result(b.batch, 'goal-0')), /source unavailable/)
  assert.ok(!w.orca.calls.some(args => args.includes('--offer')))
+})
+
+test('owner brief edits and deletion become a recoverable publication baseline', () => {
+ for (const deleted of [false, true]) {
+  const w = world(1); const first = w.t.research_begin({}); w.t.research_write(result(first.batch, 'goal-0'))
+  const path = join(w.home, 'goals/goal-0/research.md')
+  if (deleted) unlinkSync(path); else writeFileSync(path, '# Owner correction\n')
+  const next = w.tools(() => new Date('2026-12-06T03:00:00')); const b = next.research_begin({})
+  assert.ok(next.research_write(result(b.batch, 'goal-0')).proposed)
+  assert.equal(deleted ? existsSync(path) : readFileSync(path, 'utf8'), deleted ? false : '# Owner correction\n')
+  const last = w.tools(() => new Date('2026-12-07T03:00:00')); const c = last.research_begin({})
+  const saved = last.research_write(result(c.batch, 'goal-0', { valid_until: '2026-12-08' }))
+  assert.equal(saved.proposed, null); assert.deepEqual(saved.warnings, [])
+  assert.match(readFileSync(path, 'utf8'), /A useful result/)
+ }
+})
+test('an append committed before a crash recovers its notes hash without self-triggering', async () => {
+ const { fsOps } = await import('../lib/platform.mjs'); const { recoverResearch, researchHash } = await import('../lib/research.mjs'); const w = world(1)
+ const first = w.t.research_begin({}); const link = fsOps.link; let crashed = false
+ fsOps.link = (from, to) => {
+  if (!crashed && String(to).includes('/mind/state/') && readFileSync(join(w.home, 'goals/goal-0/notes.md'), 'utf8').includes('After append crash')) { crashed = true; throw new Error('append committed crash') }
+  return link(from,to)
+ }
+ try { assert.throws(() => w.t.research_write(result(first.batch, 'goal-0', { note: 'After append crash' })), /append committed crash/) } finally { fsOps.link = link }
+ recoverResearch(w.home, w.env)
+ assert.equal(readState(w.home,w.env).research.records['goal-0'].notesHash, researchHash(readFileSync(join(w.home, 'goals/goal-0/notes.md'), 'utf8')))
+ const { reuseResearch, researchDue } = await import('../lib/research.mjs')
+ await reuseResearch(w.home,w.env,new Date('2026-12-06T03:00:00'))
+ assert.equal(researchDue(w.home,w.env,new Date('2026-12-06T03:00:00')).length,0)
+})
+test('quiet no-change and blocked goals skip the model until local evidence changes', async () => {
+ const { runPrecheck } = await import('../lib/precheck.mjs')
+ for (const status of ['no_change','blocked']) {
+  const w = world(1); const path = join(w.home,'goals/goal-0/GOAL.md'); writeFileSync(path,readFileSync(path,'utf8').replace('kind: learning','kind: project'))
+  const b = w.t.research_begin({}); w.t.research_write({ batch:b.batch,slug:'goal-0',status,summary:'No actionable evidence.' })
+  for (let day=6;day<=9;day++) {
+   const skipped = await runPrecheck({...w,job:'study',now:new Date(`2026-12-0${day}T03:00:00`)})
+   assert.equal(skipped.run,false)
+   assert.equal(skipped.precheck.status, status === 'blocked' ? 'blocked' : 'quiet_skip')
+  }
+  writeFileSync(path,readFileSync(path,'utf8')+'\nNew owner evidence.\n')
+  assert.equal((await runPrecheck({...w,job:'study',now:new Date('2026-12-10T03:00:00')})).run,true)
+ }
+})
+test('unchanged connected evidence and disconnection quiet-skip, changed evidence retries', async () => {
+ const { reuseResearch, researchDue } = await import('../lib/research.mjs'); const w = world(1); const goal = join(w.home,'goals/goal-0/GOAL.md'); writeFileSync(goal,readFileSync(goal,'utf8').replace('kind: learning','kind: project')); scope(w,'gmail','gmail:thread:fixture','fixture@example.com')
+ let connected = true; let body = 'Stable scoped evidence'
+ w.orca.call = async args => args.join(' ') === 'bot connectors' ? {bot:w.bot,services:connected ? [{source:'google',signedIn:true,actsAs:'owner'}] : []} : {account:'fixture@example.com',messages:[{ref:'gmail:msg:one',body}]}
+ for (const status of ['no_change','blocked']) {
+  connected = status === 'no_change'
+  const tools = w.tools(); const b = tools.research_begin({refresh:true}); if (status !== 'blocked') await tools.research_source_read({batch:b.batch,slug:'goal-0',source:0})
+  tools.research_write({batch:b.batch,slug:'goal-0',status,summary:'Scoped evidence checked.'})
+  const day = new Date('2026-12-06T03:00:00'); await reuseResearch(w.home,w.env,day,{bot:w.bot,orca:w.orca})
+  assert.equal(researchDue(w.home,w.env,day).length,0)
+  const { runPrecheck } = await import('../lib/precheck.mjs')
+  assert.equal((await runPrecheck({...w,job:'study',now:day})).run,false)
+  if (connected) body += ' changed'; else connected = true
+  await reuseResearch(w.home,w.env,new Date('2026-12-07T03:00:00'),{bot:w.bot,orca:w.orca})
+  assert.equal(researchDue(w.home,w.env,new Date('2026-12-07T03:00:00')).length,1)
+ }
+})
+
+test('source reads renew their batch lease and a live batch survives midnight', async () => {
+ const w = world(1); scope(w,'gmail','gmail:thread:fixture','fixture@example.com')
+ let time = new Date('2026-12-05T23:59:00'); const t = w.tools(() => time)
+ w.orca.call = async args => args.join(' ') === 'bot connectors' ? {bot:w.bot,services:[{source:'google',signedIn:true,actsAs:'owner'}]} : {account:'fixture@example.com',messages:[]}
+ const b = t.research_begin({}); const before = readState(w.home,w.env).research.batch.until
+ time = new Date('2026-12-06T00:01:00'); assert.equal(t.research_begin({}).batch,b.batch); assert.throws(() => w.tools(() => time).research_begin({}), /already running/); await t.research_source_read({batch:b.batch,slug:'goal-0',source:0})
+ assert.ok(readState(w.home,w.env).research.batch.until > before)
+ t.research_write({batch:b.batch,slug:'goal-0',status:'no_change',summary:'Cross-midnight review.'})
+ const { researchProgress } = await import('../lib/research.mjs')
+ assert.equal(researchProgress(w.home,w.env,time).reviewed,1)
+ assert.equal(researchProgress(w.home,w.env,time).expected,true)
+})
+test('generated research journal pruning stays bounded and preserves owner files', () => {
+ const w = world(1)
+ for (let i=0;i<40;i++) {
+  const t=w.tools(() => new Date(now.getTime()+i*6*60000)); const b=t.research_begin({refresh:true})
+  t.research_write({batch:b.batch,slug:'goal-0',status:'no_change',summary:`Review ${i}`})
+ }
+ w.tools(() => new Date(now.getTime()+41*6*60000)).research_begin({refresh:true})
+ const files = readdirSync(join(w.home,'goals/goal-0/hidden_files/research'))
+ assert.ok(files.filter(x=>x.endsWith('.json')).length<=32)
+ const current=readState(w.home,w.env).research.records['goal-0'].id
+ assert.ok(files.includes(`${current}.json`))
+ assert.equal(readFileSync(join(w.home,'goals/goal-0/notes.md'),'utf8'),'# Owner notes\n\nKeep this line.\n')
+})
+
+test('a no-change review adopts the owner brief without replacing it or retrying forever', async () => {
+ const { reuseResearch, researchDue } = await import('../lib/research.mjs'); const w=world(1)
+ const b=w.t.research_begin({}); w.t.research_write(result(b.batch,'goal-0'))
+ const path=join(w.home,'goals/goal-0/research.md'); writeFileSync(path,'# Owner research correction\n')
+ const t=w.tools(()=>new Date('2026-12-06T03:00:00')); const next=t.research_begin({})
+ t.research_write({batch:next.batch,slug:'goal-0',status:'no_change',summary:'Owner correction retained.',valid_until:'2026-12-08'})
+ await reuseResearch(w.home,w.env,new Date('2026-12-07T03:00:00'))
+ assert.equal(researchDue(w.home,w.env,new Date('2026-12-07T03:00:00')).length,0)
+ assert.equal(readFileSync(path,'utf8'),'# Owner research correction\n')
 })

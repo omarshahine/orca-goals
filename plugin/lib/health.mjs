@@ -30,7 +30,8 @@ export function artifactSnapshot(home, job, env = process.env) {
     const text = readText(join(home, rel), null)
     return [rel, text === null ? null : createHash('sha256').update(text).digest('hex')]
   }))
-  if (job === 'study' && readState(home, env).research?.enabled !== false && readState(home, env).research?.expectedDay) result['mind/research/ledger'] = createHash('sha256').update(JSON.stringify(readState(home, env).research.records)).digest('hex')
+  const research = job === 'study' ? readState(home, env).research : null
+  if (research?.enabled !== false && research?.expectedDay) result['mind/research/ledger'] = createHash('sha256').update(JSON.stringify(research.records)).digest('hex')
   return result
 }
 

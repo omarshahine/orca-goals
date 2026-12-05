@@ -1,7 +1,7 @@
-import { readState } from '../state.mjs'
+import { readState, updateState } from '../state.mjs'
 import { createSourceReader } from '../sources.mjs'
 import { defaultOrca, gate, requireChat } from '../approval.mjs'
-import { beginResearch, writeResearch, researchGoals, researchHash } from '../research.mjs'
+import { beginResearch, writeResearch, researchGoals, researchHash, sourceFingerprint } from '../research.mjs'
 export function researchTools({ home, env = process.env, clock = () => new Date(), session = {}, bot, orca = null }) {
  const cli = () => orca || (orca = defaultOrca(env))
  return [
@@ -23,9 +23,10 @@ export function researchTools({ home, env = process.env, clock = () => new Date(
     return { service: scope.service, account: scope.account ?? null, resources: [scope.resource] }
    } })
    const result = await reader.read({ service: scope.service, resource: scope.resource })
+   updateState(home, s => { const b = s.research?.batch; return b?.id === batch && b.owner === session.researchOwner ? { ...s, research: { ...s.research, batch: { ...b, until: clock().getTime() + 5 * 60000 } } } : s }, env)
    const records = result.records.map(r => ({ ...r, citation: `[source:${result.scopeHash}:${researchHash([r.id,r.contentHash]).slice(0,16)}]` }))
    session.researchSources ||= {}; session.researchSources[`${batch}:${slug}`] ||= {}
-   session.researchSources[`${batch}:${slug}`][source] = { status: result.status, citations: records.map(r => r.citation), reason: result.reason }
+   session.researchSources[`${batch}:${slug}`][source] = { fingerprint: sourceFingerprint(result), status: result.status, citations: records.map(r => r.citation), reason: result.reason }
    return { ...result, records }
   } },
   { name: 'research_begin', description: 'Select a fair bounded batch of active learning, project and habit goals for nightly read-only research. Read the goal scope and previous outcome; process every selected goal, including blocked/deferred outcomes. Repeat after each batch, up to 20 goals per session. Does not authorize external writes or consume action checkpoints.', inputSchema: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 5 }, refresh: { type: 'boolean', description: 'Revisit current goals for an explicit manual refresh or changed authoritative evidence; the session budget still applies.' } } }, handler: ({ limit = 5, refresh = false }) => beginResearch(home, session, limit, env, clock(), refresh) },
