@@ -137,6 +137,7 @@ export function botOverview(bot, { env = process.env, now = new Date(), expected
     paused: state.paused === true,
     version: (readText(join(home, 'mind', 'VERSION'), '') || '').trim() || null,
     expectedRuntime,
+    jobModelWarning: state.jobModelWarning || null,
     memoryUpkeepWarning: state.memoryUpkeepError || null,
     feed: feedPage(home, {}, env, now),
     ideasUpkeepWarning: state.ideasUpkeepError || null,

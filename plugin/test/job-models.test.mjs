@@ -1,0 +1,115 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { test } from 'node:test'
+import { apply, plan, reconcileLaunches } from '../lib/enroll.mjs'
+import { DEFAULTS, JOB_SETTINGS, checkinSpec, createArgs, launchFor } from '../lib/jobs.mjs'
+import { checkinLaunch } from '../lib/tools/goals.mjs'
+import { updateState } from '../lib/state.mjs'
+import activate, { deactivate } from '../worker.mjs'
+import { BOT_ID, fakeHost, fakeOrca, fakeWorld } from './helpers.mjs'
+
+const pluginRoot = fileURLToPath(new URL('..', import.meta.url))
+const reading = ['memory-upkeep', 'relationships', 'inbox-delivery']
+const expected = job => ({ model: reading.includes(job) ? 'claude-sonnet-5-5' : 'claude-opus-5-5', effort: reading.includes(job) ? 'medium' : 'high' })
+async function enroll(w, orca, settings = {}) {
+  const p = await plan({ bot: w.bot, orca, pluginRoot, env: w.env, settings, nodePath: process.execPath })
+  await apply(p, { orca, pluginRoot, env: w.env })
+  return p
+}
+
+test('all eight Claude jobs have documented defaults in both manifests and creation arguments', () => {
+  for (const manifest of ['../orca-plugin.json', '../../orca-plugin.json']) {
+    const settings = JSON.parse(readFileSync(new URL(manifest, import.meta.url))).contributes.settings
+    for (const [job, key] of Object.entries(JOB_SETTINGS)) {
+      assert.deepEqual(launchFor('claude', {}, job), expected(job))
+      for (const field of ['model', 'effort']) {
+        const settingKey = `${key}${field[0].toUpperCase()}${field.slice(1)}`
+        assert.equal(DEFAULTS[settingKey], expected(job)[field])
+        assert.equal(settings.find(s => s.key === settingKey).default, expected(job)[field])
+      }
+    }
+  }
+  const args = createArgs('ExampleBot', checkinSpec({ bot: 'ExampleBot', home: '/example', nodePath: process.execPath, slug: 'example', schedule: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0', item: 1 }))
+  assert.equal(args[args.indexOf('--model') + 1], 'claude-opus-5-5')
+  assert.equal(args[args.indexOf('--effort') + 1], 'high')
+})
+
+test('per-job choices, legacy fallbacks, explicit inheritance and other agents', () => {
+  assert.deepEqual(launchFor('claude', { dreamModel: 'custom', dreamEffort: 'low', model: 'fallback', effort: 'medium' }), { model: 'custom', effort: 'low' })
+  assert.deepEqual(launchFor('claude', { dreamModel: '', dreamEffort: '', model: 'fallback', effort: 'medium' }), { model: 'fallback', effort: 'medium' })
+  assert.deepEqual(launchFor('claude', { dreamModel: '', dreamEffort: '', model: '', effort: '' }), { model: null, effort: null })
+  assert.deepEqual(launchFor('claude', { dreamModel: '', dreamEffort: 'high', model: '' }), { model: null, effort: null })
+  assert.deepEqual(launchFor('claude', { model: 'legacy-custom', effort: 'low' }), { model: 'legacy-custom', effort: 'low' })
+  assert.deepEqual(launchFor('copilot', DEFAULTS), { model: null, effort: null })
+  assert.deepEqual(launchFor('copilot', { ...DEFAULTS, agentModels: 'copilot=custom:high' }, 'study'), { model: 'custom', effort: 'high' })
+})
+
+test('reconcile migrates plain sonnet for every job, preserves owner pins and responds only to changed settings', async () => {
+  const w = fakeWorld(); const orca = fakeOrca()
+  await enroll(w, orca)
+  for (const a of orca.state.automations) { a.model = 'sonnet'; a.effort = 'medium' }
+  updateState(w.home, s => ({ ...s, jobLaunchRequests: undefined }), w.env)
+  orca.state.automations.push({ id: 'checkin', name: 'orca-goals: goal-checkin example', bot: { botId: BOT_ID }, model: 'sonnet', effort: 'medium', enabled: true })
+  await reconcileLaunches({ bot: w.bot, orca, env: w.env })
+  for (const a of orca.state.automations) {
+    const job = a.name.slice('orca-goals: '.length).split(' ')[0]
+    assert.deepEqual({ model: a.model, effort: a.effort }, expected(job))
+  }
+  // Versioned Sonnet and other owner choices are not old defaults.
+  orca.state.automations[0].model = 'claude-sonnet-5-5'
+  orca.state.automations[0].effort = 'low'
+  orca.state.automations[1].model = 'owner-model'
+  const before = structuredClone(orca.state.automations)
+  assert.equal(await reconcileLaunches({ bot: w.bot, orca, env: w.env }), false)
+  assert.deepEqual(orca.state.automations, before)
+  await reconcileLaunches({ bot: w.bot, orca, env: w.env, settings: { studyModel: 'new-choice', studyEffort: 'low' } })
+  assert.equal(orca.state.automations[1].model, 'new-choice')
+  assert.equal(orca.state.automations[1].effort, 'low')
+  assert.equal(orca.state.automations[0].model, 'claude-sonnet-5-5')
+  await reconcileLaunches({ bot: w.bot, orca, env: w.env, settings: { studyModel: '', studyEffort: '', model: '', effort: '' } })
+  assert.equal(orca.state.automations[1].model, null)
+  assert.equal(orca.state.automations[1].effort, null)
+})
+
+test('enroll reconcile preserves direct owner edits and applies per-job changes without changing siblings', async () => {
+  const w = fakeWorld(); const orca = fakeOrca()
+  await enroll(w, orca)
+  orca.state.automations[0].model = 'owner-model'
+  await enroll(w, orca)
+  assert.equal(orca.state.automations[0].model, 'owner-model')
+  await enroll(w, orca, { dreamModel: 'new-choice', dreamEffort: 'low', goalCheckinModel: 'checkin-choice', goalCheckinEffort: 'medium' })
+  assert.equal(orca.state.automations[0].model, 'new-choice')
+  assert.equal(orca.state.automations[1].model, 'claude-opus-5-5')
+  assert.deepEqual(checkinLaunch(w.home, w.env), { agent: 'claude', launch: { model: 'checkin-choice', effort: 'medium' } })
+  const p = await enroll(w, orca, { dreamModel: 'new-choice', dreamEffort: 'low', goalCheckinModel: 'checkin-choice', goalCheckinEffort: 'medium' })
+  assert.equal(p.steps.some(s => s.kind === 'edit-automation'), false)
+})
+
+test('activation migrates old defaults without changing owner schedules, prompts, pause or unrelated jobs', async () => {
+  const w = fakeWorld(); const cli = fakeOrca()
+  await enroll(w, cli)
+  const a = cli.state.automations[0]
+  Object.assign(a, { model: 'sonnet', effort: 'medium', rrule: 'FREQ=DAILY;BYHOUR=13;BYMINUTE=0', prompt: 'Owner prompt', enabled: false })
+  cli.state.automations[1].model = 'owner-choice'
+  cli.state.automations.push({ id: 'unrelated', name: 'Other job', model: 'sonnet', bot: { botId: BOT_ID } })
+  const { host, requests } = fakeHost({ bots: w.bot })
+  activate(host, { cli, env: w.env }); deactivate()
+  await requests['mind.overview']({})
+  assert.deepEqual([a.model, a.effort, a.rrule, a.prompt, a.enabled], ['claude-opus-5-5', 'high', 'FREQ=DAILY;BYHOUR=13;BYMINUTE=0', 'Owner prompt', false])
+  assert.equal(cli.state.automations[1].model, 'owner-choice')
+  assert.equal(cli.state.automations.at(-1).model, 'sonnet')
+})
+
+
+test('activation launch failures are visible without blocking unrelated run controls', async () => {
+  const w = fakeWorld(); const cli = fakeOrca()
+  await enroll(w, cli)
+  const list = cli.listAutomations; let fail = true
+  cli.listAutomations = async () => { if (fail) { fail = false; throw new Error('Synthetic launch failure') } return list() }
+  const { host, requests } = fakeHost({ bots: w.bot })
+  activate(host, { cli, env: w.env }); deactivate()
+  const view = (await requests['mind.overview']({})).bots[0]
+  assert.match(view.jobModelWarning, /Synthetic launch failure/)
+  assert.equal((await requests['mind.run']({ bot: w.bot, job: 'dream' })).started, cli.state.automations[0].id)
+})

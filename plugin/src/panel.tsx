@@ -265,6 +265,7 @@ function BotSection({ b, open }: { b: BotView; open: boolean }) {
             {b.mirrorError}
           </Callout>
         ) : null}
+        {b.jobModelWarning ? <Callout tone="warning" title="Job model update needs attention">{b.jobModelWarning} Retry Enroll or reconcile bots.</Callout> : null}
         {b.relationshipUpkeepWarning ? <Callout tone="warning" title="Relationship upkeep needs attention">{b.relationshipUpkeepWarning} Retry Enroll or reconcile bots. Other controls remain available.</Callout> : null}
         {b.memoryUpkeepWarning ? <Callout tone="warning" title="Memory upkeep needs attention">{b.memoryUpkeepWarning} Retry Enroll or reconcile bots. Other controls remain available.</Callout> : null}
         {b.deliveryJobMissing ? <Callout tone="warning" title="Decision delivery needs setup">Run Enroll or reconcile bots to add the daytime decision delivery job.</Callout> : null}

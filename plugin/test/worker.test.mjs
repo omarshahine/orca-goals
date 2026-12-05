@@ -115,8 +115,8 @@ test('an activation upkeep CLI failure warns without blocking panel controls', a
  const { jobHealth } = await import('../lib/health.mjs')
  const w = fakeWorld(); mkdirSync(join(w.home, 'mind'), { recursive: true }); writeFileSync(join(w.home, 'mind/VERSION'), 'legacy-runtime')
  const cli = fakeOrca({ automations: [{ id: 'existing-dream', name: 'orca-goals: dream', bot: { botId: BOT_ID }, enabled: true }] })
- const list = cli.listAutomations; let first = true
- cli.listAutomations = async () => { if (first) { first = false; throw new Error('Synthetic startup CLI failure') } return list() }
+ const call = cli.call
+ cli.call = async args => { if (args[1] === 'create' && args.includes('orca-goals: memory-upkeep')) throw new Error('Synthetic startup CLI failure'); return call(args) }
  const { host, requests } = fakeHost({ bots: w.bot })
  activate(host, { cli, env: w.env }); deactivate()
  const view = (await requests['mind.overview']({ refreshMirrors: false })).bots[0]

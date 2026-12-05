@@ -161,7 +161,7 @@ test('P2-2: when Orca does not list model and effort, the recorded settings are 
   }
   const same = await plan({ bot, orca, pluginRoot, nodePath: '/usr/local/bin/node' })
   assert.equal(same.steps.some((s) => s.kind === 'edit-automation'), false)
-  const changed = await plan({ bot, orca, pluginRoot, nodePath: '/usr/local/bin/node', settings: { effort: 'low' } })
+  const changed = await plan({ bot, orca, pluginRoot, nodePath: '/usr/local/bin/node', settings: { dreamEffort: 'low' } })
   assert.ok(changed.steps.some((s) => s.kind === 'edit-automation'))
 })
 

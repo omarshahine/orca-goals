@@ -1,3 +1,4 @@
+import { LAUNCH_SETTING_KEYS } from './lib/jobs.mjs'
 import { taskDetails } from './lib/task-details.mjs'
 // orca-goals plugin worker. It never thinks: it runs enrollment, reconcile,
 // pause, resume, run-now and unenroll through the orca CLI (KD7, KTD1), answers the
@@ -5,7 +6,7 @@ import { taskDetails } from './lib/task-details.mjs'
 import { existsSync, readdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { DEFAULTS, apply, applyUnenroll, plan, planUnenroll, reconcileMemoryUpkeep, reconcileRelationshipUpkeep, reconcileIdeas, reconcileRuntime, runtimeStamp, runNow, setPaused } from './lib/enroll.mjs'
+import { DEFAULTS, apply, applyUnenroll, plan, planUnenroll, reconcileMemoryUpkeep, reconcileRelationshipUpkeep, reconcileIdeas, reconcileRuntime, reconcileLaunches, runtimeStamp, runNow, setPaused } from './lib/enroll.mjs'
 import { writeMirrors } from './lib/mirror.mjs'
 import { createOrca } from './lib/orca.mjs'
 import { feedInteraction, feedPage } from './lib/feed.mjs'
@@ -116,6 +117,11 @@ export default function activate(orca, deps = {}) {
       }
       catch (err) { runtimeErrors[bot] = err.message; orca.log(`runtime ${bot}: ${err.message}`); continue }
       if (!existsSync(join(botHome(bot, env), 'mind/VERSION'))) continue
+      let launchError = null
+      try { await reconcileLaunches({ bot, orca: cli, settings, env }) }
+      catch (err) { launchError = `Job model update failed: ${err.message}`; orca.log(launchError) }
+      try { updateState(botHome(bot, env), s => ({ ...s, jobModelWarning: launchError }), env) }
+      catch (err) { orca.log(`Could not record model health: ${err.message}`) }
       let upkeepError = null
       try { await reconcileMemoryUpkeep({ bot, orca: cli, pluginRoot, settings, env }) }
       catch (err) { upkeepError = `Memory upkeep setup failed: ${err.message}`; orca.log(upkeepError) }
@@ -139,7 +145,7 @@ export default function activate(orca, deps = {}) {
     if (runtimeErrors[bot]) throw new Error(`runtime upgrade incomplete: ${runtimeErrors[bot]}; run Enroll or reconcile bots`)
     if (readText(join(botHome(bot, env), 'mind/VERSION'), '').trim() !== expectedRuntime) throw new Error('runtime is incompatible; run Enroll or reconcile bots')
   }
-  const settingsOf = (s) => ({ model: s.model, effort: s.effort, agentModels: s.agentModels, nodePath: s.nodePath, dreamTime: s.dreamTime, studyTime: s.studyTime, skillReviewDaily: s.skillReviewDaily, skillReviewDay: s.skillReviewDay, skillReviewTime: s.skillReviewTime })
+  const settingsOf = (s) => ({ ...Object.fromEntries(LAUNCH_SETTING_KEYS.map(key => [key, s[key]])), dreamTime: s.dreamTime, studyTime: s.studyTime, skillReviewDaily: s.skillReviewDaily, skillReviewDay: s.skillReviewDay, skillReviewTime: s.skillReviewTime })
 
   // The status bar counts what awaits the owner across bots. Reading files only:
   // no orca CLI call, no writes.
