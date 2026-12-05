@@ -22,22 +22,20 @@
 //    (fail closed if that fails), records a one-time phrase in the bot's
 //    versioned state, bound to this session, the item, the action and its exact
 //    parameters, and returns it: "approve close learn-swift 7KQ2MX".
-// 3. The bot asks the owner to comment that phrase on the item. A later call with
-//    the same parameters passes only when the item has an event with
-//    actor.kind "owner", kind "commented" (or "answered"), `at` after the
-//    challenge, whose whole text (trimmed) is exactly the phrase, case and
-//    all. Anything else (a bot comment, an older comment, another phrase, a
-//    comment that quotes, negates or adds words to the phrase, a CLI error,
-//    no such event) fails
-//    closed. The phrase is used once, and the event id is stored with the
-//    decision.
+// 3. The bot posts the returned item question with Approve and Not now buttons.
+//    An owner answer must name that exact bot-authored ask in data.answers,
+//    after the challenge, with its expected context and options. The original
+//    exact typed phrase is still accepted as a fallback. Bot, unknown, stale,
+//    unbound and differently worded replies never approve. Only an interactive
+//    bot chat can consume the challenge; its ask and answer IDs are recorded.
 import { createHash, randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { botAgentOf, readJson } from './files.mjs'
+import { botAgentOf, readJson, writeInHome } from './files.mjs'
 import { createOrca, execRunner, findOrca } from './orca.mjs'
 import { JOB_PREFIX, claudeProjectDir } from './paths.mjs'
 import { readState, updateState } from './state.mjs'
+import { botCommandLine, botShell } from './platform.mjs'
 
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/
 const CODE_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'
@@ -125,8 +123,8 @@ function eventText(e) {
 
 // The owner event on the item that approves this phrase, or null. Throws
 // (fail closed) when the item cannot be read.
-export async function findOwnerApproval(orca, item, phrase, sinceMs) {
-  const want = String(phrase)
+export async function itemEvents(orca, item) {
+  const events = []
   let after = null
   for (let page = 0; page < MAX_PAGES; page++) {
     let r
@@ -136,21 +134,49 @@ export async function findOwnerApproval(orca, item, phrase, sinceMs) {
       throw new ApprovalError(`could not read item #${item} to check the owner's approval: ${err && err.message}`)
     }
     if (!r || typeof r !== 'object' || !r.item || !Array.isArray(r.events)) throw new ApprovalError(`item #${item} gave no readable events`)
-    for (const e of r.events) {
-      if (!e || typeof e !== 'object' || typeof e.id !== 'string') continue
-      if (!e.actor || e.actor.kind !== 'owner') continue
-      if (!APPROVAL_KINDS.has(e.kind)) continue
-      const at = Number(e.at)
-      if (!Number.isFinite(at) || at <= sinceMs) continue
-      const t = eventText(e)
-      // The phrase must be the complete reply: "no, don't <phrase>" or a
-      // quote of it inside a longer comment never approves.
-      if (t !== null && t.trim() === want) return { event: e.id, at: new Date(at).toISOString() }
-    }
-    if (typeof r.nextCursor !== 'string' || !r.nextCursor) return null
+    events.push(...r.events)
+    if (typeof r.nextCursor !== 'string' || !r.nextCursor) return events
     after = r.nextCursor
   }
+  throw new ApprovalError(`item #${item} has more events than can be verified; approval refused`)
+}
+
+export function itemAsk(events, { question, context, options, botId, sinceMs = 0, askId = null }) {
+  if (typeof botId !== 'string' || !botId) return null
+  const asks = events.filter(e => {
+    const ask = e?.data?.ask
+    const q = ask?.questions?.[0]
+    return e?.actor?.kind === 'bot' && e.actor.botId === botId && e.kind === 'commented' &&
+      Number(e.at) > sinceMs && typeof e.id === 'string' && (!askId || e.id === askId) &&
+      ask && typeof ask.context === 'string' && ask.context.trim() === context.trim() && ask.questions?.length === 1 && q?.prompt === question && !q.multi &&
+      JSON.stringify(q.options?.map(o => o.label)) === JSON.stringify(options)
+  })
+  return asks.at(-1) || null
+}
+
+export function ownerItemAnswer(events, spec) {
+  const ask = itemAsk(events, spec)
+  if (!ask) return null
+  for (const e of events) {
+    const answer = eventText(e)?.trim()
+    if (e?.actor?.kind === 'owner' && APPROVAL_KINDS.has(e.kind) && typeof e.id === 'string' &&
+        Number(e.at) > Number(ask.at) && e.data?.answers === ask.id && spec.options.includes(answer)) {
+      return { answer, askEvent: ask.id, event: e.id, at: new Date(Number(e.at)).toISOString() }
+    }
+  }
   return null
+}
+
+export async function findOwnerApproval(orca, item, phrase, sinceMs, challenge = null) {
+  const events = await itemEvents(orca, item)
+  const answer = challenge && ownerItemAnswer(events, { ...challenge, sinceMs })
+  if (answer?.answer === 'Approve') return answer
+  for (const e of events) {
+    if (e?.actor?.kind !== 'owner' || !APPROVAL_KINDS.has(e.kind) || typeof e.id !== 'string') continue
+    const at = Number(e.at)
+    if (Number.isFinite(at) && at > sinceMs && eventText(e)?.trim() === String(phrase)) return { answer: 'Approve', event: e.id, at: new Date(at).toISOString() }
+  }
+  return answer || null
 }
 
 export function defaultOrca(env = process.env) {
@@ -188,7 +214,12 @@ export async function gate({ home, env = process.env, clock = () => new Date(), 
   )
   if (pending) {
     const [code, a] = pending
-    const hit = await findOwnerApproval(cli, n, a.phrase, a.requestedAt)
+    const request = approvalRequest(home, env, n, code, a.phrase, a.describe || describe)
+    const hit = await findOwnerApproval(cli, n, a.phrase, a.requestedAt, { ...request, botId: readJson(join(home, 'bot.json'), {})?.id })
+    if (hit?.answer === 'Not now') {
+      updateState(home, s => s.approvals?.[code] ? ({ ...s, approvals: { ...s.approvals, [code]: { ...s.approvals[code], deferred: true } } }) : s, env)
+      return { approved: false, phrase: a.phrase, ask: 'The owner chose Not now. Do not repeat this approval request today.' }
+    }
     if (hit) {
       let consumed = false
       updateState(
@@ -196,15 +227,16 @@ export async function gate({ home, env = process.env, clock = () => new Date(), 
         (s) => {
           const approvals = { ...(s.approvals || {}) }
           consumed = Object.hasOwn(approvals, code)
-          delete approvals[code]
+          if (consumed) delete approvals[code]
           return { ...s, approvals }
         },
         env,
       )
       if (!consumed) throw new ApprovalError('that approval was already used; ask again')
-      return { approved: true, evidence: { phrase: a.phrase, item: n, event: hit.event, at: hit.at, session: ctx.sessionId } }
+      return { approved: true, evidence: { phrase: a.phrase, item: n, event: hit.event, askEvent: hit.askEvent ?? null, at: hit.at, session: ctx.sessionId } }
     }
-    return { approved: false, phrase: a.phrase, ask: askText(n, a.phrase, describe) }
+    if (a.deferred) return { approved: false, phrase: a.phrase, ask: 'The owner chose Not now. Do not repeat this approval request today.' }
+    return request
   }
   // The item must be readable before a challenge is issued (fail closed).
   await findOwnerApproval(cli, n, '\u0000no phrase\u0000', now)
@@ -215,14 +247,20 @@ export async function gate({ home, env = process.env, clock = () => new Date(), 
     (s) => {
       const approvals = {}
       for (const [k, a] of Object.entries(s.approvals || {})) if (a && now - a.requestedAt < TTL_MS) approvals[k] = a
-      approvals[code] = { action, digest: dg, session: ctx.sessionId, item: n, phrase, requestedAt: now }
+      approvals[code] = { action, digest: dg, session: ctx.sessionId, item: n, phrase, describe, requestedAt: now }
       return { ...s, approvals }
     },
     env,
   )
-  return { approved: false, phrase, ask: askText(n, phrase, describe) }
+  return approvalRequest(home, env, n, code, phrase, describe)
 }
 
-function askText(item, phrase, describe) {
-  return `Needs the owner's approval on item #${item}. Tell them what this does (${describe}) and ask them to comment on item #${item} with exactly this line and nothing else: ${phrase}. Then call this tool again with the same arguments. Never comment the line yourself: only the owner's own comment counts.`
+function approvalRequest(home, env, item, code, phrase, describe) {
+  const question = `Approve this action (${code})?`
+  const context = `Approval ${code}: ${describe}`
+  const options = ['Approve', 'Not now']
+  const shell = botShell()
+  const file = writeInHome(home, `mind/approvals/${code}.md`, context + '\n', env)
+  const command = botCommandLine(['bot', 'item', 'set', String(item), '--status', 'needs-you', '--comment-file', file, '--ask', question, ...options.flatMap(o => ['--option', o])], shell)
+  return { approved: false, phrase, question, context, options, command, shell, ask: `Post this item ask with buttons by running the returned command. Then call this tool with the same arguments after the owner answers. Only an owner answer bound to that ask event counts. Typed fallback: comment on item #${item} with exactly this line: ${phrase}. Never answer for the owner.` }
 }

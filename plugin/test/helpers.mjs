@@ -35,7 +35,7 @@ export function fakeOrca({ automations = [], chats = [], tools = { own: [] } } =
   const calls = []
   // items: item number -> events, as `orca bot item show <n> --json` returns them.
   // reads: chat id -> `orca agent read` result, for bots on Codex or Copilot.
-  const state = { automations: structuredClone(automations), chats, tools: structuredClone(tools), items: {}, itemError: null, missingItems: new Set(), reads: {}, chatsError: null }
+  const state = { automations: structuredClone(automations), chats, tools: structuredClone(tools), items: {}, itemLinks: {}, itemError: null, missingItems: new Set(), reads: {}, chatsError: null }
   const flag = (args, f) => {
     const i = args.indexOf(f)
     return i >= 0 ? args[i + 1] : undefined
@@ -84,6 +84,24 @@ export function fakeOrca({ automations = [], chats = [], tools = { own: [] } } =
     },
     async call(args) {
       calls.push(args)
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+        return { items: Object.entries(state.itemLinks).filter(([, link]) => link === flag(args, '--link')).map(([number]) => ({ number: Number(number) })), nextCursor: null }
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'add') {
+        const number = 1 + Math.max(0, ...Object.keys(state.items).map(Number))
+        state.items[number] = []
+        state.itemLinks[number] = flag(args, '--link')
+        return { item: { number } }
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'set') {
+        const number = args[3]
+        if (Number(flag(args, '--expected-version')) !== state.items[number].length + 1) throw Object.assign(new Error('item changed'), { code: 'item_changed' })
+        const options = args.flatMap((v, i) => v === '--option' ? [{ label: args[i + 1] }] : [])
+        const context = fs.readFileSync(flag(args, '--comment-file'), 'utf8').trim()
+        const e = api.comment(number, flag(args, '--ask'), { actor: { kind: 'bot', botId: BOT_ID }, at: new Date(state.now || Date.now()).toISOString() })
+        e.data.ask = { context, questions: [{ prompt: flag(args, '--ask'), options }] }
+        return { item: { number: Number(number) }, event: e }
+      }
       if (args[0] === 'automations' && args[1] === 'create') {
         const a = {
           id: `auto-${++n}`,
@@ -128,7 +146,7 @@ export function fakeOrca({ automations = [], chats = [], tools = { own: [] } } =
         const start = i >= 0 ? all.findIndex((e) => e.id === args[i + 1]) + 1 : 0
         // Two events per page, so tests also walk nextCursor.
         const page = all.slice(start, start + 2)
-        return { item: { id: Number(n), title: `Item ${n}` }, events: structuredClone(page), nextCursor: start + 2 < all.length ? page.at(-1).id : null }
+        return { item: { id: Number(n), number: Number(n), version: all.length + 1, title: `Item ${n}` }, events: structuredClone(page), nextCursor: start + 2 < all.length ? page.at(-1).id : null }
       }
       if (args[0] === 'automations' && args[1] === 'remove') {
         state.automations = state.automations.filter((x) => x.id !== args[2])

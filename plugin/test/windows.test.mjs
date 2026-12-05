@@ -475,18 +475,21 @@ test('a Copilot bot\'s digest is read through Orca: chat text only, own runs and
   assert.equal(orca.calls.filter((c) => c[0] === 'agent').length, 2)
 })
 
-test('run_report on Windows hands the bot a PowerShell command whose body is a file', () => {
+test('run_report on Windows returns a PowerShell delivery runner with a durable UTF-8 body', () => {
   const w = copilotWorld()
   const t = Object.fromEntries(allTools({ bot: 'ResearchBot', home: w.home, clock: () => new Date('2026-11-30T10:00:00') }).map((x) => [x.name, x.handler]))
   const body = 'Line one with "quotes" and it\'s fine.\nLine two.'
   const r = asWindows(() => t.run_report({ job: 'dream', status: 'ok', summary: 'Done.', message: { kind: 'lead', subject: 'A "lead"', body } }))
   assert.equal(r.message, 'send')
   assert.equal(r.shell, 'powershell')
-  assert.match(r.command, /^& \$\(if \(\$env:ORCA_CLI_COMMAND\)/)
-  assert.match(r.command, /--subject 'A ''lead''' --body-file /)
-  const file = path.join(w.home, 'mind', 'messages', '2026-11-30-body.md')
+  assert.match(r.command, /^& /)
+  assert.ok(r.command.includes('deliver.mjs'))
+  assert.match(r.command, /--bot ResearchBot --token /)
+  const entry = Object.values(readState(w.home).inbox)[0]
+  const file = path.join(w.home, 'mind', 'inbox', `${entry.id}.md`)
   assert.ok(existsSync(file))
-  assert.equal(readFileSync(file, 'utf8'), body)
+  assert.ok(readFileSync(file, 'utf8').includes(body))
+  assert.equal(entry.body, body)
 })
 
 // Review round 1, P2: on Windows the day's one send is reserved before the
@@ -497,12 +500,13 @@ test('run_report on Windows releases the day\'s send when the body file cannot b
   const t = Object.fromEntries(allTools({ bot: 'ResearchBot', home: w.home, clock: () => new Date('2026-11-30T10:00:00') }).map((x) => [x.name, x.handler]))
   const message = { kind: 'lead', subject: 'A lead', body: 'Body text.' }
   const real = fsOps.rename
-  const failBody = { rename: (a, b) => (String(b).endsWith('2026-11-30-body.md') ? (() => { throw err('EIO') })() : real(a, b)) }
+  const failBody = { rename: (a, b) => (String(b).replaceAll('\\', '/').includes('/mind/inbox/') ? (() => { throw err('EIO') })() : real(a, b)) }
   assert.throws(() => asWindows(() => t.run_report({ job: 'dream', status: 'ok', summary: 'Done.', message }), failBody), /EIO/)
   assert.equal(existsSync(path.join(w.home, 'mind', 'messages', '2026-11-30.sent')), false)
   const retry = asWindows(() => t.run_report({ job: 'dream', status: 'ok', summary: 'Done.', message }))
   assert.equal(retry.message, 'send')
-  assert.match(retry.command, /--body-file /)
+  assert.ok(retry.command.includes('deliver.mjs'))
+  assert.match(retry.command, /--token /)
   assert.equal(asWindows(() => t.run_report({ job: 'dream', status: 'ok', summary: 'Done.', message })).message, 'hold')
 })
 

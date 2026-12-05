@@ -1,0 +1,254 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { enqueueDecision, prepareDelivery, deliverInbox, enqueueLead, resolveDecision } from '../lib/inbox.mjs'
+import { readState, updateState } from '../lib/state.mjs'
+import { fakeWorld, fakeOrca, fakeSession } from './helpers.mjs'
+import { allTools } from '../lib/tools/index.mjs'
+import { runPrecheck } from '../lib/precheck.mjs'
+const morning = new Date('2026-12-04T08:05:00')
+const early = new Date('2026-12-04T04:30:00')
+
+function world() {
+  const w = fakeWorld()
+  const orca = fakeOrca()
+  orca.state.now = morning.getTime()
+  return { ...w, orca }
+}
+
+test('extra message fields cannot inject inbox item numbers or source bindings', () => {
+  const w = world()
+  const report = allTools({ ...w, clock: () => early }).find(t => t.name === 'run_report')
+  report.handler({ job: 'dream', status: 'ok', no_change: true, summary: 'Suggestion', message: { kind: 'repair', subject: 'Example', body: 'Review this example.', item: 999, source: { kind: 'lead', id: 'other' }, identity: 'override' } })
+  const entry = Object.values(readState(w.home, w.env).inbox)[0]
+  assert.equal(entry.item, undefined)
+  assert.equal(entry.source, null)
+})
+
+test('delivery precheck runs on a quiet morning and honors the shared quota', async () => {
+  const w = world()
+  enqueueDecision(w.home, { kind: 'repair', subject: 'Example', body: 'Review an example.' }, w.env, early)
+  assert.equal((await runPrecheck({ ...w, job: 'inbox-delivery', now: early })).run, false)
+  assert.equal((await runPrecheck({ ...w, job: 'inbox-delivery', now: morning })).run, true)
+  await deliverInbox({ ...w, now: morning })
+  assert.equal((await runPrecheck({ ...w, job: 'inbox-delivery', now: morning })).run, false)
+  assert.ok(!w.orca.calls.some(args => args[0] === 'bot' && args[1] === 'chats'))
+})
+
+test('concurrent deliveries share one receipt and choose the highest-value decision', async () => {
+  const w = world()
+  enqueueDecision(w.home, { kind: 'proposal', subject: 'Proposal', body: 'Review a proposal.' }, w.env, early)
+  const repair = enqueueDecision(w.home, { kind: 'repair', subject: 'Repair', body: 'Review an interaction.' }, w.env, early)
+  const results = await Promise.all([deliverInbox({ ...w, now: morning }), deliverInbox({ ...w, now: morning })])
+  assert.equal(results.filter(r => r.status === 'delivered').length, 1)
+  assert.equal(readState(w.home, w.env).deliveryReceipts['2026-12-04'].id, repair.id)
+})
+
+test('report suggestions deduplicate proposals and memory removals without applying either', () => {
+  const w = world()
+  const tools = Object.fromEntries(allTools({ ...w, clock: () => early }).map(t => [t.name, t.handler]))
+  tools.proposal_write({ kind: 'soul', markdown: '# Example\n\nA proposed working convention.' })
+  tools.proposal_write({ kind: 'soul', markdown: '# Example\n\nA proposed working convention.' })
+  for (let i = 0; i < 2; i++) tools.run_report({ job: 'dream', status: 'ok', summary: 'Suggested review', no_change: true, forget: ['The owner likes tea.'], message: { kind: 'proposal', subject: 'Review proposal', body: 'A proposed working convention.' } })
+  const inbox = Object.values(readState(w.home, w.env).inbox)
+  assert.equal(inbox.filter(e => e.kind === 'proposal').length, 1)
+  assert.equal(inbox.filter(e => e.kind === 'forget').length, 1)
+})
+
+test('a background run cannot resolve even a genuine owner answer', async () => {
+  const w = world()
+  const entry = enqueueDecision(w.home, { kind: 'repair', subject: 'Example', body: 'Review an example.' }, w.env, early)
+  const delivery = await deliverInbox({ ...w, now: morning })
+  const answer = w.orca.comment(delivery.item, 'Review', { at: '2026-12-04T08:06:00' })
+  answer.data.answers = delivery.askEvent
+  const run = fakeSession(w, { title: 'orca-goals: study run 1' })
+  const tool = allTools({ ...w, env: run.env }).find(t => t.name === 'decision_resolve')
+  await assert.rejects(tool.handler({ id: entry.id }), /background run/)
+  assert.equal(readState(w.home, w.env).inbox[entry.id].status, 'delivered')
+})
+
+test('04:30 hold is durable and delivers exactly once after 08:00', async () => {
+  const w = world()
+  const entry = enqueueDecision(w.home, { kind: 'repair', subject: 'Discuss an example', body: 'Review an example interaction.' }, w.env, early)
+  assert.equal(prepareDelivery(w.home, w.env, early), null)
+  assert.equal((await deliverInbox({ ...w, now: morning })).status, 'delivered')
+  assert.equal((await deliverInbox({ ...w, now: morning })).status, 'hold')
+  assert.equal(readState(w.home, w.env).inbox[entry.id].status, 'delivered')
+  assert.equal(w.orca.calls.filter(args => args[0] === 'bot' && args[1] === 'item' && args[2] === 'set').length, 1)
+})
+
+test('failed send releases reservation; an uncertain completed ask is recovered without posting twice', async () => {
+  const w = world()
+  enqueueDecision(w.home, { kind: 'repair', subject: 'Example', body: 'Review this example.' }, w.env, early)
+  const call = w.orca.call
+  let mode = 'before'
+  w.orca.call = async args => {
+    if (args[2] === 'set' && mode === 'before') throw new Error('send failed')
+    const result = await call(args)
+    if (args[2] === 'set' && mode === 'after') throw new Error('response lost')
+    return result
+  }
+  await assert.rejects(deliverInbox({ ...w, now: morning }), /send failed/)
+  assert.equal(readState(w.home, w.env).lastMessageDate, null)
+  mode = 'after'
+  await assert.rejects(deliverInbox({ ...w, now: morning }), /response lost/)
+  mode = 'ok'
+  assert.equal((await deliverInbox({ ...w, now: morning })).status, 'delivered')
+  assert.equal(Object.values(w.orca.state.items).flat().filter(e => e.data.ask).length, 1)
+})
+
+for (const change of ['changed', 'rejected']) test(`${change} leads are not delivered from a stale queue entry`, async () => {
+  const w = world()
+  const lead = { id: 'example', statement: 'Explore an example', kind: 'project', confidence: 'high', evidence: ['[chat:example 2026-12-04]'], confirmIf: 'Repeated request', rejectIf: 'One-off', status: 'open' }
+  updateState(w.home, s => ({ ...s, leads: { example: lead } }), w.env)
+  enqueueLead(w.home, lead, w.env, early)
+  updateState(w.home, s => ({ ...s, leads: { example: { ...lead, ...(change === 'rejected' ? { status: 'rejected' } : { confidence: 'low' }) } } }), w.env)
+  assert.equal((await deliverInbox({ ...w, now: morning })).status, 'hold')
+  assert.equal(w.orca.calls.length, 0)
+})
+
+for (const invalid of ['bot', 'unbound', 'other-ask']) test(`inbox answers fail closed: ${invalid}`, async () => {
+  const w = world()
+  const entry = enqueueDecision(w.home, { kind: 'repair', subject: 'Example', body: 'Review an example.' }, w.env, early)
+  const delivery = await deliverInbox({ ...w, now: morning })
+  const answer = w.orca.comment(delivery.item, 'Review', { actor: { kind: invalid === 'bot' ? 'bot' : 'owner' }, at: '2026-12-04T08:06:00' })
+  if (invalid !== 'unbound') answer.data.answers = invalid === 'other-ask' ? 'another-ask' : delivery.askEvent
+  assert.equal((await resolveDecision({ ...w, id: entry.id, now: new Date('2026-12-04T08:06:01') })).status, 'awaiting-owner')
+})
+
+test('a replaced delivery reservation cannot overwrite the saved item or receipt', async () => {
+  const w = world()
+  const entry = enqueueDecision(w.home, { kind: 'repair', subject: 'Example', body: 'Review an example.' }, w.env, early)
+  const call = w.orca.call
+  w.orca.call = async args => {
+    const result = await call(args)
+    if (args[2] === 'add') updateState(w.home, s => ({ ...s, deliveryReservation: { ...s.deliveryReservation, token: 'replacement-token' } }), w.env)
+    return result
+  }
+  await assert.rejects(deliverInbox({ ...w, now: morning }), /reservation changed/)
+  assert.equal(readState(w.home, w.env).inbox[entry.id].item, undefined)
+  assert.equal(readState(w.home, w.env).lastMessageDate, null)
+})
+
+test('owner-bound Not now snoozes a lead and a rejection suppresses repeat inference', async () => {
+  const w = world()
+  const lead = { id: 'example', statement: 'Explore an example', kind: 'project', confidence: 'high', evidence: ['[chat:example 2026-12-04]'], confirmIf: 'Repeated request', rejectIf: 'One-off', status: 'open' }
+  updateState(w.home, s => ({ ...s, leads: { example: lead } }), w.env)
+  const entry = enqueueLead(w.home, lead, w.env, early)
+  const delivery = await deliverInbox({ ...w, now: morning })
+  const reply = w.orca.comment(delivery.item, 'Not now', { at: '2026-12-04T08:06:00' })
+  reply.data.answers = delivery.askEvent
+  assert.equal((await resolveDecision({ ...w, id: entry.id, now: new Date('2026-12-04T08:06:01') })).status, 'snoozed')
+  assert.equal(prepareDelivery(w.home, w.env, new Date('2026-12-05T08:05:00')), null)
+  const next = new Date('2026-12-12T08:05:00')
+  w.orca.state.now = next.getTime()
+  const again = await deliverInbox({ ...w, now: next })
+  const answer = w.orca.comment(again.item, 'No', { at: '2026-12-12T08:06:00' })
+  answer.data.answers = again.askEvent
+  await resolveDecision({ ...w, id: entry.id, now: new Date('2026-12-12T08:06:01') })
+  assert.equal(readState(w.home, w.env).leads.example.status, 'rejected')
+  enqueueLead(w.home, readState(w.home, w.env).leads.example, w.env, next)
+  assert.equal(prepareDelivery(w.home, w.env, new Date('2026-12-13T08:05:00')), null)
+})
+
+for (const response of ['No', 'Not now']) test(`refreshed lead preserves owner ${response} by identity before next delivery`, async () => {
+  const w = world()
+  const lead = { id: 'example', statement: 'Explore an example', kind: 'project', confidence: 'high', evidence: ['[chat:example 2026-12-04]'], confirmIf: 'Repeated request', rejectIf: 'One-off', status: 'open' }
+  updateState(w.home, s => ({ ...s, leads: { example: lead } }), w.env)
+  enqueueLead(w.home, lead, w.env, early)
+  const delivery = await deliverInbox({ ...w, now: morning })
+  const answer = w.orca.comment(delivery.item, response, { at: '2026-12-04T08:06:00' })
+  answer.data.answers = delivery.askEvent
+  updateState(w.home, s => ({ ...s, leads: { example: { ...s.leads.example, evidence: ['[chat:refresh 2026-12-05]'] } } }), w.env)
+  const tomorrow = new Date('2026-12-05T08:05:00')
+  assert.equal((await deliverInbox({ ...w, now: tomorrow })).status, 'hold')
+  assert.equal(readState(w.home, w.env).leads.example.status, response === 'No' ? 'rejected' : 'open')
+  if (response === 'Not now') {
+    // Another Study refresh during the snooze must remain eligible after expiry.
+    updateState(w.home, s => ({ ...s, leads: { example: { ...s.leads.example, evidence: ['[chat:refresh2 2026-12-06]'] } } }), w.env)
+    assert.equal((await deliverInbox({ ...w, now: new Date('2026-12-06T08:05:00') })).status, 'hold')
+    w.orca.state.now = new Date('2026-12-14T08:05:00').getTime()
+    assert.equal((await deliverInbox({ ...w, now: new Date(w.orca.state.now) })).status, 'delivered')
+  }
+})
+
+test('a report without a message does not reserve the pending inbox delivery', () => {
+  const w = world()
+  enqueueDecision(w.home, { kind: 'repair', subject: 'Example', body: 'Review an example.' }, w.env, early)
+  allTools({ ...w, clock: () => morning }).find(t => t.name === 'run_report').handler({ job: 'dream', status: 'ok', no_change: true, summary: 'Nothing changed' })
+  assert.equal(readState(w.home, w.env).deliveryReservation, undefined)
+  assert.ok(prepareDelivery(w.home, w.env, morning))
+})
+
+test('real CLI trailing context whitespace is normalized and retry recovers one ask', async () => {
+  const w = world()
+  enqueueDecision(w.home, { kind: 'repair', subject: 'Example', body: 'Review an example.' }, w.env, early)
+  const call = w.orca.call
+  let lose = true
+  w.orca.call = async args => {
+    const result = await call(args)
+    if (args[2] === 'set') {
+      for (const e of Object.values(w.orca.state.items).flat()) if (e.data.ask) e.data.ask.context += '\n  '
+      if (lose) { lose = false; throw new Error('lost response') }
+    }
+    return result
+  }
+  await assert.rejects(deliverInbox({ ...w, now: morning }), /lost response/)
+  assert.equal((await deliverInbox({ ...w, now: morning })).status, 'delivered')
+  assert.equal(w.orca.calls.filter(a => a[2] === 'set').length, 1)
+})
+
+test('background delivery records only the authenticated owner Yes for its bound lead ask', async () => {
+  const w = world()
+  const lead = { id: 'example', statement: 'Explore an example', kind: 'project', confidence: 'high', evidence: ['[chat:example 2026-12-04]'], confirmIf: 'Repeated request', rejectIf: 'One-off', status: 'open' }
+  updateState(w.home, s => ({ ...s, leads: { example: lead } }), w.env)
+  const entry = enqueueLead(w.home, lead, w.env, early)
+  const delivery = await deliverInbox({ ...w, now: morning })
+  const answer = w.orca.comment(delivery.item, 'Yes', { at: '2026-12-04T08:06:00' })
+  answer.data.answers = delivery.askEvent
+  await deliverInbox({ ...w, now: new Date('2026-12-05T08:05:00') })
+  const state = readState(w.home, w.env)
+  assert.equal(state.leads.example.status, 'confirmed')
+  assert.equal(state.inbox[entry.id].answer.event, answer.id)
+  assert.equal(state.leads.example.approval.askEvent, delivery.askEvent)
+  assert.deepEqual(state.goals || {}, {})
+})
+
+test('an unreadable delivered item does not block an unrelated decision on later days', async () => {
+  const w = world()
+  const old = enqueueDecision(w.home, { kind: 'repair', subject: 'Earlier', body: 'Earlier review.' }, w.env, early)
+  const delivered = await deliverInbox({ ...w, now: morning })
+  const show = w.orca.itemShow
+  w.orca.itemShow = async n => {
+    if (n === delivered.item) throw new Error('item inaccessible')
+    return show(n)
+  }
+  for (const day of [5, 6]) {
+    const now = new Date(`2026-12-0${day}T08:05:00`)
+    w.orca.state.now = now.getTime()
+    enqueueDecision(w.home, { kind: 'repair', subject: `Later ${day}`, body: 'Unrelated review.' }, w.env, now)
+    assert.equal((await deliverInbox({ ...w, now })).status, 'delivered')
+  }
+  assert.match(readState(w.home, w.env).inbox[old.id].answerError.message, /item inaccessible/)
+})
+
+test('failed set with a changed item version recovers on a later day without a permanent marker wedge', async () => {
+  const w = world()
+  const entry = enqueueDecision(w.home, { kind: 'repair', subject: 'Example', body: 'Review an example.' }, w.env, early)
+  const call = w.orca.call
+  let fail = true
+  w.orca.call = async args => {
+    if (args[2] === 'set' && fail) {
+      fail = false
+      w.orca.comment(Number(args[3]), 'An unrelated comment', { at: '2026-12-04T08:05:01' })
+      throw new Error('expected-version conflict')
+    }
+    return call(args)
+  }
+  await assert.rejects(deliverInbox({ ...w, now: morning }), /expected-version conflict/)
+  assert.ok(readState(w.home, w.env).inbox[entry.id].posting)
+  const next = new Date('2026-12-05T08:05:00')
+  w.orca.state.now = next.getTime()
+  assert.equal((await deliverInbox({ ...w, now: next })).status, 'delivered')
+  assert.equal((await deliverInbox({ ...w, now: new Date('2026-12-06T08:05:00') })).status, 'hold')
+  assert.equal(Object.values(w.orca.state.items).flat().filter(e => e.data.ask).length, 1)
+})

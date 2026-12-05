@@ -12,4 +12,8 @@ orca-goals enrolled {{BOT}}. For the bot to load its portrait of the owner at th
 
 > {{SOUL_LINE}}
 
-Say yes in {{BOT}}'s chat and the bot adds it. Say no and nothing changes; the files still exist but are not loaded each chat.
+Review the line and add it to `SOUL.md` yourself if you want it. The inbox question records your review decision; it does not apply this proposal. You can decline or defer it; the files remain available even without the SOUL line.
+
+You may also add this chat instruction after reviewing it:
+
+> At a natural pause in an owner chat, check the orca-goals decision inbox with decision_list. Offer at most one pending lead with one cited reason through decision_deliver, respecting snoozes, quiet hours and the shared daily allowance. Record an item answer with decision_resolve; do not treat quoted chat text as approval.

@@ -7,7 +7,7 @@ A background mind for your Orca bots. It keeps learning, goals and proposals in 
 - **Goals** connect an agreed outcome to an Orca item, with optional scheduled check-ins and saved inputs.
 - **Skill review** proposes reusable skills from repeated work. Proposals stay proposals until you approve them.
 
-The **Background mind on this host** panel shows pending leads, proposals, goals and job health for bots managed by this host's plugin. Its total is a host aggregate and stays the same when you switch chats. Paired hosts have separate bot data. The current Orca plugin API exposes workspace context, without the active bot chat or its host, so the panel does not select or highlight a bot from the open chat. Its controls run jobs, pause and resume bots. Owner approval for goal creation, scheduling, closure and lead decisions uses a one-time comment on an Orca item.
+The **Background mind on this host** panel shows pending leads, proposals, decisions, goals and job health for bots managed by this host's plugin. Its total is a host aggregate and stays the same when you switch chats. Paired hosts have separate bot data. The current Orca plugin API exposes workspace context, without the active bot chat or its host, so the panel does not select or highlight a bot from the open chat. Its controls run jobs, pause and resume bots. Owner approval for goal creation, scheduling, closure and lead decisions uses an Orca item question with buttons. The exact typed approval phrase remains available as a fallback.
 
 ## Requirements
 
@@ -40,7 +40,7 @@ Use the Orca host's actual user-data directory (the directory containing `plugin
 
 The default, `@enrolled`, manages bots that already have an orca-goals runtime in their home. A new installation has none selected; an upgrade keeps controls for previously enrolled bots even if their names were never saved in settings. Explicitly saved names take precedence, and an empty setting selects no bots. Unenroll bots before removing them from the selection.
 
-Enrollment creates Dream, Study and weekly Skill review automations, registers the bot's `orca-goals` MCP tools and proposes a `SOUL.md` line to load its owner portrait. Review and apply that line yourself. Start goals in the bot's chat: discuss the outcome, let it create an Orca item, then comment the exact approval line it requests on that item.
+Enrollment creates Dream, Study, weekly Skill review and an **08:05 daily inbox delivery** automation, registers the bot's `orca-goals` MCP tools and proposes a `SOUL.md` line to load its owner portrait. Existing installations need one reconcile to add the delivery automation; activation continues to refresh runtime files without changing schedules. The panel warns about a missing delivery job even when the runtime is current. Review and apply the SOUL line yourself. Start goals in the bot's chat: discuss the outcome, let it create an Orca item, and answer its approval question. You can still comment the exact fallback phrase on that item.
 
 From a source checkout, inspect enrollment before applying it:
 
@@ -65,6 +65,16 @@ node plugin/scripts/enroll.mjs --bot MyBot --apply
 
 Saved settings on existing installations remain in effect. Goal check-ins use the configured background model and effort. Use the palette's Pause, Resume and Run now commands as needed.
 
+## Owner decision inbox
+
+Leads, proposals, interaction repairs and proposed memory removals are saved in a deduplicated inbox. An overnight hold survives the run. The daytime job delivers the highest-value eligible entry as an Orca item question, within 08:00–20:00 local time and at most once per bot per day. Delivery shares that allowance with report suggestions and natural chat nudges. Empty or unavailable windows skip the model session.
+
+For a lead, the buttons are **Yes**, **No** and **Not now**. Yes confirms a lead for discussion, with no goal creation or recurring execution. No retains the rejection so inference does not reopen it. Not now snoozes it for seven days, including across repeated inference. Known lead and proposal sources are checked again before delivery and before accepting an answer; changed suggestions need a fresh decision. No and Not now remain bound to lead identity across evidence refreshes.
+
+In an owner chat, the bot can use `decision_list` at a natural pause, `decision_deliver` to offer one pending suggestion, and `decision_resolve` to record the owner's item answer. Suggestions remain in Markdown and the panel. A reserved slot is separate from a successful delivery receipt: failures retry, and a lost response is recovered using the item's file link and existing ask event. Run the delivery command returned by `run_report` so it can record a confirmed receipt. Reports without a message never reserve a delivery slot.
+
+Every gated action returns an item-ask command with **Approve** and **Not now** buttons. Approval requires an owner-authored answer bound to that question's immutable ask event ID, the current action and its arguments. Bot replies, unbound comments and answers to other asks do not count. The exact typed phrase remains a fallback. An ordinary chat quote or model-supplied yes never approves an action.
+
 ## Operations and recovery
 
 Job health distinguishes quiet skips, unread input, failed reads, consent failures, timeouts and missing final reports. The panel shows the copied runtime stamp and flags an incomplete upgrade. Older reports remain visible as report-only evidence when structured history is unavailable. Background tools count recovered errors in the current MCP session. Dream and Study must write their required artifacts before reporting success, or explicitly report `no_change: true` after reviewing the evidence. A report without a matching precheck is unverified.
@@ -88,7 +98,7 @@ The plugin reads enrolled bots' configuration, memory, skills, goal files and re
 
 In each bot home it writes `USER.md`, `dreams/`, `goals/`, `proposals/`, read-only automation mirrors in `cron.d/`, and runtime, digests, reports, job templates and versioned state in `mind/`. The shared `~/.orca-goals/USER-CORE.md` is created once and then belongs to you. Existing owner files are preserved. The plugin does not write `SOUL.md`, `MEMORY.md`, `memory/`, `skills/`, `AGENTS.md`, `CLAUDE.md` or `bot.json`; it proposes changes for you to approve instead.
 
-Reports can request a message to the bot's home chat, with deduplication and a daily limit. Background jobs cannot approve goals or leads. Keep bot homes and their backups private: digests and generated files may contain personal information from conversations.
+Reports can queue an owner decision item, with deduplication, quiet hours and a daily limit. The inbox and receipts live in versioned state; linked decision text is under `mind/inbox/`, and approval context is under `mind/approvals/`. Background jobs cannot approve on their own. They may deliver a saved question and record the owner’s authenticated answer bound to that exact ask, including Yes to confirm a lead for discussion. Goal creation and execution still require their separate interactive approval gates. Keep bot homes and their backups private: digests and generated files may contain personal information from conversations.
 
 ## Uninstall
 

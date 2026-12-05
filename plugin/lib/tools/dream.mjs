@@ -3,13 +3,14 @@
 // proposals.mjs.
 import { existsSync, readdirSync } from 'node:fs'
 import { basename, dirname } from 'node:path'
-import { createExclusiveInHome, removeInHome, writeInHome } from '../files.mjs'
+import { writeInHome } from '../files.mjs'
 import { resolveWritable } from '../guard.mjs'
-import { botCommandLine, botShell, displayCommand } from '../platform.mjs'
+import { displayCommand } from '../platform.mjs'
 import { localDate } from '../paths.mjs'
 import { parseReportName, reportBase } from '../reports.mjs'
-import { updateState } from '../state.mjs'
+import { readState, updateState } from '../state.mjs'
 import { completionCheck, healthKey, pruneClosedGoalHealth } from '../health.mjs'
+import { deliveryCommand, enqueueDecision, enqueueLead, pendingDecisions, prepareDelivery, seedLeadInbox } from '../inbox.mjs'
 
 export const DREAM_SECTIONS = ['Portrait of the owner', 'How to work with the owner', 'Current frictions', 'Relationship guidance', 'Interactions to repair']
 export const CITATION = /\[(chat|item|memory|digest|journal|run):[^\]\s][^\]]*\]/
@@ -18,7 +19,7 @@ const NONE = /^\s*(?:[-*]|\d+\.)\s*(none|none yet|nothing new)\.?\s*$/i
 const HEADING = /^#{1,6}\s+\S/
 const COMMENT = /^\s*<!--.*-->\s*$/
 export const MESSAGE_KINDS = ['lead', 'proposal', 'repair']
-export const JOB_NAMES = ['dream', 'study', 'goal-checkin', 'skill-review']
+export const JOB_NAMES = ['dream', 'study', 'goal-checkin', 'skill-review', 'inbox-delivery']
 
 function str(v, name, max = 200000) {
   if (typeof v !== 'string' || !v.trim()) throw new Error(`${name} is required`)
@@ -120,7 +121,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
 
   const run_report = {
     name: 'run_report',
-    description: 'Finish a background run. Records what you did, proposed `orca bot memory forget` lines (never edit MEMORY.md yourself), and asks whether you may send today\'s one Home Chat message. Answer "send" means send exactly the returned command once; "hold" means do not message.',
+    description: 'Finish a background run. Records your work and proposed memory removals, and persists suggestions in the owner-decision inbox. Answer "send" means run the returned delivery command once; "hold" keeps the decision for the next permitted window. Only a confirmed item-ask receipt spends the daily notification slot. Never edit MEMORY.md yourself.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -130,7 +131,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
         summary: { type: 'string' },
         no_change: { type: 'boolean', description: 'Explicitly confirm required artifacts need no update after reviewing the evidence.' },
         forget: { type: 'array', items: { type: 'string' }, description: 'exact MEMORY.md fact text that looks stale or wrong' },
-        message: { type: 'object', properties: { kind: { type: 'string', enum: MESSAGE_KINDS }, subject: { type: 'string' }, body: { type: 'string' } } },
+        message: { type: 'object', properties: { kind: { type: 'string', enum: MESSAGE_KINDS }, subject: { type: 'string' }, body: { type: 'string' }, lead_id: { type: 'string' } } },
       },
       required: ['job', 'status', 'summary'],
     },
@@ -144,40 +145,21 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       const now = clock()
       const d = today(now)
       const forgets = (Array.isArray(forget) ? forget : []).filter((f) => typeof f === 'string' && f.trim()).map((f) => displayCommand(['bot', 'memory', 'forget', '--fact', f.trim(), '--bot', bot]))
-      const shell = botShell()
-
-      let decision = 'none'
-      let send = null
+      seedLeadInbox(home, env, now)
+      for (const fact of (Array.isArray(forget) ? forget : []).filter(f => typeof f === 'string' && f.trim())) {
+        enqueueDecision(home, { kind: 'forget', subject: 'Review a proposed memory removal', body: `Suggested removal:\n\n${fact.trim().slice(0, 3800)}\n\nOnly the owner authorizes removal.`, source: { kind: 'forget', fact: fact.trim() } }, env, now)
+      }
       if (message) {
         if (!MESSAGE_KINDS.includes(message.kind)) throw new Error(`message.kind must be one of ${MESSAGE_KINDS.join(', ')}`)
         str(message.subject, 'message.subject', 200)
         str(message.body, 'message.body', 4000)
-        const hour = now.getHours()
-        // The day's one message is reserved by exclusively creating a per-day
-        // file (O_EXCL), so only one process can ever win it.
-        if (hour < 8 || hour >= 20 || !createExclusiveInHome(home, `mind/messages/${d}.sent`, `${now.toISOString()} ${message.kind}\n`, env)) {
-          decision = 'hold'
-        } else {
-          decision = 'send'
-          const to = ['orchestration', 'send', '--to', `bot:${bot}`, '--type', 'status', '--subject', message.subject]
-          if (shell === 'powershell') {
-            // PowerShell cannot pass every body to a native program intact
-            // (quotes, line breaks), so the body goes in a file the CLI reads.
-            // If that file cannot be written, give the day's send back, so a
-            // retry can still send (otherwise every retry would hold).
-            let bodyFile
-            try {
-              bodyFile = writeInHome(home, `mind/messages/${d}-body.md`, message.body, env)
-            } catch (err) {
-              removeInHome(home, `mind/messages/${d}.sent`, env)
-              throw err
-            }
-            send = botCommandLine([...to, '--body-file', bodyFile], shell)
-          } else {
-            send = botCommandLine([...to, '--body', message.body], shell)
-          }
-        }
+        const lead = readState(home, env).leads?.[message.lead_id || session.lastLeadId]
+        if (message.kind === 'lead' && lead) enqueueLead(home, lead, env, now)
+        else if (!(message.kind === 'proposal' && session.lastProposalId)) enqueueDecision(home, { kind: message.kind, subject: message.subject, body: message.body }, env, now)
       }
+      const reservation = message ? prepareDelivery(home, env, now) : null
+      const decision = reservation ? 'send' : message || pendingDecisions(home, env, now).length ? 'hold' : 'none'
+      const send = reservation ? deliveryCommand(home, bot, reservation, env) : null
 
       updateState(
         home,
@@ -193,7 +175,6 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
             next.pendingRead = { ...(s.pendingRead || {}) }
             delete next.pendingRead[job]
           }
-          if (decision === 'send') next.lastMessageDate = d
           return next
         },
         env,
@@ -201,7 +182,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
 
       const lines = [`# ${job}${job === 'goal-checkin' ? ` ${goal}` : ''} run ${d}`, '', `- status: ${status}`, `- finished: ${now.toISOString()}`, `- message: ${decision}${message ? ` (${message.kind}: ${message.subject})` : ''}`, '', '## Summary', '', summary.trim(), '']
       if (forgets.length) lines.push('## Proposed MEMORY.md removals (the owner runs these, or says no)', '', ...forgets.map((f) => `- \`${f}\``), '')
-      if (decision === 'hold') lines.push('## Held message', '', `${message.subject}: ${message.body}`, '')
+      if (decision === 'hold' && message) lines.push('## Held message', '', `${message.subject}: ${message.body}`, '')
       const base = reportBase(d, job, job === 'goal-checkin' ? goal : null)
       let rel = `${base}.md`
       // Continue the day's counter across both name formats: the old
@@ -226,7 +207,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
         const healthStatus = status !== 'ok' ? status : verified || (no_change ? 'no_change' : 'unverified')
         return pruneClosedGoalHealth({ ...s, health: { ...(s.health || {}), [key]: { ...(s.health?.[key] || { started: now.getTime() }), finished: now.getTime(), status: healthStatus, reason: summary.trim(), report: rel, retries: session.toolErrors || 0 } } })
       }, env)
-      return { report: rel, message: decision, ...(send ? { command: send, shell } : {}), forget: forgets }
+      return { report: rel, message: decision, ...(send ? { ...send, deliveryToken: reservation.token } : {}), forget: forgets }
     },
   }
 

@@ -10,6 +10,8 @@ import { publish } from '../projection.mjs'
 import { readState, updateState } from '../state.mjs'
 import { CITATION } from './dream.mjs'
 import { listGoals, slugify } from './goals.mjs'
+import { enqueueLead, leadSnapshot } from '../inbox.mjs'
+export { leadSnapshot } from '../inbox.mjs'
 
 export const BANDS = ['new', 'learning', 'solid', 'mastered']
 export const CONFIDENCE = ['low', 'medium', 'high']
@@ -54,9 +56,6 @@ function sortLeads(list) {
 }
 
 // What the owner approves when they decide a lead: its content and status.
-export function leadSnapshot(l) {
-  return JSON.stringify([l.statement, l.kind, l.confidence, l.evidence, l.confirmIf, l.rejectIf, l.status])
-}
 
 // Leads from state, newest first within each status.
 export function readLeads(home, env = process.env) {
@@ -231,7 +230,7 @@ export function studyTools({ home, env = process.env, clock = () => new Date(), 
           } else {
             const prior = matches.find((l) => normal(l.statement) === normal(st)) || (Object.hasOwn(leads, leadId) ? leads[leadId] : null)
             const key = prior ? prior.id : leadId
-            leads[key] = { id: key, statement: st, kind, confidence, evidence: ev, confirmIf, rejectIf, status: 'open', created: prior?.created || d, updated: d }
+            leads[key] = { ...prior, id: key, statement: st, kind, confidence, evidence: ev, confirmIf, rejectIf, status: 'open', created: prior?.created || d, updated: d }
             result = { id: key, status: 'open', kept: false }
           }
           return { ...s, leads }
@@ -239,6 +238,8 @@ export function studyTools({ home, env = process.env, clock = () => new Date(), 
         env,
       )
       publishLeads(home, env, d)
+      session.lastLeadId = result.id
+      enqueueLead(home, leadRecords(readState(home, env))[result.id], env, clock())
       return { ...result, file: 'goals/LEADS.md' }
     },
   }
@@ -246,7 +247,7 @@ export function studyTools({ home, env = process.env, clock = () => new Date(), 
   const lead_decide = {
     name: 'lead_decide',
     description:
-      'Record the owner\'s yes or no on a lead, in a chat with them (R11). Ask the owner on an Orca item (create one if needed) and pass its number. The first call returns a one-time line for the owner to comment on that item; after they comment it, call again with the same arguments. "no" keeps the lead in LEADS.md as rejected so it is not inferred again. "yes" does not create anything: talk the goal through, then goal_search, create the item and goal_create.',
+      'Record the owner\'s yes or no on a lead, in a chat with them (R11). Ask the owner on an Orca item (create one if needed) and pass its number. The first call returns an item-ask command with Approve and Not now buttons. Post it, then retry after the owner answers. The exact typed phrase remains a fallback. "no" keeps the lead in LEADS.md as rejected so it is not inferred again. "yes" does not create anything: talk the goal through, then goal_search, create the item and goal_create.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -268,7 +269,10 @@ export function studyTools({ home, env = process.env, clock = () => new Date(), 
       // the same snapshot again inside the compare-and-swap.
       const seen = leadSnapshot(lead)
       const ok = await gate({ home, env, clock, orca: orca || (orca = defaultOrca(env)), item, verb: decision === 'yes' ? 'lead-yes' : 'lead-no', target: id, params: { id, decision, item, lead: seen }, describe: `${decision === 'yes' ? 'confirm' : 'reject'} the lead "${lead.statement}"` })
-      if (!ok.approved) return { needs_approval: true, phrase: ok.phrase, ask: ok.ask }
+      if (!ok.approved) {
+        const { approved, ...request } = ok
+        return { needs_approval: true, ...request }
+      }
       const d = today()
       updateState(
         home,

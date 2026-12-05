@@ -6,6 +6,19 @@ import * as panelModule from './panel'
 let panel: TestPanel | undefined
 afterEach(() => panel?.unmount())
 
+test('shows a queued decision and labels a snoozed lead without hiding it', async () => {
+  const view = structuredClone(pendingBot)
+  view.bots[0].leads![0].snoozed = true
+  view.bots[0].leads![0].snoozeUntil = new Date('2026-12-11T08:00:00').getTime()
+  view.bots[0].decisions = [{ id: 'example', kind: 'forget', title: 'Review a memory removal', status: 'delivered', item: 42, snoozeUntil: null }]
+  const host = mockHost({ requests: { 'mind.overview': () => view } })
+  panel = await mount(panelModule, { host })
+  assert.ok(panel.find({ type: 'ListItem', label: 'Learning an example language' }))
+  assert.ok(panel.find({ text: /Snoozed until/ }))
+  assert.ok(panel.find({ type: 'ListItem', label: 'Review a memory removal' }))
+  assert.ok(panel.find({ text: /Item #42/ }))
+})
+
 test('unenrolled bots show enrollment guidance without an upgrade warning', async () => {
   const view = structuredClone(emptyBot)
   view.bots[0].runtimeCompatible = false
@@ -134,4 +147,13 @@ test('a goal check-in row shows its own last run, a failed one, for a slug with 
   assert.ok(panel.find({ text: /failed 2026-11-30/ }))
   assert.ok(panel.find({ text: /ok 2026-11-29/ }))
   assert.deepEqual(panel.errors, [])
+})
+
+test('missing delivery automation has actionable setup warning even with a current runtime', async () => {
+  const view = structuredClone(pendingBot)
+  view.bots[0].runtimeCompatible = true
+  view.bots[0].deliveryJobMissing = true
+  panel = await mount(panelModule, { host: mockHost({ requests: { 'mind.overview': () => view } }) })
+  assert.ok(panel.find({ type: 'Callout', label: 'Decision delivery needs setup' }))
+  assert.ok(panel.find({ text: /Run Enroll or reconcile bots to add/ }))
 })

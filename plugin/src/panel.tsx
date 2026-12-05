@@ -77,18 +77,22 @@ export function setup(ctx: PanelContext): void {
 function Awaiting({ b }: { b: BotView }) {
   const leads = b.leads ?? []
   const proposals = b.proposals ?? []
+  const decisions = b.decisions ?? []
   const orphans = (b.goals ?? []).filter((g) => g.noItem)
-  if (!leads.length && !proposals.length && !orphans.length) return <Text muted size="sm">Nothing awaiting the owner.</Text>
+  if (!leads.length && !proposals.length && !orphans.length && !decisions.length) return <Text muted size="sm">Nothing awaiting the owner.</Text>
   return (
     <List label={`Awaiting the owner (${b.awaiting})`}>
       {leads.map((l) => (
-        <ListItem key={`lead:${l.id}`} icon="lightbulb" title={l.title} description={`Lead to confirm or reject${l.confidence ? `, ${l.confidence} confidence` : ''}. goals/LEADS.md`} />
+        <ListItem key={`lead:${l.id}`} icon="lightbulb" title={l.title} description={l.snoozed && l.snoozeUntil ? `Snoozed until ${new Date(l.snoozeUntil).toLocaleDateString()}. goals/LEADS.md` : `Lead to confirm, reject or defer${l.confidence ? `, ${l.confidence} confidence` : ''}. goals/LEADS.md`} />
       ))}
       {proposals.map((p) => (
         <ListItem key={`proposal:${p.path}`} icon="file-text" title={p.kind === 'skill' ? `Skill: ${p.title}` : `${p.kind === 'soul' ? 'SOUL.md' : 'USER-CORE.md'}: ${p.title}`} description={`Proposal${p.date ? ` from ${p.date}` : ''}. ${p.path}`} />
       ))}
       {orphans.map((g) => (
         <ListItem key={`goal:${g.slug}`} icon="flag" title={g.title} description={`Goal with no linked item. goals/${g.slug}/STATUS.md`} />
+      ))}
+      {decisions.map(d => (
+        <ListItem key={`decision:${d.id}`} icon="file-text" title={d.title} description={`${d.kind}, ${d.status}${d.item ? `. Item #${d.item}` : '. Queued for daytime delivery'}. mind/inbox/${d.id}.md`} />
       ))}
     </List>
   )
@@ -179,6 +183,7 @@ function BotSection({ b, open }: { b: BotView; open: boolean }) {
             {b.mirrorError}
           </Callout>
         ) : null}
+        {b.deliveryJobMissing ? <Callout tone="warning" title="Decision delivery needs setup">Run Enroll or reconcile bots to add the daytime decision delivery job.</Callout> : null}
         {b.enrolled && (b.runtimeCompatible === false || b.runtimeError) ? (
           <Callout tone="warning" title="Runtime upgrade needed">
             {`Installed: ${b.version ?? 'missing'}. Plugin expects: ${b.expectedRuntime ?? 'unknown'}. ${b.runtimeError ?? ''} Run Enroll or reconcile bots before starting a job.`}

@@ -9,7 +9,7 @@ const dreamNames = dreamTools({ bot: 'X', home: '/nonexistent' }).map((t) => t.n
 const serverNames = allTools({ bot: 'X', home: '/nonexistent' }).map((t) => t.name)
 
 test('every job requires schema discovery and provides a minimal argument example', () => {
-  for (const job of ['dream', 'study', 'goal-checkin', 'skill-review']) {
+  for (const job of ['dream', 'study', 'goal-checkin', 'skill-review', 'inbox-delivery']) {
     const text = read(`jobs/${job}.md`)
     assert.match(text, /Before your first tool call, discover/)
     assert.match(text, /input schema/)
@@ -39,11 +39,12 @@ test('the USER.md starter links to the shared core (R29)', () => {
 })
 
 const allNames = allTools({ bot: 'X', home: '/nonexistent' }).map((t) => t.name)
-const TOOL_NAME = /`((?:goal|lead|study|dream|user|proposal|run)_[a-z_]+)`/g
+const TOOL_NAME = /`((?:goal|lead|study|dream|user|proposal|run|decision)_[a-z_]+)`/g
 
 for (const [file, uses] of [
   ['jobs/study.md', ['study_write', 'lead_upsert', 'run_report']],
   ['jobs/goal-checkin.md', ['goal_checkin_save_pending', 'goal_checkin_advance', 'run_report']],
+  ['jobs/inbox-delivery.md', ['decision_deliver', 'run_report']],
 ]) {
   test(`${file} names only real tools, uses its own, and keeps the never rules (R24, R25)`, () => {
     const t = read(file)

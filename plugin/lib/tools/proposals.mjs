@@ -26,6 +26,7 @@ import { readText, writeInHome, yamlScalar } from '../files.mjs'
 import { resolveWritable } from '../guard.mjs'
 import { localDate } from '../paths.mjs'
 import { readState, updateState } from '../state.mjs'
+import { enqueueProposal } from '../inbox.mjs'
 
 export const KINDS = ['soul', 'user-core', 'skill']
 export const DECISIONS = ['applied', 'rejected']
@@ -270,7 +271,7 @@ function terminal(cur, name) {
   if (cur.status === 'applied') throw new Error(`the skill "${name}" was already applied; propose a change under a new name`)
 }
 
-export function proposalTools({ bot, home, env = process.env, clock = () => new Date() }) {
+export function proposalTools({ bot, home, env = process.env, clock = () => new Date(), session = {} }) {
   const proposal_write = {
     name: 'proposal_write',
     description:
@@ -292,7 +293,8 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
       if (kind === 'soul' || kind === 'user-core') {
         const rel = uniqueRel(home, `proposals/${kind}/${d}`, '.md', env)
         writeInHome(home, rel, renderFrontmatter({ status: 'proposed', kind, date: d, bot }) + '\n' + nl(md), env)
-        return { written: rel }
+        session.lastProposalId = enqueueProposal(home, rel, proposalStatusFile(rel).key, env, clock()).id
+        return { written: rel, decision: session.lastProposalId }
       }
       if (kind !== 'skill') throw new Error('kind must be soul, user-core or skill')
       if (typeof name !== 'string' || !SKILL_NAME.test(name)) throw new Error('skill name must be kebab-case: lowercase letters, digits and dashes')
@@ -326,7 +328,8 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
       if (live) meta.replaces = `skills/${name}`
       writeInHome(home, ref.rel, renderSkillProposal({ name, desc, meta, lines, live, bot }), env)
       materialize(home, ref, env)
-      return { written: [`${dir}/SKILL.md`, ref.rel] }
+      session.lastProposalId = enqueueProposal(home, ref.rel, ref.key, env, clock()).id
+      return { written: [`${dir}/SKILL.md`, ref.rel], decision: session.lastProposalId }
     },
   }
 

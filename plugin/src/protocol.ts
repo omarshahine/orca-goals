@@ -1,7 +1,8 @@
 // The panel <-> worker contract (worker.mjs answers with orca.panels.handle).
 export {}
 
-export type Lead = { id: string; title: string; status: string; confidence: string | null; open: boolean }
+export type Lead = { id: string; title: string; status: string; confidence: string | null; open: boolean; snoozed?: boolean; snoozeUntil?: number | null }
+export type Decision = { id: string; kind: string; title: string; status: string; item: number | null; snoozeUntil: number | null }
 export type Goal = { slug: string; title: string; status: string; kind: string | null; item: string | null; itemStatus: string | null; checkpoint: string | null; checkin?: string | null; blocked?: string | null; noItem: boolean }
 export type Proposal = { path: string; kind: 'soul' | 'user-core' | 'skill'; title: string; date: string | null }
 export type LastRunRef = { date: string; status: string; file: string }
@@ -17,12 +18,14 @@ export type BotView = {
   version?: string | null
   expectedRuntime?: string | null
   runtimeCompatible?: boolean | null
+  deliveryJobMissing?: boolean
   runtimeError?: string
   dream?: { date: string | null; markdown: string | null } | null
   studying?: string | null
   leads?: Lead[]
   goals?: Goal[]
   proposals?: Proposal[]
+  decisions?: Decision[]
   jobs?: Job[]
   lastRuns?: Record<string, LastRun>
   messagedToday?: boolean

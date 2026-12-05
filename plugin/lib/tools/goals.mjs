@@ -226,7 +226,8 @@ The current state, the checkpoint and the check-in schedule are in STATUS.md, wh
 `
 
 function needsApproval(g) {
-  return { needs_approval: true, phrase: g.phrase, ask: g.ask }
+  const { approved, ...request } = g
+  return { needs_approval: true, ...request }
 }
 
 function botIdOf(home) {
@@ -287,7 +288,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
   const goal_create = {
     name: 'goal_create',
     description:
-      'Create goals/<slug>/ for a goal the owner wants, only in a chat with them (R14): talk it through, call goal_search, create the Orca item for the goal, then call this with its number. The first call returns a one-time line for the owner to comment on that item; after they comment it, call again with the same arguments. Never create a goal for yourself.',
+      'Create goals/<slug>/ for a goal the owner wants, only in a chat with them (R14): talk it through, call goal_search, create the Orca item for the goal, then call this with its number. The first call returns an item-ask command with Approve and Not now buttons. Post it, then retry after the owner answers. The exact typed phrase remains a fallback. Never create a goal for yourself.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -374,7 +375,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
   const goal_checkin_schedule = {
     name: 'goal_checkin_schedule',
     description:
-      "Set the check-in schedule the owner agreed for a goal and create its background job (linked with --item, precheck, background model, results to none), in a chat with them. The first call returns a one-time line for the owner to comment on the goal's item; after they comment it, call again with the same arguments. The goal needs an item first.",
+      "Set the check-in schedule the owner agreed for a goal and create its background job (linked with --item, precheck, background model, results to none), in a chat with them. The first call returns an item-ask command with Approve and Not now buttons. Post it, then retry after the owner answers. The exact typed phrase remains a fallback. The goal needs an item first.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -547,7 +548,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
   const goal_close = {
     name: 'goal_close',
     description:
-      "Close a goal the owner says is done or dropped, in a chat with them, and remove every automation of the goal (R16). The first call returns a one-time line for the owner to comment on the goal's item; after they comment it, call again with the same arguments. Calling it again on a closed goal only removes leftover automations. The folder stays as a record.",
+      "Close a goal the owner says is done or dropped, in a chat with them, and remove every automation of the goal (R16). The first call returns an item-ask command with Approve and Not now buttons. Post it, then retry after the owner answers. The exact typed phrase remains a fallback. Calling it again on a closed goal only removes leftover automations. The folder stays as a record.",
     inputSchema: {
       type: 'object',
       properties: { slug: { type: 'string' }, reason: { type: 'string' } },

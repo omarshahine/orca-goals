@@ -76,8 +76,8 @@ test('P2: removing an effort from Other agent models clears it and reconcile the
   await run('copilot=gpt-6.1-sol:high')
   assert.ok(orca.state.automations.every((a) => a.model === 'gpt-6.1-sol' && a.effort === 'high'))
   const edits = await run('copilot=gpt-6.1-sol')
-  assert.equal(edits.length, 6)
-  for (let i = 0; i < 6; i += 2) {
+  assert.equal(edits.length, 8)
+  for (let i = 0; i < edits.length; i += 2) {
     assert.deepEqual(edits[i].args.slice(3), ['--agent', 'bot'])
     assert.deepEqual(edits[i + 1].args.slice(3), ['--model', 'gpt-6.1-sol'])
   }

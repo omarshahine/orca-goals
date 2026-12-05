@@ -67,7 +67,7 @@ test('the worker registers its commands and panel requests and reconciles each b
   const out = await handlers.reconcile()
   assert.match(out, /Testbot: \d+ steps/)
   assert.match(out, /Ghost: failed/)
-  assert.deepEqual(cli.state.automations.map((a) => a.name), ['orca-goals: dream', 'orca-goals: study', 'orca-goals: skill-review'])
+  assert.deepEqual(cli.state.automations.map((a) => a.name), ['orca-goals: dream', 'orca-goals: study', 'orca-goals: skill-review', 'orca-goals: inbox-delivery'])
 })
 
 test('upgrade defaults restore panel and command controls for enrolled bots only', async () => {
@@ -89,9 +89,9 @@ test('upgrade defaults restore panel and command controls for enrolled bots only
     deactivate()
     const view = await upgraded.requests['mind.overview']({ refreshMirrors: false })
     assert.deepEqual(view.bots.map((b) => b.bot), [w.bot])
-    assert.match(await upgraded.handlers.pause(), /LegacyBot: paused 3 automations/)
+    assert.match(await upgraded.handlers.pause(), /LegacyBot: paused 4 automations/)
     assert.ok(cli.state.automations.every((a) => !a.enabled))
-    assert.match(await upgraded.handlers.resume(), /LegacyBot: resumed 3 automations/)
+    assert.match(await upgraded.handlers.resume(), /LegacyBot: resumed 4 automations/)
     assert.ok(cli.state.automations.every((a) => a.enabled))
     assert.match(await upgraded.handlers['dream-now'](), /LegacyBot: started/)
   }
