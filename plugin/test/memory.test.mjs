@@ -404,10 +404,10 @@ test('archive failures are checked before consuming an owner approval', async ()
  assert.equal(readState(w.home, w.env).memoryBank.revision, 1)
  orca.comment(7, first.phrase, { at: new Date(now.getTime() + 1000).toISOString() })
  const archive = join(w.home, 'mind/memory/archive/claims')
- renameSync(archive, archive + '-saved'); writeFileSync(archive, 'Blocks archival.\n')
+ mkdirSync(join(w.home, 'mind/memory/archive'), { recursive: true }); writeFileSync(archive, 'Blocks archival.\n')
  await assert.rejects(tools.memory_control(args), error => error.code === 'ENOTDIR' || /not a folder/.test(error.message))
  assert.ok(Object.values(readState(w.home, w.env).approvals).some(a => a.phrase === first.phrase))
- renameSync(archive, archive + '-blocker'); renameSync(archive + '-saved', archive)
+ renameSync(archive, archive + '-blocker'); mkdirSync(archive)
  const result = await tools.memory_control(args)
  assert.equal(result.needs_approval, undefined)
  assert.equal(tools.memory_get({ id: 'owner-fix' }).claim.kind, 'correction')
@@ -467,4 +467,51 @@ test('an approved failed creation retries without mistaking it for a manual dele
  await assert.rejects(tools.memory_control(args), /Synthetic creation failure/)
  assert.equal((await tools.memory_control(args)).enabled, true)
  assert.equal(orca.state.automations.length, 1)
+})
+
+test('unenroll and re-enroll restore default upkeep but preserve an owner-approved off switch', async () => {
+ const { plan, apply, planUnenroll, applyUnenroll } = await import('../lib/enroll.mjs')
+ const { fakeOrca } = await import('./helpers.mjs')
+ const { updateState } = await import('../lib/state.mjs')
+ const { fileURLToPath } = await import('node:url')
+ for (const profile of ['default', 'deleted', 'owner-off']) {
+  const ownerOff = profile === 'owner-off'
+  const w = fakeWorld(); const orca = fakeOrca(); const pluginRoot = fileURLToPath(new URL('..', import.meta.url))
+  const enroll = async () => apply(await plan({ ...w, orca, pluginRoot, nodePath: process.execPath }), { orca, pluginRoot, env: w.env })
+  await enroll()
+  if (ownerOff) updateState(w.home, s => ({ ...s, memoryUpkeep: { ...s.memoryUpkeep, enabled: false, ownerEnabled: false, approval: { item: 7, event: 'owner-off' } } }), w.env)
+  if (profile === 'deleted') updateState(w.home, s => ({ ...s, memoryUpkeep: { ...s.memoryUpkeep, enabled: false, reason: 'automation was deleted' } }), w.env)
+  await applyUnenroll(await planUnenroll({ ...w, orca }), { orca, env: w.env })
+  await enroll()
+  assert.equal(orca.state.automations.some(a => a.name === 'orca-goals: memory-upkeep'), !ownerOff)
+ }
+})
+
+test('a stale enrollment plan cannot recreate manually deleted upkeep', async () => {
+ const { plan, apply } = await import('../lib/enroll.mjs')
+ const { fakeOrca } = await import('./helpers.mjs')
+ const { fileURLToPath } = await import('node:url')
+ const w = fakeWorld(); const orca = fakeOrca(); const pluginRoot = fileURLToPath(new URL('..', import.meta.url))
+ const options = { ...w, orca, pluginRoot, nodePath: process.execPath }
+ const stale = await plan(options)
+ await apply(await plan(options), { orca, pluginRoot, env: w.env })
+ orca.state.automations = orca.state.automations.filter(a => a.name !== 'orca-goals: memory-upkeep')
+ await apply(stale, { orca, pluginRoot, env: w.env })
+ assert.ok(!orca.state.automations.some(a => a.name === 'orca-goals: memory-upkeep'))
+})
+
+test('an approval preview writes no archives and related claim bindings remain pinned', async () => {
+ const { allTools } = await import('../lib/tools/index.mjs')
+ const { fakeOrca, fakeSession } = await import('./helpers.mjs')
+ const { updateState, readState } = await import('../lib/state.mjs')
+ const { existsSync } = await import('node:fs')
+ const w = fakeWorld(); const chat = fakeSession(w); const orca = fakeOrca()
+ updateState(w.home, s => ({ ...s, memoryBank: fullBank(w) }), w.env)
+ const tools = Object.fromEntries(allTools({ ...w, env: chat.env, orca, clock: () => now }).map(t => [t.name, t.handler]))
+ const args = { operation: 'correct', id: 'full-1999', item: 7, claim: claim('fix', { text: 'A corrected fact.', supersedes: ['full-0'], contradicts: ['full-1'], source: '[item:7]' }) }
+ await tools.memory_control(args)
+ assert.equal(existsSync(join(w.home, 'mind/memory/archive/claims')), false)
+ tools.memory_update({ claims: [claim('another', { text: 'Unrelated input.' })] })
+ const bank = readState(w.home, w.env).memoryBank
+ assert.ok(bank.claims['full-0']); assert.ok(bank.claims['full-1']); assert.ok(bank.claims['full-1999'])
 })

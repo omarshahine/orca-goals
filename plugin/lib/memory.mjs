@@ -1,8 +1,9 @@
 // Plugin-owned claim bank. Native memory and identity files are never writers.
 import { randomUUID } from 'node:crypto'
-import { readdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { accessSync, constants, existsSync, readdirSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { createAtomicExclusiveInHome, readText, writeInHome } from './files.mjs'
+import { resolveWritable } from './guard.mjs'
 import { readState, updateState } from './state.mjs'
 import { localDate } from './paths.mjs'
 import { reflectionHash } from './reflection.mjs'
@@ -68,17 +69,22 @@ export function previewMemoryUpdate(home, args, env = process.env, now = new Dat
   return updateMemory(home, args, env, now, { event: 'preview-only', item: 1 }, true)
 }
 
-function compactMemory(home, bank, state, env, now, previewPins = []) {
-  const protectedIds = new Set([...previewPins, ...Object.values(state.approvals || {}).filter(a => a.action?.startsWith('memory:')).map(a => a.action.slice(7))])
+function compactMemory(home, bank, state, env, now, previewPins = [], preview = false) {
+  const protectedIds = new Set([...previewPins, ...Object.values(state.approvals || {}).filter(a => a.action?.startsWith('memory:')).flatMap(a => [a.action.slice(7), ...(Array.isArray(a.pins) ? a.pins : [])])])
   const rank = c => c.valid_until && c.valid_until < localDate(now) ? 0 : c.supersededBy ? 1 : 2
   const candidates = Object.values(bank.claims).filter(c => c.kind !== 'correction' && !bank.excludedIds?.[c.id] && !bank.excludedTexts?.[textKey(c)] && !protectedIds.has(c.id)).sort((a, b) => rank(a) - rank(b) || a.date.localeCompare(b.date) || a.id.localeCompare(b.id))
   for (const c of candidates) {
     if (Object.keys(bank.claims).length <= 1900 && JSON.stringify(bank).length <= 3500000) break
     const path = `mind/memory/archive/claims/${c.id}-${reflectionHash(JSON.stringify(c))}.json`
     const body = JSON.stringify({ claim: c, reason: rank(c) === 0 ? 'expired' : rank(c) === 1 ? 'superseded' : 'oldest inference', copiedAt: now.toISOString() }, null, 2) + '\n'
-    createAtomicExclusiveInHome(home, path, body, env)
-    const saved = JSON.parse(readText(join(home, path), '{}'))
-    if (reflectionHash(JSON.stringify(saved.claim)) !== reflectionHash(JSON.stringify(c))) throw new Error('memory archive is damaged; no claim was removed')
+    const absolute = resolveWritable(home, path, env)
+    if (preview) {
+      let parent = dirname(absolute)
+      while (!existsSync(parent)) parent = dirname(parent)
+      accessSync(parent, constants.W_OK)
+    } else createAtomicExclusiveInHome(home, path, body, env)
+    const savedText = readText(absolute, null)
+    if (savedText !== null && reflectionHash(JSON.stringify(JSON.parse(savedText).claim)) !== reflectionHash(JSON.stringify(c))) throw new Error('memory archive is damaged; no claim was removed')
     bank.archiveRecent = [...(bank.archiveRecent || []), { id: c.id, path }].slice(-64)
     delete bank.claims[c.id]
   }
@@ -131,7 +137,7 @@ export function updateMemory(home, { claims = [], expected_revision, expected_cl
           other.uncertain = true; next.claims[c.id].uncertain = true }
       }
     }
-    compactMemory(home, next, s, env, now, preview ? [...Object.keys(expected_claims || {}), ...incoming.flatMap(c => [c.id, ...c.supersedes, ...c.contradicts]), exclude].filter(Boolean) : [])
+    compactMemory(home, next, s, env, now, preview ? [...Object.keys(expected_claims || {}), ...incoming.flatMap(c => [c.id, ...c.supersedes, ...c.contradicts]), exclude].filter(Boolean) : [], preview)
     if (JSON.stringify(next) !== JSON.stringify(old)) next.revision++
     result = next
     return { ...s, memoryBank: next }

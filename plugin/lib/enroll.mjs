@@ -238,7 +238,13 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
       }
       case 'create-automation': {
         const name = s.args[s.args.indexOf('--name') + 1]
-        if (findJob(await orca.listAutomations(), p.botId, name).length) {
+        const found = findJob(await orca.listAutomations(), p.botId, name)
+        const upkeep = readState(home, env).memoryUpkeep
+        if (s.job === 'memory-upkeep' && !found.length && (upkeep?.enabled === false || upkeep?.automationSeen && !upkeep?.creating)) {
+          if (upkeep?.enabled !== false) updateState(home, st => ({ ...st, memoryUpkeep: { ...st.memoryUpkeep, enabled: false, reason: 'automation was deleted' } }), env)
+          break
+        }
+        if (found.length) {
           if (s.job === 'memory-upkeep') updateState(home, st => ({ ...st, memoryUpkeep: { ...st.memoryUpkeep, automationSeen: true, creating: false } }), env)
           break
         }
@@ -339,6 +345,16 @@ export async function applyUnenroll(p, { orca, env = process.env }) {
     s.applied = true
     done.push(s.kind)
   }
+  updateState(p.home, state => {
+    const upkeep = { ...state.memoryUpkeep }
+    delete upkeep.automationSeen
+    delete upkeep.creating
+    if (upkeep.reason === 'automation was deleted') {
+      if (upkeep.ownerEnabled !== false) delete upkeep.enabled
+      delete upkeep.reason
+    }
+    return { ...state, memoryUpkeep: upkeep, memoryUpkeepError: null }
+  }, env)
   return done
 }
 
