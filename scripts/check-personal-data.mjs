@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url'
 
 // These are the only identity-bearing public identifiers approved for this repo.
 const publicIdentifiers = ['https://github.com/omarshahine/orca-goals', 'omarshahine.goals']
+publicIdentifiers.push(publicIdentifiers[0].split('/').slice(-2).join('/'))
 export function scanText(text, denylist = []) {
   for (const identifier of publicIdentifiers) text = text.replaceAll(identifier, '')
   const findings = []
@@ -21,10 +22,10 @@ export function scanText(text, denylist = []) {
     if ((a === 100 && b >= 64 && b <= 127) || (a === 192 && b === 168) ||
         (a === 172 && b >= 16 && b <= 31) || (a === 10 && !(b === 0 && c === 0))) add('private-ip', match.index)
   }
-  const lower = text.toLowerCase()
-  for (const word of denylist) {
-    const offset = lower.indexOf(word.toLowerCase())
-    if (offset !== -1) add('denylist', offset)
+  for (const word of denylist.filter(Boolean)) {
+    const literal = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const pattern = new RegExp(`(?<![\\p{L}\\p{N}_])${literal}(?![\\p{L}\\p{N}_])`, 'giu')
+    for (const match of text.matchAll(pattern)) add('denylist', match.index)
   }
   return findings
 }
@@ -48,6 +49,15 @@ export function collectPrText(event, git = args => execFileSync('git', args, { e
   return [pr.title ?? '', pr.body ?? '', git(['log', '--format=%B', `${pr.base.sha}..${pr.head.sha}`, '--'])]
 }
 
+export function collectPushText(event, git = args => execFileSync('git', args, { encoding: 'utf8' })) {
+  const sha = /^[a-f0-9]{40,64}$/i
+  if (!sha.test(event.before ?? '') || !sha.test(event.after ?? '')) throw new Error('Invalid push range')
+  if (/^0+$/.test(event.after)) return [] // A deleted ref introduces no commits.
+  // New refs have no previous tip. Check every commit reachable from the new tip.
+  const range = /^0+$/.test(event.before) ? event.after : `${event.before}..${event.after}`
+  return [git(['log', '--format=%B', range, '--'])]
+}
+
 export function main() {
   const denylist = loadDenylist()
   if (!denylist.length) console.log('::notice::PERSONAL_DATA_DENYLIST is absent or empty; running pattern checks only.')
@@ -67,7 +77,11 @@ export function main() {
   if (process.env.GITHUB_ACTIONS === 'true') {
     if (!process.env.GITHUB_EVENT_PATH) throw new Error('Missing Actions event payload')
     const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'))
-    collectPrText(event).forEach((text, index) => check(text, ['PR title', 'PR body', 'PR commit messages'][index]))
+    if (process.env.GITHUB_EVENT_NAME === 'push') {
+      collectPushText(event).forEach(text => check(text, 'Push commit messages'))
+    } else {
+      collectPrText(event).forEach((text, index) => check(text, ['PR title', 'PR body', 'PR commit messages'][index]))
+    }
   }
   if (count) {
     console.error(`Personal data check failed: ${count} finding(s). Values are omitted for privacy.`)

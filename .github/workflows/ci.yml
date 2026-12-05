@@ -20,4 +20,4 @@ jobs:
           PERSONAL_DATA_DENYLIST: ${{ secrets.PERSONAL_DATA_DENYLIST }}
         run: node scripts/check-personal-data.mjs
       - name: Test
-        run: node --test plugin/test/
+        run: node --test plugin/test/ scripts/test/
