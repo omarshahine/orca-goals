@@ -27,9 +27,9 @@ test('concurrent panel requests cap history reads across all job rows', async ()
   activate(host, { cli, env: w.env })
   deactivate()
   const views = await Promise.all([requests['mind.overview']({}), requests['mind.overview']({})])
-  assert.equal(count, 24)
+  assert.equal(count, 26)
   assert.ok(peak <= 3, `history concurrency reached ${peak}`)
-  assert.ok(views.every(view => view.bots[0].jobs.length === 12))
+  assert.ok(views.every(view => view.bots[0].jobs.length === 13))
   assert.ok(views.every(view => view.bots[0].jobs.find(job => job.id === 'test-0').historyError === 'history read failed'))
 })
 
@@ -67,7 +67,7 @@ test('the worker registers its commands and panel requests and reconciles each b
   const out = await handlers.reconcile()
   assert.match(out, /Testbot: \d+ steps/)
   assert.match(out, /Ghost: failed/)
-  assert.deepEqual(cli.state.automations.map((a) => a.name), ['orca-goals: dream', 'orca-goals: study', 'orca-goals: skill-review', 'orca-goals: inbox-delivery'])
+  assert.deepEqual(cli.state.automations.map((a) => a.name), ['orca-goals: dream', 'orca-goals: study', 'orca-goals: skill-review', 'orca-goals: inbox-delivery', 'orca-goals: memory-upkeep'])
 })
 
 test('upgrade defaults restore panel and command controls for enrolled bots only', async () => {
@@ -89,9 +89,9 @@ test('upgrade defaults restore panel and command controls for enrolled bots only
     deactivate()
     const view = await upgraded.requests['mind.overview']({ refreshMirrors: false })
     assert.deepEqual(view.bots.map((b) => b.bot), [w.bot])
-    assert.match(await upgraded.handlers.pause(), /LegacyBot: paused 4 automations/)
+    assert.match(await upgraded.handlers.pause(), /LegacyBot: paused 5 automations/)
     assert.ok(cli.state.automations.every((a) => !a.enabled))
-    assert.match(await upgraded.handlers.resume(), /LegacyBot: resumed 4 automations/)
+    assert.match(await upgraded.handlers.resume(), /LegacyBot: resumed 5 automations/)
     assert.ok(cli.state.automations.every((a) => a.enabled))
     assert.match(await upgraded.handlers['dream-now'](), /LegacyBot: started/)
   }

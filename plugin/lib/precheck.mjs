@@ -97,11 +97,15 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   let state = readState(home, env)
   if (state.paused && !force) return { run: false, reason: 'paused' }
 
-  if (job === 'memory-upkeep' && !state.memoryUpkeep?.enabled) return { run: false, reason: 'plugin memory upkeep has no owner opt-in' }
+  if (job === 'memory-upkeep' && !readText(join(home, 'mind/VERSION'), null)) return { run: false, reason: 'bot is not enrolled' }
+  if (job === 'memory-upkeep' && state.memoryUpkeep?.enabled === false) return { run: false, reason: 'plugin memory upkeep is switched off for this bot' }
   if (job === 'memory-upkeep') {
     const native = await discoverNativeMemory(orca)
     updateState(home, s => ({ ...s, nativeMemory: native }), env)
-    if (state.memoryBank) publishMemory(home, env, now)
+    if (state.memoryBank) {
+      try { publishMemory(home, env, now) }
+      catch (error) { updateState(home, s => ({ ...s, memoryPublicationError: `Memory view refresh failed: ${error.message}` }), env) }
+    }
   }
   const automations = await orca.listAutomations()
   const mirrors = writeMirrors(home, botId, automations, { goalItems: goalItems(home, env), env })

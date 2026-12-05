@@ -4,7 +4,7 @@
 import { existsSync, readdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { DEFAULTS, apply, applyUnenroll, plan, planUnenroll, reconcileRuntime, runtimeStamp, runNow, setPaused } from './lib/enroll.mjs'
+import { DEFAULTS, apply, applyUnenroll, plan, planUnenroll, reconcileMemoryUpkeep, reconcileRuntime, runtimeStamp, runNow, setPaused } from './lib/enroll.mjs'
 import { writeMirrors } from './lib/mirror.mjs'
 import { createOrca } from './lib/orca.mjs'
 import { overview, statusFor } from './lib/overview.mjs'
@@ -101,14 +101,17 @@ export default function activate(orca, deps = {}) {
   }
   const expectedRuntime = runtimeStamp(pluginRoot)
   // Only homes carrying existing enrollment consent are eligible. This
-  // updates plugin-owned files, never enrolls a bot or edits its schedules.
+  // updates plugin-owned files and adds default-on upkeep, preserving existing schedules and explicit off switches.
   const runtimeErrors = {}
   const runtimeReady = (async () => {
     let settings
     try { settings = await readSettings(orca, env, true) }
     catch { return } // Never guess the selected bots for an automatic write.
     for (const bot of parseBots(settings.bots)) {
-      try { reconcileRuntime({ bot, pluginRoot, env }) }
+      try {
+        reconcileRuntime({ bot, pluginRoot, env })
+        await reconcileMemoryUpkeep({ bot, orca: cli, pluginRoot, settings, env })
+      }
       catch (err) { runtimeErrors[bot] = err.message; orca.log(`runtime ${bot}: ${err.message}`) }
     }
   })()

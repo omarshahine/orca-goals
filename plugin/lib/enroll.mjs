@@ -167,7 +167,8 @@ export async function plan({ bot, orca, pluginRoot, nodePath = null, settings = 
   // The node every job of this bot runs with, recorded so a check-in the bot
   // schedules from chat (goal_checkin_schedule) uses the same one.
   if (state.nodePath !== node) steps.push({ kind: 'record-node', nodePath: node })
-  for (const job of [...SYSTEM_JOBS, ...(state.memoryUpkeep?.enabled ? ['memory-upkeep'] : [])]) steps.push(...reconcileJob({ bot, botId, automations, job, spec: jobSpec(job, { bot, home, nodePath: node, settings, agent, platform }), applied: applied[job], paused }))
+  for (const job of [...SYSTEM_JOBS, ...(state.memoryUpkeep?.enabled !== false ? ['memory-upkeep'] : [])]) steps.push(...reconcileJob({ bot, botId, automations, job, spec: jobSpec(job, { bot, home, nodePath: node, settings, agent, platform }), applied: applied[job], paused }))
+  if (state.memoryUpkeep?.enabled === false) for (const a of findJob(automations, botId, jobName('memory-upkeep'))) steps.push({ kind: 'remove-automation', id: a.id, args: ['automations', 'remove', a.id] })
   steps.push(...reconcileCheckins({ bot, botId, home, automations, nodePath: node, settings, applied: applied[CHECKIN_JOB], paused, env, agent, platform }))
 
   // The MCP registration: added once, and replaced when its command moved
@@ -314,4 +315,21 @@ export async function applyUnenroll(p, { orca, env = process.env }) {
     done.push(s.kind)
   }
   return done
+}
+
+// Default-on additive job upgrade: existing schedules stay owner-controlled.
+export async function reconcileMemoryUpkeep({ bot, orca, pluginRoot, settings = {}, env = process.env }) {
+  const home = botHome(bot, env)
+  if (!existsSync(join(home, 'mind/VERSION'))) return false
+  const state = readState(home, env); const botId = botIdOf(home)
+  if (!botId) throw new Error('bot.json has no id')
+  const found = findJob(await orca.listAutomations(), botId, jobName('memory-upkeep'))
+  if (state.memoryUpkeep?.enabled === false) {
+    for (const a of found) await orca.call(['automations', 'remove', a.id])
+    return found.length > 0
+  }
+  if (found.length) return false
+  const spec = jobSpec('memory-upkeep', { bot, home, nodePath: state.nodePath || stableNode(settings.nodePath), settings, agent: botAgentOf(home) || 'claude' })
+  await orca.call(createArgs(bot, spec, { disabled: state.paused === true }))
+  return true
 }

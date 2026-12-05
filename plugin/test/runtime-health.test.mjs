@@ -28,7 +28,7 @@ test('upgraded bots retain report-only evidence until local job health exists', 
   activate(host, { cli, env: w.env })
   deactivate()
   for (status of ['completed', 'skipped_precheck']) {
-    const job = (await requests['mind.overview']({})).bots[0].jobs[0]
+    const job = (await requests['mind.overview']({})).bots[0].jobs.find(j => j.key === 'dream')
     assert.equal(job.health, null)
     assert.equal(job.lastRun.status, 'ok')
     assert.equal(job.lastRun.date, '2026-12-04')
@@ -144,7 +144,7 @@ for (const platform of ['darwin', 'win32']) test(`${platform}: interrupted templ
   assert.equal(readFileSync(join(w.home, 'mind/VERSION'), 'utf8').trim(), runtimeStamp(pluginRoot))
 })
 
-test('activation upgrades enrolled runtime without changing enrollment or automations', async () => {
+test('activation upgrades enrolled runtime and adds default memory upkeep without enrolling bots', async () => {
   const w = fakeWorld()
   mkdirSync(join(w.home, 'mind'), { recursive: true })
   writeFileSync(join(w.home, 'mind/VERSION'), '0.4.1')
@@ -155,7 +155,9 @@ test('activation upgrades enrolled runtime without changing enrollment or automa
   const b = (await requests['mind.overview']({ refreshMirrors: false })).bots[0]
   assert.equal(b.runtimeCompatible, true)
   assert.equal(b.version, b.expectedRuntime)
-  assert.equal(cli.calls.length, 0)
+  assert.equal(cli.state.automations.length, 1)
+  assert.equal(cli.state.automations[0].name, 'orca-goals: memory-upkeep')
+  assert.ok(cli.calls.every(args => args[0] === 'automations' && args[1] === 'create'))
 })
 
 test('an explicit empty bot selection prevents automatic runtime writes', async () => {

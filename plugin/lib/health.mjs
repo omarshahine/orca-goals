@@ -7,7 +7,7 @@ import { activeCoverageGaps, hasPendingCoverage } from './coverage.mjs'
 import { readState, updateState } from './state.mjs'
 
 export const healthKey = (job, goal) => goal ? `${job} ${goal}` : job
-const required = { 'memory-upkeep': ['mind/memory/world.md', 'mind/memory/experience.md', 'mind/memory/opinions.md'], dream: ['dreams/alignment/latest.md', 'USER.md'], study: ['goals/STUDYING.md'] }
+const required = { dream: ['dreams/alignment/latest.md', 'USER.md'], study: ['goals/STUDYING.md'] }
 
 export function pruneClosedGoalHealth(state) {
   const health = { ...(state.health || {}) }
@@ -18,6 +18,10 @@ export function pruneClosedGoalHealth(state) {
 }
 
 export function artifactSnapshot(home, job) {
+  if (job === 'memory-upkeep') {
+    const bank = readState(home).memoryBank
+    return { 'mind/memory/ledger': bank ? createHash('sha256').update(JSON.stringify(bank)).digest('hex') : null }
+  }
   return Object.fromEntries((required[job] || []).map(rel => {
     const text = readText(join(home, rel), null)
     return [rel, text === null ? null : createHash('sha256').update(text).digest('hex')]
@@ -78,6 +82,7 @@ export function jobHealth(home, key, run = null, env = process.env, now = Date.n
   if (facts?.status === 'awaiting_report' && now - facts.started > 3600000) return { ...facts, status: 'missing_report', reason: 'No final report after one hour; inspect Orca run history' }
   if (facts?.status === 'prechecking' && now - facts.started > 60000) return { ...facts, status: 'timeout', reason: 'Precheck did not finish within one minute' }
   if (['ok', 'no_change', 'quiet_skip'].includes(facts?.status)) {
+    if (key === 'memory-upkeep' && readState(home, env).memoryPublicationError) return { ...facts, status: 'source_failure', reason: readState(home, env).memoryPublicationError }
     if (key === 'memory-upkeep' && readState(home, env).memoryConflicts?.length) return { ...facts, status: 'source_failure', reason: 'Plugin memory projections have local edits; proposed views are in mind/memory/proposed/. Retrieval uses the authoritative claim ledger.' }
     if (key === 'dream' && Object.values(readState(home, env).reflection || {}).some(r => r.capacityWarning)) return { ...facts, status: 'blocked', reason: 'Owner corrections exceed the reflection claim budget; retained in full. Review with the owner.' }
     const warnings = key.startsWith('goal-checkin ') && readState(home, env).goals?.[key.slice(13)]?.checkinRecoveryWarnings
