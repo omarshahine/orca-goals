@@ -201,3 +201,28 @@ test('blocked due work does not retry already read evidence, but new evidence re
  orca.state.reads[chat.id].entries.push({ kind: 'message', role: 'user', text: 'I completed a new fixture exercise.' })
  assert.equal((await runPrecheck({ ...w, job: 'study', orca, now })).run, true)
 })
+
+test('a newly due topic unblocks an earlier quiet review block on its own date', async () => {
+ const w = world(); learning(w)
+ writeFileSync(join(w.home, 'goals/STUDYING.md'), readFileSync(join(w.home, 'goals/STUDYING.md'), 'utf8') + '\n### Later topic\n\n- Last evidence: Later fixture [chat:later]\n- Next review: 2026-12-10\n')
+ const orca = fakeOrca()
+ let clock = now
+ const tools = Object.fromEntries(allTools({ ...w, clock: () => clock }).map(t => [t.name, t.handler]))
+ assert.equal((await runPrecheck({ ...w, job: 'study', orca, now: clock })).run, true)
+ tools.run_report({ job: 'study', status: 'blocked', summary: 'First topic needs evidence' })
+ clock = new Date('2026-12-05T12:00:00Z')
+ assert.equal((await runPrecheck({ ...w, job: 'study', orca, now: clock })).run, false)
+ clock = new Date('2026-12-10T12:00:00Z')
+ assert.equal((await runPrecheck({ ...w, job: 'study', orca, now: clock })).run, true)
+ tools.run_report({ job: 'study', status: 'blocked', summary: 'Both due topics reviewed; waiting for evidence' })
+ clock = new Date('2026-12-11T12:00:00Z')
+ assert.equal((await runPrecheck({ ...w, job: 'study', orca, now: clock })).run, false)
+})
+test('an unverified ok report stays unverified when due work is blocked', async () => {
+ const w = world(); learning(w)
+ await runPrecheck({ ...w, job: 'study', orca: fakeOrca(), now })
+ updateState(w.home, s => ({ ...s, health: { ...s.health, study: { ...s.health.study, status: 'missing_report' } } }), w.env)
+ const tools = Object.fromEntries(allTools({ ...w, clock: () => now }).map(t => [t.name, t.handler]))
+ tools.run_report({ job: 'study', status: 'ok', summary: 'Completion has no matching precheck' })
+ assert.equal(readState(w.home, w.env).health.study.status, 'unverified')
+})
