@@ -178,6 +178,25 @@ export function researchProgress(home, env = process.env, now = new Date(), stat
 
 // Source probes are read-only and bounded; unchanged evidence needs no model.
 export const sourceFingerprint = result => researchHash([result.status, result.reason || null, result.records.map(r => [r.id, r.contentHash])])
+// Both model reads and quiet probes use this observation-chain contract.
+export function normalizeResearchSource(result, prior = null) {
+ const denied = ['scope_denied', 'forbidden', 'not_connected', 'signed_out', 'consent_required', 'connection_unavailable'].includes(result.reason) || Boolean(prior?.scopeHash && result.scopeHash != null && prior.scopeHash !== result.scopeHash)
+ const observations = new Map(denied ? [] : prior?.observations || [])
+ let changed = Boolean(prior?.changed)
+ for (const record of result.records) {
+  const identity = record.range ? `${record.id}:${researchHash(record.range)}` : record.id
+  if (observations.has(identity) && observations.get(identity) !== record.contentHash) changed = true
+  observations.set(identity, record.contentHash)
+ }
+ const omitted = (prior?.omitted || 0) + (result.omitted?.length || 0)
+ const complete = (result.status === 'complete' || result.reason === 'resumed remainder only') && !denied && !changed && !omitted
+ const status = complete ? 'complete' : denied ? 'unavailable' : result.status === 'complete' ? 'partial' : result.status
+ const reason = denied ? result.reason || 'source scope changed' : changed ? 'source changed during collection; restart the selected read' : omitted ? 'collection omitted source records' : complete ? null : result.reason
+ const retryable = ['timeout', 'rate_limited'].includes(result.reason)
+ const nextCursor = denied || changed ? null : result.nextCursor ?? (retryable ? prior?.nextCursor : null) ?? null
+ const citations = denied ? [] : [...new Set([...(prior?.citations || []), ...result.records.map(r => r.citation).filter(Boolean)])]
+ return { status, reason, scopeHash: result.scopeHash ?? prior?.scopeHash ?? null, observations: [...observations], omitted, changed, nextCursor, citations, fingerprint: sourceFingerprint({ status, reason, records: [...observations].map(([id, contentHash]) => ({ id, contentHash })) }) }
+}
 export async function reuseResearch(home, env, now, { bot, orca } = {}) {
  const goals = researchGoals(home, env); const day = localDate(now); const initial = ledger(readState(home, env)); const probes = {}; const deadline = Date.now() + 15000; let reads = 0
  for (const g of goals) {
@@ -186,9 +205,19 @@ export async function reuseResearch(home, env, now, { bot, orca } = {}) {
   if (g.sources.length && orca) {
    probes[g.slug] = {}
    for (const [index, scope] of g.sources.entries()) {
-    if (reads++ >= 20 || Date.now() >= deadline) break
-    const scoped = createSourceReader({ bot, orca, deadlineMs: Math.max(1, Math.min(5000, deadline - Date.now())), authorize: () => researchGoals(home, env).find(x => x.slug === g.slug)?.inputHash === g.inputHash ? { service: scope.service, account: scope.account ?? null, resources: [scope.resource] } : null })
-    probes[g.slug][index] = sourceFingerprint(await scoped.read({ service: scope.service, resource: scope.resource }))
+    let chain = null, characters = 0, records = 0
+    do {
+     if (reads >= 20 || Date.now() >= deadline || 256000 - characters < 64000 || records >= 1000) break
+     reads++
+     const scoped = createSourceReader({ bot, orca, maxCharacters: Math.min(64000, 256000 - characters), maxRecords: Math.min(100, 1000 - records), deadlineMs: Math.max(1, Math.min(5000, deadline - Date.now())), authorize: () => researchGoals(home, env).find(x => x.slug === g.slug)?.inputHash === g.inputHash ? { service: scope.service, account: scope.account ?? null, resources: [scope.resource] } : null })
+     const result = await scoped.read({ service: scope.service, resource: scope.resource, ...(chain ? { cursor: chain.nextCursor } : {}) })
+     characters += result.characters || 0; records += result.records.length
+     chain = normalizeResearchSource(result, chain)
+     // A terminal partial outcome can be unchanged too, but a budget-limited
+     // probe with a continuation cannot attest to its unread tail.
+     if (chain.nextCursor == null) { probes[g.slug][index] = chain.fingerprint; break }
+     if (['timeout', 'rate_limited'].includes(result.reason)) break
+    } while (true)
    }
   }
  }
