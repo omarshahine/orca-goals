@@ -20,6 +20,7 @@ export function studyInputs(home, env, now) {
     const entries = [...topics.entries()].filter(([key]) => key.startsWith(`${g.slug}:`)).map(([, value]) => value)
     return !entries.length || entries.some(t => !t.nextReview || t.nextReview <= localDate(now))
   })
-  const fingerprint = createHash('sha256').update(JSON.stringify(goals.map(g => [g.slug, readText(join(home, 'goals', g.slug, 'GOAL.md'), '')]))).digest('hex')
-  return { goals, topics, due, fingerprint }
+  const fingerprint = createHash('sha256').update(JSON.stringify(goals.map(g => [g.slug, g.checkin, readText(join(home, 'goals', g.slug, 'GOAL.md'), '')]))).digest('hex')
+  const dueFingerprint = createHash('sha256').update(JSON.stringify([fingerprint, text])).digest('hex')
+  return { goals, topics, due, fingerprint, dueFingerprint }
 }

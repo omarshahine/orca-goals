@@ -144,3 +144,60 @@ test('corrupt cached text is reread and force/backfill keep their explicit read 
  const empty = world()
  assert.equal((await runPrecheck({ ...empty, job: 'study', orca: fakeOrca(), now, force: true })).run, true)
 })
+
+test('context-only Study acknowledgement stays quiet and healthy after text retention', async () => {
+ const { jobHealth } = await import('../lib/health.mjs')
+ const w = world(); const orca = fakeOrca({ chats: [structuredClone(chat)] })
+ orca.state.reads[chat.id] = { entries: [{ kind: 'message', role: 'user', text: '──── From: RUN:FIXTURE (status) ────\nContext only.' }] }
+ const first = await runPrecheck({ ...w, job: 'study', orca, now })
+ assert.equal(first.run, false)
+ assert.equal(jobHealth(w.home, 'study', null, w.env).status, 'quiet_skip')
+ const later = new Date(now.getTime() + 15 * 86400000)
+ assert.equal((await runPrecheck({ ...w, job: 'study', orca, now: later })).run, false)
+ assert.equal(jobHealth(w.home, 'study', null, w.env, later.getTime()).status, 'quiet_skip')
+ assert.ok(!readState(w.home, w.env).coverage.retention?.jobs?.includes('study'))
+})
+for (const noTopics of [false, true]) test(`quiet due work runs once and blocks until input changes (${noTopics ? 'no topics' : 'overdue'})`, async () => {
+ const w = world(); learning(w)
+ if (noTopics) writeFileSync(join(w.home, 'goals/STUDYING.md'), '# Studying\n\nNo topics yet.\n')
+ const orca = fakeOrca()
+ const tools = Object.fromEntries(allTools({ ...w, clock: () => now }).map(t => [t.name, t.handler]))
+ assert.equal((await runPrecheck({ ...w, job: 'study', orca, now })).run, true)
+ tools.run_report({ job: 'study', status: 'ok', no_change: true, summary: 'No new evidence to act on' })
+ assert.equal(readState(w.home, w.env).pendingJobInputs?.study, undefined)
+ for (let day = 1; day <= 2; day++) {
+  const result = await runPrecheck({ ...w, job: 'study', orca, now: new Date(now.getTime() + day * 86400000) })
+  assert.equal(result.run, false)
+  assert.equal(result.precheck.status, 'blocked')
+  assert.match(result.reason, /blocked/)
+ }
+ writeFileSync(join(w.home, 'goals/STUDYING.md'), readFileSync(join(w.home, 'goals/STUDYING.md'), 'utf8') + '\nNew evidence or topic note.\n')
+ assert.equal((await runPrecheck({ ...w, job: 'study', orca, now })).run, true)
+ tools.run_report({ job: 'study', status: 'blocked', summary: 'No actionable evidence yet' })
+ updateState(w.home, s => ({ ...s, goals: { ...s.goals, fixture: { title: 'Fixture learning', kind: 'learning', status: 'active', item: 7, checkin: 'FREQ=DAILY;BYHOUR=10' } } }), w.env)
+ assert.equal((await runPrecheck({ ...w, job: 'study', orca, now })).run, true, 'a changed schedule unblocks a due review')
+})
+test('skill-review leaves automation-only work outcomes out of its transport budget', async () => {
+ const w = world()
+ const orca = fakeOrca({ chats: [{ ...chat, title: 'Fixture build run 1', lastAsked: 'Build fixture' }], automations: [{ name: 'Fixture build', prompt: 'Build fixture' }] })
+ orca.state.reads[chat.id] = { entries: [{ kind: 'message', role: 'assistant', text: 'Fixture build completed.' }] }
+ await runPrecheck({ ...w, job: 'skill-review', orca, now })
+ assert.equal(orca.calls.filter(c => c[0] === 'agent').length, 0)
+})
+
+
+test('blocked due work does not retry already read evidence, but new evidence resumes it', async () => {
+ const w = world(); learning(w)
+ const orca = fakeOrca({ chats: [structuredClone(chat)] })
+ orca.state.reads[chat.id] = { entries: [{ kind: 'message', role: 'user', text: 'No new progress on fixtures.' }] }
+ const first = await runPrecheck({ ...w, job: 'study', orca, now })
+ const tools = Object.fromEntries(allTools({ ...w, clock: () => now }).map(t => [t.name, t.handler]))
+ const batch = tools.digest_read({ job: 'study' })
+ for (const chunk of batch.chunks) tools.digest_read({ job: 'study', batch: batch.id, chunk: chunk.id })
+ tools.run_report({ job: 'study', status: 'blocked', summary: 'Need new learning evidence', coverage_batch: first.digest.coverage })
+ assert.equal((await runPrecheck({ ...w, job: 'study', orca, now })).run, false)
+ assert.deepEqual(readState(w.home, w.env).coverage.jobs.study.offsets, {}, 'blocked work does not pretend its evidence was processed')
+ orca.state.chats[0].lastActivityAt++
+ orca.state.reads[chat.id].entries.push({ kind: 'message', role: 'user', text: 'I completed a new fixture exercise.' })
+ assert.equal((await runPrecheck({ ...w, job: 'study', orca, now })).run, true)
+})

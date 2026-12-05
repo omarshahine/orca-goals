@@ -79,12 +79,14 @@ export function collect(home, sinceMs, env = process.env, options = {}) {
   sessions.cacheHits = 0
   for (const f of files) {
     const p = join(dir, f)
+    let stat
     try {
-      if (statSync(p).mtimeMs <= sinceMs) continue
+      stat = statSync(p)
+      if (stat.mtimeMs <= sinceMs) continue
     } catch {
       continue
     }
-    const version = `claude:${statSync(p).mtimeMs}:${statSync(p).size}`
+    const version = `claude:${stat.mtimeMs}:${stat.size}`
     const cached = options.cachedSession?.(f.slice(0, -6), version, sinceMs)
     const s = cached || readSession(p, sinceMs, options)
     if (cached) sessions.cacheHits++

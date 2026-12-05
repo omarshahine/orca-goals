@@ -37,7 +37,7 @@ export async function trackedPrecheck(opts, run) {
   recordPrecheck(home, job, goal, { ...base, status: 'prechecking', reason: 'collecting inputs' }, env)
   try {
     const result = await run()
-    const status = result.run ? 'awaiting_report' : result.sessions?.deferred > 0 ? 'unread_backlog' : 'quiet_skip'
+    const status = result.run ? 'awaiting_report' : result.blocked ? 'blocked' : result.sessions?.deferred > 0 ? 'unread_backlog' : 'quiet_skip'
     const facts = recordPrecheck(home, job, goal, { ...base, status, reason: result.reason, elapsedMs: Date.now() - started, metrics: { ...(result.sessions || {}), digestBytes: result.digest ? Buffer.byteLength(readText(result.digest.path, ''), 'utf8') : 0, omittedFrom: result.digest?.omittedFrom ?? null, backlogCharacters: result.digest?.backlog?.characters ?? 0, oldestUnread: result.digest?.backlog?.oldest ?? null, oldestUnreadBasis: result.digest?.backlog?.oldestBasis ?? null, historyGaps: result.digest?.gaps ?? 0, coverageBatch: result.digest?.coverage ?? null } }, env)
     return { ...result, precheck: facts }
   } catch (err) {

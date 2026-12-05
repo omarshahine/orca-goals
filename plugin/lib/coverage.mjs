@@ -351,6 +351,21 @@ export function writeCoverageDigest(home, job, sinceMs, { sessions, now = new Da
   return { path, rel, sessions: sessions.length, messages: new Set(batch.chunks.flatMap(ranges).map(c => c.source)).size, chunks: batch.chunks.length, omittedFrom: batch.backlog.oldest, read: [], coverage: batch.id, backlog: batch.backlog, gaps: batch.gaps.length }
 }
 
+// A relevance skip acknowledges classified context, not model processing.
+export function acknowledgeStudyContext(home, batchId, env = process.env) {
+  updateState(home, s => {
+    const coverage = s.coverage
+    const progress = coverage?.jobs?.study
+    const batch = coverage?.batches?.[batchId]
+    if (!batch || progress?.pending !== batchId || batch.revision !== progress.revision) throw new Error('Study coverage changed during relevance check; retry')
+    const offsets = { ...progress.offsets }
+    for (const source of Object.values(coverage.sources)) if (inScope(source, 'study', progress) && !['human-request', 'bot-response', 'legacy-context'].includes(source.provenance)) offsets[source.id] = source.length
+    const batches = { ...coverage.batches }
+    delete batches[batchId]
+    return { ...s, coverage: { ...coverage, jobs: { ...coverage.jobs, study: { ...progress, offsets, pending: null, revision: progress.revision + 1 } }, batches, receipts: { ...coverage.receipts, study: {} } } }
+  }, env)
+}
+
 export function hasPendingCoverage(home, job, env = process.env) {
   if (!JOBS.has(job)) return false
   const coverage = readState(home, env).coverage

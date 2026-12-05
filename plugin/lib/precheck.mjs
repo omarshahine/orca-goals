@@ -3,7 +3,7 @@
 import { join } from 'node:path'
 import { collect, collectFromOrca, readBudget, readConcurrency, prune, automationOf, humanInRun } from './digest.mjs'
 import { appendInHome, botAgentOf, readJson, readText, writeInHome } from './files.mjs'
-import { hasPendingCoverage, maintainCoverage, writeCoverageDigest, cachedSession } from './coverage.mjs'
+import { hasPendingCoverage, maintainCoverage, writeCoverageDigest, cachedSession, acknowledgeStudyContext } from './coverage.mjs'
 import { writeMirrors } from './mirror.mjs'
 import { JOB_PREFIX } from './paths.mjs'
 import { readState, updateState } from './state.mjs'
@@ -146,12 +146,14 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   }
   if (backfill && agent === 'claude') throw new Error('backfill is for bots read through Orca (Codex, Copilot); a Claude bot reads its transcripts directly')
   const study = job === 'study' ? studyInputs(home, env, now) : null
-  const changedGoals = study?.goals.length && study.fingerprint !== state.jobInputs?.study
-  const dueWork = study?.due || changedGoals
+  const dueBlocked = study?.due && state.studyDueChecked?.blocked && state.studyDueChecked.goalFingerprint === study.fingerprint && state.studyDueChecked.fingerprint === study.dueFingerprint
+  const changedGoals = !dueBlocked && study?.goals.length && study.fingerprint !== state.jobInputs?.study
+  const dueWork = (study?.due && !dueBlocked) || changedGoals
+  const quietReason = dueBlocked ? 'learning review blocked: no new evidence or topics' : study ? 'no relevant Study work or new signal' : 'no new activity'
   const pendingCoverage = hasPendingCoverage(home, job, env)
   if (activity <= watermark && !force && !backfill && !pendingCoverage && !dueWork) {
     if (study && !study.goals.length) emptyStudy(home, env)
-    return { run: false, reason: study ? 'no relevant Study work or new signal' : 'no new activity', mirrors }
+    return { run: false, reason: quietReason, blocked: Boolean(dueBlocked), mirrors }
   }
 
   const readAt = (state.readAt || {})[job] || null
@@ -180,7 +182,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
           onProgress,
           fullText: true,
           fair: true,
-          includeWorkOutcomes: job === 'study' || job === 'skill-review',
+          includeWorkOutcomes: job === 'study',
           cachedSession: backfill ? null : (id, version, since) => cachedSession(home, id, version, since, env),
         })
   let sessionMetrics = sessions ? { read: sessions.readCount, skipped: sessions.skipped, deferred: sessions.deferred, automationRuns: sessions.automationRuns, cacheHits: sessions.cacheHits } : null
@@ -197,10 +199,12 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   if (study && !force && !backfill && !bf && !dueWork) {
     const coverage = readState(home, env).coverage
     const progress = coverage.jobs.study
-    const relevant = Object.values(coverage.sources).some(s => (!s.onlyJob || s.onlyJob === 'study') && (s.onlyJob || s.at > progress.since) && (progress.offsets[s.id] || 0) < s.length && ['human-request', 'bot-response', 'legacy-context'].includes(s.provenance))
+    const relevant = Object.values(coverage.sources).some(s => (!s.onlyJob || s.onlyJob === 'study') && (s.onlyJob || s.at > progress.since) && (progress.offsets[s.id] || 0) < s.length && (!dueBlocked || (state.studyDueChecked.sources?.[s.id] || 0) < s.length) && ['human-request', 'bot-response', 'legacy-context'].includes(s.provenance))
     if (!relevant && !Object.values(coverage.recovery || {}).some(g => !g.onlyJob || g.onlyJob === 'study') && !sessions?.skipped && !sessions?.deferred) {
+      acknowledgeStudyContext(home, digest.coverage, env)
       if (!study.goals.length) emptyStudy(home, env)
-      return { run: false, reason: 'no relevant Study work or new signal', mirrors, sessions: sessionMetrics }
+      updateState(home, s => ({ ...s, watermarks: { ...s.watermarks, study: Math.max(s.watermarks.study || 0, activity) } }), env)
+      return { run: false, reason: quietReason, blocked: Boolean(dueBlocked), mirrors, sessions: sessionMetrics }
     }
   }
   // Legacy watermarks describe collection only. Unread or deferred chats

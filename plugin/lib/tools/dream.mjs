@@ -11,6 +11,7 @@ import { localDate } from '../paths.mjs'
 import { parseReportName, reportBase } from '../reports.mjs'
 import { readState, updateState } from '../state.mjs'
 import { finishCoverageState } from '../coverage.mjs'
+import { studyInputs } from '../study-inputs.mjs'
 import { completionCheck, healthKey, pruneClosedGoalHealth } from '../health.mjs'
 import { deliveryCommand, enqueueDecision, enqueueLead, pendingDecisions, prepareDelivery, seedLeadInbox } from '../inbox.mjs'
 
@@ -146,6 +147,10 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       if (typeof no_change !== 'boolean') throw new Error('no_change must be boolean')
       const verified = status === 'ok' && completionCheck(home, job, goal, no_change, env)
       if (status === 'ok' && coverage_batch && !finishCoverageState(readState(home, env), job, coverage_batch, session.coverageOwner).complete) throw new Error('read and consume every selected digest chunk before reporting this coverage batch complete')
+      const reviewedStudySources = {}
+      if (job === 'study' && coverage_batch) for (const chunk of readState(home, env).coverage?.batches?.[coverage_batch]?.chunks || []) {
+        if (session.readChunks?.has(`${job}:${coverage_batch}:${chunk.id}`)) for (const range of chunk.ranges || [chunk]) reviewedStudySources[range.source] = Math.max(reviewedStudySources[range.source] || 0, range.to)
+      }
       if (status !== 'ok') {
         for (const key of session.readChunks || []) if (key.startsWith(`${job}:`)) session.readChunks.delete(key)
         updateState(home, s => s.coverage ? ({ ...s, coverage: { ...s.coverage, receipts: { ...(s.coverage.receipts || {}), [job]: Object.fromEntries(Object.entries(s.coverage.receipts?.[job] || {}).filter(([, r]) => r.owner !== session.coverageOwner)) } } }) : s, env)
@@ -231,14 +236,24 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
               next.pendingRead = { ...(s.pendingRead || {}) }
               delete next.pendingRead[job]
             }
-            if (status === 'ok' && advanceLegacy && next.pendingJobInputs?.[job]) next.jobInputs = { ...next.jobInputs, [job]: next.pendingJobInputs[job] }
+            let studyBlocked = false
+            if (advanceLegacy && next.pendingJobInputs?.[job]) {
+              if (status === 'ok') next.jobInputs = { ...next.jobInputs, [job]: next.pendingJobInputs[job] }
+              if (job === 'study' && ['ok', 'blocked'].includes(status)) {
+                const current = studyInputs(home, env, now)
+                studyBlocked = current.due
+                next.studyDueChecked = { fingerprint: current.dueFingerprint, goalFingerprint: next.pendingJobInputs[job], sources: reviewedStudySources, blocked: studyBlocked }
+              }
+              next.pendingJobInputs = { ...next.pendingJobInputs }
+              delete next.pendingJobInputs[job]
+            }
             const key = healthKey(job, goal)
             const metrics = { ...(next.health?.[key]?.metrics || {}) }
             if (status === 'ok' && coverage_batch && advanceLegacy) {
               const batch = next.coverage.batches[coverage_batch]
               Object.assign(metrics, { coverageBatch: batch.id, omittedFrom: batch.backlog.oldest, backlogCharacters: batch.backlog.characters, oldestUnread: batch.backlog.oldest, oldestUnreadBasis: batch.backlog.oldestBasis })
             }
-            const healthStatus = status !== 'ok' ? status : verified || (no_change ? 'no_change' : 'unverified')
+            const healthStatus = studyBlocked ? 'blocked' : status !== 'ok' ? status : verified || (no_change ? 'no_change' : 'unverified')
             return pruneClosedGoalHealth({ ...next, health: { ...(next.health || {}), [key]: { ...(next.health?.[key] || { started: now.getTime() }), finished: now.getTime(), status: healthStatus, reason: summary.trim(), report: rel, metrics, retries: session.toolErrors || 0 } } })
           },
           env,
