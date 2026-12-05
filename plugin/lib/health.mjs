@@ -18,6 +18,10 @@ export function pruneClosedGoalHealth(state) {
 }
 
 export function artifactSnapshot(home, job, env = process.env) {
+  if (job === 'relationships') {
+    const bank = readState(home, env).relationships
+    return { 'mind/relationships/ledger': bank ? createHash('sha256').update(JSON.stringify(bank)).digest('hex') : null }
+  }
   if (job === 'memory-upkeep') {
     const bank = readState(home, env).memoryBank
     return { 'mind/memory/ledger': bank ? createHash('sha256').update(JSON.stringify(bank)).digest('hex') : null }
@@ -63,6 +67,7 @@ export function completionCheck(home, job, goal, noChange, env = process.env) {
 export function jobHealth(home, key, run = null, env = process.env, now = Date.now()) {
   const state = readState(home, env)
   const facts = state.health?.[key] || null
+  if (key === 'relationships' && (state.relationshipUpkeepError || state.relationshipPublicationError || state.relationshipConflicts?.length) && (!facts || ['ok', 'no_change', 'quiet_skip'].includes(facts.status))) return { ...facts, status: 'source_failure', reason: state.relationshipUpkeepError || state.relationshipPublicationError || 'Relationship pages have local edits; see mind/relationships/proposed/.' }
   if (key === 'memory-upkeep' && state.memoryUpkeepError && (!facts || ['ok', 'no_change', 'quiet_skip'].includes(facts.status))) return { ...facts, status: 'source_failure', reason: state.memoryUpkeepError }
   // Legacy runtimes wrote reports without structured health records.
   if (!facts) return null

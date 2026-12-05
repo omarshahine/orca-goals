@@ -32,6 +32,21 @@ function checkedLedger(state) {
 const validId = id => typeof id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(id) && !['__proto__', 'constructor', 'prototype'].includes(id)
 const visibleClaim = (c, bank) => ({ ...c, history: (c.history || []).filter(prior => !bank.excludedTexts?.[textKey(prior)]) })
 const active = (c, bank, day) => !c.supersededBy && !bank.excludedTexts?.[textKey(c)] && !bank.exclusions[key(c)] && !bank.excludedIds?.[c.id] && (!c.valid_until || c.valid_until >= day)
+// State-bound evidence lookup for projections, with the same exclusion rules as retrieval.
+export function memoryEvidenceReader(state, now = new Date()) {
+  const bank = checkedLedger(state)
+  return id => {
+    const seen = new Set()
+    let c = Object.hasOwn(bank.claims, id) ? bank.claims[id] : null
+    while (c?.supersededBy && !seen.has(c.id)) {
+      seen.add(c.id)
+      const next = bank.claims[c.supersededBy]
+      if (!next || next.scope !== c.scope) return null
+      c = next
+    }
+    return c && active(c, bank, localDate(now)) ? visibleClaim(c, bank) : null
+  }
+}
 export function parseMemoryClaim(value, i, day) {
   if (!MEMORY_BANKS.includes(value?.bank)) throw new Error('claim bank must be world, experience or opinions')
   if (typeof value.scope !== 'string' || !value.scope.trim() || value.scope.length > 200 || /[\r\n]/.test(value.scope)) throw new Error('claim scope must be an explicit one-line source scope')
@@ -70,7 +85,7 @@ export function previewMemoryUpdate(home, args, env = process.env, now = new Dat
 }
 
 function compactMemory(home, bank, state, env, now, previewPins = [], preview = false) {
-  const protectedIds = new Set([...previewPins, ...Object.values(state.approvals || {}).filter(a => a.action?.startsWith('memory:')).flatMap(a => [a.action.slice(7), ...(Array.isArray(a.pins) ? a.pins : [])])])
+  const protectedIds = new Set([...previewPins, ...Object.values(state.approvals || {}).flatMap(a => [...(a.action?.startsWith('memory:') ? [a.action.slice(7)] : []), ...(Array.isArray(a.pins) ? a.pins : [])])])
   const rank = c => c.valid_until && c.valid_until < localDate(now) ? 0 : c.supersededBy ? 1 : 2
   const candidates = Object.values(bank.claims).filter(c => c.kind !== 'correction' && !bank.excludedIds?.[c.id] && !bank.excludedTexts?.[textKey(c)] && !protectedIds.has(c.id)).sort((a, b) => rank(a) - rank(b) || a.date.localeCompare(b.date) || a.id.localeCompare(b.id))
   for (const c of candidates) {

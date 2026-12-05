@@ -155,7 +155,7 @@ test('activation upgrades enrolled runtime and adds default memory upkeep withou
   const b = (await requests['mind.overview']({ refreshMirrors: false })).bots[0]
   assert.equal(b.runtimeCompatible, true)
   assert.equal(b.version, b.expectedRuntime)
-  assert.equal(cli.state.automations.length, 1)
+  assert.equal(cli.state.automations.length, 2)
   assert.equal(cli.state.automations[0].name, 'orca-goals: memory-upkeep')
   assert.ok(cli.calls.every(args => args[0] === 'automations' && args[1] === 'create'))
 })

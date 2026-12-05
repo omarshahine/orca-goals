@@ -93,6 +93,7 @@ export function precheckCommand({ nodePath, home, bot, job, goal = null, platfor
 }
 
 const TRIGGERS = {
+  relationships: () => 'FREQ=HOURLY;BYMINUTE=30',
   'memory-upkeep': () => 'FREQ=HOURLY;BYMINUTE=15',
   dream: (s) => rrule(s.dreamTime),
   study: (s) => rrule(s.studyTime),
