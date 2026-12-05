@@ -603,3 +603,25 @@ test('continuation reports emit each message and memory-removal identity only on
   assert.deepEqual(Object.keys(readState(w.home, w.env).inbox).sort(), ids)
   assert.doesNotMatch(readFileSync(join(w.home, second.report), 'utf8'), /Proposed MEMORY.md removals|Fixture fact/)
 })
+
+
+for (const status of ['failed', 'blocked']) test(`${status} reports never label batch coverage as processed`, async () => {
+  const { allTools } = await import('../lib/tools/index.mjs')
+  const { readState } = await import('../lib/state.mjs')
+  const { readFileSync } = await import('node:fs')
+  const { join } = await import('node:path')
+  const w = fakeWorld()
+  archiveSources(w.home, [sources()[1]], w.env)
+  const batch = prepareCoverage(w.home, 'dream', { env: w.env })
+  const tools = Object.fromEntries(allTools({ ...w }).map(t => [t.name, t.handler]))
+  for (const chunk of batch.chunks) {
+    tools.digest_read({ job: 'dream', batch: batch.id, chunk: chunk.id })
+    tools.digest_consume({ job: 'dream', batch: batch.id, chunk: chunk.id })
+  }
+  const report = tools.run_report({ job: 'dream', status, summary: 'No completed processing', coverage_batch: batch.id })
+  const text = readFileSync(join(w.home, report.report), 'utf8')
+  assert.ok(text.includes(`## Not processed: report ${status}`))
+  assert.doesNotMatch(text, /## Processed source coverage/)
+  assert.deepEqual(readState(w.home, w.env).coverage.jobs.dream.offsets, {})
+  assert.equal(readState(w.home, w.env).coverage.batches[batch.id].finished, undefined)
+})

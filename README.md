@@ -101,7 +101,7 @@ Digest chunks pack multiple message ranges into a 4,000-character text budget, p
 
 ## Operations and recovery
 
-Job health distinguishes quiet skips, unread input, failed reads, consent failures, timeouts and missing final reports. The panel shows the copied runtime stamp and flags an incomplete upgrade. Older reports remain visible as report-only evidence when structured history is unavailable. Background tools count recovered errors in the current MCP session. Dream and Study must write their required artifacts before reporting success, or explicitly report `no_change: true` after reviewing the evidence. A report without a matching precheck is unverified.
+Job health distinguishes quiet skips, unread input, history gaps (`history_gap`), failed reads, consent failures, timeouts and missing final reports. The panel shows the copied runtime stamp and flags an incomplete upgrade. Older reports remain visible as report-only evidence when structured history is unavailable. Background tools count recovered errors in the current MCP session. Dream and Study must write their required artifacts before reporting success, or explicitly report `no_change: true` after reviewing the evidence. A report without a matching precheck is unverified.
 
 Prechecks normally read within a time budget and catch up across runs. For Codex or Copilot bots, the first Dream and Study look back 48 hours; Skill review looks back seven days. If you need older context, run a one-time backfill from a source checkout on the bot's host:
 
