@@ -9,6 +9,7 @@ import { githubActions } from '../github-actions.mjs'
 import { readState, updateState } from '../state.mjs'
 import { readGoal, inputState } from './goals.mjs'
 
+const sameName = (a, b) => typeof a === 'string' && typeof b === 'string' && a.toLowerCase() === b.toLowerCase()
 const KINDS = ['github.issue_comment', 'github.issue_add_labels']
 const hash = value => createHash('sha256').update(typeof value === 'string' ? value : JSON.stringify(value)).digest('hex')
 const planHash = (home, slug) => hash(readText(join(home, 'goals', slug, 'GOAL.md'), ''))
@@ -32,7 +33,7 @@ function config(args, home, env, now) {
   if (!Array.isArray(labels) || labels.length > 20 || !labels.every(x => typeof x === 'string' && x.trim() && x.length <= 50 && !/[\r\n]/.test(x))) throw new Error('labels must be exact label names, at most 20')
   if (args.kind === KINDS[1] && !labels.length) throw new Error('a label grant requires allowed labels')
   if (args.kind === KINDS[0] && labels.length) throw new Error('comment grants do not authorize labels')
-  return { slug: g.slug, kind: args.kind, repository: args.repository.toLowerCase(), issues: [...new Set(args.issues)].sort((a, b) => a - b), account: args.account.toLowerCase(), labels: [...new Set(labels)].sort(), expires_at: new Date(expires).toISOString(), max_actions: args.max_actions, goalHash: planHash(home, g.slug), item: g.item }
+  return { slug: g.slug, kind: args.kind, repository: args.repository.toLowerCase(), issues: [...new Set(args.issues)].sort((a, b) => a - b), account: args.account, labels: [...new Set(labels)].sort(), expires_at: new Date(expires).toISOString(), max_actions: args.max_actions, goalHash: planHash(home, g.slug), item: g.item }
 }
 function payload(args, grant) {
   if (typeof args.repository !== 'string' || args.repository.toLowerCase() !== grant.repository || !grant.issues.includes(args.issue)) throw new Error('target is outside the approved grant scope')
@@ -40,7 +41,7 @@ function payload(args, grant) {
     if (typeof args.body !== 'string' || !args.body.trim() || args.body.length > 4000 || args.labels !== undefined || args.body.includes('orca-goals-action:')) throw new Error('comment payload requires body only, maximum 4000 characters')
     return { body: args.body.trim() }
   }
-  if (args.body !== undefined || !Array.isArray(args.labels) || !args.labels.length || !args.labels.every(x => grant.labels.includes(x))) throw new Error('label payload must stay within the approved labels')
+  if (args.body !== undefined || !Array.isArray(args.labels) || !args.labels.length || !args.labels.every(x => grant.labels.some(label => sameName(label, x)))) throw new Error('label payload must stay within the approved labels')
   return { labels: [...new Set(args.labels)].sort() }
 }
 function record(home, id, env) {
@@ -50,7 +51,7 @@ function record(home, id, env) {
 function boundedActions(home, actions) {
   const entries = Object.entries(actions)
   while (entries.length > 128) {
-    const prune = entries.findIndex(([id, a]) => ['confirmed', 'abandoned'].includes(a.status) && readJson(join(home, receiptPath(id)), null)?.signature === a.signature)
+    const prune = entries.findIndex(([id, a]) => ['confirmed', 'abandoned', 'failed'].includes(a.status) && readJson(join(home, receiptPath(id)), null)?.signature === a.signature)
     if (prune < 0) throw new Error('resolve pending action receipts before executing more actions')
     entries.splice(prune, 1)
   }
@@ -61,10 +62,10 @@ function persist(home, action, env) {
   updateState(home, s => {
     const current = s.actions?.[action.id] || readJson(join(home, receiptPath(action.id)), null)
     if (current && current.signature !== action.signature) throw new Error('action receipt signature changed')
-    saved = current && ['confirmed', 'abandoned'].includes(current.status) ? current : action
+    saved = current && ['confirmed', 'abandoned', 'failed'].includes(current.status) ? current : action
     return { ...s, actions: boundedActions(home, { ...s.actions, [action.id]: saved }) }
   }, env)
-  if (['confirmed', 'abandoned'].includes(saved.status)) createAtomicExclusiveInHome(home, receiptPath(saved.id), JSON.stringify(saved) + '\n', env)
+  if (['confirmed', 'abandoned', 'failed'].includes(saved.status)) createAtomicExclusiveInHome(home, receiptPath(saved.id), JSON.stringify(saved) + '\n', env)
   return saved
 }
 function assertSnapshot(home, s, args, env, session) {
@@ -81,7 +82,7 @@ export function actionTools({ bot, home, env = process.env, clock = () => new Da
   const api = () => github || (github = githubActions(env))
   const account = async expected => {
     const client = api().forAccount ? await api().forAccount(expected) : api()
-    if ((await client.request('GET', 'user'))?.login?.toLowerCase() !== expected) throw new Error('GitHub account differs from the approved account; no action was dispatched')
+    if (!sameName((await client.request('GET', 'user'))?.login, expected)) throw new Error('GitHub account differs from the approved account; no action was dispatched')
     return client
   }
   const base = { slug: { type: 'string' } }
@@ -126,7 +127,7 @@ export function actionTools({ bot, home, env = process.env, clock = () => new Da
     },
     {
       name: 'goal_action_execute',
-      description: 'Execute a saved-evidence action within an owner-approved kind/scope/budget, from a cadence-bound check-in snapshot. One immutable action per target/kind/occurrence. Returns confirmed or uncertain; uncertainty never authorizes another write. Other outward tools remain forbidden.',
+      description: 'Execute a saved-evidence action within an owner-approved kind/scope/budget, from a cadence-bound check-in snapshot. One immutable action per target/kind/occurrence. Returns the durable confirmed, failed, uncertain or abandoned status. Definite rejections are failed; uncertainty never authorizes another write. Other outward tools remain forbidden.',
       inputSchema: { type: 'object', properties: { ...base, grant_id: { type: 'string' }, run_id: { type: 'string' }, expected_revision: { type: 'integer' }, repository: { type: 'string' }, issue: { type: 'integer' }, body: { type: 'string' }, labels: { type: 'array', items: { type: 'string' } }, inputs: { type: 'array', items: { type: 'string' } } }, required: ['slug', 'grant_id', 'run_id', 'expected_revision', 'repository', 'issue', 'inputs'] },
       handler: async args => {
         let state = readState(home, env)
@@ -141,7 +142,7 @@ export function actionTools({ bot, home, env = process.env, clock = () => new Da
         if (prior) { if (prior.signature !== signature) throw new Error('this cadence action already has a different payload'); return prior }
         const context = session.actionCheckins.get(args.slug)
         const runs = await cli().automationRuns(context.automationId)
-        if (!runs?.some(r => r.id === context.runId && r.chatSessionId === context.sessionId && r.automationId === context.automationId && ['dispatching', 'dispatched', 'running'].includes(r.status))) throw new Error('goal-checkin run is no longer active; no action was dispatched')
+        if (!runs?.some(r => r.id === context.runId && r.chatSessionId === context.sessionId && r.automationId === context.automationId && ['dispatching', 'dispatched'].includes(r.status))) throw new Error('goal-checkin run is no longer active; no action was dispatched')
         const client = await account(grant.account)
         let claimed = false; let action
         updateState(home, s => {
@@ -162,13 +163,19 @@ export function actionTools({ bot, home, env = process.env, clock = () => new Da
           const path = `repos/${grant.repository}/issues/${args.issue}/${grant.kind === KINDS[0] ? 'comments' : 'labels'}`
           const sent = grant.kind === KINDS[0] ? { body: `${body.body}\n\n<!-- orca-goals-action:${id} -->` } : body
           const response = await client.request('POST', path, sent)
-          if (grant.kind === KINDS[0] ? !Number.isSafeInteger(response?.id) || response.body !== sent.body || response.user?.login?.toLowerCase() !== grant.account : !Array.isArray(response) || !body.labels.every(label => response.some(x => x.name === label))) throw new Error('provider outcome was not verified')
+          if (grant.kind === KINDS[0] ? !Number.isSafeInteger(response?.id) || response.body !== sent.body || !sameName(response.user?.login, grant.account) : !Array.isArray(response) || !body.labels.every(label => response.some(x => sameName(x.name, label)))) throw new Error('provider outcome was not verified')
           return persist(home, { ...action, status: 'confirmed', reason: null, result: grant.kind === KINDS[0] ? { comment_id: response.id, url: response.html_url } : { labels: body.labels } }, env)
-        } catch {
-          // A timeout or local receipt failure cannot prove the write did not happen.
-          const uncertain = { ...action, reason: 'Provider write or receipt recording uncertain; use goal_action_recover. Never dispatch again for this occurrence.' }
-          try { persist(home, uncertain, env) } catch {}
-          return uncertain
+        } catch (err) {
+          const outcome = err.definitive === true
+            ? { ...action, status: 'failed', reason: `GitHub rejected the request (${err.status}); no write was accepted`, result: { http_status: err.status } }
+            : { ...action, reason: 'Provider write or receipt recording uncertain; use goal_action_recover. Never dispatch again for this occurrence.' }
+          try { return persist(home, outcome, env) }
+          catch {
+            // The state may already have confirmed the write before only the
+            // receipt file failed. Return that durable result rather than lie.
+            const saved = record(home, id, env)
+            return { ...(saved || outcome), receipt_warning: 'Local receipt recording incomplete; use goal_action_recover to finish it.' }
+          }
         }
       },
     },
@@ -198,12 +205,12 @@ export function actionTools({ bot, home, env = process.env, clock = () => new Da
       handler: async ({ action_id }) => {
         const action = record(home, action_id, env)
         if (!action) throw new Error('no such action receipt')
-        if (['confirmed', 'abandoned'].includes(action.status)) return persist(home, action, env)
+        if (['confirmed', 'abandoned', 'failed'].includes(action.status)) return persist(home, action, env)
         const client = await account(action.account)
         const rows = await client.request('GET', `repos/${action.repository}/issues/${action.issue}/${action.kind === KINDS[0] ? 'comments' : 'labels'}?per_page=100`, null, true)
         if (!Array.isArray(rows)) throw new Error('provider verification unavailable; no action was repeated')
-        const comment = action.kind === KINDS[0] && rows.find(x => x.body === `${action.payload.body}\n\n<!-- orca-goals-action:${action.id} -->` && x.user?.login?.toLowerCase() === action.account)
-        const verified = action.kind === KINDS[0] ? Number.isSafeInteger(comment?.id) : action.payload.labels.every(label => rows.some(x => x.name === label))
+        const comment = action.kind === KINDS[0] && rows.find(x => x.body === `${action.payload.body}\n\n<!-- orca-goals-action:${action.id} -->` && sameName(x.user?.login, action.account))
+        const verified = action.kind === KINDS[0] ? Number.isSafeInteger(comment?.id) : action.payload.labels.every(label => rows.some(x => sameName(x.name, label)))
         if (!verified) return { ...action, reason: 'No exact provider evidence; remains uncertain. Inspect manually; no write was repeated.' }
         return persist(home, { ...action, status: 'confirmed', reason: null, result: action.kind === KINDS[0] ? { comment_id: comment.id, url: comment.html_url } : { labels: action.payload.labels } }, env)
       },

@@ -291,3 +291,72 @@ test('an owner abandonment wins over a delayed recovery writer', async () => {
   assert.equal(readState(w.home, w.env).actions[uncertain.id].status, 'abandoned')
   assert.equal(w.writes.length, 1)
 })
+
+test('GitHub canonical label case confirms both dispatch and recovery', async () => {
+  for (const lose of [false, true]) {
+    const w = world(); const t = w.tools(); const approved = await grant(w, t, 'github.issue_add_labels')
+    const request = w.github.request
+    w.github.request = async (...call) => {
+      const response = await request(...call)
+      if (call[1].includes('/labels')) {
+        if (lose && call[0] === 'POST') throw new Error('response lost')
+        return response.map(label => ({ ...label, name: 'Triaged' }))
+      }
+      return response
+    }
+    const result = await t.goal_action_execute(await action(t, approved.grant.id, 'github.issue_add_labels'))
+    assert.equal(lose ? (await t.goal_action_recover({ action_id: result.id })).status : result.status, 'confirmed')
+    assert.equal(w.writes.length, 1)
+  }
+})
+
+test('mixed-case account is preserved for credential selection and compared case-insensitively', async () => {
+  const w = world(); const t = w.tools(); const approved = await grant(w, t, undefined, { account: 'Fixture-Owner' })
+  assert.equal(approved.grant.account, 'Fixture-Owner')
+  let requested
+  w.github.forAccount = async account => { requested = account; return w.github }
+  assert.equal((await t.goal_action_execute(await action(t, approved.grant.id))).status, 'confirmed')
+  assert.equal(requested, 'Fixture-Owner')
+})
+
+
+test('a confirmed state is returned truthfully when only receipt-file recording fails', async () => {
+  const { fsOps } = await import('../lib/platform.mjs')
+  const w = world(); const t = w.tools(); const approved = await grant(w, t); const args = await action(t, approved.grant.id)
+  const link = fsOps.link
+  fsOps.link = (from, to) => { if (String(to).replaceAll('\\', '/').includes('/mind/actions/')) throw new Error('receipt file unavailable'); return link(from, to) }
+  let result
+  try { result = await t.goal_action_execute(args) } finally { fsOps.link = link }
+  assert.equal(result.status, 'confirmed')
+  assert.ok(result.receipt_warning)
+  assert.equal(readState(w.home, w.env).actions[result.id].status, 'confirmed')
+  assert.equal((await t.goal_action_recover({ action_id: result.id })).status, 'confirmed')
+  assert.equal(w.writes.length, 1)
+})
+
+test('definitive provider rejections are failed receipts, not uncertainty requiring owner abandonment', async () => {
+  for (const status of [404, 410, 422]) {
+    const w = world(); const t = w.tools(); const approved = await grant(w, t); const args = await action(t, approved.grant.id)
+    const request = w.github.request
+    w.github.request = async (...call) => { if (call[0] === 'POST') throw Object.assign(new Error('rejected'), { status, definitive: true }); return request(...call) }
+    const result = await t.goal_action_execute(args)
+    assert.equal(result.status, 'failed')
+    assert.equal((await t.goal_action_recover({ action_id: result.id })).status, 'failed')
+    assert.equal(readState(w.home, w.env).actionGrants[approved.grant.id].used, 1)
+    assert.throws(() => t.goal_checkin_advance({ slug: 'fixture', status: 'advanced', checkpoint: 'Not done', run_id: args.run_id, expected_revision: args.expected_revision }), /failed action/)
+    assert.equal(t.goal_checkin_advance({ slug: 'fixture', status: 'blocked', reason: `Provider rejected (${status})`, next_step: 'Fix provider input before the next cadence', run_id: args.run_id, expected_revision: args.expected_revision }).status, 'blocked')
+    assert.equal(w.writes.length, 0)
+  }
+})
+
+
+test('the verified Orca dispatching and dispatched states admit actions; running is not an automation state', async () => {
+  for (const status of ['dispatching', 'dispatched', 'running']) {
+    const w = world(); const t = w.tools(); const approved = await grant(w, t); const args = await action(t, approved.grant.id)
+    const rows = await w.orca.automationRuns('fixture-checkin')
+    w.orca.automationRuns = async () => [{ ...rows[0], status }]
+    if (status === 'running') await assert.rejects(t.goal_action_execute(args), /no longer active/)
+    else assert.equal((await t.goal_action_execute(args)).status, 'confirmed')
+    assert.equal(w.writes.length, status === 'running' ? 0 : 1)
+  }
+})

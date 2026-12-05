@@ -685,7 +685,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
         const occurrence = snapshot.cadence
         if (occurrence && !occurrence.manual && occurrence.scope !== JSON.stringify([rec.checkin, rec.cadenceRevision || 0])) throw new Error('stale cadence; begin again')
         if (cadenceCompleted(rec, occurrence)) throw new Error('stale cadence: this occurrence already has a result')
-        if (status === 'advanced' && snapshot.cadence && Object.values(st.actions || {}).some(a => a.slug === g.slug && a.cadence_key === snapshot.cadence.key && a.status === 'uncertain')) throw new Error('recover or owner-abandon uncertain actions before advancing the checkpoint')
+        if (status === 'advanced' && snapshot.cadence && Object.values(st.actions || {}).some(a => a.slug === g.slug && a.cadence_key === snapshot.cadence.key && ['uncertain', 'failed'].includes(a.status))) throw new Error('recover or owner-abandon uncertain actions, or report this cadence blocked after a failed action, before advancing the checkpoint')
         const unsaved = ids.filter(input => inputState(home, g.slug, input) === 'unsaved')
         if (unsaved.length) throw new Error(`save these inputs with goal_checkin_save_pending before advancing: ${unsaved.join(', ')}`)
         const closed = ids.filter(input => inputState(home, g.slug, input) === 'pending')
