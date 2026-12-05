@@ -109,7 +109,7 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
   const gaps = {}
   const completed = new Set()
   for (const session of sessions) {
-    if (session.limited) gaps[session.id] = { chat: session.id, reference: session.reference || `chat:${session.id}`, onlyJob: session.onlyJob || null, at: session.lastActivityAt || session.archiveTime, observedAt: now, reason: 'Orca reported that this history read was truncated.' }
+    if (session.limited) gaps[session.id] = { chat: session.id, reference: session.reference || `chat:${session.id}`, onlyJob: session.onlyJob || null, at: session.lastActivityAt || session.archiveTime, observedAt: now, reason: session.gapReason || 'Orca reported that this history read was truncated.' }
     else completed.add(session.id)
     const firstHuman = session.messages.findIndex((m, i) => ((m.order ?? i) > 0 || Boolean(session.automationPrompt)) && m.role === 'user' && provenance(m, session) === 'human-request')
     const occurrences = new Map()
@@ -132,9 +132,9 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
       entries[id] = { id, title: typeof session.title === 'string' ? session.title.slice(0, 240) : null, role: message.role, chat: session.kind === 'legacy-digest' ? null : session.id, reference: session.reference || `chat:${session.id}`, onlyJob, capturedFor: job, at: eventAt ?? activityAt ?? archiveAt ?? 0, eventAt, activityAt, archiveAt, timeBasis, order, length: message.text.length, provenance: provenance(message, session), hash: archive, hashEncoding: 'json-string', archive, bytes: Buffer.byteLength(body), retainedAt: now }
     }
   }
-  const collected = sessions.collected || sessions.map(s => ({ chat: s.id, activity: s.lastActivityAt || s.messages.reduce((at, m) => Math.max(at, m.at || 0), 0), limited: s.limited === true }))
+  const collected = sessions.collected || sessions.map(s => ({ chat: s.id, activity: s.lastActivityAt || s.messages.reduce((at, m) => Math.max(at, m.at || 0), 0), limited: s.limited === true, gapReason: s.gapReason }))
   for (const c of collected) {
-    if (c.limited) gaps[c.chat] = { ...gaps[c.chat], chat: c.chat, at: c.activity, observedAt: now, reason: 'Orca reported that this history read was truncated.' }
+    if (c.limited) gaps[c.chat] = { ...gaps[c.chat], chat: c.chat, at: c.activity, observedAt: now, reason: c.gapReason || gaps[c.chat]?.reason || 'Orca reported that this history read was truncated.' }
     else completed.add(c.chat)
   }
   const accepted = boundedCoverage({ ...previous, sources: { ...(previous.sources || {}), ...entries } }, now, limits)
