@@ -70,12 +70,14 @@ function pendingBackfill(state, job, watermark, home) {
 // writes the digest and records it, so the next precheck reads only the chats
 // after it. onProgress(done, total) reports each chat read.
 export async function runPrecheck(opts) {
+  if (!JOBS.includes(opts.job)) throw new Error(`unknown job: ${opts.job}`)
+  // Backfill prepares input for a later run; it does not start a report contract.
+  if (opts.backfill) return collectPrecheck(opts)
   return trackedPrecheck(opts, () => collectPrecheck(opts))
 }
 
 async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Date(), env = process.env, force = false, clock = Date.now, backfill = null, onProgress = null }) {
   const started = clock()
-  if (!JOBS.includes(job)) throw new Error(`unknown job: ${job}`)
   const botId = botIdOf(home)
   if (!botId) throw new Error('bot.json has no id')
   const state = readState(home, env)

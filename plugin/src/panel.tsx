@@ -114,13 +114,17 @@ function Goals({ b }: { b: BotView }) {
 }
 
 function lastRunText(job: Job, run?: LastRunRef | null): string {
+  const short = (text: string) => String(text).trim().split(/\r?\n/, 1)[0].slice(0, 96)
+  const history = job.historyError ? `; history unavailable: ${short(job.historyError)}` : ''
   if (job.health) {
     const retries = job.health.retries ? ` (${job.health.retries} tool retries)` : ''
-    const history = job.historyError ? `; history unavailable: ${job.historyError}` : ''
-    return `${job.health.status}: ${job.health.reason}${retries}${history}`
+    const at = job.health.finished ?? job.health.started
+    const time = at === undefined ? null : new Date(at)
+    const date = time ? [time.getFullYear(), time.getMonth() + 1, time.getDate()].map(n => String(n).padStart(2, '0')).join('-') : run?.date
+    return `${job.health.status}${date ? ` ${date}` : ''}: ${short(job.health.reason)}${retries}${history}`
   }
-  if (job.historyError) return `History unavailable: ${job.historyError}`
-  if (run) return `${run.status} ${run.date} (report only)`
+  if (run) return `${run.status} ${run.date} (report only)${history}`
+  if (job.historyError) return `History unavailable: ${short(job.historyError)}`
   return job.ours ? 'none yet' : ''
 }
 

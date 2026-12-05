@@ -223,7 +223,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       writeInHome(home, rel, lines.join('\n'), env)
       updateState(home, s => {
         const key = healthKey(job, goal)
-        const healthStatus = status !== 'ok' ? status : no_change ? 'no_change' : verified ? 'ok' : 'unverified'
+        const healthStatus = status !== 'ok' ? status : verified || (no_change ? 'no_change' : 'unverified')
         return { ...s, health: { ...(s.health || {}), [key]: { ...(s.health?.[key] || { started: now.getTime() }), finished: now.getTime(), status: healthStatus, reason: summary.trim(), report: rel, retries: session.toolErrors || 0 } } }
       }, env)
       return { report: rel, message: decision, ...(send ? { command: send, shell } : {}), forget: forgets }

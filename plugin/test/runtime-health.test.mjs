@@ -8,13 +8,41 @@ import { runPrecheck } from '../lib/precheck.mjs'
 import { readState, updateState } from '../lib/state.mjs'
 import { jobHealth, recordPrecheck } from '../lib/health.mjs'
 import { dreamTools } from '../lib/tools/dream.mjs'
-import { fakeWorld, fakeOrca } from './helpers.mjs'
+import { BOT_ID, fakeWorld, fakeOrca } from './helpers.mjs'
 import { HOST, fsOps } from '../lib/platform.mjs'
 import { createOrca } from '../lib/orca.mjs'
 import activate, { deactivate } from '../worker.mjs'
 import { fakeHost } from './helpers.mjs'
 import { allTools } from '../lib/tools/index.mjs'
 const pluginRoot = fileURLToPath(new URL('..', import.meta.url))
+
+test('manual backfill preserves scheduled-run health and cannot create a missing report', async () => {
+  const w = fakeWorld()
+  writeFileSync(join(w.home, 'bot.json'), JSON.stringify({ id: BOT_ID, name: w.bot, agent: 'copilot' }))
+  const previous = { started: Date.now() - 10000, finished: Date.now() - 5000, status: 'ok', reason: 'Scheduled run completed' }
+  recordPrecheck(w.home, 'dream', null, previous, w.env)
+  await runPrecheck({ ...w, job: 'dream', orca: fakeOrca(), backfill: { sinceMs: Date.now() - 86400000 } })
+  assert.deepEqual(readState(w.home, w.env).health.dream, previous)
+  assert.equal(jobHealth(w.home, 'dream', null, w.env, Date.now() + 7200000).status, 'ok')
+  await runPrecheck({ ...w, job: 'study', orca: fakeOrca(), backfill: { sinceMs: Date.now() - 86400000 } })
+  assert.equal(jobHealth(w.home, 'study', null, w.env, Date.now() + 7200000), null)
+})
+
+test('an unknown job is rejected without leaving a stray health record', async () => {
+  const w = fakeWorld()
+  await assert.rejects(runPrecheck({ ...w, job: 'unknown', orca: fakeOrca() }), /unknown job/)
+  assert.equal(readState(w.home, w.env).health, undefined)
+})
+
+test('a partial Dream update is ok with explicitly unchanged remaining artifacts', async () => {
+  const w = fakeWorld()
+  await runPrecheck({ ...w, job: 'dream', orca: fakeOrca(), force: true })
+  mkdirSync(join(w.home, 'dreams/alignment'), { recursive: true })
+  writeFileSync(join(w.home, 'dreams/alignment/latest.md'), '# Updated dream\n')
+  const report = dreamTools(w).find(t => t.name === 'run_report')
+  report.handler({ job: 'dream', status: 'ok', summary: 'Updated dream; USER has no changes', no_change: true })
+  assert.equal(jobHealth(w.home, 'dream', null, w.env).status, 'ok')
+})
 
 test('old runtime refresh preserves owner files, pause, approvals and custom schedules', () => {
   const w = fakeWorld()

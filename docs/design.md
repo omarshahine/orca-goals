@@ -12,7 +12,11 @@ Prechecks collect recent conversation inputs into local digests. Watermarks adva
 
 Prechecks also persist structured outcomes, elapsed time, collection counts, digest bytes and omitted input boundaries, and print that outcome to stdout for Orca run history. Errors and the watchdog distinguish consent failures, failed reads and timeouts from quiet skips. The panel probes `automations runs --id <id>` support and joins actual runs to this local ledger; unsupported hosts retain local evidence, and history errors stay visible. A completed automation without a final report is incomplete. A still-pending local run is flagged after one hour, and an unfinished precheck after one minute. Reports from old runtimes remain available as report-only evidence.
 
+Manual backfills prepare input for a later run and leave scheduled-run health unchanged. Unknown job names are rejected before creating health records. The Jobs table keeps the run date and shows a bounded, single-line reason; full summaries remain in report files.
+
 Dream and Study `ok` reports compare required artifact hashes against their precheck snapshot. Missing or unchanged writes require explicit `no_change: true`; a no-change completion can leave an artifact untouched. Reports without a matching precheck are labeled unverified rather than proving artifact freshness. Tool errors recovered in the same MCP session are counted in completion health. Job templates require schema discovery and give minimal valid calls while preserving the existing Markdown tool interfaces.
+
+The no-change flag confirms any required artifacts left unchanged. When some required artifacts changed, completion health is `ok`; `no_change` health means none of them changed.
 
 Goals belong to the owner. `GOAL.md` holds the agreed outcome and working notes; tools keep status and checkpoints separately. A check-in saves inputs before advancing its checkpoint. Learning goals start with quizzing off; only an owner edit to `GOAL.md` enables it.
 

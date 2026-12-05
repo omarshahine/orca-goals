@@ -6,6 +6,28 @@ import * as panelModule from './panel'
 let panel: TestPanel | undefined
 afterEach(() => panel?.unmount())
 
+test('job health retains the run date and bounds multiline report summaries', async () => {
+  const view = structuredClone(pendingBot)
+  view.bots[0].jobs![0].health = { status: 'ok', reason: 'Short outcome. ' + 'A'.repeat(200) + '\n' + 'Long detail. '.repeat(2000) + 'Hidden final detail.' }
+  const host = mockHost({ requests: { 'mind.overview': () => view } })
+  panel = await mount(panelModule, { host })
+  assert.ok(panel.find({ text: /ok 2026-11-29: Short outcome\./ }))
+  assert.ok(!panel.find({ text: /A{97}/ }))
+  assert.ok(!panel.find({ text: /Hidden final detail\./ }))
+  assert.ok(!panel.find({ text: /Long detail\. Long detail\. Long detail\./ }))
+  assert.deepEqual(panel.errors, [])
+})
+
+test('job health uses its own completion date instead of an older report date', async () => {
+  const view = structuredClone(pendingBot)
+  view.bots[0].jobs![0].health = { status: 'ok', reason: 'Updated.', finished: new Date('2026-12-04T10:00:00').getTime() }
+  const host = mockHost({ requests: { 'mind.overview': () => view } })
+  panel = await mount(panelModule, { host })
+  assert.ok(panel.find({ text: /ok 2026-12-04: Updated\./ }))
+  assert.ok(!panel.find({ text: /ok 2026-11-29/ }))
+  assert.deepEqual(panel.errors, [])
+})
+
 test('shows actual runtime mismatch and incomplete run instead of an old success', async () => {
   const host = mockHost({ requests: { 'mind.overview': () => unhealthyBot } })
   panel = await mount(panelModule, { host })

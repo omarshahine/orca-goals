@@ -43,7 +43,8 @@ export function completionCheck(home, job, goal, noChange, env = process.env) {
   const current = artifactSnapshot(home, job)
   const missing = Object.keys(current).filter(rel => current[rel] === null || current[rel] === facts.artifacts?.[rel])
   if (missing.length && !noChange) throw new Error(`required writes missing or unchanged: ${missing.join(', ')}; use no_change: true only after checking that no update is needed`)
-  return true
+  const changed = Object.keys(current).some(rel => current[rel] !== null && current[rel] !== facts.artifacts?.[rel])
+  return noChange && !changed ? 'no_change' : 'ok'
 }
 
 export function jobHealth(home, key, run = null, env = process.env, now = Date.now()) {
@@ -57,11 +58,11 @@ export function jobHealth(home, key, run = null, env = process.env, now = Date.n
   if (run && (!facts || runAt >= facts.started || (outcome?.id && outcome.id === facts.id))) {
     const status = run.status
     const precheck = run.precheckResult
-    if (precheck?.timedOut) return { status: 'timeout', reason: 'Orca precheck timed out' }
+    if (precheck?.timedOut) return { started: runAt, status: 'timeout', reason: 'Orca precheck timed out' }
     if (status === 'skipped_precheck' && typeof outcome?.status === 'string') return outcome
-    if (status === 'failed' || status === 'timed_out') return { status: status === 'timed_out' ? 'timeout' : 'failed_run', reason: run.error || status }
-    if (status === 'skipped_precheck' && (!facts || runAt > facts.started + 60000)) return { status: 'unknown_skip', reason: 'Orca skipped the precheck; no matching local outcome' }
-    if (['completed', 'succeeded', 'success'].includes(status) && (!facts?.finished || facts.finished < runAt)) return { status: 'missing_report', reason: 'Automation finished without run_report' }
+    if (status === 'failed' || status === 'timed_out') return { started: runAt, status: status === 'timed_out' ? 'timeout' : 'failed_run', reason: run.error || status }
+    if (status === 'skipped_precheck' && (!facts || runAt > facts.started + 60000)) return { started: runAt, status: 'unknown_skip', reason: 'Orca skipped the precheck; no matching local outcome' }
+    if (['completed', 'succeeded', 'success'].includes(status) && (!facts?.finished || facts.finished < runAt)) return { started: runAt, status: 'missing_report', reason: 'Automation finished without run_report' }
   }
   if (facts?.status === 'awaiting_report' && now - facts.started > 3600000) return { ...facts, status: 'missing_report', reason: 'No final report after one hour; inspect Orca run history' }
   if (facts?.status === 'prechecking' && now - facts.started > 60000) return { ...facts, status: 'timeout', reason: 'Precheck did not finish within one minute' }
