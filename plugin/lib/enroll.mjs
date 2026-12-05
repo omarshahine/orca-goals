@@ -87,7 +87,7 @@ export function jobSpecs(opts) {
 }
 
 // Templates the bot reads at run time: one per job.
-export const JOB_TEMPLATES = [...SYSTEM_JOBS, CHECKIN_JOB]
+export const JOB_TEMPLATES = [...SYSTEM_JOBS, CHECKIN_JOB, 'memory-upkeep']
 const CHECKIN_PREFIX = `${JOB_PREFIX} ${CHECKIN_JOB} `
 
 // The MCP server's argv and its command line for `orca bot tools add`. Orca
@@ -167,7 +167,7 @@ export async function plan({ bot, orca, pluginRoot, nodePath = null, settings = 
   // The node every job of this bot runs with, recorded so a check-in the bot
   // schedules from chat (goal_checkin_schedule) uses the same one.
   if (state.nodePath !== node) steps.push({ kind: 'record-node', nodePath: node })
-  for (const job of SYSTEM_JOBS) steps.push(...reconcileJob({ bot, botId, automations, job, spec: jobSpec(job, { bot, home, nodePath: node, settings, agent, platform }), applied: applied[job], paused }))
+  for (const job of [...SYSTEM_JOBS, ...(state.memoryUpkeep?.enabled ? ['memory-upkeep'] : [])]) steps.push(...reconcileJob({ bot, botId, automations, job, spec: jobSpec(job, { bot, home, nodePath: node, settings, agent, platform }), applied: applied[job], paused }))
   steps.push(...reconcileCheckins({ bot, botId, home, automations, nodePath: node, settings, applied: applied[CHECKIN_JOB], paused, env, agent, platform }))
 
   // The MCP registration: added once, and replaced when its command moved

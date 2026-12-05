@@ -7,7 +7,7 @@ import { JOB_PREFIX, localDate } from './paths.mjs'
 import { readState, updateState } from './state.mjs'
 const digest = text => createHash('sha256').update(text).digest('hex')
 export const COVERAGE_LIMITS = { maxSources: 2048, maxBytes: 32 * 1024 * 1024, maxBatches: 16, maxCollections: 4096, maxConsumed: 8192, consumedKeepMs: 90 * 86400000, keepMs: 14 * 86400000 }
-const JOBS = new Set(['dream', 'study', 'skill-review'])
+const JOBS = new Set(['dream', 'study', 'skill-review', 'memory-upkeep'])
 function jobName(job) { if (!JOBS.has(job)) throw new Error('unknown coverage job'); return job }
 const ranges = chunk => chunk.ranges || [chunk]
 const sourcePath = id => `mind/coverage/sources/${id}.json`
@@ -18,7 +18,7 @@ export function provenance(message, session) {
   if (/^\s*(?:<system-reminder>|<environment_context>|# AGENTS\.md instructions|You are working inside Orca, a multi-agent IDE)/i.test(message.text)) return 'system-context'
   if (/^\s*(?:──── From:|\[Agent mail\.|<agent_notification\b|<teammate-message\b)/i.test(message.text)) return 'agent-mail'
   if (session.automationPrompt && message.text.trim() === session.automationPrompt.trim()) return 'automation-prompt'
-  if (/^\s*(?:You are .+ scheduled|Run the (?:dream|study|skill-review|goal-checkin|inbox-delivery) job)/i.test(message.text)) return 'automation-prompt'
+  if (/^\s*(?:You are .+ scheduled|Run the (?:dream|study|skill-review|goal-checkin|inbox-delivery|memory-upkeep) job)/i.test(message.text)) return 'automation-prompt'
   return message.role === 'user' ? 'human-request' : 'unknown-context'
 }
 

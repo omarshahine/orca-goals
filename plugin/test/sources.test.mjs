@@ -315,3 +315,14 @@ test('an exactly full character budget stops before fetching the next page', asy
  assert.equal(result.nextCursor, 10)
  assert.equal(w.reads, 1)
 })
+
+test('a resumed remainder never clears a whole-source coverage gap as complete', async () => {
+ const w = world({ response: () => ({ account, messages: [{ ref: 'gmail:msg:last', body: 'Final evidence.' }], nextOffset: null }) })
+ for (const cursor of [10, { page: 0, record: 1 }]) {
+  const result = await w.reader.read({ ...w.request, cursor })
+  assert.equal(result.resumed, true)
+  assert.equal(result.status, 'partial')
+  assert.equal(result.reason, 'resumed remainder only')
+  assert.equal(sourceCoverageSession(result, 'memory-upkeep').limited, true)
+ }
+})

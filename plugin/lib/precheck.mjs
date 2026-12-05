@@ -1,6 +1,7 @@
 // Precheck logic (R20, R23, KTD6, KTD7). Exit 0 runs the job, 1 skips it.
 // It refreshes the cron.d mirrors on every call, then skips a quiet day.
 import { join } from 'node:path'
+import { discoverNativeMemory, publishMemory } from './memory.mjs'
 import { collectWork } from './work.mjs'
 import { cadenceCompleted, cadenceOccurrence } from './cadence.mjs'
 import { collect, collectFromOrca, readBudget, readConcurrency, prune, automationOf, humanInRun } from './digest.mjs'
@@ -17,18 +18,18 @@ import { studyInputs } from './study-inputs.mjs'
 import { seedDecisionInbox } from './tools/inbox.mjs'
 
 // Jobs gated on chat activity, each with its own watermark and digest.
-export const ACTIVITY_JOBS = ['dream', 'study', 'skill-review']
+export const ACTIVITY_JOBS = ['dream', 'study', 'skill-review', 'memory-upkeep']
 export const JOBS = [...ACTIVITY_JOBS, 'goal-checkin', 'inbox-delivery']
 
 // The weekly job reads one week of chats at most, even on its first run.
-export const LOOKBACK_MS = { 'skill-review': 7 * 86400000 }
+export const LOOKBACK_MS = { 'skill-review': 7 * 86400000, 'memory-upkeep': 2 * 86400000 }
 // A bot read through Orca (Codex, Copilot) pays one `orca agent read` per
 // chat, so on a first run (watermark 0) or after a long gap the nightly jobs
 // look back two days at most. A Claude bot reads local transcripts and keeps
 // LOOKBACK_MS.
-export const ORCA_LOOKBACK_MS = { dream: 2 * 86400000, study: 2 * 86400000, 'skill-review': 7 * 86400000 }
+export const ORCA_LOOKBACK_MS = { dream: 2 * 86400000, study: 2 * 86400000, 'skill-review': 7 * 86400000, 'memory-upkeep': 2 * 86400000 }
 // Jobs with their own digest file; Dream keeps the plain nightly one.
-const OWN_DIGEST = new Set(['study', 'skill-review'])
+const OWN_DIGEST = new Set(['study', 'skill-review', 'memory-upkeep'])
 
 export function botIdOf(home) {
   const b = readJson(join(home, 'bot.json'), null)
@@ -96,6 +97,12 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   let state = readState(home, env)
   if (state.paused && !force) return { run: false, reason: 'paused' }
 
+  if (job === 'memory-upkeep' && !state.memoryUpkeep?.enabled) return { run: false, reason: 'plugin memory upkeep has no owner opt-in' }
+  if (job === 'memory-upkeep') {
+    const native = await discoverNativeMemory(orca)
+    updateState(home, s => ({ ...s, nativeMemory: native }), env)
+    if (state.memoryBank) publishMemory(home, env, now)
+  }
   const automations = await orca.listAutomations()
   const mirrors = writeMirrors(home, botId, automations, { goalItems: goalItems(home, env), env })
   if (job === 'inbox-delivery') {
@@ -144,7 +151,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
     updateState(home, s => ({ ...s, coverage: { ...s.coverage, recovery: Object.fromEntries(Object.entries(s.coverage?.recovery || {}).filter(([, g]) => {
       if (g.reference?.startsWith('digest:backfill-')) {
         const name = g.reference.slice('digest:backfill-'.length)
-        return ['dream', 'study', 'skill-review'].includes(name) && Boolean(readText(join(home, backfillRel(name)), null))
+        return ['dream', 'study', 'skill-review', 'memory-upkeep'].includes(name) && Boolean(readText(join(home, backfillRel(name)), null))
       }
       return liveChats.has(g.chat)
     })) } }), env)
