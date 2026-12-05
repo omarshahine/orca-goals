@@ -107,17 +107,28 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
         p.slug = slugify(p.title)
         if (!p.slug) throw new Error('title needs letters or numbers for its goal folder')
         const all = listGoals(home, env)
-        const duplicate = g => normalized(g.title) === normalized(p.title) || (g.plan && normalized(g.plan.action) === normalized(p.action) && normalized(g.plan.scope) === normalized(p.scope))
+        const duplicate = g => g.slug === p.slug || normalized(g.title) === normalized(p.title) || (g.plan && normalized(g.plan.action) === normalized(p.action) && normalized(g.plan.scope) === normalized(p.scope))
         const existing = all.filter(g => duplicate({ ...g, plan: state.goals?.[g.slug]?.standingPlan }))
         if (existing.length) return { existing: existing.map(g => ({ slug: g.slug, title: g.title, status: g.status, item: g.item })), next: 'Use the existing goal; do not create another recurring schedule.' }
+        const folderConflict = () => ({ existing: [{ slug: p.slug, status: 'folder-exists', title: p.slug, item: null }], next: 'This goal folder is already reserved; inspect it or choose a different title before setup.' })
+        if (existsSync(join(home, 'goals', p.slug))) return folderConflict()
         const id = randomUUID().replaceAll('-', '')
         let saved
+        let blocked
         updateState(home, s => {
-          const duplicateSetup = Object.values(s.goalSetups || {}).find(r => r.status !== 'canceled' && duplicate({ title: r.plan.title, plan: r.plan }))
+          saved = null
+          blocked = null
+          const goal = s.goals?.[p.slug]
+          if (goal || existsSync(join(home, 'goals', p.slug))) {
+            blocked = goal ? { existing: [{ slug: p.slug, title: goal.title || p.slug, status: goal.status, item: goal.item || null }], next: 'Use the existing goal; do not create another recurring schedule.' } : folderConflict()
+            return s
+          }
+          const duplicateSetup = Object.values(s.goalSetups || {}).find(r => r.status !== 'canceled' && duplicate({ slug: r.plan.slug, title: r.plan.title, plan: r.plan }))
           if (duplicateSetup) { saved = duplicateSetup; return s }
           saved = { id, plan: p, status: 'draft', createdAt: clock().getTime() }
           return { ...s, goalSetups: { ...(s.goalSetups || {}), [id]: saved } }
         }, env)
+        if (blocked) return blocked
         return { ...brief(saved), searched: all.map(g => ({ slug: g.slug, title: g.title, status: g.status })), next: 'After the already-authorized first request, offer this exact plan at a natural chat pause. Use goal_setup in an owner chat.' }
       },
     },
@@ -136,6 +147,7 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
         let r = record(home, id, env)
         if (r.status === 'canceled') return brief(r)
         if (r.status === 'ready') return { ...brief(r), goal: r.plan.slug }
+        if (!r.approval && (readState(home, env).goals?.[r.plan.slug] || existsSync(join(home, 'goals', r.plan.slug)))) throw new Error('goal slug is already reserved; inspect the existing goal before requesting approval')
         const token = randomUUID()
         updateState(home, s => withSetup(s, id, current => {
           if (current.lease?.until > clock().getTime()) throw new Error('goal setup is already running; retry after its lease expires')
@@ -204,7 +216,9 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
           save(current => ({ ...current, status: 'ready', error: null }))
           return { ...brief(record(home, id, env)), goal: p.slug, mode: 'read-only' }
         } catch (err) {
-          if (record(home, id, env).lease?.token === token) save(current => ({ ...current, error: err.message }))
+          try {
+            updateState(home, s => withSetup(s, id, current => current.lease?.token === token ? { ...current, error: err.message } : current), env)
+          } catch {} // Recording a failure must not replace the original failure.
           throw err
         } finally {
           updateState(home, s => withSetup(s, id, current => current.lease?.token === token ? { ...current, lease: null } : current), env)

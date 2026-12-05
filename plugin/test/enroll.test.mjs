@@ -202,3 +202,21 @@ test('enroll --apply prints applied steps without outside commands to run again'
   assert.doesNotMatch(r.stdout, /Outside commands:|orca automations create/)
   assert.ok(existsSync(join(w.home, 'mind/GOAL-CAPTURE.md')))
 })
+
+test('a partially failed enroll --apply prints remaining commands without repeating completed ones', { skip: process.platform === 'win32' ? 'POSIX synthetic CLI' : false }, async () => {
+  const { chmodSync } = await import('node:fs')
+  const { spawnSync } = await import('node:child_process')
+  const w = fakeWorld()
+  const fake = join(w.root, 'fake-orca')
+  writeFileSync(fake, `#!${process.execPath}\nconst a=process.argv.slice(2); const result=a[0]==='automations'&&a[1]==='list'?{automations:[]}:a[0]==='bot'&&a[1]==='tools'?{own:[]}:{};const fail=a[0]==='automations'&&a[1]==='create'&&a.includes('orca-goals: study');process.stdout.write(JSON.stringify(fail?{ok:false,error:{code:'conflict',message:'synthetic study failure'}}:{ok:true,result}));\n`)
+  chmodSync(fake, 0o755)
+  const script = fileURLToPath(new URL('../scripts/enroll.mjs', import.meta.url))
+  const r = spawnSync(process.execPath, [script, '--bot', w.bot, '--node', process.execPath, '--apply'], { env: { ...process.env, ...w.env, ORCA_GOALS_ORCA_BIN: fake }, encoding: 'utf8' })
+  assert.equal(r.status, 1)
+  assert.match(r.stderr, /synthetic study failure/)
+  const remaining = r.stdout.split('Outside commands:')[1]
+  assert.ok(remaining)
+  assert.match(remaining, /orca-goals: study/)
+  assert.match(remaining, /orca-goals: inbox-delivery/)
+  assert.doesNotMatch(remaining, /orca-goals: dream/)
+})

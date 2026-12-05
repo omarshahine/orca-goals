@@ -311,3 +311,66 @@ test('stop also works after the approved goal record committed but before its fo
   await assert.rejects(w.t.goal_setup({ id: candidate.id }), /paused or stopped/)
   assert.ok(!existsSync(join(w.home, 'goals', candidate.plan.slug)))
 })
+
+for (const existingKind of ['candidate', 'goal', 'folder']) test(`slug collisions are detected before approval against an existing ${existingKind}`, async () => {
+  const { mkdirSync } = await import('node:fs')
+  const w = world()
+  const first = w.t.goal_capture({ ...plan(), title: 'Swift study!' })
+  if (existingKind === 'goal') {
+    const request = await w.t.goal_setup({ id: first.id })
+    answer(w, request)
+    await w.t.goal_setup({ id: first.id })
+  } else if (existingKind === 'folder') {
+    await w.t.goal_setup_cancel({ id: first.id })
+    mkdirSync(join(w.home, 'goals', 'swift-study'), { recursive: true })
+  }
+  const before = w.orca.calls.length
+  const second = w.t.goal_capture({ ...plan(), title: 'Swift study?', action: 'Study a different topic.', scope: 'A different source scope.' })
+  assert.equal(w.orca.calls.length, before)
+  if (existingKind === 'candidate') assert.equal(second.id, first.id)
+  else assert.equal(second.existing[0].slug, 'swift-study')
+})
+
+test('capture rechecks slug reservations after losing a concurrent state commit', () => {
+  const w = world()
+  const link = fsOps.link
+  let other
+  let once = true
+  fsOps.link = (from, to) => {
+    if (once && String(to).endsWith('.json')) {
+      once = false
+      other = w.t.goal_capture({ ...plan(), title: 'Swift study!', action: 'Another action.', scope: 'Another scope.' })
+    }
+    return link(from, to)
+  }
+  let result
+  try { result = w.t.goal_capture({ ...plan(), title: 'Swift study?' }) }
+  finally { fsOps.link = link }
+  assert.equal(result.id, other.id)
+  assert.equal(Object.keys(readState(w.home, w.env).goalSetups).length, 1)
+})
+
+test('a folder created after capture is rejected before requesting approval', async () => {
+  const { mkdirSync } = await import('node:fs')
+  const w = world()
+  const c = w.t.goal_capture(plan())
+  mkdirSync(join(w.home, 'goals', c.plan.slug), { recursive: true })
+  await assert.rejects(w.t.goal_setup({ id: c.id }), /already reserved/)
+  assert.equal(w.orca.calls.length, 0)
+})
+
+test('an expired setup lease does not hide the original operation error', async () => {
+  const w = world()
+  const c = w.t.goal_capture(plan())
+  const call = w.orca.call
+  w.orca.call = async args => {
+    const result = await call(args)
+    if (args[2] === 'add') {
+      updateState(w.home, s => ({ ...s, goalSetups: { ...s.goalSetups, [c.id]: { ...s.goalSetups[c.id], lease: { ...s.goalSetups[c.id].lease, until: 0 } } } }), w.env)
+      throw new Error('original item response error')
+    }
+    return result
+  }
+  await assert.rejects(w.t.goal_setup({ id: c.id }), /original item response error/)
+  assert.equal(readState(w.home, w.env).goalSetups[c.id].error, 'original item response error')
+})

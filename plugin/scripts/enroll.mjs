@@ -33,17 +33,19 @@ const settings = Object.fromEntries(Object.entries({ model: values.model, effort
 const orca = createOrca()
 let failed = false
 for (const bot of values.bot) {
+  let p
   try {
-    const p = values.unenroll ? await planUnenroll({ bot, orca }) : await plan({ bot, orca, pluginRoot, settings })
+    p = values.unenroll ? await planUnenroll({ bot, orca }) : await plan({ bot, orca, pluginRoot, settings })
     console.log(`# ${bot} (${p.home})${p.agent ? ` agent ${p.agent}, node ${p.nodePath}` : ''}`)
     for (const s of p.steps) console.log(`- ${s.kind}${s.rel ? ` ${s.rel}` : ''}${s.note ? `: ${s.note}` : ''}`)
     if (values.apply) console.log(`\napplied: ${(values.unenroll ? await applyUnenroll(p, { orca }) : await apply(p, { orca, pluginRoot })).join(', ')}`)
-    const cmds = outsideCommands(p)
-    if (cmds.length) console.log('\nOutside commands:\n' + cmds.map((c) => `  ${c}`).join('\n'))
-    console.log('')
   } catch (err) {
     failed = true
     console.error(`${bot}: ${err.message}`)
+  } finally {
+    const cmds = p ? outsideCommands(p) : []
+    if (cmds.length) console.log('\nOutside commands:\n' + cmds.map((c) => `  ${c}`).join('\n'))
+    console.log('')
   }
 }
 process.exit(failed ? 1 : 0)
