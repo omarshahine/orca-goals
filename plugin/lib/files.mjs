@@ -227,11 +227,11 @@ export function moveExclusiveInHome(home, from, to, env = process.env) {
 }
 
 // One append syscall preserves concurrent owner edits; a per-run claim owns retries.
-export function appendAtomicInHome(home, rel, text, env = process.env) {
-  ensureDirIn(home, dirname(rel), env)
+export function appendAtomicInHome(home, rel, text, env = process.env, { create = true } = {}) {
+  if (create) ensureDirIn(home, dirname(rel), env)
   const path = resolveWritable(home, rel, env)
   const identity = parentIdentity(home, rel, env)
-  const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | NOFOLLOW, 0o644)
+  const fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | NOFOLLOW | (create ? constants.O_CREAT : 0), 0o644)
   try {
     recheckParent(home, rel, env, identity)()
     const stat = fstatSync(fd, { bigint: true })

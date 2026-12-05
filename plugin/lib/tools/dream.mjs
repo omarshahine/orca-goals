@@ -14,6 +14,7 @@ import { readState, updateState } from '../state.mjs'
 import { finishCoverageState, acknowledgeStudyReads } from '../coverage.mjs'
 import { studyInputs } from '../study-inputs.mjs'
 import { completionCheck, healthKey, pruneClosedGoalHealth } from '../health.mjs'
+import { researchProgress } from '../research.mjs'
 import { deliveryCommand, linkDecisionGoal, enqueueDecision, enqueueLead, pendingDecisions, prepareDelivery, seedLeadInbox } from '../inbox.mjs'
 
 export const DREAM_SECTIONS = ['Portrait of the owner', 'How to work with the owner', 'Current frictions', 'Relationship guidance', 'Interactions to repair']
@@ -214,6 +215,10 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
 
 
       const lines = [`# ${job}${job === 'goal-checkin' ? ` ${goal}` : ''} run ${d}`, '', `- status: ${status}`, `- no_change: ${no_change}`, `- finished: ${now.toISOString()}`, `- message: ${decision}${muted && reservation ? ' (own suggestion muted; delivering another queued decision)' : message ? ` (${message.kind}: ${message.subject})` : ''}`, '', '## Summary', '', summary.trim(), '']
+      if (job === 'study') {
+        const research = researchProgress(home, env, now)
+        if (research.expected) lines.push('## Goal research coverage (read-only)', '', research.reason, '', ...research.outcomes.map(o => `- ${o.slug}: ${o.status}: ${o.reason}`), '')
+      }
       if (suggestionWarnings.length) lines.push('## Suggestion references', '', ...suggestionWarnings.map(warning => `- ${warning}`), '')
       if (coverage_batch) lines.push(status === 'ok' ? '## Processed source coverage' : `## Not processed: report ${status}`, '', `Batch: ${coverage_batch}`, '')
       if (forgets.length) lines.push('## Proposed MEMORY.md removals (the owner runs these, or says no)', '', ...forgets.map((f) => `- \`${f}\``), '')
@@ -281,8 +286,10 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
               const batch = next.coverage.batches[coverage_batch]
               Object.assign(metrics, { coverageBatch: batch.id, omittedFrom: batch.backlog.oldest, backlogCharacters: batch.backlog.characters, oldestUnread: batch.backlog.oldest, oldestUnreadBasis: batch.backlog.oldestBasis })
             }
-            const healthStatus = status !== 'ok' ? status : !verified ? (no_change ? 'no_change' : 'unverified') : studyBlocked ? 'blocked' : verified
-            return pruneClosedGoalHealth({ ...next, health: { ...(next.health || {}), [key]: { ...(next.health?.[key] || { started: now.getTime() }), finished: now.getTime(), status: healthStatus, reason: summary.trim(), report: rel, metrics, retries: session.toolErrors || 0 } } })
+            const research = job === 'study' ? researchProgress(home, env, now, next) : null
+            if (research?.expected) Object.assign(metrics, { researchActive: research.active, researchReviewed: research.reviewed, researchRemaining: research.remaining, researchBlocked: research.blocked })
+            const healthStatus = status !== 'ok' ? status : research?.expected && research.remaining ? 'unverified' : research?.expected && research.blocked ? 'blocked' : !verified ? (no_change ? 'no_change' : 'unverified') : studyBlocked ? 'blocked' : verified
+            return pruneClosedGoalHealth({ ...next, health: { ...(next.health || {}), [key]: { ...(next.health?.[key] || { started: now.getTime() }), finished: now.getTime(), status: healthStatus, reason: research?.expected && (research.remaining || research.blocked) ? `${research.reason} ${summary.trim()}` : summary.trim(), report: rel, metrics, retries: session.toolErrors || 0 } } })
           },
           env,
         )

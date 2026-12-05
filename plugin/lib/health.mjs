@@ -26,10 +26,12 @@ export function artifactSnapshot(home, job, env = process.env) {
     const bank = readState(home, env).memoryBank
     return { 'mind/memory/ledger': bank ? createHash('sha256').update(JSON.stringify(bank)).digest('hex') : null }
   }
-  return Object.fromEntries((required[job] || []).map(rel => {
+  const result = Object.fromEntries((required[job] || []).map(rel => {
     const text = readText(join(home, rel), null)
     return [rel, text === null ? null : createHash('sha256').update(text).digest('hex')]
   }))
+  if (job === 'study' && readState(home, env).research?.enabled !== false && readState(home, env).research?.expectedDay) result['mind/research/ledger'] = createHash('sha256').update(JSON.stringify(readState(home, env).research.records)).digest('hex')
+  return result
 }
 
 export function recordPrecheck(home, job, goal, facts, env = process.env) {
@@ -58,7 +60,8 @@ export function completionCheck(home, job, goal, noChange, env = process.env) {
   const facts = readState(home, env).health?.[healthKey(job, goal)]
   if (!facts || facts.status !== 'awaiting_report') return false
   const current = artifactSnapshot(home, job, env)
-  const missing = Object.keys(current).filter(rel => current[rel] === null || current[rel] === facts.artifacts?.[rel])
+  // Research coverage is checked separately; its ledger records activity, not a mandatory learning-file rewrite.
+  const missing = Object.keys(current).filter(rel => rel !== 'mind/research/ledger' && (current[rel] === null || current[rel] === facts.artifacts?.[rel]))
   if (missing.length && !noChange) throw new Error(`required writes missing or unchanged: ${missing.join(', ')}; use no_change: true only after checking that no update is needed`)
   const changed = Object.keys(current).some(rel => current[rel] !== null && current[rel] !== facts.artifacts?.[rel])
   return noChange && !changed ? 'no_change' : 'ok'

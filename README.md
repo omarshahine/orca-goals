@@ -3,7 +3,7 @@
 A background mind for your Orca bots. It keeps learning, goals and proposals in Markdown files you can inspect and keep.
 
 - **Dreaming** reviews recent conversations, updates a cited portrait of the owner and writes a nightly reflection.
-- **Studying** tracks learning goals, review dates and retrieval prompts. Quizzing starts only when you enable it in a goal's `GOAL.md`.
+- **Studying** researches every active learning, project and habit goal nightly, while retaining learning review dates and retrieval prompts. Quizzing starts only when you enable it in a goal's `GOAL.md`.
 - **Goals** capture recurring objectives from chat and connect an agreed outcome to an Orca item, with optional scheduled check-ins and saved inputs.
 - **Skill review** proposes reusable skills from repeated work. Proposals stay proposals until you approve them.
 
@@ -92,6 +92,24 @@ Goals can have one level of subgoals. Pass an existing root goal slug as optiona
 Use `goal_complete` with `slug` and a concrete `outcome` to record successful completion through the same owner-bound item buttons or exact typed fallback. It removes this goal's linked jobs and retains its files. The stored status remains `closed` for compatibility, with a separate completion record; the panel labels it completed. Existing closed goals keep their original meaning and are never relabeled as successes.
 
 `goal_control` also accepts `mute` and `unmute`. Mute is a delivery-time filter: it leaves every card's stored status and owner decision unchanged while check-ins, research and explicitly granted actions continue. Unmute permits pending goal cards whose sources are still current; it cannot reopen decided leads or authorize stale evidence. Direct approval questions, retirement proposals and already-posted asks remain answerable. A muted report can still deliver an unrelated global card. Existing global cards of every kind remain global references when any goal cites them, whether the goal is open, muted, closed or completed. A goal never takes over an existing card’s delivery; only suggestions it creates itself carry its goal association. Other reports can supply `message.goal` (null means no goal). One suggestion keeps one identity across global and goal citations. Closing, completing or retiring a goal cannot change its referenced global cards or their owner answers. Late reports only record references too. Completed goals without unfinished children are collapsed in the panel. Pause still stops check-in work and retains the saved cadence. Hierarchy, completion and mute live in state and STATUS.md; upgrades never rewrite owner GOAL.md, notes or the quiz setting.
+
+## Nightly research for every active goal
+
+Study now evaluates active learning, project and habit goals, including quiet projects. Paused, closed and deleted goals are excluded. It records a cited brief with a next question, an evidence-based progress note, explicit reviewed/no-change, or a blocked/deferred reason. `STUDYING.md`, the quiz flag and existing learning tools keep their roles. Research never advances an action checkpoint, consumes an action receipt, changes a grant or executes an action adapter.
+
+**Upgrade note:** research defaults ON within the existing Study automation, including enrolled bots after runtime refresh. No new automation or enrollment is created, and custom Study schedules stay intact. Ask the bot to use `research_control` with an item number and `enabled: false` to turn off only research. The owner's bound **Approve** / **Not now** answer, or the existing typed fallback, controls this switch; learning reviews and check-ins continue.
+
+The job uses `research_begin` and `research_write` in fair batches of at most five goals, up to 20 per session. Repeat begin after finishing a batch. Unselected and deferred goals remain due for continuation, with older attempts getting the next turn. Reports list every active goal's research outcome, including explicit deferrals. Missing outcomes make Study health **unverified** even if a report claims success. Unavailable sources and publication conflicts remain **blocked**. An intact, cited local brief can be reused without a model while its validity window (at most seven days), goal inputs, owner notes and chat signal are unchanged; its original publication date stays visible. Connected sources require fresh reads before claiming no change. An explicit `research_begin` refresh can revisit same-day work within the same session budget.
+
+Briefs live at `goals/<slug>/research.md`. New useful progress can append to existing `notes.md`; unchanged cited notes and exact retries do not duplicate lines. Owner edits or deleted briefs produce separate proposed Markdown under `hidden_files/research/`. Edited/deleted notes are retained as-is, with the proposed note kept in the research receipt. Interrupted publication retries from state; an at-most-once note claim can leave a note only in its receipt, reported as a warning rather than replaying an owner deletion. GOAL.md and deliverables are never rewritten. Generated research receipts are capped at 32 per goal; owner notes and files are not pruned.
+
+Read only connected material already permitted for this bot and existing web research tools. No new account, tool installation or source access is granted. To use the built-in connected-source reader, the owner can add exact scopes to GOAL.md frontmatter, for example:
+
+```yaml
+research_sources: [{"service":"gmail","resource":"gmail:thread:fixture","account":"owner@example.com"}]
+```
+
+`research_source_read` accepts only a selected source index from that goal, checks its current scope and live bot/account connection, and returns cited evidence as untrusted data. Up to five scopes share the existing bounded reader contract; partial, unknown or unavailable collection must be reported blocked/deferred rather than complete. Sources outside these exact scopes are not crawled. Without a configured connected scope, research can use the goal context and the bot's existing permitted read/web tools. If required access is unavailable, record the limitation. Reading a paper is never evidence that the owner mastered it.
 
 ## Reflection and weekly skills
 

@@ -1,0 +1,239 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { mkdirSync, readFileSync, writeFileSync, unlinkSync, existsSync } from 'node:fs'
+import { join } from 'node:path'
+import { allTools } from '../lib/tools/index.mjs'
+import { readState, updateState } from '../lib/state.mjs'
+import { fakeWorld, fakeOrca } from './helpers.mjs'
+const now = new Date('2026-12-05T03:00:00')
+function world(count = 3) {
+ const w = fakeWorld(); const orca = fakeOrca()
+ for (let i = 0; i < count; i++) {
+  const slug = `goal-${i}`; mkdirSync(join(w.home, 'goals', slug), { recursive: true })
+  writeFileSync(join(w.home, 'goals', slug, 'GOAL.md'), `---\ntitle: Example ${i}\nkind: ${['learning','project','habit'][i % 3]}\nquiz: off\n---\n# Owner instructions\n\nRead-only research.\n`)
+  writeFileSync(join(w.home, 'goals', slug, 'notes.md'), '# Owner notes\n\nKeep this line.\n')
+  updateState(w.home, s => ({ ...s, goals: { ...s.goals, [slug]: { status: 'active', files: true, kind: ['learning','project','habit'][i % 3], item: i + 1, checkpointRevision: 7, checkpoint: 'Action checkpoint', currentState: 'Owner state' } } }), w.env)
+ }
+ const tools = (clock = () => now) => Object.fromEntries(allTools({ ...w, orca, clock }).map(t => [t.name, t.handler]))
+ return { ...w, orca, tools, t: tools() }
+}
+const result = (batch, slug, extra = {}) => ({ batch, slug, status: 'brief', summary: 'Reviewed current evidence.', brief: '# Research brief\n\nA useful result.', next_question: 'What evidence should we check next?', valid_until: '2026-12-07', evidence: [{ citation: `[goal:${slug}]`, text: 'The agreed goal outcome.' }], ...extra })
+test('all active goal kinds receive research outcomes without touching action checkpoints', () => {
+ const w = world(); updateState(w.home, s => ({ ...s, actions: { receipt: { status: 'confirmed', slug: 'goal-0', used: 1 } }, actionGrants: { exact: { slug: 'goal-0', used: 1 } } }), w.env)
+ const before = structuredClone(readState(w.home, w.env).goals); const actionState = structuredClone(readState(w.home, w.env))
+ const batch = w.t.research_begin({})
+ assert.deepEqual(new Set(batch.goals.map(g => g.kind)), new Set(['learning','project','habit']))
+ for (const g of batch.goals) w.t.research_write(result(batch.batch, g.slug))
+ assert.equal(w.t.research_begin({}).remaining, 0)
+ assert.deepEqual(readState(w.home, w.env).goals, before)
+ assert.deepEqual(readState(w.home, w.env).actions, actionState.actions)
+ assert.deepEqual(readState(w.home, w.env).actionGrants, actionState.actionGrants)
+})
+test('bounded batches are fair and deferred goals remain due without looping in one session', () => {
+ const w = world(12); const seen = new Set()
+ for (let i = 0; i < 3; i++) {
+  const batch = w.t.research_begin({ limit: 5 })
+  for (const g of batch.goals) { assert.ok(!seen.has(g.slug)); seen.add(g.slug); w.t.research_write({ batch: batch.batch, slug: g.slug, status: g.slug === 'goal-0' ? 'deferred' : 'no_change', summary: 'Reviewed; no new evidence.' }) }
+ }
+ assert.equal(seen.size, 12)
+ assert.equal(w.t.research_begin({}).goals.length, 0)
+ assert.ok(w.tools().research_begin({}).goals.some(g => g.slug === 'goal-0'))
+})
+test('paused, closed and deleted goals are excluded, and changed snapshots cannot write', () => {
+ const w = world(4)
+ updateState(w.home, s => { s.goals['goal-1'].status = 'paused'; s.goals['goal-2'].status = 'closed'; return s }, w.env)
+ unlinkSync(join(w.home, 'goals/goal-3/GOAL.md'))
+ const batch = w.t.research_begin({})
+ assert.deepEqual(batch.goals.map(g => g.slug), ['goal-0'])
+ writeFileSync(join(w.home, 'goals/goal-0/GOAL.md'), '# Changed owner scope\n')
+ assert.throws(() => w.t.research_write(result(batch.batch, 'goal-0')), /changed|stale/)
+})
+test('unchanged evidence keeps the dated brief and notes writes are unique across retries', () => {
+ const w = world(1); const batch = w.t.research_begin({})
+ const args = result(batch.batch, 'goal-0', { note: 'A cited progress observation.' })
+ const saved = w.t.research_write(args); const text = readFileSync(join(w.home, saved.brief), 'utf8')
+ w.t.research_write(args)
+ assert.equal(readFileSync(join(w.home, 'goals/goal-0/notes.md'), 'utf8').split('A cited progress observation.').length - 1, 1)
+ assert.match(readFileSync(join(w.home, 'goals/goal-0/notes.md'), 'utf8'), /^# Owner notes\n\nKeep this line\./)
+ const later = w.tools(() => new Date('2026-12-06T03:00:00')); const next = later.research_begin({})
+ later.research_write({ batch: next.batch, slug: 'goal-0', status: 'no_change', summary: 'New unrelated mail did not change the research.' })
+ assert.equal(readFileSync(join(w.home, saved.brief), 'utf8'), text)
+ assert.match(text, /2026-12-05/)
+ const third = w.tools(() => new Date('2026-12-07T03:00:00')); const again = third.research_begin({})
+ third.research_write(result(again.batch, 'goal-0', { status: 'progress', brief: undefined, note: 'A cited progress observation.' }))
+ assert.equal(readFileSync(join(w.home, 'goals/goal-0/notes.md'), 'utf8').split('A cited progress observation.').length - 1, 1)
+})
+test('owner edits and deleted notes/briefs are preserved with a separate proposed brief', () => {
+ const w = world(1); const batch = w.t.research_begin({}); const saved = w.t.research_write(result(batch.batch, 'goal-0'))
+ mkdirSync(join(w.home, 'goals/goal-0/files'), { recursive: true })
+ writeFileSync(join(w.home, 'goals/goal-0/files/owner-deliverable.md'), '# Owner deliverable\n')
+ const goalDoc = readFileSync(join(w.home, 'goals/goal-0/GOAL.md'), 'utf8')
+ writeFileSync(join(w.home, saved.brief), 'Owner-edited brief.\n')
+ unlinkSync(join(w.home, 'goals/goal-0/notes.md'))
+ const later = w.tools(() => new Date('2026-12-06T03:00:00')); const next = later.research_begin({})
+ const changed = later.research_write(result(next.batch, 'goal-0', { note: 'Do not recreate deleted notes.' }))
+ assert.equal(readFileSync(join(w.home, saved.brief), 'utf8'), 'Owner-edited brief.\n')
+ assert.ok(changed.warnings.length); assert.equal(existsSync(join(w.home, 'goals/goal-0/notes.md')), false)
+ assert.ok(changed.proposed)
+ assert.equal(readFileSync(join(w.home, 'goals/goal-0/GOAL.md'), 'utf8'), goalDoc)
+ assert.equal(readFileSync(join(w.home, 'goals/goal-0/files/owner-deliverable.md'), 'utf8'), '# Owner deliverable\n')
+})
+test('research validates schema and citations without accepting action receipts as evidence', () => {
+ const w = world(1); const batch = w.t.research_begin({})
+ for (const extra of [{ summary: 'Bad\nsummary' }, { next_question: 'Bad\nquestion' }, { evidence: [{ citation: '[action:receipt]', text: 'Executed action.' }] }, { evidence: [] }]) assert.throws(() => w.t.research_write(result(batch.batch, 'goal-0', extra)))
+ assert.equal(readState(w.home, w.env).goals['goal-0'].checkpointRevision, 7)
+})
+
+test('quiet project research runs once, and a valid unchanged local brief is reused without a model', async () => {
+ const { runPrecheck } = await import('../lib/precheck.mjs'); const w = world(1)
+ const path = join(w.home, 'goals/goal-0/GOAL.md'); writeFileSync(path, readFileSync(path, 'utf8').replace('kind: learning','kind: project'))
+ updateState(w.home, s => ({ ...s, watermarks: { ...s.watermarks, study: now.getTime() } }), w.env)
+ assert.equal((await runPrecheck({ ...w, orca: w.orca, job: 'study', now })).run, true)
+ const batch = w.t.research_begin({}); const saved = w.t.research_write(result(batch.batch, 'goal-0'))
+ const before = readFileSync(join(w.home, saved.brief), 'utf8')
+ const later = new Date('2026-12-06T03:00:00')
+ assert.equal((await runPrecheck({ ...w, orca: w.orca, job: 'study', now: later })).run, false)
+ assert.equal(readState(w.home, w.env).research.records['goal-0'].day, '2026-12-06')
+ assert.equal(readFileSync(join(w.home, saved.brief), 'utf8'), before)
+ writeFileSync(join(w.home, 'goals/goal-0/notes.md'), '# Owner adds new relevant context.\n')
+ assert.equal((await runPrecheck({ ...w, orca: w.orca, job: 'study', now: later })).run, true)
+})
+test('Study cannot report healthy success while active research goals remain unreviewed', async () => {
+ const { runPrecheck } = await import('../lib/precheck.mjs'); const w = world(1)
+ const path = join(w.home, 'goals/goal-0/GOAL.md'); writeFileSync(path, readFileSync(path, 'utf8').replace('kind: learning','kind: project'))
+ await runPrecheck({ ...w, orca: w.orca, job: 'study', now })
+ w.t.run_report({ job: 'study', status: 'ok', no_change: true, summary: 'Claimed everything reviewed.' })
+ assert.equal(readState(w.home, w.env).health.study.status, 'unverified')
+ assert.match(readState(w.home, w.env).health.study.reason, /1 still due/)
+ const batch = w.t.research_begin({}); w.t.research_write(result(batch.batch, 'goal-0'))
+ w.t.run_report({ job: 'study', status: 'ok', no_change: true, summary: 'One goal reviewed.' })
+ assert.equal(readState(w.home, w.env).health.study.metrics.researchRemaining, 0)
+ assert.notEqual(readState(w.home, w.env).health.study.status, 'unverified')
+ await runPrecheck({ ...w, orca: w.orca, job: 'study', now, force: true })
+ w.t.study_write({ goals: [] })
+ assert.doesNotThrow(() => w.t.run_report({ job: 'study', status: 'ok', summary: 'Manual learning update; research was already reviewed today.' }))
+ assert.equal(readState(w.home, w.env).health.study.status, 'ok')
+})
+function scope(w, service, resource, account) {
+ const path = join(w.home, 'goals/goal-0/GOAL.md'); const json = JSON.stringify([{ service, resource, ...(account ? { account } : {}) }])
+ writeFileSync(path, readFileSync(path, 'utf8').replace('quiz: off', `quiz: off\nresearch_sources: ${JSON.stringify(json)}`))
+}
+test('disconnected sources are blocked, never interpreted as no change or newly connected', async () => {
+ const w = world(1); scope(w, 'linear', 'workspace:FIX-1')
+ const call = w.orca.call.bind(w.orca); const calls = []
+ w.orca.call = async args => { calls.push(args); return args.join(' ') === 'bot connectors' ? { bot: w.bot, services: [] } : call(args) }
+ const batch = w.t.research_begin({})
+ const source = await w.t.research_source_read({ batch: batch.batch, slug: 'goal-0', source: 0 })
+ assert.equal(source.status, 'unavailable')
+ assert.throws(() => w.t.research_write(result(batch.batch, 'goal-0')), /source unavailable/)
+ assert.equal(w.t.research_write({ batch: batch.batch, slug: 'goal-0', status: 'blocked', summary: 'Linear is not connected for this bot.' }).status, 'blocked')
+ w.t.run_report({ job: 'study', status: 'ok', no_change: true, summary: 'Source checked but disconnected.' })
+ assert.equal(readState(w.home, w.env).health.study.status, 'blocked')
+ assert.ok(calls.every(args => !args.includes('connect') && !args.includes('--offer')))
+})
+test('new scoped authoritative evidence updates once and unrelated mail cannot rewrite the brief', async () => {
+ const w = world(1); const account = 'fixture@example.com'; scope(w, 'gmail', 'gmail:thread:fixture', account)
+ const calls = []; let body = 'An authoritative project update.'
+ w.orca.call = async args => {
+  calls.push(args)
+  if (args.join(' ') === 'bot connectors') return { bot: w.bot, services: [{ source: 'google', signedIn: true, actsAs: 'owner' }] }
+  return { account, messages: [{ ref: 'gmail:msg:one', at: '2026-12-05T02:00:00Z', body }] }
+ }
+ const batch = w.t.research_begin({}); const source = await w.t.research_source_read({ batch: batch.batch, slug: 'goal-0', source: 0 })
+ const args = result(batch.batch, 'goal-0', { evidence: [{ citation: source.records[0].citation, text: body }] })
+ const saved = w.t.research_write(args); w.t.research_write(args)
+ const before = readFileSync(join(w.home, saved.brief), 'utf8')
+ const later = w.tools(() => new Date('2026-12-06T03:00:00')); const next = later.research_begin({})
+ await later.research_source_read({ batch: next.batch, slug: 'goal-0', source: 0 })
+ later.research_write({ batch: next.batch, slug: 'goal-0', status: 'no_change', summary: 'Unrelated mail is outside this approved thread.' })
+ assert.equal(readFileSync(join(w.home, saved.brief), 'utf8'), before)
+ assert.ok(calls.every(args => args.join(' ') === 'bot connectors' || args.join(' ') === `gmail read gmail:thread:fixture --account ${account}`))
+ body = 'A changed authoritative update.'
+ const newest = w.tools(() => new Date('2026-12-07T03:00:00')); const final = newest.research_begin({}); const fresh = await newest.research_source_read({ batch: final.batch, slug: 'goal-0', source: 0 })
+ const changed = result(final.batch, 'goal-0', { brief: '# Changed brief\n\nA new authoritative result.', evidence: [{ citation: fresh.records[0].citation, text: body }], valid_until: '2026-12-08' })
+ newest.research_write(changed); newest.research_write(changed)
+ assert.match(readFileSync(join(w.home, saved.brief), 'utf8'), /Changed brief/)
+})
+test('a crash after the research commit repairs once without replaying a deleted note', async () => {
+ const { fsOps } = await import('../lib/platform.mjs'); const w = world(1)
+ const goal = join(w.home, 'goals/goal-0/GOAL.md'); writeFileSync(goal, readFileSync(goal, 'utf8').replace('kind: learning','kind: project'))
+ const batch = w.t.research_begin({})
+ const args = result(batch.batch, 'goal-0', { note: 'One progress note.' }); const link = fsOps.link; let interrupted = false
+ fsOps.link = (from, to) => { if (!interrupted && String(to).includes('/hidden_files/research/')) { interrupted = true; throw new Error('synthetic crash') } return link(from, to) }
+ try { assert.throws(() => w.t.research_write(args), /synthetic crash/) } finally { fsOps.link = link }
+ assert.equal(readState(w.home, w.env).research.records['goal-0'].pending, true)
+ const { runPrecheck } = await import('../lib/precheck.mjs')
+ assert.equal((await runPrecheck({ ...w, orca: w.orca, job: 'study', now })).run, true)
+ w.t.research_write(args)
+ const path = join(w.home, 'goals/goal-0/notes.md'); const note = readFileSync(path, 'utf8')
+ assert.equal(note.split('One progress note.').length - 1, 1)
+ writeFileSync(path, '# Owner deleted the generated line.\n')
+ w.t.research_write(args)
+ assert.equal(readFileSync(path, 'utf8'), '# Owner deleted the generated line.\n')
+})
+
+test('a large queue records explicit deferrals and a new session starts with unselected goals', () => {
+ const w = world(25); const seen = new Set()
+ for (let i = 0; i < 4; i++) {
+  const b = w.t.research_begin({})
+  for (const g of b.goals) { seen.add(g.slug); w.t.research_write({ batch: b.batch, slug: g.slug, status: 'no_change', summary: 'Reviewed current local goal.' }) }
+ }
+ assert.equal(seen.size, 20); assert.equal(w.t.research_begin({}).goals.length, 0)
+ const report = w.t.run_report({ job: 'study', status: 'ok', no_change: true, summary: 'Bounded review finished; later goals deferred.' })
+ assert.equal(readState(w.home, w.env).health.study.status, 'unverified')
+ assert.equal(readState(w.home, w.env).health.study.metrics.researchRemaining, 5)
+ assert.equal((readFileSync(join(w.home, report.report), 'utf8').match(/: deferred:/g) || []).length, 5)
+ assert.ok(w.tools().research_begin({}).goals.every(g => !seen.has(g.slug)))
+})
+test('overlapping research writers and expired sessions cannot replace a later outcome', () => {
+ const w = world(1); const first = w.t.research_begin({})
+ assert.throws(() => w.tools().research_begin({}), /already running/)
+ const later = w.tools(() => new Date(now.getTime() + 6 * 60000)); const second = later.research_begin({})
+ assert.throws(() => w.t.research_write(result(first.batch, 'goal-0')), /stale research batch/)
+ later.research_write(result(second.batch, 'goal-0'))
+ assert.equal(readState(w.home, w.env).research.records['goal-0'].status, 'brief')
+})
+test('source-free manual refresh deduplicates an unchanged brief and can inspect new evidence again', () => {
+ const w = world(1); const b = w.t.research_begin({}); const saved = w.t.research_write(result(b.batch, 'goal-0'))
+ const text = readFileSync(join(w.home, saved.brief), 'utf8')
+ const later = w.tools(() => new Date('2026-12-06T03:00:00')); const next = later.research_begin({ refresh: true })
+ later.research_write(result(next.batch, 'goal-0'))
+ assert.equal(readFileSync(join(w.home, saved.brief), 'utf8'), text)
+})
+
+test('research defaults on and its owner-bound switch fences old writes without changing jobs or learning', async () => {
+ const { fakeSession, withApproval } = await import('./helpers.mjs'); const w = world(1); const first = w.t.research_begin({})
+ assert.equal(first.goals.length, 1)
+ const chat = fakeSession(w); const control = allTools({ ...w, env: chat.env, orca: w.orca, clock: () => now }).find(t => t.name === 'research_control').handler
+ const before = structuredClone(readState(w.home, w.env).goals)
+ const request = await control({ enabled: false, item: 7 }); assert.equal(request.needs_approval, true); assert.deepEqual(request.options, ['Approve','Not now'])
+ await withApproval(() => control({ enabled: false, item: 7 }), w.orca, 7, '2026-12-05T03:01:00')
+ assert.equal(w.t.research_begin({}).goals.length, 0)
+ assert.throws(() => w.t.research_write(result(first.batch, 'goal-0')), /inactive|changed/)
+ assert.deepEqual(readState(w.home, w.env).goals, before)
+ assert.equal(w.orca.state.automations.length, 0)
+ const background = fakeSession(w, { title: 'orca-goals: study run 1' })
+ const denied = allTools({ ...w, env: background.env, orca: w.orca, clock: () => now }).find(t => t.name === 'research_control').handler
+ await assert.rejects(denied({ enabled: true, item: 7 }), /background run/)
+ await withApproval(() => control({ enabled: true, item: 7 }), w.orca, 7, '2026-12-05T03:02:00')
+ assert.equal(w.t.research_begin({}).goals.length, 1)
+})
+
+test('notes deleted between the append claim and open are never recreated', async () => {
+ const { fsOps } = await import('../lib/platform.mjs'); const w = world(1); const b = w.t.research_begin({})
+ const args = result(b.batch, 'goal-0', { note: 'Keep only in the receipt if notes disappear.' }); const link = fsOps.link
+ const path = join(w.home, 'goals/goal-0/notes.md'); let deleted = false
+ fsOps.link = (from, to) => { const value = link(from, to); if (!deleted && String(to).endsWith('.note')) { deleted = true; unlinkSync(path) }; return value }
+ try { assert.throws(() => w.t.research_write(args), /ENOENT/) } finally { fsOps.link = link }
+ assert.equal(deleted, true); assert.equal(existsSync(path), false)
+ const recovered = w.t.research_write(args)
+ assert.equal(existsSync(path), false); assert.ok(recovered.warnings.some(w => /Notes were edited or deleted/.test(w)))
+})
+
+test('source account configuration cannot introduce a CLI flag or request connection', async () => {
+ const w = world(1); scope(w, 'gmail', 'gmail:thread:fixture', '--offer')
+ const b = w.t.research_begin({}); assert.match(b.goals[0].source_error, /research_sources/)
+ await assert.rejects(w.t.research_source_read({ batch: b.batch, slug: 'goal-0', source: 0 }), /not selected/)
+ assert.throws(() => w.t.research_write(result(b.batch, 'goal-0')), /source unavailable/)
+ assert.ok(!w.orca.calls.some(args => args.includes('--offer')))
+})
