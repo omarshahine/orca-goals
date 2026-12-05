@@ -124,6 +124,87 @@ node plugin/scripts/migrate-settings.mjs --user-data "<Orca user-data directory>
 
 Migration copies saved plugin settings to `omarshahine.goals`, preserves the source and refuses conflicting destination settings. It does not move bot data, approvals, automations or the MCP registration. Then install from Git and review the new plugin identity’s request.
 
+## Settings
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| Bots | `@enrolled` | Already enrolled bots; replace with comma-separated names to enroll more, or empty to select none |
+| Background model | Plugin default | Model override for supported background jobs |
+| Background effort | Plugin default | Reasoning effort for supported background jobs |
+| Other agent models | Empty | Overrides as `agent=model:effort`; otherwise uses the bot's model |
+| Node path | Automatic | Absolute Node executable path if detection needs an override |
+| Dream time | `04:00` | Daily, in the host's time zone |
+| Study time | `04:30` | Daily, in the host's time zone |
+| Use daily Skill review on existing bots | `false` | Explicitly migrate weekly jobs to daily when reconciling, including legacy weekday settings |
+| Skill review day | `DAILY` | Daily for new enrollment, or a weekday (`MO`–`SU`); existing schedules stay intact on upgrade |
+| Skill review time | `05:00` | In the host's time zone |
+
+Saved settings on existing installations remain in effect. Consult the installed settings panel for model choices and job-specific overrides. Use the palette's Pause, Resume and Run now commands as needed.
+
+## Configure research sources
+
+The owner can add up to five exact read scopes to a goal's `GOAL.md` frontmatter. For example:
+
+```yaml
+research_sources: [{"service":"gmail","resource":"gmail:thread:fixture","account":"owner@example.com"}]
+```
+
+`research_source_read` accepts the selected source index, checks the bot's live connection and account, and returns untrusted cited evidence. Follow `next: true` within the selected research batch to continue a partial source. Quiet prechecks compare the same complete observation chain within their own count/time budget; if they cannot finish, the goal stays due. Sources outside the scopes are not crawled. This setting does not connect an account or grant access. Without a scope, research can use the goal context and the bot's already permitted read/web tools.
+
+## Backfill and troubleshooting
+
+Job health distinguishes quiet skips, unread backlog, `history_gap`, failed source reads, consent failures, timeouts, blocked work and missing reports. A report without a matching precheck is unverified. Check the panel's runtime stamp and reconcile after an incomplete upgrade. Reports and saved receipts help distinguish a failed run from a publication or cleanup warning.
+
+Prechecks catch up within a read budget. For Codex and Copilot bots, the first Dream/Study window is 48 hours; Skill review uses seven days. To prepare older conversation context from a source checkout on the bot's host:
+
+```sh
+node plugin/bin/precheck.mjs --bot ExampleBot --job dream --backfill --since 30d
+node plugin/bin/precheck.mjs --bot ExampleBot --job study --backfill --since 30d
+```
+
+The copied `mind/bin/precheck.mjs` in the bot home supports the same flags. `--since` accepts durations such as `30d`/`48h` or an ISO date. Backfill reads eligible human chats without the scheduled read budget, prints progress to stderr and JSON to stdout, and prepares a digest. It does not run the model job. Use its Run now command afterwards or wait for the schedule. Automation-only chats are excluded. Claude bots use local transcripts and do not support this flag.
+
+On Windows, install Node on the host running the bot. Node path must name the executable, not a directory or shell launcher. Reconcile if its location changes. Commands handle spaces and the host shell; paths containing shell metacharacters may be refused. Symlink tests require Developer Mode or equivalent privileges and otherwise skip.
+
+If a gated tool reports a missing session ID, check that the agent passes `ORCA_AGENT_SESSION_ID` to MCP servers (Claude uses its own session context). Approval stays unavailable until that launch context exists. A Run now session that cannot be matched to real automation history reports a warning rather than claiming a manual result.
+
+For a damaged check-in receipt, move the named file out of `goals/<slug>/hidden_files/checkins/` or trash it, then let a fresh check-in commit and report. Keep valid receipts for replay and audit. A note retained only in its receipt is not automatically restored because its absence may be an owner edit. Restore a damaged source archive before retrying publication; owner corrections and exclusions remain available.
+
+## Privacy and files
+
+The plugin reads enrolled bots' configuration, memory, skills, goal files and recent conversations. Claude conversations are read from local transcripts; other agents use `orca agent read`. Prechecks build local digests and skip jobs when there is no new work. The model running a background job receives the material it reads under that agent's provider and privacy settings. There is no separate plugin analytics service.
+
+In each bot home it writes `USER.md`, `dreams/`, `goals/`, `proposals/`, read-only automation mirrors in `cron.d/`, and runtime, digests, reports, job templates, memory/relationship banks, Ideas, Feed and versioned state in `mind/`. The shared `~/.orca-goals/USER-CORE.md` is created once and then belongs to you. Existing owner files are preserved. The plugin does not write `SOUL.md`, `MEMORY.md`, `memory/`, `skills/`, `AGENTS.md`, `CLAUDE.md` or `bot.json`; it proposes changes for you to approve instead.
+
+Reports can queue an owner decision item, with deduplication, quiet hours and a daily limit. The inbox and receipts live in versioned state; linked decision text is under `mind/inbox/`, and approval context is under `mind/approvals/`. Background jobs cannot approve on their own. They may deliver a saved question and record the owner’s authenticated answer bound to that exact ask, including Yes to confirm a lead for discussion. Goal creation and execution still require their separate interactive approval gates. Keep bot homes and their backups private: digests and generated files may contain personal information from conversations.
+
+## Uninstall
+
+First run **orca-goals: Unenroll bots** while your Bots setting still lists the enrolled bots. This removes their plugin automations, MCP registrations and copied runtime. It keeps portraits, dreams, goals, proposals, mirrors, reports, digests, source archives, coverage state and the shared core.
+
+Find the plugin key with `orca plugin list`, then remove it:
+
+```sh
+orca plugin uninstall <plugin-key>
+```
+
+For a development load, use `orca plugin dev unload <plugin-key>` instead. Uninstalling without unenrolling leaves the independent bot jobs and MCP registrations behind. Remove retained files yourself if you no longer want them.
+
+## Development
+
+From the repository root:
+
+```sh
+node scripts/check-personal-data.mjs
+node --test 'plugin/test/*.test.mjs'
+node --test plugin/test/ scripts/test/
+orca plugin test plugin
+orca plugin validate plugin
+orca plugin check plugin
+```
+
+The Orca suite includes panel tests. On Windows, use double quotes around the Node test glob. Tests use synthetic homes and fake source responses; they do not enroll or connect a real bot. See [the design](docs/design.md) for storage and approval contracts. Licensed under [MIT](LICENSE).
+
 ## Scope and further detail
 
 The one known Muse input gap is connected-app-only signals for memory, relationships and Ideas. The next PR will add owner-selected per-bot read scopes, off by default and approved through item questions, with bounded resumable collection and independent job coverage. It will not auto-connect accounts or widen action permissions. There is no such collector today.

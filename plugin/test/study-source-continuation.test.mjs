@@ -4,7 +4,9 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fakeWorld, fakeOrca } from './helpers.mjs'
 import { allTools } from '../lib/tools/index.mjs'
-import { updateState } from '../lib/state.mjs'
+import { readState, updateState } from '../lib/state.mjs'
+import { localDate } from '../lib/paths.mjs'
+import { reuseResearch } from '../lib/research.mjs'
 const now = new Date('2026-12-06T04:30:00Z'), account = 'reader@example.com'
 function world(count = 120) {
  const w = fakeWorld(), orca = fakeOrca()
@@ -84,4 +86,23 @@ test('opaque document ranges can continue without pretending unknown coverage is
  assert.deepEqual(offsets, [0, 1, 2, 3, 4]); assert.equal(last.total_records, 5)
  assert.notEqual(last.status, 'complete'); assert.doesNotMatch(last.reason || '', /source changed/)
  assert.throws(() => w.t.research_write(outcome(batch, [last.records[0].citation])), /source unavailable or incomplete/)
+})
+
+test('an unchanged multi-read research source quiet-skips after probing the complete chain', async () => {
+ const w = world(), batch = w.t.research_begin({}).batch, args = { batch, slug: 'project', source: 0 }
+ const first = await w.t.research_source_read(args)
+ const last = await w.t.research_source_read({ ...args, next: true })
+ w.t.research_write({ ...outcome(batch, [first.records[0].citation, last.records.at(-1).citation]), valid_until: '2026-12-10' })
+ const tomorrow = new Date(now.getTime() + 86400000)
+ await reuseResearch(w.home, w.env, tomorrow, { bot: w.bot, orca: w.orca })
+ assert.deepEqual(w.offsets, [0, 100, 0, 100])
+ assert.equal(readState(w.home, w.env).research.records.project.day, localDate(tomorrow))
+ const originalCall = w.orca.call
+ w.orca.call = async args => {
+  const result = await originalCall(args)
+  if (result.messages && w.offsets.at(-1) === 100) result.messages.at(-1).body = 'New evidence only on the last page.'
+  return result
+ }
+ await reuseResearch(w.home, w.env, new Date(tomorrow.getTime() + 86400000), { bot: w.bot, orca: w.orca })
+ assert.equal(readState(w.home, w.env).research.records.project.day, localDate(tomorrow), 'a changed tail must remain due')
 })

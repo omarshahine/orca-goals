@@ -186,9 +186,27 @@ export async function reuseResearch(home, env, now, { bot, orca } = {}) {
   if (g.sources.length && orca) {
    probes[g.slug] = {}
    for (const [index, scope] of g.sources.entries()) {
-    if (reads++ >= 20 || Date.now() >= deadline) break
-    const scoped = createSourceReader({ bot, orca, deadlineMs: Math.max(1, Math.min(5000, deadline - Date.now())), authorize: () => researchGoals(home, env).find(x => x.slug === g.slug)?.inputHash === g.inputHash ? { service: scope.service, account: scope.account ?? null, resources: [scope.resource] } : null })
-    probes[g.slug][index] = sourceFingerprint(await scoped.read({ service: scope.service, resource: scope.resource }))
+    const observations = new Map(); let cursor, characters = 0, records = 0, omitted = false, changed = false
+    do {
+     if (reads >= 20 || Date.now() >= deadline || characters >= 256000 || records >= 1000) break
+     reads++
+     const scoped = createSourceReader({ bot, orca, maxCharacters: Math.min(64000, 256000 - characters), maxRecords: Math.min(100, 1000 - records), deadlineMs: Math.max(1, Math.min(5000, deadline - Date.now())), authorize: () => researchGoals(home, env).find(x => x.slug === g.slug)?.inputHash === g.inputHash ? { service: scope.service, account: scope.account ?? null, resources: [scope.resource] } : null })
+     const result = await scoped.read({ service: scope.service, resource: scope.resource, ...(cursor === undefined ? {} : { cursor }) })
+     characters += result.characters; records += result.records.length; omitted ||= Boolean(result.omitted?.length)
+     for (const record of result.records) {
+      const identity = record.range ? `${record.id}:${researchHash(record.range)}` : record.id
+      if (observations.has(identity) && observations.get(identity) !== record.contentHash) changed = true
+      observations.set(identity, record.contentHash)
+     }
+     // Compare the same full observation chain saved by research_source_read.
+     // An unfinished probe is never evidence that an unread tail is unchanged.
+     if (!omitted && !changed && (result.status === 'complete' || result.reason === 'resumed remainder only')) {
+      probes[g.slug][index] = sourceFingerprint({ status: 'complete', records: [...observations].map(([id, contentHash]) => ({ id, contentHash })) })
+      break
+     }
+     if (cursor === undefined && result.nextCursor == null) probes[g.slug][index] = sourceFingerprint(result)
+     cursor = result.nextCursor
+    } while (cursor != null && !omitted && !changed)
    }
   }
  }
