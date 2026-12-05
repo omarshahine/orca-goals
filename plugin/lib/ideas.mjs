@@ -31,8 +31,16 @@ export function writeIdeas(home, { ideas }, env = process.env, now = new Date())
     // Repeated, dismissed and accepted identities stay quiet. enqueueDecision
     // also repairs an interrupted first write without making a second card.
     if (current.status === 'open') {
+      const ending = 'Accept opens a discussion. It does not create a goal, run tools or grant permission.'
+      const render = evidence => `Why now: ${current.why_now}\n\nExpected value: ${current.expected_value}\n\nEvidence:\n${evidence.map(e => `- ${e}`).join('\n')}\n\n${ending}`
+      const full = render(current.evidence)
+      const path = `mind/ideas/${idea.id}.md`
+      createAtomicExclusiveInHome(home, path, `# ${current.title}\n\n${full}\n`, env)
+      // Preserve whole citations in a bounded preview; the complete immutable
+      // idea remains readable even when every input field is at its limit.
+      const body = full.length <= 4000 ? full : `${render(current.evidence.slice(0, 2))}\n\nEvidence preview: 2 of ${current.evidence.length} citations. Full idea: ${path}`
       const card = enqueueDecision(home, { kind: 'idea', identity: `idea:${idea.id}`, ...(current.goal ? { goal: current.goal } : {}), subject: current.title,
-        body: `Why now: ${current.why_now}\n\nExpected value: ${current.expected_value}\n\nEvidence:\n${current.evidence.map(e => `- ${e}`).join('\n')}\n\nAccept opens a discussion. It does not create a goal, run tools or grant permission.`, source: { kind: 'idea', id: idea.id, snapshot: current.snapshot } }, env, now)
+        body, source: { kind: 'idea', id: idea.id, snapshot: current.snapshot } }, env, now)
       results.push({ id: idea.id, decision: card.id, status: card.status })
     } else results.push({ id: idea.id, status: current.status, repeated: true })
   }

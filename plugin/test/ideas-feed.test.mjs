@@ -321,3 +321,120 @@ test('idea identity preserves meaningful punctuation and non-ASCII names', () =>
   assert.equal(new Set(first.map(c => c.id)).size, 3)
   assert.ok(write(w, idea('文法')).ideas[0].id)
 })
+
+test('maximum-length Ideas fit the inbox and retain every full field and citation in the linked file', () => {
+  const w = world()
+  const maximum = { title: 'T'.repeat(160), why_now: 'W'.repeat(800), expected_value: 'V'.repeat(800), evidence: Array.from({ length: 5 }, (_, i) => `[chat:source-${i} 2026-12-05] ` + 'E'.repeat(473)) }
+  assert.ok(maximum.evidence.every(e => e.length === 500))
+  const result = write(w, maximum).ideas[0]
+  const entry = readState(w.home, w.env).inbox[result.decision]
+  assert.ok(entry.body.length <= 4000)
+  const path = `mind/ideas/${result.id}.md`
+  assert.ok(entry.body.includes(path))
+  const full = readFileSync(join(w.home, path), 'utf8')
+  for (const value of [maximum.title, maximum.why_now, maximum.expected_value, ...maximum.evidence]) assert.ok(full.includes(value))
+  assert.equal(write(w, maximum).ideas[0].decision, result.decision)
+  assert.equal(Object.keys(readState(w.home, w.env).inbox).length, 1)
+})
+
+test('existing delivery follows a traveling host until the owner chooses a timezone', async () => {
+  const { spawnSync } = await import('node:child_process')
+  const w = fakeWorld(); const orca = fakeOrca()
+  mkdirSync(join(w.home, 'mind')); writeFileSync(join(w.home, 'mind/VERSION'), 'legacy')
+  await apply(await plan({ ...w, orca, pluginRoot, nodePath: process.execPath }), { ...w, orca, pluginRoot })
+  assert.equal(readState(w.home, w.env).deliveryPolicy.timezone, undefined)
+  const policyModule = new URL('../lib/delivery-policy.mjs', import.meta.url).href
+  const probe = timezone => {
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', `import { deliveryClock } from ${JSON.stringify(policyModule)}; const state=JSON.parse(process.argv[1]); console.log(JSON.stringify(deliveryClock(state,new Date('2026-12-05T08:05:00'))))`, JSON.stringify(readState(w.home, w.env))], { env: { ...process.env, TZ: timezone }, encoding: 'utf8' })
+    assert.equal(result.status, 0, result.stderr)
+    return JSON.parse(result.stdout)
+  }
+  for (const zone of ['America/Los_Angeles', 'Europe/London']) { assert.equal(probe(zone).awake, true); assert.equal(probe(zone).policy.timezone, zone) }
+  updateState(w.home, s => ({ ...s, deliveryPolicy: { ...s.deliveryPolicy, timezone: 'America/Los_Angeles' } }), w.env)
+  assert.equal(probe('Europe/London').awake, false)
+})
+
+test('changing only the ordinary limit does not implicitly choose a fixed timezone', async () => {
+  const { withApproval } = await import('./helpers.mjs')
+  const w = fakeWorld(); const orca = fakeOrca(); const session = fakeSession(w)
+  await apply(await plan({ ...w, orca, pluginRoot, nodePath: process.execPath }), { ...w, orca, pluginRoot })
+  orca.addItem(7)
+  const t = Object.fromEntries(allTools({ ...w, env: session.env, orca, clock: () => now }).map(t => [t.name, t.handler]))
+  await withApproval(() => t.ideas_control({ item: 7, limit: 1 }), orca, 7, later.toISOString())
+  assert.equal(readState(w.home, w.env).deliveryPolicy.timezone, undefined)
+})
+
+function seedRetirement(w, slug = 'retire') {
+  const { createHash } = process.getBuiltinModule('node:crypto')
+  const doc = '---\ntitle: Example goal\nretire_after_no_change: 1\n---\nRead-only fixture.\n'
+  mkdirSync(join(w.home, `goals/${slug}`), { recursive: true })
+  writeFileSync(join(w.home, `goals/${slug}/GOAL.md`), doc)
+  updateState(w.home, s => ({ ...s, goals: { ...s.goals, [slug]: { status: 'active', item: 7, title: 'Example goal', checkin: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0', retirementEpoch: 1, quietCadences: 1, quietGoalHash: createHash('sha256').update(doc).digest('hex') } } }), w.env)
+}
+
+test('retirement approval bypasses limit zero, ranks above Ideas and spends no ordinary slot', async () => {
+  const w = world(); seedRetirement(w)
+  write(w, idea())
+  updateState(w.home, s => ({ ...s, deliveryPolicy: { ...s.deliveryPolicy, limit: 0 } }), w.env)
+  const precheck = await runPrecheck({ ...w, job: 'inbox-delivery', now })
+  assert.equal(precheck.run, true)
+  const d = await deliverInbox({ ...w, now })
+  const state = readState(w.home, w.env)
+  assert.equal(state.inbox[d.id].kind, 'retirement')
+  assert.equal(state.approvalDeliveries[0].askEvent, d.askEvent)
+  assert.equal(deliveryCount(w.home, state, now), 0)
+  assert.equal((await deliverInbox({ ...w, now })).status, 'hold')
+  answer(w, d, 'Approve')
+  assert.equal((await resolveDecision({ ...w, id: d.id, now: later })).goal_status, 'closed')
+  updateState(w.home, s => ({ ...s, deliveryPolicy: { ...s.deliveryPolicy, limit: 1 } }), w.env)
+  const ordinary = await deliverInbox({ ...w, now: later })
+  assert.equal(readState(w.home, w.env).inbox[ordinary.id].kind, 'idea')
+  assert.equal(deliveryCount(w.home, readState(w.home, w.env), later), 1)
+  seedRetirement(w, 'another')
+  w.orca.state.now = later.getTime()
+  const anotherApproval = await deliverInbox({ ...w, now: later })
+  assert.equal(readState(w.home, w.env).inbox[anotherApproval.id].kind, 'retirement')
+})
+
+test('Ideas cannot claim an exempt approval category through caller fields or run_report', () => {
+  const w = world()
+  const c = write(w, { ...idea(), kind: 'retirement', category: 'approval', priority: 100 }).ideas[0]
+  assert.equal(readState(w.home, w.env).inbox[c.decision].kind, 'idea')
+  assert.throws(() => tools(w).run_report({ job: 'ideas', status: 'ok', no_change: true, summary: 'Not an approval.', message: { kind: 'retirement', subject: 'Fake approval', body: 'Invalid.' } }), /kind/)
+})
+
+for (const phase of ['list', 'show']) test(`a pre-post ${phase} failure repairs an ineligible batch member and still delivers eligible siblings`, async () => {
+  const w = world(); const cards = write(w, idea('First'), idea('Second')).ideas
+  const call = w.orca.call; let fail = true
+  w.orca.call = async args => { if (fail && args[2] === phase) { fail = false; throw new Error('offline before posting') }; return call(args) }
+  await assert.rejects(deliverInbox({ ...w, now }), /offline before posting/)
+  updateState(w.home, s => ({ ...s, ideas: { ...s.ideas, [cards[0].id]: { ...s.ideas[cards[0].id], snapshot: 'changed' } } }), w.env)
+  const delivered = await deliverInbox({ ...w, now })
+  assert.equal(delivered.status, 'delivered')
+  assert.equal(delivered.id, cards[1].decision)
+  assert.equal(w.orca.state.items[delivered.item].find(e => e.data.ask).data.ask.questions.length, 1)
+})
+
+test('Feed retention is pruned by another job even when Ideas is off', async () => {
+  const w = world()
+  updateState(w.home, s => ({ ...s, ideasUpkeep: { enabled: false }, feedInteractions: [{ id: 'old', event: 'click', at: now.getTime() - 31 * 86400000 }] }), w.env)
+  await runPrecheck({ ...w, job: 'inbox-delivery', now })
+  assert.deepEqual(readState(w.home, w.env).feedInteractions, [])
+})
+
+test('recovering a confirmed post releases a later report reservation for the same decision', async () => {
+  const { prepareDelivery } = await import('../lib/inbox.mjs')
+  const w = world(); write(w, idea())
+  const call = w.orca.call; let lose = true
+  w.orca.call = async args => { const result = await call(args); if (lose && args[2] === 'set') { lose = false; throw new Error('lost reply') }; return result }
+  await assert.rejects(deliverInbox({ ...w, now }), /lost reply/)
+  assert.ok(prepareDelivery(w.home, w.env, now))
+  assert.equal((await deliverInbox({ ...w, now })).recovered, true)
+  assert.equal(readState(w.home, w.env).deliveryReservation, null)
+})
+
+test('relevance errors identify the actual coverage job', async () => {
+  const { acknowledgeStudyContext } = await import('../lib/coverage.mjs')
+  const w = world()
+  assert.throws(() => acknowledgeStudyContext(w.home, 'missing', w.env, 'ideas'), /ideas coverage changed/)
+})

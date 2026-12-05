@@ -283,7 +283,7 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
         break
       }
       case 'record-delivery-policy':
-        updateState(home, st => st.deliveryPolicy ? st : { ...st, deliveryPolicy: { limit: s.limit, start: '08:00', end: '20:00', timezone: Intl.DateTimeFormat().resolvedOptions().timeZone } }, env)
+        updateState(home, st => st.deliveryPolicy ? st : { ...st, deliveryPolicy: { limit: s.limit, start: '08:00', end: '20:00' } }, env)
         break
       case 'record-upkeep-settings':
         updateState(home, st => ({ ...st, upkeepSettings: s.settings }), env)

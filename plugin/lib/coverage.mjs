@@ -376,7 +376,7 @@ export function acknowledgeStudyContext(home, batchId, env = process.env, job = 
     const coverage = s.coverage
     const progress = coverage?.jobs?.[job]
     const batch = coverage?.batches?.[batchId]
-    if (!batch || progress?.pending !== batchId || batch.revision !== progress.revision) throw new Error('Study coverage changed during relevance check; retry')
+    if (!batch || progress?.pending !== batchId || batch.revision !== progress.revision) throw new Error(`${job} coverage changed during relevance check; retry`)
     const offsets = { ...progress.offsets }
     for (const source of Object.values(coverage.sources)) if (inScope(source, job, progress) && !['human-request', 'bot-response', 'legacy-context'].includes(source.provenance)) offsets[source.id] = source.length
     const batches = { ...coverage.batches }

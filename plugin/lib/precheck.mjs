@@ -110,10 +110,10 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   const botId = botIdOf(home)
   if (!botId) throw new Error('bot.json has no id')
   if (readState(home, env).coverage) maintainCoverage(home, env, { now: now.getTime() })
+  pruneFeedInteractions(home, env, now)
   let state = readState(home, env)
   if (state.paused && !force) return { run: false, reason: 'paused' }
 
-  if (job === 'ideas') pruneFeedInteractions(home, env, now)
   if (job === 'ideas' && (!readText(join(home, 'mind/VERSION'), null) || state.ideasUpkeep?.enabled === false)) return { run: false, reason: 'Ideas are off or bot is not enrolled' }
   if (job === 'relationships' && !readText(join(home, 'mind/VERSION'), null)) return { run: false, reason: 'bot is not enrolled' }
   if (job === 'relationships' && state.relationshipUpkeep?.enabled === false) return { run: false, reason: 'relationship upkeep is switched off for this bot' }
