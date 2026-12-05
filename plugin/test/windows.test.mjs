@@ -118,13 +118,13 @@ test('the precheck command for ResearchBot runs through cmd.exe: quoted node, pl
   const goal = precheckCommand({ nodePath: WINGET_NODE, home: RESEARCH_BOT, bot: 'ResearchBot', job: 'goal-checkin', goal: 'learn-rust', platform: 'win32' })
   assert.equal(goal, `${WINGET_NODE} ${RESEARCH_BOT}\\mind\\bin\\precheck.mjs --bot ResearchBot --job goal-checkin --goal learn-rust`)
   // macOS output is unchanged from 0.3.1.
-  assert.equal(precheckCommand({ nodePath: '/opt/homebrew/bin/node', home: '/home/example/.orca/bots/alphabot', bot: 'AlphaBot', job: 'dream', platform: 'darwin' }), '/opt/homebrew/bin/node /home/example/.orca/bots/alphabot/mind/bin/precheck.mjs --bot AlphaBot --job dream')
+  assert.equal(precheckCommand({ nodePath: '/opt/homebrew/bin/node', home: '/srv/example/.orca/bots/alphabot', bot: 'AlphaBot', job: 'dream', platform: 'darwin' }), '/opt/homebrew/bin/node /srv/example/.orca/bots/alphabot/mind/bin/precheck.mjs --bot AlphaBot --job dream')
 })
 
 test('the MCP command for orca bot tools add, and the detail Orca lists for it', () => {
   assert.equal(mcpCommand(PF_NODE, RESEARCH_BOT, 'ResearchBot', 'win32'), `"${PF_NODE}" ${RESEARCH_BOT}\\mind\\bin\\mcp.mjs --bot ResearchBot`)
   assert.equal(mcpArgv(PF_NODE, RESEARCH_BOT, 'ResearchBot', 'win32').join(' '), `${PF_NODE} ${RESEARCH_BOT}\\mind\\bin\\mcp.mjs --bot ResearchBot`)
-  assert.equal(mcpCommand('/opt/homebrew/bin/node', '/home/example/.orca/bots/alphabot', 'AlphaBot', 'darwin'), '/opt/homebrew/bin/node /home/example/.orca/bots/alphabot/mind/bin/mcp.mjs --bot AlphaBot')
+  assert.equal(mcpCommand('/opt/homebrew/bin/node', '/srv/example/.orca/bots/alphabot', 'AlphaBot', 'darwin'), '/opt/homebrew/bin/node /srv/example/.orca/bots/alphabot/mind/bin/mcp.mjs --bot AlphaBot')
   assert.equal(commandString(['/a b/node', "it's"], 'darwin'), `'/a b/node' 'it'\\''s'`)
 })
 
@@ -355,7 +355,7 @@ test('createArgs passes --model and --effort only for an agent with a launch', (
 })
 
 test('reconcile reads Orca\'s listing (precheck object, agentSetup) and makes no edit when nothing drifted', () => {
-  const spec = jobSpec('dream', { bot: 'AlphaBot', home: '/home/example/.orca/bots/alphabot', nodePath: '/opt/homebrew/bin/node', settings: {}, agent: 'claude', platform: 'darwin' })
+  const spec = jobSpec('dream', { bot: 'AlphaBot', home: '/srv/example/.orca/bots/alphabot', nodePath: '/opt/homebrew/bin/node', settings: {}, agent: 'claude', platform: 'darwin' })
   const listed = {
     id: 'a1',
     name: spec.name,

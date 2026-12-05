@@ -1,0 +1,107 @@
+import { execFileSync } from 'node:child_process'
+import { readFileSync, existsSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+// These are the only identity-bearing public identifiers approved for this repo.
+const publicIdentifiers = ['https://github.com/omarshahine/orca-goals', 'omarshahine.goals']
+publicIdentifiers.push(publicIdentifiers[0].split('/').slice(-2).join('/'))
+export function scanText(text, denylist = []) {
+  for (const identifier of publicIdentifiers) text = text.replaceAll(identifier, '')
+  const findings = []
+  const add = (rule, offset) => findings.push({ rule, line: text.slice(0, offset).split('\n').length })
+  for (const match of text.matchAll(/[A-Z0-9][A-Z0-9.!#$%&'*+/=?^_`{|}~-]*@([A-Z0-9-]+(?:\.[A-Z0-9-]+)+)/gi)) {
+    if (/^no-?reply$/i.test(match[0].split('@')[0])) continue
+    if (!/^(example\.(com|org|net)|(?:users\.)?noreply\.github\.com)$/i.test(match[1])) add('email', match.index)
+  }
+  for (const match of text.matchAll(/\/(?:Users|home)\/[\w.-]+/g)) add('home-path', match.index)
+  for (const match of text.matchAll(/(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])/g)) {
+    const octets = match[0].split('.').map(Number)
+    if (octets.some(value => value > 255)) continue
+    const [a, b, c] = octets
+    // Reserve the conventional 10.0.0.0/24 example subnet for synthetic tests.
+    if ((a === 100 && b >= 64 && b <= 127) || (a === 192 && b === 168) ||
+        (a === 172 && b >= 16 && b <= 31) || (a === 10 && !(b === 0 && c === 0))) add('private-ip', match.index)
+  }
+  for (const word of denylist.filter(Boolean)) {
+    const literal = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const pattern = new RegExp(`(?<![\\p{L}\\p{N}_])${literal}(?![\\p{L}\\p{N}_])`, 'giu')
+    for (const match of text.matchAll(pattern)) add('denylist', match.index)
+  }
+  return findings
+}
+
+export function loadDenylist(env = process.env, root = process.cwd()) {
+  const local = resolve(root, '.personal-data-denylist')
+  const parts = [env.PERSONAL_DATA_DENYLIST ?? '']
+  if (existsSync(local)) {
+    // Refuse a local private list unless Git confirms it cannot be committed normally.
+    execFileSync('git', ['check-ignore', '-q', '--', '.personal-data-denylist'], { cwd: root })
+    parts.push(readFileSync(local, 'utf8'))
+  }
+  return parts.join('\n').split(/\r?\n/).map(word => word.trim()).filter(Boolean)
+}
+
+export function collectPrText(event, git = args => execFileSync('git', args, { encoding: 'utf8' })) {
+  if (!event.pull_request) return []
+  const pr = event.pull_request
+  const sha = /^[a-f0-9]{40,64}$/i
+  if (!sha.test(pr.base?.sha ?? '') || !sha.test(pr.head?.sha ?? '')) throw new Error('Invalid PR range')
+  return [pr.title ?? '', pr.body ?? '', git(['log', '--format=%B', `${pr.base.sha}..${pr.head.sha}`, '--'])]
+}
+
+export function collectPushText(event, git = args => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })) {
+  const sha = /^[a-f0-9]{40,64}$/i
+  if (!sha.test(event.before ?? '') || !sha.test(event.after ?? '')) throw new Error('Invalid push range')
+  if (/^0+$/.test(event.after)) return [] // A deleted ref introduces no commits.
+  let base = event.before
+  let available = !/^0+$/.test(base)
+  if (available) {
+    try { git(['cat-file', '-e', `${base}^{commit}`]) } catch { available = false }
+  }
+  if (!available) {
+    // New refs and force-pushes may have no locally available previous tip.
+    // Exclude published default-branch history rather than rescanning it.
+    const branch = event.repository?.default_branch
+    if (typeof branch !== 'string' || !branch) throw new Error('Missing default branch')
+    git(['check-ref-format', `refs/heads/${branch}`])
+    base = git(['rev-parse', '--verify', `refs/remotes/origin/${branch}^{commit}`]).trim()
+    if (!sha.test(base)) throw new Error('Invalid default branch revision')
+  }
+  const range = `${base}..${event.after}`
+  return [git(['log', '--format=%B', range, '--'])]
+}
+
+export function main() {
+  const denylist = loadDenylist()
+  if (!denylist.length) console.log('::notice::PERSONAL_DATA_DENYLIST is absent or empty; running pattern checks only.')
+  const paths = execFileSync('git', ['ls-files', '-z'], { encoding: 'utf8' }).split('\0').filter(Boolean)
+  let count = 0
+  const check = (text, label) => {
+    for (const finding of scanText(text, denylist)) {
+      console.error(`${label}:${finding.line}: ${finding.rule}`)
+      count++
+    }
+  }
+  paths.forEach((path, index) => {
+    if (path === 'LICENSE') return
+    check(path, `tracked filename #${index + 1}`)
+    check(readFileSync(path, 'utf8'), `tracked file #${index + 1}`)
+  })
+  if (process.env.GITHUB_ACTIONS === 'true') {
+    if (!process.env.GITHUB_EVENT_PATH) throw new Error('Missing Actions event payload')
+    const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'))
+    if (process.env.GITHUB_EVENT_NAME === 'push') {
+      collectPushText(event).forEach(text => check(text, 'Push commit messages'))
+    } else {
+      collectPrText(event).forEach((text, index) => check(text, ['PR title', 'PR body', 'PR commit messages'][index]))
+    }
+  }
+  if (count) {
+    console.error(`Personal data check failed: ${count} finding(s). Values are omitted for privacy.`)
+    process.exitCode = 1
+  } else console.log('Personal data check passed.')
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  try { main() } catch { console.error('Personal data check could not complete. Check repository and PR range availability.'); process.exitCode = 1 }
+}

@@ -48,7 +48,7 @@ test('an allowed write is atomic and leaves no temp file', () => {
 })
 
 test('claude project folder encoding matches Claude Code', () => {
-  assert.equal(claudeProjectDir('/home/x/.orca/bots/alphabot', { ORCA_GOALS_CLAUDE_PROJECTS: '/p' }, 'darwin'), '/p/-home-x--orca-bots-alphabot')
+  assert.equal(claudeProjectDir('/srv/fixture/.orca/bots/alphabot', { ORCA_GOALS_CLAUDE_PROJECTS: '/p' }, 'darwin'), '/p/-srv-fixture--orca-bots-alphabot')
 })
 
 test('input moves and atomic note appends refuse unrelated hard links', () => {
