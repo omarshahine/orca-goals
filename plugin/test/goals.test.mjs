@@ -458,4 +458,45 @@ for (const damage of ['missing-input', 'damaged-receipt']) test(`recovery report
   assert.ok(fresh.goal_checkin_begin({ slug: SLUG }).recovery_warnings.length > 0)
   fresh.run_report({ job: 'goal-checkin', goal: SLUG, status: 'ok', no_change: true, summary: 'Recovered with source warnings' })
   assert.equal(jobHealth(w.home, `goal-checkin ${SLUG}`, null, w.env).status, 'source_failure')
+  if (damage === 'damaged-receipt') {
+    const { renameSync } = await import('node:fs')
+    renameSync(join(w.home, 'goals', SLUG, 'hidden_files/checkins/bad.json'), join(w.home, 'goals', SLUG, 'hidden_files/damaged-receipt.json'))
+    fresh.goal_checkin_begin({ slug: SLUG })
+    fresh.goal_checkin_advance({ slug: SLUG, status: 'advanced', checkpoint: 'Recovery warning resolved' })
+    fresh.run_report({ job: 'goal-checkin', goal: SLUG, status: 'ok', no_change: true, summary: 'Damaged receipt moved aside' })
+    assert.notEqual(jobHealth(w.home, `goal-checkin ${SLUG}`, null, w.env).status, 'source_failure')
+  }
+})
+
+test('multi-line check-in log entries rebuild idempotently across commits', async () => {
+  const w = world(); await createSwift(w)
+  w.t.goal_checkin_advance({ slug: SLUG, status: 'blocked', reason: 'First reason line\nSecond reason line', next_step: 'First next step\nSecond next step' })
+  w.t.goal_checkin_advance({ slug: SLUG, status: 'advanced', checkpoint: 'First checkpoint line\nSecond checkpoint line' })
+  const path = join(w.home, 'goals', SLUG, 'hidden_files/log.md')
+  const body = () => readFileSync(path, 'utf8').replace(/^<!-- orca-goals state version \d+ -->\n/, '')
+  const before = body()
+  assert.equal(before.match(/First reason line/g).length, 1)
+  assert.match(before, /First reason line Second reason line Next: First next step Second next step/)
+  assert.match(before, /advanced: First checkpoint line Second checkpoint line/)
+  updateState(w.home, s => ({ ...s, goals: { ...s.goals, [SLUG]: { ...s.goals[SLUG], checkinCommit: { ...s.goals[SLUG].checkinCommit, complete: false } } } }))
+  w.tools(null).goal_checkin_begin({ slug: SLUG })
+  assert.equal(body(), before)
+})
+test('a receipt-only note warns in health with its run id without restoring it', async () => {
+  const { fsOps } = await import('../lib/platform.mjs')
+  const { createExclusiveInHome } = await import('../lib/files.mjs')
+  const { jobHealth } = await import('../lib/health.mjs')
+  const w = world(); await createSwift(w)
+  const begin = w.t.goal_checkin_begin({ slug: SLUG })
+  w.t.goal_checkin_save_pending({ slug: SLUG, source_id: 'claim-window', source: 'fixture', content: 'Saved input.' })
+  const link = fsOps.link
+  fsOps.link = (from, to) => { if (String(to).replaceAll('\\', '/').includes('/hidden_files/processed/')) throw new Error('crash before note append'); return link(from, to) }
+  try { assert.throws(() => w.t.goal_checkin_advance({ slug: SLUG, status: 'advanced', checkpoint: 'Committed', inputs: ['claim-window'], note: 'Receipt only note.', expected_revision: begin.revision, run_id: begin.run_id }), /crash/) }
+  finally { fsOps.link = link }
+  createExclusiveInHome(w.home, `goals/${SLUG}/hidden_files/checkins/${begin.run_id}.note`, '', w.env)
+  w.tools(null).goal_checkin_begin({ slug: SLUG })
+  assert.doesNotMatch(readFileSync(join(w.home, 'goals', SLUG, 'notes.md'), 'utf8'), /Receipt only note/)
+  const health = jobHealth(w.home, `goal-checkin ${SLUG}`, null, w.env)
+  assert.equal(health.status, 'source_failure')
+  assert.ok(health.reason.includes(begin.run_id))
 })

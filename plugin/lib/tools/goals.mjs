@@ -247,12 +247,13 @@ function recoverCheckin(home, slug, env) {
       catch (err) { warnings.add(`Note append needs review: ${err.message}`) }
     }
     // An existing claim is never replayed: an absent line may be an owner deletion.
+    if (!(readText(join(home, rel), '') || '').includes(marker)) warnings.add(`Run ${commit.id}: note retained only in ${receipt}; notes.md left unchanged`)
   }
   const stamp = /^<!-- orca-goals state version \d+ -->\n/
   publish(home, `goals/${slug}/hidden_files/log.md`, state => {
     const before = (readText(join(home, 'goals', slug, 'hidden_files/log.md'), '# Check-in log\n\n') || '').replace(stamp, '')
     const lines = before.split('\n').filter(line => !/<!-- checkin:[A-Za-z0-9_-]+ -->/.test(line))
-    for (const event of checkinEvents(home, slug, state, warnings)) lines.push(`- ${event.at} ${event.result.status}: ${event.result.status === 'blocked' ? `${event.reason} Next: ${event.nextStep}` : `${event.result.checkpoint} (inputs: ${event.inputs.length})`} <!-- checkin:${event.id} -->`)
+    for (const event of checkinEvents(home, slug, state, warnings)) lines.push(`- ${event.at} ${event.result.status}: ${event.result.status === 'blocked' ? `${event.reason} Next: ${event.nextStep}` : `${event.result.checkpoint} (inputs: ${event.inputs.length})`} <!-- checkin:${event.id} -->`.replace(/[\r\n]+/g, ' '))
     return (lines.length > 520 ? [lines[0], '', ...lines.slice(-500)] : lines).join('\n')
   }, env)
   publishGoalStatus(home, slug, env)
