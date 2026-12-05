@@ -73,7 +73,7 @@ test('pagination, record and character limits remain partial and expose a resuma
  assert.equal(result.reason, 'page budget')
  assert.equal(result.nextCursor, 10)
  const tooBig = world({ maxCharacters: 10, response })
- assert.equal((await tooBig.reader.read(tooBig.request)).reason, 'evidence budget')
+ assert.equal((await tooBig.reader.read(tooBig.request)).reason, 'oversized record')
  const duplicate = world({ response: (_, n) => ({ account, messages: [{ ref: 'gmail:msg:same', at: null, body: 'Same record.' }], ...(n === 1 ? { nextOffset: 10 } : {}) }) })
  assert.equal((await duplicate.reader.read(duplicate.request)).records.length, 1)
  assert.deepEqual(duplicate.calls[3].slice(-2), ['--offset', '10'])
@@ -168,4 +168,56 @@ test('source completeness gaps retain their own reason instead of claiming Orca 
  const state = readState(files.home, files.env)
  assert.match(state.coverage.gaps[source.id].reason, /Connected source collection is unknown/)
  assert.doesNotMatch(state.coverage.gaps[source.id].reason, /Orca reported/)
+})
+
+test('nested option-like resource segments cannot inject flags in any read adapter', async () => {
+ const bad = {
+  gmail: ['gmail:thread:--flag', 'gmail:msg:-flag'],
+  calendar: ['calendar:--calendar:event:fixture', 'calendar:primary:event:--flag'],
+  drive: ['--download', '-file'], docs: ['--replace', '-file'], sheets: ['--write', '-file'],
+  slack: ['slack:T1:--post', 'slack:--workspace:C1'],
+  linear: ['ws:--download', 'ws:--flag', '--workspace:FIX-1', 'ws:-flag'],
+  'orca-chat': ['--environment', 'fixture:--send'], 'orca-item': ['--delete', '7:--flag'],
+ }
+ for (const [service, values] of Object.entries(bad)) for (const resource of values) assert.throws(() => readArgs(service, resource, account), undefined, `${service} ${resource}`)
+ const requests = []
+ const reader = createSourceReader({ bot: 'Fixturebot', orca: { call: async () => ({ bot: 'Fixturebot', services: [capability('github')] }) }, authorize: async input => ({ service: 'github', account: 'FixtureOwner', resources: [input.resource] }), github: { forAccount: async () => { requests.push('credentials'); throw new Error('must not reach provider') } } })
+ for (const resource of ['example/--flag#7', '--owner/fixture#7', 'example/fixture#--7']) assert.equal((await reader.read({ service: 'github', resource })).status, 'unavailable')
+ assert.deepEqual(requests, [])
+})
+
+test('an unpinned provider account is preserved as opaque data rather than compared to null', async () => {
+ const w = world({ service: 'linear', response: () => ({ account: 'provider-account', issue: 'FIX-1' }) })
+ const result = await w.reader.read(w.request)
+ assert.equal(result.status, 'unknown')
+ assert.equal(result.records[0].account, null)
+ assert.match(result.records[0].text, /provider-account/)
+})
+
+test('time-budget exhaustion after reading preserves the fetched-page cursor', async () => {
+ let now = time
+ const w = world({ clock: () => now, deadlineMs: 5, response: () => { now += 6; return { account, messages: [] } } })
+ const result = await w.reader.read({ ...w.request, cursor: 23 })
+ assert.equal(result.status, 'partial')
+ assert.equal(result.nextCursor, 23)
+})
+
+test('oversized records report the omission and advance to a supported next page instead of looping', async () => {
+ const w = world({ maxCharacters: 10, response: () => ({ account, messages: [{ ref: 'gmail:msg:large', at: null, body: 'x'.repeat(100) }], nextOffset: 100 }) })
+ const result = await w.reader.read(w.request)
+ assert.equal(result.status, 'partial')
+ assert.equal(result.reason, 'oversized record')
+ assert.equal(result.nextCursor, 100)
+ assert.equal(result.omitted[0].id, 'gmail:msg:large')
+ const last = world({ maxCharacters: 10, response: () => ({ account, messages: [{ ref: 'gmail:msg:large', at: null, body: 'x'.repeat(100) }], nextOffset: null }) })
+ const terminal = await last.reader.read(last.request)
+ assert.equal(terminal.reason, 'oversized record')
+ assert.equal(terminal.nextCursor, null)
+ const invalid = world({ maxCharacters: 10, response: () => ({ account, messages: [{ ref: 'gmail:msg:large', at: null, body: 'x'.repeat(100) }], nextOffset: '--flag' }) })
+ assert.equal((await invalid.reader.read(invalid.request)).nextCursor, null)
+})
+
+test('Gmail null nextOffset means a complete final page', async () => {
+ const w = world({ response: () => ({ account, messages: [], nextOffset: null }) })
+ assert.equal((await w.reader.read(w.request)).status, 'complete')
 })
