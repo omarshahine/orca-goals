@@ -149,7 +149,7 @@ test('a goal check-in row shows its own last run, a failed one, for a slug with 
   assert.deepEqual(panel.errors, [])
 })
 
- test('missing delivery automation has actionable setup warning even with a current runtime', async () => {
+test('missing delivery automation has actionable setup warning even with a current runtime', async () => {
   const view = structuredClone(pendingBot)
   view.bots[0].runtimeCompatible = true
   view.bots[0].deliveryJobMissing = true

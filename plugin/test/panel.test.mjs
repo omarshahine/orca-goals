@@ -143,7 +143,7 @@ test('a paused bot: reconcile creates a missing job disabled, and the panel show
   assert.ok(existsSync(join(home, 'mind/state')))
 })
 
- test('upgraded runtime warns about missing delivery job and delivered entries stop increasing count', async () => {
+test('upgraded runtime warns about missing delivery job and delivered entries stop increasing count', async () => {
   const w = await enrolled()
   const now = new Date('2026-12-04T10:00:00')
   assert.equal(botOverview(w.bot, { env: w.env, now }).deliveryJobMissing, false)

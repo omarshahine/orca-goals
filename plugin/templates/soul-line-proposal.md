@@ -12,7 +12,7 @@ orca-goals enrolled {{BOT}}. For the bot to load its portrait of the owner at th
 
 > {{SOUL_LINE}}
 
-Ask {{BOT}} to present this proposal as an item question with buttons before applying it. You can decline or defer it; the files remain available even without the SOUL line.
+Review the line and add it to `SOUL.md` yourself if you want it. The inbox question records your review decision; it does not apply this proposal. You can decline or defer it; the files remain available even without the SOUL line.
 
 You may also add this chat instruction after reviewing it:
 

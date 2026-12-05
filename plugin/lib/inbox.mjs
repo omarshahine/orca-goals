@@ -122,7 +122,10 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
   for (const entry of Object.values(readState(home, env).inbox || {})) {
     if (entry.status === 'delivered') {
       try { await resolveDecision({ home, id: entry.id, orca, env, now }) }
-      catch (err) { if (!err.message.startsWith('the suggestion changed;')) throw err }
+      catch (err) {
+        // One inaccessible or changed suggestion must not block unrelated work.
+        updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], answerError: { message: err.message, at: now.getTime() } } } }), env)
+      }
     }
   }
   seedLeadInbox(home, env, now)
@@ -170,7 +173,8 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
         updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], status: 'closed' } } }), env)
         return { status: 'closed', id: entry.id, item }
       }
-      if (!ask && entry.posting && shown.item?.version !== entry.posting.version) throw new Error('previous ask outcome unconfirmed; refusing to repost')
+      // The complete event scan found no recoverable ask. Reconcile any prior
+      // posting attempt to the current version, so a failed set can retry.
       if (!Number.isInteger(shown.item?.version)) throw new Error('item version unavailable; refusing an unguarded ask')
       state = readState(home, env)
       entry = state.inbox[entry.id]
@@ -212,7 +216,7 @@ export async function resolveDecision({ home, id, orca, env = process.env, now =
     if (!identityDecision && !sourceCurrent(home, s, entry, env, now)) throw new Error('the suggestion changed; ask about the current version instead')
     const snooze = answer.answer === 'Not now'
     status = snooze ? 'snoozed' : ['No', 'Dismiss'].includes(answer.answer) ? 'rejected' : 'confirmed'
-    const next = { ...s, inbox: { ...s.inbox, [id]: { ...current, status: snooze ? 'pending' : status, snoozeUntil: snooze ? now.getTime() + WEEK_MS : null, answer } } }
+    const next = { ...s, inbox: { ...s.inbox, [id]: { ...current, status: snooze ? 'pending' : status, snoozeUntil: snooze ? now.getTime() + WEEK_MS : null, answer, answerError: null } } }
     if (entry.source?.kind === 'lead') {
       const lead = s.leads[entry.source.id]
       next.leads = { ...s.leads, [lead.id]: { ...lead, ...(snooze ? { snoozeUntil: now.getTime() + WEEK_MS } : { status, decided: localDate(now), ownerSaid: answer.answer, approval: { ...answer, item: entry.item } }) } }

@@ -196,3 +196,59 @@ test('real CLI trailing context whitespace is normalized and retry recovers one 
   assert.equal((await deliverInbox({ ...w, now: morning })).status, 'delivered')
   assert.equal(w.orca.calls.filter(a => a[2] === 'set').length, 1)
 })
+
+test('background delivery records only the authenticated owner Yes for its bound lead ask', async () => {
+  const w = world()
+  const lead = { id: 'example', statement: 'Explore an example', kind: 'project', confidence: 'high', evidence: ['[chat:example 2026-12-04]'], confirmIf: 'Repeated request', rejectIf: 'One-off', status: 'open' }
+  updateState(w.home, s => ({ ...s, leads: { example: lead } }), w.env)
+  const entry = enqueueLead(w.home, lead, w.env, early)
+  const delivery = await deliverInbox({ ...w, now: morning })
+  const answer = w.orca.comment(delivery.item, 'Yes', { at: '2026-12-04T08:06:00' })
+  answer.data.answers = delivery.askEvent
+  await deliverInbox({ ...w, now: new Date('2026-12-05T08:05:00') })
+  const state = readState(w.home, w.env)
+  assert.equal(state.leads.example.status, 'confirmed')
+  assert.equal(state.inbox[entry.id].answer.event, answer.id)
+  assert.equal(state.leads.example.approval.askEvent, delivery.askEvent)
+  assert.deepEqual(state.goals || {}, {})
+})
+
+test('an unreadable delivered item does not block an unrelated decision on later days', async () => {
+  const w = world()
+  const old = enqueueDecision(w.home, { kind: 'repair', subject: 'Earlier', body: 'Earlier review.' }, w.env, early)
+  const delivered = await deliverInbox({ ...w, now: morning })
+  const show = w.orca.itemShow
+  w.orca.itemShow = async n => {
+    if (n === delivered.item) throw new Error('item inaccessible')
+    return show(n)
+  }
+  for (const day of [5, 6]) {
+    const now = new Date(`2026-12-0${day}T08:05:00`)
+    w.orca.state.now = now.getTime()
+    enqueueDecision(w.home, { kind: 'repair', subject: `Later ${day}`, body: 'Unrelated review.' }, w.env, now)
+    assert.equal((await deliverInbox({ ...w, now })).status, 'delivered')
+  }
+  assert.match(readState(w.home, w.env).inbox[old.id].answerError.message, /item inaccessible/)
+})
+
+test('failed set with a changed item version recovers on a later day without a permanent marker wedge', async () => {
+  const w = world()
+  const entry = enqueueDecision(w.home, { kind: 'repair', subject: 'Example', body: 'Review an example.' }, w.env, early)
+  const call = w.orca.call
+  let fail = true
+  w.orca.call = async args => {
+    if (args[2] === 'set' && fail) {
+      fail = false
+      w.orca.comment(Number(args[3]), 'An unrelated comment', { at: '2026-12-04T08:05:01' })
+      throw new Error('expected-version conflict')
+    }
+    return call(args)
+  }
+  await assert.rejects(deliverInbox({ ...w, now: morning }), /expected-version conflict/)
+  assert.ok(readState(w.home, w.env).inbox[entry.id].posting)
+  const next = new Date('2026-12-05T08:05:00')
+  w.orca.state.now = next.getTime()
+  assert.equal((await deliverInbox({ ...w, now: next })).status, 'delivered')
+  assert.equal((await deliverInbox({ ...w, now: new Date('2026-12-06T08:05:00') })).status, 'hold')
+  assert.equal(Object.values(w.orca.state.items).flat().filter(e => e.data.ask).length, 1)
+})
