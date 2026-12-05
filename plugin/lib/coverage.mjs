@@ -6,7 +6,7 @@ import { readJson, removeInHome, writeInHome } from './files.mjs'
 import { localDate } from './paths.mjs'
 import { readState, updateState } from './state.mjs'
 const digest = text => createHash('sha256').update(text).digest('hex')
-export const COVERAGE_LIMITS = { maxSources: 2048, maxBytes: 32 * 1024 * 1024, maxBatches: 16, maxCollections: 4096, keepMs: 14 * 86400000 }
+export const COVERAGE_LIMITS = { maxSources: 2048, maxBytes: 32 * 1024 * 1024, maxBatches: 16, maxCollections: 4096, maxConsumed: 8192, consumedKeepMs: 90 * 86400000, keepMs: 14 * 86400000 }
 const JOBS = new Set(['dream', 'study', 'skill-review'])
 function jobName(job) { if (!JOBS.has(job)) throw new Error('unknown coverage job'); return job }
 const ranges = chunk => chunk.ranges || [chunk]
@@ -24,18 +24,23 @@ function provenance(message, session) {
 function inScope(source, job, progress) {
   return source.onlyJob ? source.onlyJob === job : source.at > (progress?.since ?? 0)
 }
+function affectedJobsFor(sources, coverage) {
+  return [...JOBS].filter(job => sources.some(source => inScope(source, job, coverage.jobs?.[job]) && (coverage.jobs?.[job]?.offsets?.[source.id] || 0) < source.length))
+}
 function boundedCoverage(coverage, now, limits) {
   const sources = {}
   const archives = new Set()
   let bytes = 0
   let evictedMessages = 0
   let evictedBytes = 0
+  const affectedJobs = new Set()
   let count = 0
   const ordered = Object.values(coverage.sources || {}).sort((a, b) => b.at - a.at || b.order - a.order || a.id.localeCompare(b.id))
   for (const source of ordered) {
     const size = archives.has(source.archive) ? 0 : source.bytes || source.length * 4 + 64
     if (now - (source.retainedAt ?? now) > limits.keepMs || count >= limits.maxSources || bytes + size > limits.maxBytes) {
       const jobs = Object.entries(coverage.jobs || {})
+      for (const name of JOBS) if (inScope(source, name, coverage.jobs?.[name]) && (coverage.jobs?.[name]?.offsets?.[source.id] || 0) < source.length) affectedJobs.add(name)
       if (!jobs.length || (source.capturedFor && !coverage.jobs?.[source.capturedFor]) || jobs.some(([job, progress]) => inScope(source, job, progress) && (progress.offsets[source.id] || 0) < source.length)) { evictedMessages++; evictedBytes += size }
       continue
     }
@@ -46,12 +51,19 @@ function boundedCoverage(coverage, now, limits) {
   }
   const pending = new Set(Object.values(coverage.jobs || {}).map(j => j.pending))
   const batches = Object.fromEntries(Object.values(coverage.batches || {}).filter(b => now - b.createdAt <= limits.keepMs && b.chunks.every(c => ranges(c).every(r => sources[r.source]))).sort((a, b) => Number(pending.has(b.id)) - Number(pending.has(a.id)) || b.createdAt - a.createdAt).slice(0, limits.maxBatches).map(b => [b.id, b]))
-  const jobs = Object.fromEntries(Object.entries(coverage.jobs || {}).map(([job, progress]) => [job, { ...progress, offsets: Object.fromEntries(Object.entries(progress.offsets || {}).filter(([id]) => sources[id])), pending: batches[progress.pending] ? progress.pending : null }]))
+  const jobs = Object.fromEntries(Object.entries(coverage.jobs || {}).map(([job, progress]) => {
+    const consumed = { ...(progress.consumed || {}) }
+    for (const source of Object.values(coverage.sources || {})) if ((progress.offsets?.[source.id] || 0) >= source.length) consumed[source.id] = { length: source.length, seenAt: source.retainedAt ?? now }
+    const retained = Object.fromEntries(Object.entries(consumed).filter(([, value]) => now - value.seenAt <= (limits.consumedKeepMs ?? COVERAGE_LIMITS.consumedKeepMs)).sort((a, b) => b[1].seenAt - a[1].seenAt).slice(0, limits.maxConsumed ?? COVERAGE_LIMITS.maxConsumed))
+    const offsets = Object.fromEntries(Object.entries(progress.offsets || {}).filter(([id]) => sources[id] || retained[id]))
+    for (const [id, value] of Object.entries(retained)) offsets[id] = value.length
+    return [job, { ...progress, consumed: retained, offsets, pending: batches[progress.pending] ? progress.pending : null }]
+  }))
   const receipts = Object.fromEntries(Object.entries(coverage.receipts || {}).map(([job, values]) => [job, Object.fromEntries(Object.entries(values).filter(([, receipt]) => receipt && batches[receipt.batch] && !batches[receipt.batch].finished))]))
   const collections = Object.fromEntries(Object.entries(coverage.collections || {}).map(([job, values]) => [job, Object.fromEntries(Object.entries(values).sort((a, b) => b[1] - a[1]).slice(0, limits.maxCollections))]))
   const gaps = Object.fromEntries(Object.entries(coverage.gaps || {}).filter(([, gap]) => now - (gap.observedAt ?? gap.at ?? 0) <= limits.keepMs).sort((a, b) => b[1].observedAt - a[1].observedAt).slice(0, limits.maxCollections))
   const recovery = Object.fromEntries(Object.entries(coverage.recovery || {}).filter(([, g]) => now - (g.observedAt ?? g.at ?? 0) <= limits.keepMs).slice(-limits.maxCollections))
-  const retention = evictedMessages ? { evictedMessages: (coverage.retention?.evictedMessages || 0) + evictedMessages, evictedBytes: (coverage.retention?.evictedBytes || 0) + evictedBytes, at: now } : coverage.retention
+  const retention = evictedMessages ? { evictedMessages: (coverage.retention?.evictedMessages || 0) + evictedMessages, evictedBytes: (coverage.retention?.evictedBytes || 0) + evictedBytes, at: now, jobs: [...new Set([...(coverage.retention?.jobs || []), ...affectedJobs])] } : coverage.retention
   return { ...coverage, sources, jobs, batches, receipts, collections, gaps, recovery, retention, archiveBytes: bytes }
 }
 function collectGarbage(home, env, previouslyReferenced = new Set()) {
@@ -111,7 +123,7 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
       const body = JSON.stringify({ text: message.text }) + '\n'
       const archive = digest(JSON.stringify(message.text))
       bodies.set(archive, body)
-      entries[id] = { id, title: typeof session.title === 'string' ? session.title.slice(0, 240) : null, role: message.role, chat: session.kind === 'legacy-digest' ? null : session.id, reference: session.reference || `chat:${session.id}`, onlyJob: session.onlyJob || null, capturedFor: job, at: eventAt ?? activityAt ?? archiveAt ?? 0, eventAt, activityAt, archiveAt, timeBasis, order, length: message.text.length, provenance: provenance(message, session), hash: archive, hashEncoding: 'json-string', archive, bytes: Buffer.byteLength(body), retainedAt: previous.sources?.[id]?.retainedAt ?? now }
+      entries[id] = { id, title: typeof session.title === 'string' ? session.title.slice(0, 240) : null, role: message.role, chat: session.kind === 'legacy-digest' ? null : session.id, reference: session.reference || `chat:${session.id}`, onlyJob: session.onlyJob || null, capturedFor: job, at: eventAt ?? activityAt ?? archiveAt ?? 0, eventAt, activityAt, archiveAt, timeBasis, order, length: message.text.length, provenance: provenance(message, session), hash: archive, hashEncoding: 'json-string', archive, bytes: Buffer.byteLength(body), retainedAt: now }
     }
   }
   const collected = sessions.collected || sessions.map(s => ({ chat: s.id, activity: s.lastActivityAt || s.messages.reduce((at, m) => Math.max(at, m.at || 0), 0), limited: s.limited === true }))
@@ -133,7 +145,7 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
     const retained = Object.fromEntries(Object.entries(entries).filter(([id]) => accepted.sources[id]))
     const result = boundedCoverage({ ...coverage, sources: { ...(coverage.sources || {}), ...retained }, gaps: nextGaps, collections, recovery }, now, limits)
     const discarded = Object.values(entries).filter(source => !accepted.sources[source.id])
-    if (discarded.length) result.retention = { evictedMessages: (result.retention?.evictedMessages || 0) + discarded.length, evictedBytes: (result.retention?.evictedBytes || 0) + discarded.reduce((n, source) => n + source.bytes, 0), at: now }
+    if (discarded.length) result.retention = { evictedMessages: (result.retention?.evictedMessages || 0) + discarded.length, evictedBytes: (result.retention?.evictedBytes || 0) + discarded.reduce((n, source) => n + source.bytes, 0), at: now, jobs: [...new Set([...(result.retention?.jobs || []), ...affectedJobsFor(discarded, coverage)])] }
     return { ...s, coverage: result }
   }, env)
   collectGarbage(home, env, new Set(Object.values(previous.sources || {}).map(s => s.archive)))
@@ -147,12 +159,13 @@ function sourceText(home, metadata) {
   return { ...source, title: metadata.title || blob?.title }
 }
 export function activeCoverageGaps(state, job, now = Date.now()) {
+  if (!JOBS.has(job)) return []
   const coverage = state.coverage || {}
   const progress = coverage.jobs?.[job]
   const sources = Object.values(coverage.sources || {})
   const gaps = Object.values(coverage.gaps || {}).filter(g => (!g.onlyJob || g.onlyJob === job) && now - (g.observedAt ?? g.at ?? 0) <= COVERAGE_LIMITS.keepMs && sources.some(source => (source.chat === g.chat || source.reference === g.reference) && inScope(source, job, progress) && (progress?.offsets?.[source.id] || 0) < source.length))
   for (const gap of Object.values(coverage.recovery || {})) if ((!gap.onlyJob || gap.onlyJob === job) && now - (gap.observedAt ?? gap.at ?? 0) <= COVERAGE_LIMITS.keepMs) gaps.push(gap)
-  if (coverage.retention?.at && now - coverage.retention.at <= COVERAGE_LIMITS.keepMs) gaps.push({ reference: 'coverage:retention', reason: `${coverage.retention.evictedMessages} source record(s) expired or exceeded the cache retention limits; unavailable ranges were not marked processed.` })
+  if (coverage.retention?.at && (!coverage.retention.jobs || coverage.retention.jobs.includes(job)) && now - coverage.retention.at <= COVERAGE_LIMITS.keepMs) gaps.push({ reference: 'coverage:retention', reason: `${coverage.retention.evictedMessages} source record(s) expired or exceeded the cache retention limits; unavailable ranges were not marked processed.` })
   return gaps
 }
 
@@ -224,7 +237,6 @@ export function prepareCoverage(home, job, { sinceMs = 0, env = process.env, max
           delete coverage.collections[name][chat]
         }
         chosen.length = 0
-        i--
         continue
       }
       if (to < text.length && /[\uD800-\uDBFF]/.test(text[to - 1])) to--
@@ -318,6 +330,7 @@ export function writeCoverageDigest(home, job, sinceMs, { sessions, now = new Da
 }
 
 export function hasPendingCoverage(home, job, env = process.env) {
+  if (!JOBS.has(job)) return false
   const coverage = readState(home, env).coverage
   const progress = coverage?.jobs?.[job]
   if (!progress) return false

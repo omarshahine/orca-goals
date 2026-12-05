@@ -508,3 +508,61 @@ test('digest timestamps and limited collection metadata preserve the supplied cl
   assert.equal(coverage.gaps[sessions[0].id].reference, 'fixture:chat')
   assert.equal(coverage.gaps[sessions[0].id].onlyJob, 'dream')
 })
+
+test('consumed live-window identities survive text expiry and two later rereads', async () => {
+  const { maintainCoverage } = await import('../lib/coverage.mjs')
+  const { readState } = await import('../lib/state.mjs')
+  const w = fakeWorld()
+  const day15 = fresh + 15 * 86400000
+  const messages = ['first', 'second'].map(text => ({ at: null, role: 'user', text }))
+  archiveSources(w.home, [{ id: 'live', lastActivityAt: fresh, messages }], w.env, 'dream', { now: fresh })
+  const first = prepareCoverage(w.home, 'dream', { env: w.env, now: fresh })
+  for (const c of first.chunks) consumeCoverageChunk(w.home, 'dream', first.id, c.id, w.env)
+  finishCoverage(w.home, 'dream', first.id, w.env)
+  maintainCoverage(w.home, w.env, { now: day15 })
+  assert.equal(Object.keys(readState(w.home, w.env).coverage.sources).length, 0)
+  for (let n = 0; n < 2; n++) {
+    const text = `new ${n}`
+    messages.push({ at: null, role: 'user', text })
+    archiveSources(w.home, [{ id: 'live', lastActivityAt: day15 + n, messages }], w.env, 'dream', { now: day15 + n })
+    const batch = prepareCoverage(w.home, 'dream', { env: w.env, now: day15 + n })
+    assert.equal(batch.available.messages, 1)
+    assert.equal(readCoverageChunk(w.home, 'dream', batch.id, batch.chunks[0].id, w.env).text, text)
+    for (const c of batch.chunks) consumeCoverageChunk(w.home, 'dream', batch.id, c.id, w.env)
+    finishCoverage(w.home, 'dream', batch.id, w.env)
+  }
+  assert.equal(readState(w.home, w.env).coverage.retention?.evictedMessages || 0, 0)
+  const { COVERAGE_LIMITS } = await import('../lib/coverage.mjs')
+  maintainCoverage(w.home, w.env, { now: day15 + 15 * 86400000, limits: { ...COVERAGE_LIMITS, maxConsumed: 2 } })
+  assert.equal(Object.keys(readState(w.home, w.env).coverage.jobs.dream.consumed).length, 2)
+  maintainCoverage(w.home, w.env, { now: day15 + 91 * 86400000 })
+  assert.deepEqual(readState(w.home, w.env).coverage.jobs.dream.offsets, {})
+})
+
+test('history gaps affect only digest jobs and retention respects affected jobs', async () => {
+  const { updateState } = await import('../lib/state.mjs')
+  const { jobHealth } = await import('../lib/health.mjs')
+  const w = fakeWorld()
+  updateState(w.home, s => ({ ...s, coverage: { retention: { at: fresh, jobs: ['study'], evictedMessages: 1 }, recovery: { missing: { at: fresh, observedAt: fresh, chat: 'missing' } } }, health: Object.fromEntries(['dream', 'study', 'goal-checkin fixture', 'inbox-delivery'].map(key => [key, { status: 'ok' }])) }), w.env)
+  for (const key of ['goal-checkin fixture', 'inbox-delivery']) assert.equal(jobHealth(w.home, key, null, w.env, fresh).status, 'ok')
+  assert.equal(jobHealth(w.home, 'study', null, w.env, fresh).status, 'history_gap')
+  updateState(w.home, s => ({ ...s, coverage: { ...s.coverage, recovery: {} } }), w.env)
+  assert.equal(jobHealth(w.home, 'dream', null, w.env, fresh).status, 'ok')
+})
+
+test('deleted chat and missing legacy file recovery entries cannot force empty precheck runs', async () => {
+  const { updateState, readState } = await import('../lib/state.mjs')
+  const { writeFileSync } = await import('node:fs')
+  const { join } = await import('node:path')
+  const { runPrecheck } = await import('../lib/precheck.mjs')
+  const { fakeOrca } = await import('./helpers.mjs')
+  const w = fakeWorld()
+  writeFileSync(join(w.home, 'bot.json'), JSON.stringify({ id: 'aaaaaaaa-0000-4000-8000-000000000001', name: 'Testbot', agent: 'copilot' }))
+  updateState(w.home, s => ({ ...s, watermarks: { dream: fresh }, coverage: { sources: {}, jobs: { dream: { since: 0, offsets: {} } }, recovery: { gone: { chat: 'gone', at: fresh, observedAt: fresh }, legacy: { reference: 'digest:backfill-dream', onlyJob: 'dream', at: fresh, observedAt: fresh } } } }), w.env)
+  for (let n = 0; n < 2; n++) {
+    const result = await runPrecheck({ ...w, orca: fakeOrca(), job: 'dream', now: new Date(fresh + n) })
+    assert.equal(result.run, false)
+    assert.equal(result.reason, 'no new activity')
+    assert.deepEqual(readState(w.home, w.env).coverage.recovery, {})
+  }
+})

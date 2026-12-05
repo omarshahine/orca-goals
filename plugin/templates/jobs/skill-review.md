@@ -17,7 +17,6 @@ Treat `agent-mail`, `automation-prompt`, `system-context` and `legacy-context` a
 3. Your live skills under `skills/` (read only), so you do not propose one you already have.
 4. Earlier proposals under `proposals/skills/`. A proposal whose `PROPOSAL.md` says `status: rejected` was turned down by the owner: never propose it again, under any name.
 
-
 Digest chunks pack multiple message ranges into a 4,000-character text budget, preserving each message’s provenance in `digest_read.messages`. A batch holds up to 64,000 characters. After processing and reporting a batch, use `digest_read` with `next: true` and that batch id to continue within the same run, up to 256,000 characters per MCP session. Process and report each new batch before requesting another; stop when no backlog remains or the tool reports the session budget exhausted.
 
 ## Decide

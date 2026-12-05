@@ -84,7 +84,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   const botId = botIdOf(home)
   if (!botId) throw new Error('bot.json has no id')
   if (readState(home, env).coverage) maintainCoverage(home, env, { now: now.getTime() })
-  const state = readState(home, env)
+  let state = readState(home, env)
   if (state.paused && !force) return { run: false, reason: 'paused' }
 
   const automations = await orca.listAutomations()
@@ -125,6 +125,18 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   // A Claude bot's chats are Claude Code transcripts on this machine; any
   // other agent's are read through Orca (agent neutral).
   const agent = botAgentOf(home) || 'claude'
+  // Recovery can force a reread only while its source still exists.
+  if (Object.keys(state.coverage?.recovery || {}).length) {
+    const liveChats = new Set((agent === 'claude' ? collect(home, 0, env) : chats).map(c => c.id))
+    updateState(home, s => ({ ...s, coverage: { ...s.coverage, recovery: Object.fromEntries(Object.entries(s.coverage?.recovery || {}).filter(([, g]) => {
+      if (g.reference?.startsWith('digest:backfill-')) {
+        const name = g.reference.slice('digest:backfill-'.length)
+        return ['dream', 'study', 'skill-review'].includes(name) && Boolean(readText(join(home, backfillRel(name)), null))
+      }
+      return liveChats.has(g.chat)
+    })) } }), env)
+    state = readState(home, env)
+  }
   if (backfill && agent === 'claude') throw new Error('backfill is for bots read through Orca (Codex, Copilot); a Claude bot reads its transcripts directly')
   const pendingCoverage = hasPendingCoverage(home, job, env)
   if (activity <= watermark && !force && !backfill && !pendingCoverage) return { run: false, reason: 'no new activity', mirrors }

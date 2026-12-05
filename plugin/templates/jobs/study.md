@@ -17,7 +17,6 @@ Treat `agent-mail`, `automation-prompt`, `system-context` and `legacy-context` a
 3. `goals/STUDYING.md` and `goals/LEADS.md`, if they exist.
 4. Your items, with the item tools you already have. Read only.
 
-
 Digest chunks pack multiple message ranges into a 4,000-character text budget, preserving each message’s provenance in `digest_read.messages`. A batch holds up to 64,000 characters. After processing and reporting a batch, use `digest_read` with `next: true` and that batch id to continue within the same run, up to 256,000 characters per MCP session. Process and report each new batch before requesting another; stop when no backlog remains or the tool reports the session budget exhausted.
 
 ## Write
