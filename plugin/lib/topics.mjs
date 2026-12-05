@@ -65,10 +65,13 @@ export function learningLedger(home, env, state = readState(home,env)) {
 }
 const archiveText = (home,text,suffix,env) => archiveProjection(home,'goals/hidden_files/learning',text,suffix,env)
 function evidenceArchive(home,topic,env) {
- const read=path=>{const text=readText(resolveWritable(home,path,env),null);if(text===null)throw new Error('learning evidence archive is unavailable');return JSON.parse(text)}
- const slices=topic?.evidenceIndex ? read(topic.evidenceIndex).slices : topic?.evidenceArchives || (topic?.evidenceArchive ? [topic.evidenceArchive] : [])
- const evidence=[...slices.flatMap(path=>read(path).evidence),...(topic?.evidencePending || [])]
- return {slices,evidence}
+ try {
+  const read=path=>{const text=readText(resolveWritable(home,path,env),null);if(text===null)throw new Error('missing file');const doc=JSON.parse(text);if(doc.schema!==1)throw new Error('unsupported archive schema');return doc}
+  const slices=topic?.evidenceIndex ? read(topic.evidenceIndex).slices : topic?.evidenceArchives || (topic?.evidenceArchive ? [topic.evidenceArchive] : [])
+  if(!Array.isArray(slices) || slices.some(path=>typeof path!=='string'))throw new Error('invalid slice index')
+  const evidence=[...slices.flatMap(path=>{const rows=read(path).evidence;if(!Array.isArray(rows) || rows.some(e=>typeof e?.source!=='string'))throw new Error('invalid evidence slice');return rows}),...(topic?.evidencePending || [])]
+  return {slices,evidence}
+ } catch(error) {const failure=new Error(`learning evidence archive is unavailable: ${error.message}`);failure.code='LEARNING_ARCHIVE';throw failure}
 }
 export function topicIssues(topics) {
  const issues = []
@@ -113,8 +116,11 @@ function updateTopic(prior, args, now, legacy, archivedEvidence = []) {
  if(promotion && (kind !== 'owner-performance' || !event?.owner)) masteryWarning='mastery promotion requires a primary owner-performance event, not research or a bot run'
  else if(promotion && (event.at === null || (event.dateOnly ? event.day>today : event.at>now.getTime()) || event.at<=boundary || priorEvents.some(e=>e.id===event.id))) masteryWarning='mastery promotion needs new owner-performance evidence from a newer event'
  if(masteryWarning) { if(!legacy) throw new Error(masteryWarning); band=prior?.band || 'new' }
+ const coarseDuplicate=legacy && event?.dateOnly && priorEvents.some(e=>e.id===event.id)
+ const coarseNote=coarseDuplicate && (source!==prior?.lastEvidence || args.next_review!==prior?.nextReview || prior?.masteryWarning?.includes('date-only'))
+ if(coarseNote) masteryWarning=[masteryWarning,'date-only citation cannot distinguish same-day observations; statement retained without advancing an overdue review'].filter(Boolean).join('; ')
  const evidence = [...(prior?.evidence || [])]; const evidenceId = hash(event?.id || source).slice(0,20)
- if (!priorEvents.some(e=>e.id === event?.id)) evidence.push({id:evidenceId,source,kind,date:evidenceDate(source),eventId:event?.id,eventAt:event?.at})
+ if (!priorEvents.some(e=>e.id === event?.id) || coarseDuplicate && ![...(prior?.evidence || []),...archivedEvidence].some(e=>e.source===source)) evidence.push({id:evidenceId,source,kind,date:evidenceDate(source),eventId:event?.id,eventAt:event?.at})
  const masteryBoundary = !older && prior && band !== prior.band ? promotion && !masteryWarning ? sourceTime : Math.max(prior.masteryBoundary || 0,now.getTime()) : prior?.masteryBoundary ?? (masteryWarning ? 0 : sourceTime || 0)
  // A legacy full snapshot cannot erase a later dated observation.
  const lastEvidence = older ? prior.lastEvidence : source
@@ -158,7 +164,7 @@ export function changeTopics(home, requests, env, now, { legacy = false, hooks =
  updateState(home,s=>{
   const ledger = learningLedger(home,env,s); const goals = structuredClone(ledger.goals)
   const active = new Set(activeLearning(home,env).map(g=>g.slug))
-  changed = [];let touched=false
+  changed = [];let touched=false;const archiveErrors={...(s.learningArchiveErrors || {})}
   for(const args of requests) {
    if(!active.has(args.slug)) throw new Error(`${args.slug} is not an active learning goal; Studying covers learning goals only`)
    const bucket = (goals[args.slug] ||= {topics:{}}).topics
@@ -168,6 +174,7 @@ export function changeTopics(home, requests, env, now, { legacy = false, hooks =
    if(typeof id !== 'string' || !ID.test(id) || id.length>120) throw new Error('topic id must be kebab-case')
    const prior = Object.hasOwn(bucket,id) ? bucket[id] : null
    if(prior && !args.id && normalName(prior.topic) !== normalName(args.topic)) throw new Error('topic name collides; supply its stable id or a unique id')
+   try {
    let next
    if(args.archive) {
     if(!prior || args.revision !== prior.revision) throw new Error('stale topic revision; read the topic again')
@@ -193,14 +200,21 @@ export function changeTopics(home, requests, env, now, { legacy = false, hooks =
    if(!isDeepStrictEqual(prior,next)) touched=true
    const warning=legacy && next.status==='archived' ? 'topic is archived; cited evidence was retained on the archived record; create a distinct topic to resume active learning' : next.masteryWarning
    bucket[id] = next; changed.push({id:next.id,slug:args.slug,revision:next.revision,status:next.status,...(warning ? {warning} : {})})
+   if(!args.archive)delete archiveErrors[`${args.slug}:${id}`]
+   } catch(error) {
+    if(!legacy || error.code!=='LEARNING_ARCHIVE')throw error
+    const warning=`${args.where || args.slug} (${id}): topic update skipped; ${error.message}; repair the archive and retry this topic`
+    archiveErrors[`${args.slug}:${id}`]=warning
+    changed.push({id,slug:args.slug,revision:prior?.revision || 0,status:'archive_unavailable',warning})
+   }
   }
   for(const group of Object.values(goals)) graph(group.topics)
   if(!s.learningTopics) {
    const original = readText(join(home,rel),null)
    if(original !== null) archiveText(home,original,'legacy.md',env)
   }
-  if(s.learningTopics && !touched) return s
-  return {...s,learningTopics:{...ledger,goals,revision:ledger.revision+1}}
+  if(s.learningTopics && !touched && isDeepStrictEqual(archiveErrors,s.learningArchiveErrors || {})) return s
+  return {...s,learningArchiveErrors:archiveErrors,learningTopics:{...ledger,goals,revision:ledger.revision+(touched || !s.learningTopics ? 1 : 0)}}
  },env,hooks)
  return changed
 }

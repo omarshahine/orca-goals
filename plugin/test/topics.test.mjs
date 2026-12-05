@@ -6,7 +6,8 @@ import { allTools } from '../lib/tools/index.mjs'
 import { readState, updateState } from '../lib/state.mjs'
 import { studyInputs } from '../lib/study-inputs.mjs'
 import { fakeWorld } from './helpers.mjs'
-const now=new Date('2026-12-05T09:00:00Z')
+// Calendar fixtures use local noon; exact event-ordering tests supply UTC clocks.
+const now=new Date(2026,11,5,12)
 const topic=(over={})=>({topic:'Actors',band:'learning',last_evidence:'Owner explained isolation [chat:fixture 2026-12-04]',next_review:'2026-12-08',prompts:['Explain isolation.','Give an example.'],...over})
 function world() {
  const w=fakeWorld(); mkdirSync(join(w.home,'goals/learn'),{recursive:true})
@@ -347,4 +348,32 @@ test('misconception resolution needs a fresh primary event beyond both the claim
  for(const source of ['Old answer [chat:old 2026-12-03]','Reused evidence [chat:fixture 2026-12-04]','Unknown date [chat:unknown]','Summary [digest:2026-12-05]']) assert.throws(()=>w.t.topic_upsert({slug:'learn',id:'actors',revision:a.revision,evidence_type:'owner-performance',misconceptions:[{id:'thread',status:'resolved',resolution_evidence:source}]}),/new.*evidence|newer/)
  w.t.topic_upsert({slug:'learn',id:'actors',revision:a.revision,evidence_type:'owner-performance',misconceptions:[{id:'thread',status:'resolved',resolution_evidence:'Fresh performance [chat:answer 2026-12-05]'}]})
  assert.equal(w.t.topic_read({slug:'learn'}).topics[0].misconceptions[0].status,'resolved')
+})
+
+test('same-day date-only legacy observations retain statements and do not abort overdue batches',()=>{
+ const w=world();w.t.study_write({goals:[{slug:'learn',topics:[topic({last_evidence:'First observation [chat:persistent 2026-12-05]',next_review:'2026-12-05'})]}]})
+ const args={goals:[{slug:'learn',topics:[topic({last_evidence:'Second observation [chat:persistent 2026-12-05]'}),topic({topic:'Other'})]}]}
+ const saved=w.t.study_write(args);const row=w.t.topic_read({slug:'learn',id:'Actors'}).topics[0]
+ assert.equal(row.nextReview,'2026-12-05');assert.ok(row.evidence.some(e=>e.source.includes('Second observation')));assert.match(saved.warnings.join(' '),/date-only/)
+ assert.equal(w.t.topic_read({slug:'learn'}).topics.length,2)
+ assert.doesNotThrow(()=>w.t.study_write(args))
+})
+test('missing and damaged slices isolate one legacy topic, expose health and recover on retry',async()=>{
+ const {jobHealth}=await import('../lib/health.mjs')
+ for(const damage of ['missing','json','shape']) {
+  const w=world();const a=w.t.topic_upsert({slug:'learn',id:'actors',revision:0,...topic()})
+  const dir=join(w.home,'goals/hidden_files/learning');mkdirSync(dir,{recursive:true})
+  const slice='goals/hidden_files/learning/fixture-slice.json';const index='goals/hidden_files/learning/fixture-index.json'
+  const valid=JSON.stringify({schema:1,evidence:[{source:'Archived observation [chat:archived 2026-12-03]'}]})
+  writeFileSync(join(w.home,index),JSON.stringify({schema:1,slices:[slice]}))
+  if(damage!=='missing')writeFileSync(join(w.home,slice),damage==='json'?'not json':'{}')
+  updateState(w.home,s=>{s.learningTopics.goals.learn.topics.actors.evidenceIndex=index;return s},w.env)
+  const saved=w.t.study_write({goals:[{slug:'learn',topics:[topic({id:'actors',last_evidence:'New observation [chat:new 2026-12-05]'}),topic({topic:'Other'})]}]})
+  assert.match(saved.warnings.join(' '),/actors.*archive|archive.*actors/);assert.equal(w.t.topic_read({slug:'learn',id:'actors'}).topics[0].revision,a.revision)
+  assert.equal(w.t.topic_read({slug:'learn'}).topics.length,2);assert.equal(jobHealth(w.home,'study',null,w.env).status,'source_failure')
+  writeFileSync(join(w.home,slice),valid)
+  w.t.study_write({goals:[{slug:'learn',topics:[topic({id:'actors',last_evidence:'New observation [chat:new 2026-12-05]'})]}]})
+  assert.equal(Object.keys(readState(w.home,w.env).learningArchiveErrors || {}).length,0);assert.notEqual(jobHealth(w.home,'study',null,w.env)?.status,'source_failure')
+  assert.ok(w.t.topic_read({slug:'learn',id:'actors'}).topics[0].evidence.some(e=>e.source.includes('chat:new')))
+ }
 })
