@@ -1,16 +1,17 @@
 // Precheck logic (R20, R23, KTD6, KTD7). Exit 0 runs the job, 1 skips it.
 // It refreshes the cron.d mirrors on every call, then skips a quiet day.
 import { join } from 'node:path'
-import { collect, collectFromOrca, readBudget, readConcurrency, prune } from './digest.mjs'
+import { collect, collectFromOrca, readBudget, readConcurrency, prune, automationOf, humanInRun } from './digest.mjs'
 import { appendInHome, botAgentOf, readJson, readText, writeInHome } from './files.mjs'
-import { hasPendingCoverage, maintainCoverage, writeCoverageDigest } from './coverage.mjs'
+import { hasPendingCoverage, maintainCoverage, writeCoverageDigest, cachedSession, acknowledgeStudyContext } from './coverage.mjs'
 import { writeMirrors } from './mirror.mjs'
 import { JOB_PREFIX } from './paths.mjs'
 import { readState, updateState } from './state.mjs'
 import { goalItems, publishAllGoalStatus, readGoal } from './tools/goals.mjs'
-import { leadRecords, publishLeads } from './tools/study.mjs'
+import { leadRecords, publishLeads, renderStudying } from './tools/study.mjs'
 import { trackedPrecheck } from './health.mjs'
 import { deliveryDue } from './inbox.mjs'
+import { studyInputs } from './study-inputs.mjs'
 import { seedDecisionInbox } from './tools/inbox.mjs'
 
 // Jobs gated on chat activity, each with its own watermark and digest.
@@ -33,10 +34,10 @@ export function botIdOf(home) {
 }
 
 // Latest activity across the bot's chats, leaving out orca-goals' own runs.
-export function latestActivity(chats) {
+export function latestActivity(chats, automations = []) {
   let max = 0
   for (const c of chats) {
-    if (typeof c.title === 'string' && c.title.startsWith(JOB_PREFIX)) continue
+    if (typeof c.title === 'string' && c.title.startsWith(JOB_PREFIX) && !humanInRun(c, automationOf(c.title, automations) || {})) continue
     if (typeof c.lastActivityAt === 'number' && c.lastActivityAt > max) max = c.lastActivityAt
   }
   return max
@@ -65,6 +66,12 @@ function pendingBackfill(state, job, watermark, home) {
   if (!bf || typeof bf.pending !== 'number' || bf.pending <= watermark) return null
   const text = readText(join(home, ...backfillRel(job).split('/')), null)
   return typeof text === 'string' ? { ...bf, text } : null
+}
+
+function emptyStudy(home, env) {
+  const rel = 'goals/STUDYING.md'
+  const markdown = renderStudying([], new Map(), '').replace(', updated .', '.')
+  if (readText(join(home, rel), null) !== markdown) writeInHome(home, rel, markdown, env)
 }
 
 // clock: the real time, for the read budget (now may be a test's fixed date).
@@ -120,7 +127,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
 
   // Activity in a Home Chat Orca has since closed counts too (--all).
   const chats = await orca.botChats(bot, { all: true })
-  const activity = latestActivity(chats)
+  const activity = latestActivity(chats, automations)
   const watermark = state.watermarks[job] || 0
   // A Claude bot's chats are Claude Code transcripts on this machine; any
   // other agent's are read through Orca (agent neutral).
@@ -138,8 +145,16 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
     state = readState(home, env)
   }
   if (backfill && agent === 'claude') throw new Error('backfill is for bots read through Orca (Codex, Copilot); a Claude bot reads its transcripts directly')
+  const study = job === 'study' ? studyInputs(home, env, now) : null
+  const dueBlocked = study?.due && state.studyDueChecked?.blocked && state.studyDueChecked.goalFingerprint === study.fingerprint && state.studyDueChecked.fingerprint === study.dueFingerprint
+  const changedGoals = !dueBlocked && study?.goals.length && study.fingerprint !== state.jobInputs?.study
+  const dueWork = (study?.due && !dueBlocked) || changedGoals
+  const quietReason = dueBlocked ? 'learning review blocked: no new evidence or topics' : study ? 'no relevant Study work or new signal' : 'no new activity'
   const pendingCoverage = hasPendingCoverage(home, job, env)
-  if (activity <= watermark && !force && !backfill && !pendingCoverage) return { run: false, reason: 'no new activity', mirrors }
+  if (activity <= watermark && !force && !backfill && !pendingCoverage && !dueWork) {
+    if (study && !study.goals.length) emptyStudy(home, env)
+    return { run: false, reason: quietReason, blocked: Boolean(dueBlocked), mirrors }
+  }
 
   const readAt = (state.readAt || {})[job] || null
   const bf = agent === 'claude' || backfill ? null : pendingBackfill(state, job, watermark, home)
@@ -167,17 +182,31 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
           onProgress,
           fullText: true,
           fair: true,
+          includeWorkOutcomes: job === 'study',
+          cachedSession: backfill ? null : (id, version, since) => cachedSession(home, id, version, since, env),
         })
-  const sessionMetrics = sessions ? { read: sessions.readCount, skipped: sessions.skipped, deferred: sessions.deferred, automationRuns: sessions.automationRuns } : null
+  let sessionMetrics = sessions ? { read: sessions.readCount, skipped: sessions.skipped, deferred: sessions.deferred, automationRuns: sessions.automationRuns, cacheHits: sessions.cacheHits } : null
   // The budget ran out before any chat was read: there is nothing to digest,
   // so skip and try again next time (the watermark stays).
-  if (sessions && sessions.deferred && sessions.readCount === 0 && !bf && !pendingCoverage) return { run: false, reason: `read budget spent, ${sessions.deferred} chat(s) unread`, mirrors, sessions: sessionMetrics }
-  const available = sessions || collect(home, since, env, { fullText: true })
+  if (sessions && sessions.deferred && sessions.readCount === 0 && !bf && !pendingCoverage && !dueWork) return { run: false, reason: `read budget spent, ${sessions.deferred} chat(s) unread`, mirrors, sessions: sessionMetrics }
+  const available = sessions || collect(home, since, env, { fullText: true, includeHumanFollowups: true, automations: ownAutomations, cachedSession: (id, version, start) => cachedSession(home, id, version, start, env) })
+  if (!sessions) sessionMetrics = { read: available.length, cacheHits: available.cacheHits || 0, skipped: 0, deferred: 0 }
   const legacyRecovery = recoveries.find(g => g.reference === `digest:backfill-${job}`)
   const legacyText = bf?.text || (legacyRecovery ? readText(join(home, backfillRel(job)), null) : null)
   if ((bf && !state.coverage?.jobs?.[job] || legacyRecovery) && legacyText) available.push({ id: `legacy-backfill-${job}`, kind: 'legacy-digest', reference: `digest:backfill-${job}`, onlyJob: job, title: 'Legacy pending backfill (unverified provenance)', archiveTime: bf?.at || now.getTime(), limited: true, messages: [{ at: null, role: 'context', text: legacyText }] })
   const digest = writeCoverageDigest(home, job, since, { now, env, name: OWN_DIGEST.has(job) ? job : null, extendHistory: Boolean(backfill), source: agent === 'claude' ? 'transcripts' : 'orca', sessions: available })
   prune(home, now, env)
+  if (study && !force && !backfill && !bf && !dueWork) {
+    const coverage = readState(home, env).coverage
+    const progress = coverage.jobs.study
+    const relevant = Object.values(coverage.sources).some(s => (!s.onlyJob || s.onlyJob === 'study') && (s.onlyJob || s.at > progress.since) && (progress.offsets[s.id] || 0) < s.length && ['human-request', 'bot-response', 'legacy-context'].includes(s.provenance))
+    if (!relevant && !Object.values(coverage.recovery || {}).some(g => !g.onlyJob || g.onlyJob === 'study') && !sessions?.skipped && !sessions?.deferred) {
+      acknowledgeStudyContext(home, digest.coverage, env)
+      if (!study.goals.length) emptyStudy(home, env)
+      updateState(home, s => ({ ...s, watermarks: { ...s.watermarks, study: Math.max(s.watermarks.study || 0, activity) } }), env)
+      return { run: false, reason: quietReason, blocked: Boolean(dueBlocked), mirrors, sessions: sessionMetrics }
+    }
+  }
   // Legacy watermarks describe collection only. Unread or deferred chats
   // hold collection back; archived text has its own consumed-range ledger.
   const unreadFrom = sessions && typeof sessions.unreadFrom === 'number' ? sessions.unreadFrom : null
@@ -198,12 +227,13 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
     (s) => ({
       ...s,
       pendingActivity: { ...s.pendingActivity, [job]: pending },
+      ...(study ? { pendingJobInputs: { ...s.pendingJobInputs, study: study.fingerprint }, pendingStudyDue: Boolean(study.due && !dueBlocked) } : {}),
       pendingRead: { ...(s.pendingRead || {}), [job]: pendingRead },
       ...(backfill ? { backfill: { ...(s.backfill || {}), [job]: record } } : {}),
     }),
     env,
   )
-  const reason = backfill ? 'backfill' : bf ? 'after backfill' : activity <= watermark ? pendingCoverage ? 'unconsumed coverage' : 'forced' : 'new activity'
+  const reason = study?.due ? 'due learning review' : changedGoals ? 'changed learning goal files' : backfill ? 'backfill' : bf ? 'after backfill' : activity <= watermark ? pendingCoverage ? 'unconsumed coverage' : 'forced' : 'new activity'
   return { run: true, reason, mirrors, digest, activity, pending, pendingRead, sessions: sessionMetrics }
 }
 

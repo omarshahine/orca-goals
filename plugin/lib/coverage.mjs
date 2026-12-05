@@ -11,7 +11,8 @@ const JOBS = new Set(['dream', 'study', 'skill-review'])
 function jobName(job) { if (!JOBS.has(job)) throw new Error('unknown coverage job'); return job }
 const ranges = chunk => chunk.ranges || [chunk]
 const sourcePath = id => `mind/coverage/sources/${id}.json`
-function provenance(message, session) {
+export function provenance(message, session) {
+  if (message.provenance) return message.provenance
   if (session.kind === 'legacy-digest') return 'legacy-context'
   if (message.role === 'assistant') return 'bot-response'
   if (/^\s*(?:<system-reminder>|<environment_context>|# AGENTS\.md instructions|You are working inside Orca, a multi-agent IDE)/i.test(message.text)) return 'system-context'
@@ -64,7 +65,8 @@ function boundedCoverage(coverage, now, limits) {
   const gaps = Object.fromEntries(Object.entries(coverage.gaps || {}).filter(([, gap]) => now - (gap.observedAt ?? gap.at ?? 0) <= limits.keepMs).sort((a, b) => b[1].observedAt - a[1].observedAt).slice(0, limits.maxCollections))
   const recovery = Object.fromEntries(Object.entries(coverage.recovery || {}).filter(([, g]) => now - (g.observedAt ?? g.at ?? 0) <= limits.keepMs).slice(-limits.maxCollections))
   const retention = evictedMessages ? { evictedMessages: (coverage.retention?.evictedMessages || 0) + evictedMessages, evictedBytes: (coverage.retention?.evictedBytes || 0) + evictedBytes, at: now, jobs: [...new Set([...(coverage.retention?.jobs || []), ...affectedJobs])] } : coverage.retention
-  return { ...coverage, sources, jobs, batches, receipts, collections, gaps, recovery, retention, archiveBytes: bytes }
+  const transport = Object.fromEntries(Object.entries(coverage.transport || {}).filter(([, t]) => t.sources.every(id => sources[id])).sort((a, b) => b[1].at - a[1].at).slice(0, limits.maxCollections))
+  return { ...coverage, sources, jobs, batches, receipts, collections, gaps, recovery, retention, transport, archiveBytes: bytes }
 }
 function collectGarbage(home, env, previouslyReferenced = new Set()) {
   const referenced = new Set(Object.values(readState(home, env).coverage?.sources || {}).map(s => s.archive))
@@ -142,8 +144,13 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
     for (const chat of completed) delete nextGaps[chat]
     for (const c of collected) delete recovery[c.chat]
     for (const session of sessions) { delete recovery[session.id]; if (session.reference) delete recovery[session.reference] }
+    const transport = { ...(coverage.transport || {}) }
+    for (const c of collected) {
+      const session = sessions.find(s => s.id === c.chat)
+      transport[c.chat] = { version: session?.transportVersion || `orca:${c.activity}`, since: session?.collectionSince ?? 0, at: now, title: session?.title || null, activity: c.activity, limited: c.limited, sources: Object.values(entries).filter(e => e.chat === c.chat).map(e => e.id) }
+    }
     const retained = Object.fromEntries(Object.entries(entries).filter(([id]) => accepted.sources[id]))
-    const result = boundedCoverage({ ...coverage, sources: { ...(coverage.sources || {}), ...retained }, gaps: nextGaps, collections, recovery }, now, limits)
+    const result = boundedCoverage({ ...coverage, sources: { ...(coverage.sources || {}), ...retained }, gaps: nextGaps, collections, recovery, transport }, now, limits)
     const discarded = Object.values(entries).filter(source => !accepted.sources[source.id])
     if (discarded.length) result.retention = { evictedMessages: (result.retention?.evictedMessages || 0) + discarded.length, evictedBytes: (result.retention?.evictedBytes || 0) + discarded.reduce((n, source) => n + source.bytes, 0), at: now, jobs: [...new Set([...(result.retention?.jobs || []), ...affectedJobsFor(discarded, coverage)])] }
     return { ...s, coverage: result }
@@ -158,6 +165,21 @@ function sourceText(home, metadata) {
   if (!source || typeof source.text !== 'string' || (metadata.hashEncoding === 'json-string' ? digest(JSON.stringify(source.text)) : digest(source.text)) !== metadata.hash) throw new Error('coverage source is missing or changed')
   return { ...source, title: metadata.title || blob?.title }
 }
+// Reuse transport only while every referenced message is still available.
+export function cachedSession(home, id, version, sinceMs, env = process.env) {
+  const coverage = readState(home, env).coverage
+  const cache = coverage?.transport?.[id]
+  if (!cache || cache.version !== version || cache.since > sinceMs) return null
+  try {
+    const messages = cache.sources.map(key => {
+      const metadata = coverage.sources[key]
+      const source = sourceText(home, metadata)
+      return { at: metadata.eventAt, role: metadata.role, text: source.text, provenance: metadata.provenance, order: metadata.order }
+    }).sort((a, b) => a.order - b.order).filter(m => m.at === null || m.at > sinceMs)
+    return { id, title: cache.title, lastActivityAt: cache.activity, limited: cache.limited, messages, transportVersion: version, collectionSince: sinceMs }
+  } catch { return null }
+}
+
 export function activeCoverageGaps(state, job, now = Date.now()) {
   if (!JOBS.has(job)) return []
   const coverage = state.coverage || {}
@@ -327,6 +349,36 @@ export function writeCoverageDigest(home, job, sinceMs, { sessions, now = new Da
   const rel = `mind/digest/${date}${name ? `-${name}` : ''}.md`
   const path = writeInHome(home, rel, lines.join('\n'), env)
   return { path, rel, sessions: sessions.length, messages: new Set(batch.chunks.flatMap(ranges).map(c => c.source)).size, chunks: batch.chunks.length, omittedFrom: batch.backlog.oldest, read: [], coverage: batch.id, backlog: batch.backlog, gaps: batch.gaps.length }
+}
+
+// Read acknowledgements do not claim that a blocked review processed its evidence.
+export function acknowledgeStudyReads(state, batchId, readChunks) {
+  const coverage = state.coverage
+  const progress = coverage?.jobs?.study
+  const batch = coverage?.batches?.[batchId]
+  if (!batch || batch.job !== 'study' || progress?.pending !== batchId || batch.revision !== progress.revision) throw new Error('Study coverage changed before read acknowledgement; retry')
+  const offsets = { ...progress.offsets }
+  for (const chunk of batch.chunks) if (readChunks.has(`study:${batchId}:${chunk.id}`)) {
+    for (const range of ranges(chunk)) if ((offsets[range.source] || 0) === range.from) offsets[range.source] = range.to
+  }
+  const batches = { ...coverage.batches }
+  delete batches[batchId]
+  return { ...state, coverage: { ...coverage, jobs: { ...coverage.jobs, study: { ...progress, offsets, pending: null, revision: progress.revision + 1 } }, batches, receipts: { ...coverage.receipts, study: {} } } }
+}
+
+// A relevance skip acknowledges classified context, not model processing.
+export function acknowledgeStudyContext(home, batchId, env = process.env) {
+  updateState(home, s => {
+    const coverage = s.coverage
+    const progress = coverage?.jobs?.study
+    const batch = coverage?.batches?.[batchId]
+    if (!batch || progress?.pending !== batchId || batch.revision !== progress.revision) throw new Error('Study coverage changed during relevance check; retry')
+    const offsets = { ...progress.offsets }
+    for (const source of Object.values(coverage.sources)) if (inScope(source, 'study', progress) && !['human-request', 'bot-response', 'legacy-context'].includes(source.provenance)) offsets[source.id] = source.length
+    const batches = { ...coverage.batches }
+    delete batches[batchId]
+    return { ...s, coverage: { ...coverage, jobs: { ...coverage.jobs, study: { ...progress, offsets, pending: null, revision: progress.revision + 1 } }, batches, receipts: { ...coverage.receipts, study: {} } } }
+  }, env)
 }
 
 export function hasPendingCoverage(home, job, env = process.env) {

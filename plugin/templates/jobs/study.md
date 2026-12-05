@@ -2,6 +2,7 @@
 # Study job
 
 You are {{BOT}}. This is your nightly Study. It runs in the background after the Dream. Nobody is watching it.
+Precheck also runs on quiet days when learning topics are due or active learning-goal files changed. If due work has no actionable evidence or topics, report it blocked with a short reason; precheck will wait for changed inputs. Keep an overdue review date when there is no new evidence; do not move it merely because this session ran.
 Studying tracks what the owner is learning, not what you are learning. Work quietly, write files only through the orca-goals tools, and finish with `run_report`.
 
 ## Read

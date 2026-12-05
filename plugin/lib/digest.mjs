@@ -5,6 +5,7 @@
 // chats active since the watermark and `orca agent read` for each one's newest
 // messages. Tool calls, tool output, thinking and attachments are dropped
 // either way. orca-goals' own runs are skipped.
+import { provenance } from './coverage.mjs'
 import { readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { ensureDirIn, writeInHome } from './files.mjs'
@@ -75,15 +76,25 @@ export function collect(home, sinceMs, env = process.env, options = {}) {
     return []
   }
   const sessions = []
+  sessions.cacheHits = 0
   for (const f of files) {
     const p = join(dir, f)
+    let stat
     try {
-      if (statSync(p).mtimeMs <= sinceMs) continue
+      stat = statSync(p)
+      if (stat.mtimeMs <= sinceMs) continue
     } catch {
       continue
     }
-    const s = readSession(p, sinceMs, options)
-    if (isOwnRun(s.title) || s.messages.length === 0) continue
+    const version = `claude:${stat.mtimeMs}:${stat.size}`
+    const cached = options.cachedSession?.(f.slice(0, -6), version, sinceMs)
+    const s = cached || readSession(p, sinceMs, options)
+    if (cached) sessions.cacheHits++
+    s.transportVersion = version
+    s.collectionSince = sinceMs
+    s.automationPrompt = automationOf(s.title, options.automations || [])?.prompt || null
+    if (isOwnRun(s.title) && !(options.includeHumanFollowups && s.messages.slice(1).some(m => m.role === 'user' && provenance(m, s) === 'human-request'))) continue
+    if (s.messages.length === 0) continue
     sessions.push(s)
   }
   sessions.sort((a, b) => a.messages[0].at - b.messages[0].at)
@@ -153,7 +164,7 @@ export async function collectFromOrca(
   orca,
   bot,
   sinceMs,
-  { limit = ORCA_READ_LIMIT, skip = null, chats = null, automations = [], deadline = Infinity, concurrency = ORCA_READ_CONCURRENCY, clock = Date.now, onProgress = null, fullText = false, fair = false } = {},
+  { limit = ORCA_READ_LIMIT, skip = null, chats = null, automations = [], deadline = Infinity, concurrency = ORCA_READ_CONCURRENCY, clock = Date.now, onProgress = null, fullText = false, fair = false, includeWorkOutcomes = false, cachedSession = null } = {},
 ) {
   let skipped = 0
   let deferred = 0
@@ -170,11 +181,12 @@ export async function collectFromOrca(
   const todo = []
   for (const c of list) {
     if (!c || typeof c.id !== 'string' || !CHAT_ID.test(c.id)) continue
-    if (isOwnRun(c.title)) continue
+    const ownAutomation = automationOf(c.title, automations)
+    if (isOwnRun(c.title) && !(ownAutomation && humanInRun(c, ownAutomation))) continue
     if (!(typeof c.lastActivityAt === 'number' && c.lastActivityAt > sinceMs)) continue
     if (skip && c.lastActivityAt === skip.at && Array.isArray(skip.ids) && skip.ids.includes(c.id)) continue
     const a = automationOf(c.title, automations)
-    if (a && !humanInRun(c, a)) {
+    if (a && !humanInRun(c, a) && !includeWorkOutcomes) {
       automationRuns++
       continue
     }
@@ -197,6 +209,8 @@ export async function collectFromOrca(
   let next = 0
   let done = 0
   const read = async (c) => {
+    const cached = cachedSession?.(c.id, `orca:${c.lastActivityAt}`, sinceMs)
+    if (cached) return { r: { entries: cached.messages.map(m => ({ ...m, kind: 'message' })), limited: cached.limited }, cached: true }
     const left = deadline - clock()
     if (left <= 0) return { late: true }
     let timer
@@ -242,13 +256,14 @@ export async function collectFromOrca(
     collected.push({ chat: c.id, activity: c.lastActivityAt, limited: r?.limited === true })
     const messages = entries
       .filter((e) => e && e.kind === 'message' && (e.role === 'user' || e.role === 'assistant') && typeof e.text === 'string' && e.text.trim())
-      .map((e) => ({ at: null, role: e.role, text: fullText ? e.text : cut(e.text.trim()) }))
+      .map((e) => ({ at: null, role: e.role, text: fullText ? e.text : cut(e.text.trim()), ...(res.cached ? { provenance: e.provenance } : {}) }))
     if (messages.length === 0) continue
     sessions.push({ id: c.id, title: typeof c.title === 'string' ? c.title : null, lastActivityAt: c.lastActivityAt, messages, limited: r?.limited === true, automationPrompt: automationOf(c.title, automations)?.prompt || null })
   }
   // Oldest first; chats with the same last activity in id order, so a cut
   // falls at the same place in a group every time and skip moves past it.
   sessions.sort((a, b) => a.lastActivityAt - b.lastActivityAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+  sessions.cacheHits = results.filter(r => r?.cached).length
   sessions.skipped = skipped
   sessions.deferred = deferred
   sessions.automationRuns = automationRuns
