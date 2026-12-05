@@ -4,6 +4,21 @@ import { readState, updateState } from '../state.mjs'
 import { readJson, readText } from '../files.mjs'
 import { coverageBatch, writeCoverageDigest } from '../coverage.mjs'
 import { join } from 'node:path'
+async function jobInvocation(cli,env,home,job,precheck) {
+ const sessionId=env.ORCA_AGENT_SESSION_ID
+ if (!sessionId || !precheck?.id) return null
+ const botId=readJson(join(home,'bot.json'),{})?.id
+ try {
+  const automation=(await cli.listAutomations()).find(a=>a.bot?.botId===botId && a.name===`orca-goals: ${job}`)
+  if (!automation) return null
+  const runs=await cli.automationRuns(automation.id)
+  return runs?.find(r=>{
+   let id
+   try { id=JSON.parse(r.precheckResult?.stdout?.trim().split('\n').at(-1)).precheck?.id } catch {}
+   return r.chatSessionId===sessionId && r.automationId===automation.id && ['dispatching','dispatched','running'].includes(r.status) && id===precheck.id
+  }) || null
+ } catch { return null }
+}
 export function sourceSignalTools({ bot, home, session = {}, env = process.env, clock = () => new Date(), orca = null }) {
  return [
   { name: 'source_signal_collect', description: 'In a real bot turn, collect owner-selected read scopes for one Memory upkeep, Relationships or Ideas job before digest_read. Uses supported bot connectors, never a fabricated chat identity. At most one bounded collection phase per job run; it prepares a fresh job digest after collection. No account connection or action scope is granted. Prechecks never call this tool.', inputSchema: { type: 'object', properties: { job: { type: 'string', enum: SIGNAL_JOBS } }, required: ['job'] }, handler: async ({job}) => {
@@ -16,8 +31,10 @@ export function sourceSignalTools({ bot, home, session = {}, env = process.env, 
    if ([...(session.coverageBatches?.keys() || [])].some(id => id === readState(home,env).coverage?.jobs?.[job]?.pending && !readState(home,env).coverage?.batches?.[id]?.finished)) throw new Error('collect sources before reading this job digest; continue in a new run')
    const settings = { 'memory-upkeep': 'memoryUpkeep', relationships: 'relationshipUpkeep', ideas: 'ideasUpkeep' }
    if (readState(home,env)[settings[job]]?.enabled === false) return {off:true,reads:0}
-   const result = await collectSignals({ home,env,bot,orca:orca || defaultOrca(env),now:clock(),force:true })
-   if (!result.off && !result.busy) updateState(home,s => s.sourceSignals?.enabled && s.sourceSignals.revision === c?.revision && (s.health?.[job]?.id || null) === precheckId ? { ...s,sourceSignals:{...s.sourceSignals,checked:{...s.sourceSignals.checked,[job]:{at:precheck?.metrics?.sourceSignalCheckAt ?? clock().getTime(),revision:c.revision,precheckId}}}} : s,env)
+   const cli=orca || defaultOrca(env), invocation=c?.enabled ? await jobInvocation(cli,env,home,job,precheck) : null
+   if (c?.enabled && precheck?.status==='awaiting_report' && precheck.metrics?.sourceSignalDue && !invocation) throw new Error('source polling completion requires this job’s matching live automation session and precheck; retry when run history is available')
+   const result = await collectSignals({ home,env,bot,orca:cli,now:clock(),force:true })
+   if (!result.off && !result.busy && invocation) updateState(home,s => s.sourceSignals?.enabled && s.sourceSignals.revision === c?.revision && (s.health?.[job]?.id || null) === precheckId ? { ...s,sourceSignals:{...s.sourceSignals,checked:{...s.sourceSignals.checked,[job]:{at:precheck?.metrics?.sourceSignalCheckAt ?? clock().getTime(),revision:c.revision,precheckId}}}} : s,env)
    let batch = null
    if (!result.off && !result.busy) batch = writeCoverageDigest(home,job,clock().getTime()-2*86400000,{sessions:[],now:clock(),env,name:job,source:'approved-source'}).coverage
    else { try { batch = coverageBatch(home,job,null,env).id } catch {} }
@@ -34,6 +51,7 @@ export function sourceSignalTools({ bot, home, session = {}, env = process.env, 
    const botId = readJson(join(home,'bot.json'),{})?.id
    if (!botId) throw new Error('bot identity required')
    const current = readState(home,env).sourceSignals
+   if (!current && !enabled && !scopes.length) return signalStatus(home,env)
    // A committed selection is safe to retry; this path performs no writes or reads from providers.
    if (current?.botId === botId && current.enabled === enabled && JSON.stringify(current.scopes) === JSON.stringify(scopes)) return signalStatus(home,env)
    const revision = current?.revision || 0

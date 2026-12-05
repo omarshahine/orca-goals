@@ -46,6 +46,10 @@ export function signalDue(home, job, env = process.env, now = new Date(), force 
   return !p || p.cursor != null && p.nextPollAt <= now.getTime() || ['blocked','unavailable'].includes(p.status) && p.nextPollAt <= now.getTime()
  })
 }
+export function signalFailure(state) {
+ const c=state.sourceSignals
+ return Boolean(c?.enabled && (c.error || Object.values(c.progress || {}).some(p=>['blocked','unavailable'].includes(p.status))))
+}
 export function signalStatus(home, env) {
  const c = readState(home, env).sourceSignals
  return { enabled: c?.enabled === true && c.botId === readJson(join(home,'bot.json'),{})?.id, warning: c?.error || null, revision: c?.revision || 0, scopes: c?.scopes || [], consumers: SIGNAL_JOBS, checked: c?.checked || {}, progress: c?.progress || {} }
@@ -78,9 +82,11 @@ function compactProcessed(s, now) {
   if (!v.sourceSignal || now - v.retainedAt < HOUR || (jobs[v.onlyJob]?.offsets?.[id] || 0) < v.length) continue
   const j = jobs[v.onlyJob]
   jobs[v.onlyJob] = { ...j, consumed: { ...j.consumed, [id]: { length: v.length, seenAt: now } } }
+  jobs[v.onlyJob].offsets = { ...j.offsets }; delete jobs[v.onlyJob].offsets[id]
   delete sources[id]
  }
- return { ...s, coverage: { ...coverage, jobs, sources } }
+ const transport=Object.fromEntries(Object.entries(coverage.transport || {}).filter(([,t])=>t.sources.every(id=>sources[id])))
+ return { ...s, coverage: { ...coverage, jobs, sources, transport } }
 }
 function observationSessions(result, key, state, now, { complete, status, reason, botId }) {
  const settings = { 'memory-upkeep': 'memoryUpkeep', relationships: 'relationshipUpkeep', ideas: 'ideasUpkeep' }

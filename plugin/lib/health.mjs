@@ -1,4 +1,4 @@
-import { signalWarning } from './source-signals.mjs'
+import { signalWarning, signalFailure } from './source-signals.mjs'
 // Local run facts supplement Orca history; a report from yesterday is not
 // evidence that today's automation completed its contract.
 import { createHash, randomUUID } from 'node:crypto'
@@ -87,7 +87,7 @@ export function jobHealth(home, key, run = null, env = process.env, now = Date.n
     if (warning) notes.push(warning)
   }
   if (state.reportRetentionWarning) notes.push(state.reportRetentionWarning)
-  return notes.length ? { ...facts, status: notes.some(n => n.startsWith('Connected-source')) && (!facts || ['ok','no_change','quiet_skip'].includes(facts.status)) ? 'source_failure' : facts?.status || (backlog ? 'unread_backlog' : 'source_failure'), reason: [facts?.reason, ...notes].filter(Boolean).join('; '), ...(backlog ? { unreadBacklog: true } : {}) } : facts
+  return notes.length ? { ...facts, status: ['memory-upkeep','relationships','ideas'].includes(key) && signalFailure(state) && (!facts || ['ok','no_change','quiet_skip'].includes(facts.status)) ? 'source_failure' : facts?.status || (backlog ? 'unread_backlog' : 'source_failure'), reason: [facts?.reason, ...notes].filter(Boolean).join('; '), ...(backlog ? { unreadBacklog: true } : {}) } : facts
 }
 
 function warningHealth(home, key, run, env, now) {
