@@ -135,8 +135,10 @@ test('a relationship setup failure warns independently and leaves panel controls
  const cli = fakeOrca({ automations: [{ id: 'existing-dream', name: 'orca-goals: dream', bot: { botId: BOT_ID }, enabled: true }] })
  const call = cli.call
  cli.call = async args => { if (args[1] === 'create' && args.includes('orca-goals: relationships')) throw new Error('Synthetic relationship startup failure'); return call(args) }
- const { host, requests } = fakeHost({ bots: w.bot }); activate(host, { cli, env: w.env }); deactivate()
+ const { host, requests } = fakeHost({ bots: w.bot }); const logs = []; host.log = text => logs.push(text)
+ activate(host, { cli, env: w.env }); deactivate()
  const view = (await requests['mind.overview']({ refreshMirrors: false })).bots[0]
+ assert.ok(logs.some(text => text.includes('Synthetic relationship startup failure')))
  assert.equal(view.runtimeCompatible, true); assert.match(view.relationshipUpkeepWarning, /Synthetic relationship/)
  assert.equal(jobHealth(w.home, 'relationships', null, w.env).status, 'source_failure')
  updateState(w.home, s => ({ ...s, health: { ...s.health, relationships: { status: 'unverified', reason: 'No verified output' } } }), w.env)

@@ -121,7 +121,7 @@ export default function activate(orca, deps = {}) {
       catch (err) { orca.log(`Could not record upkeep health: ${err.message}`) }
       let relationshipError = null
       try { await reconcileRelationshipUpkeep({ bot, orca: cli, pluginRoot, settings, env }) }
-      catch (error) { relationshipError = `Relationship automation setup failed: ${error.message}` }
+      catch (error) { relationshipError = `Relationship automation setup failed: ${error.message}`; orca.log(relationshipError) }
       try { updateState(botHome(bot, env), s => ({ ...s, relationshipUpkeepError: relationshipError }), env) }
       catch (error) { orca.log(`Relationship warning could not be recorded: ${error.message}`) }
 

@@ -66,23 +66,32 @@ export function searchMemory(home, { query = '', bank = null, scope = null, limi
 }
 // Only relationship-retained citations are loaded this way; the ordinary
 // archive listing contract stays unchanged for unrelated compacted claims.
-export function relationshipArchiveIndex(state) {
+export function relationshipArchiveIndex(state, { includeDeleted = false } = {}) {
   const index = new Map()
-  for (const e of Object.values(state.relationships?.entities || {})) if (!e.excluded && !e.deleted && !e.mergedInto) {
+  for (const e of Object.values(state.relationships?.entities || {})) if (!e.excluded && (includeDeleted || !e.deleted) && !e.mergedInto) {
     for (const [id, slot] of Object.entries(e.archived_claims || {})) if (!index.has(id)) index.set(id, slot)
   }
   return index
 }
-export function relationshipArchive(home, state, id, env = process.env, index = relationshipArchiveIndex(state)) {
+export function relationshipArchive(home, state, id, env = process.env, index = relationshipArchiveIndex(state), onError = () => {}) {
   const slot = index.get(id)
-  if (!slot) return null
-  if (!/^mind\/memory\/archive\/claims\/[A-Za-z0-9_-]{1,64}-[a-f0-9]{64}\.json$/.test(slot.path)) throw new Error('invalid archived relationship citation path')
-  const saved = readText(resolveWritable(home, slot.path, env), null)
-  if (saved === null) throw new Error(`archived relationship citation is missing: ${id}`)
-  const claim = JSON.parse(saved).claim
-  if (claim?.id !== id || reflectionHash(JSON.stringify(claim)) !== slot.hash) throw new Error(`archived relationship citation is damaged: ${id}`)
-  return claim
+  if (!slot || state.memoryBank?.excludedIds?.[id]) return null
+  let reason = 'unavailable'; let path = null
+  try {
+    if (!/^mind\/memory\/archive\/claims\/[A-Za-z0-9_-]{1,64}-[a-f0-9]{64}\.json$/.test(slot.path)) throw new Error('invalid path')
+    path = slot.path
+    const saved = readText(resolveWritable(home, path, env), null)
+    if (saved === null) { reason = 'missing'; throw new Error('missing') }
+    reason = 'damaged'
+    const claim = JSON.parse(saved).claim
+    if (claim?.id !== id || reflectionHash(JSON.stringify(claim)) !== slot.hash) throw new Error('invalid claim')
+    return claim
+  } catch {
+    onError({ id, path, reason })
+    return null
+  }
 }
+
 const claimToken = (bank, id, archived = null) => {
   const claim = Object.hasOwn(bank.claims, id) ? bank.claims[id] : archived
   return reflectionHash(JSON.stringify({ claim, excluded: Boolean(claim && (bank.excludedTexts?.[textKey(claim)] || bank.exclusions[key(claim)] || bank.excludedIds?.[id])) }))
@@ -90,13 +99,14 @@ const claimToken = (bank, id, archived = null) => {
 export function explainMemory(home, id, env = process.env, now = new Date()) {
   if (!validId(id)) throw new Error('invalid memory claim id')
   const state = readState(home, env); const bank = checkedLedger(state)
-  const retained = Object.hasOwn(bank.claims, id) ? null : relationshipArchive(home, state, id, env)
+  let archiveError = null
+  const retained = Object.hasOwn(bank.claims, id) ? null : relationshipArchive(home, state, id, env, relationshipArchiveIndex(state), error => { archiveError = error })
   const c = Object.hasOwn(bank.claims, id) ? bank.claims[id] : retained
   const token = claimToken(bank, id, retained)
   if (!c) {
     let archives = []
     try { archives = readdirSync(join(home, 'mind/memory/archive/claims')).filter(file => file.startsWith(`${id}-`) && file.endsWith('.json')).map(file => `mind/memory/archive/claims/${file}`) } catch (error) { if (error.code !== 'ENOENT') throw error }
-    return { revision: bank.revision, claim: null, claimToken: token, archived: archives.length > 0, archives }
+    return { revision: bank.revision, claim: null, claimToken: token, archived: archives.length > 0 || Boolean(archiveError), archives, ...(archiveError ? { unavailable: true, archiveError } : {}) }
   }
   if (bank.excludedTexts?.[textKey(c)] || bank.exclusions[key(c)] || bank.excludedIds?.[c.id]) return { revision: bank.revision, excluded: true, claim: null, id, claimToken: token }
   return { revision: bank.revision, claimToken: token, ...(retained ? { archived: true, archives: [relationshipArchiveIndex(state).get(id).path] } : {}), claim: visibleClaim(c, bank), active: active(c, bank, localDate(now)), excluded: false }
@@ -106,11 +116,12 @@ export function previewMemoryUpdate(home, args, env = process.env, now = new Dat
 }
 
 function compactMemory(home, bank, state, env, now, previewPins = [], preview = false) {
+  if (Object.keys(bank.claims).length <= 1900 && JSON.stringify(bank).length <= 3500000) { delete bank.capacityWarning; return }
   const protectedIds = new Set([...previewPins, ...Object.values(state.approvals || {}).flatMap(a => [...(a.action?.startsWith('memory:') ? [a.action.slice(7)] : []), ...(Array.isArray(a.pins) ? a.pins : [])])])
   // Relationships share a bounded part of the bank, with round-robin fairness.
-  const references = new Map(); const archiveIndex = relationshipArchiveIndex(state); const archiveCache = new Map()
-  const archived = id => { if (!archiveCache.has(id)) archiveCache.set(id, relationshipArchive(home, state, id, env, archiveIndex)); return archiveCache.get(id) }
-  const families = Object.values(state.relationships?.entities || {}).filter(e => !e.excluded && !e.deleted && !e.mergedInto).sort((a, b) => a.id.localeCompare(b.id))
+  const references = new Map(); const failures = new Map(); const checked = new Set(); const archiveIndex = relationshipArchiveIndex(state, { includeDeleted: true }); const archiveCache = new Map()
+  const archived = id => { checked.add(id); if (!archiveCache.has(id)) archiveCache.set(id, relationshipArchive(home, state, id, env, archiveIndex, error => failures.set(id, error))); return archiveCache.get(id) }
+  const families = Object.values(state.relationships?.entities || {}).filter(e => !e.excluded && !e.mergedInto).sort((a, b) => a.id.localeCompare(b.id))
   const choices = families.map(entity => {
     const resolved = []
     for (const id of [...entity.claim_ids, ...(entity.members || []).flatMap(m => m.claim_ids)]) {
@@ -124,8 +135,15 @@ function compactMemory(home, bank, state, env, now, previewPins = [], preview = 
         current = c?.supersededBy
       }
     }
+    if (entity.deleted) return []
     return [...new Map(resolved.map(c => [c.id, c])).values()].sort((a, b) => b.date.localeCompare(a.date) || resolved.lastIndexOf(b) - resolved.lastIndexOf(a)).slice(0, 2)
   })
+  const errors = { ...state.relationshipArchiveErrors }
+  for (const id of checked) delete errors[id]
+  for (const [id, error] of failures) errors[id] = error
+  for (const id of Object.keys(errors)) if (bank.claims[id] || bank.excludedIds?.[id]) delete errors[id]
+  state.relationshipArchiveErrors = Object.fromEntries(Object.entries(errors).slice(0, 100))
+  state.relationshipArchiveErrorCount = Object.keys(errors).length
   const relationshipPins = new Set()
   for (let round = 0; round < 2; round++) for (const family of choices) if (family[round] && relationshipPins.size < 1200) relationshipPins.add(family[round].id)
   for (const id of relationshipPins) protectedIds.add(id)

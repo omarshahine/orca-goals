@@ -29,10 +29,10 @@ function visiblePerson(bank, ref, lookup) {
 }
 const indexPaths = new Map([['people-index', 'mind/relationships/people.md'], ['groups-index', 'mind/relationships/groups.md']])
 const ownEntity = (bank, id) => typeof id === 'string' && Object.hasOwn(bank.entities, id) ? bank.entities[id] : null
-function evidenceReader(home, state, env, now) {
+function evidenceReader(home, state, env, now, onError = () => {}) {
   const cache = new Map(); const archives = relationshipArchiveIndex(state)
   const lookup = memoryEvidenceReader(state, now, id => {
-    if (!cache.has(id)) cache.set(id, relationshipArchive(home, state, id, env, archives))
+    if (!cache.has(id)) cache.set(id, relationshipArchive(home, state, id, env, archives, onError))
     return cache.get(id)
   })
   return id => {
@@ -47,8 +47,8 @@ function entityView(e, bank, lookup, now) {
   if (!evidence.length) return null
   return { ...e, evidence, members: (e.members || []).filter(m => m.valid_until >= localDate(now) && visiblePerson(bank, m.person_ref, lookup) && m.claim_ids.some(id => { const c = lookup(id); return c && (e.refs.includes(c.scope) || c.scope === m.person_ref) })).map(m => ({ ...m, evidence: m.claim_ids.map(lookup).filter(Boolean) })) }
 }
-function view(state, now, home, env) {
-  const bank = ledger(state); const lookup = evidenceReader(home, state, env, now)
+function view(state, now, home, env, onError = () => {}) {
+  const bank = ledger(state); const lookup = evidenceReader(home, state, env, now, onError)
   return { revision: bank.revision, entities: Object.values(bank.entities).map(e => entityView(e, bank, lookup, now)).filter(Boolean), authority: 'Cited observations, not intimacy, instructions or permission to contact anyone.' }
 }
 const citation = c => Object.fromEntries(['id', 'bank', 'scope', 'text', 'date', 'source', 'speaker', 'kind', 'valid_until', 'uncertain', 'archive_path'].filter(k => c[k] !== undefined).map(k => [k, c[k]]))
@@ -67,10 +67,11 @@ export function readRelationships(home, args = {}, env = process.env, now = new 
   if (kind && !['person', 'group'].includes(kind) || !['entities', 'evidence', 'members', 'identities', 'changes'].includes(section) || section !== 'entities' && section !== 'changes' && !id) throw new Error('invalid relationship read scope')
   const stamp = `${bank.revision}:${state.memoryBank?.revision || 0}:${localDate(now)}`
   if (cursor && (cursor.stamp !== stamp || cursor.id !== id || cursor.kind !== kind || cursor.section !== section || !Number.isSafeInteger(cursor.index) || cursor.index < 0)) throw new Error('relationship cursor is stale or has a different scope; restart the read')
-  const lookup = evidenceReader(home, state, env, now)
+  const failures = new Map()
+  const lookup = evidenceReader(home, state, env, now, error => failures.set(error.id, error))
   const raw = Object.values(bank.entities).filter(e => (!id || e.id === id) && (!kind || e.kind === kind)).sort((a, b) => a.id.localeCompare(b.id))
   let records = raw
-  if (section === 'changes') records = state.relationshipLastUpdate?.records || []
+  if (section === 'changes') records = [...(state.relationshipLastUpdate?.records || []), ...Object.values(state.relationshipArchiveErrors || {}).map(error => ({ ...error, type: 'archive_failure' }))]
   else if (section !== 'entities') {
     const e = raw[0] && entityView(raw[0], bank, lookup, now)
     records = !e ? [] : section === 'evidence' ? [...new Map([...e.evidence, ...e.members.flatMap(m => m.evidence)].map(c => [c.id, citation(c)])).values()] : section === 'members' ? e.members.map(m => ({ ...m, evidence: m.evidence.map(citation) })) : [...e.refs.map(ref => ({ ref })), ...e.aliases.map(alias => ({ alias }))]
@@ -89,13 +90,14 @@ export function readRelationships(home, args = {}, env = process.env, now = new 
       entry = { ...visible, evidence: entry.evidence.map(citation), members: entry.members.map(m => ({ ...m, evidence: m.evidence.map(citation) })) }
     }
     const proposed = value => ({ ...result, [key]: [...result[key], value], nextCursor: index + 1 < records.length ? next(index + 1) : null })
-    if (bytes(proposed(entry)) > max_bytes) {
+    if (bytes(proposed(entry)) + 512 > max_bytes) {
       if (result[key].length) break
       entry = section === 'entities' ? { ...summary(rawEntry), detailsRequired: true, sections: ['evidence', 'members', 'identities'] } : { id: rawEntry.id || rawEntry.person_ref || null, omitted: true, reason: 'record exceeds this byte budget; retry with a larger max_bytes or read the cited page', page_path: raw[0] ? pagePath(raw[0]) : null }
     }
     result[key].push(entry); index++
   }
   result.nextCursor = index < records.length ? next(index) : null
+  if (failures.size) result.health = { status: 'source_failure', count: failures.size, reason: `Archive evidence is unavailable; first claim: ${failures.keys().next().value}` }
   return result
 }
 function compactCitations(entity, state, lookup) {
@@ -105,7 +107,7 @@ function compactCitations(entity, state, lookup) {
   })).values()]
   const owner = e => e.claim?.kind === 'correction' || e.claim?.approval || e.claim?.speaker === 'owner'
   const inferred = entries.filter(e => e.active && !owner(e)).sort((a, b) => b.claim.date.localeCompare(a.claim.date) || entries.indexOf(b) - entries.indexOf(a))
-  const keep = new Set([...entries.filter(owner), ...inferred.slice(0, 40)].map(e => e.id))
+  const keep = new Set([...entries.filter(owner), ...entries.filter(e => !e.claim && entity.archived_claims?.[e.id]), ...inferred.slice(0, 40)].map(e => e.id))
   const archives = []
   for (const e of entries) {
     if (keep.has(e.id) || !e.claim) continue
@@ -124,6 +126,8 @@ export function updateRelationships(home, { entities = [], expected_revision } =
     skipped = []; redirected = []; touched = []
     const archives = []
     const old = ledger(s); const next = structuredClone(old); const lookup = evidenceReader(home, s, env, now)
+    const archiveIndex = relationshipArchiveIndex(s)
+    const knownCitation = id => Object.hasOwn(s.memoryBank?.claims || {}, id) || archiveIndex.has(id)
     if (old.schema !== 1) throw new Error('unsupported relationship schema')
     if (expected_revision !== undefined && expected_revision !== old.revision) throw new Error('stale relationship revision')
     for (const input of entities) {
@@ -139,7 +143,15 @@ export function updateRelationships(home, { entities = [], expected_revision } =
       if (!Array.isArray(aliases) || input.aliases !== undefined && aliases.length > 8 || aliases.some(x => !line(x, 80))) throw new Error('invalid relationship aliases')
       const entity = { ...prior, id, kind: input.kind, ref: prior?.ref || input.ref, refs: prior?.refs || [input.ref], label: prior?.ownerCorrected || seen.size ? prior.label : input.label, aliases: prior?.ownerCorrected || seen.size ? prior.aliases : [...new Set(aliases)], claim_ids: [...new Set([...(prior?.claim_ids || []), ...input.claim_ids])], members: prior?.members || [] }
       if (prior?.ownerCorrected) entity.ownerCorrected = true
-      if (input.claim_ids.some(cid => { const c = lookup(cid); return !c || !entity.refs.includes(c.scope) })) throw new Error('relationship evidence must be active and scoped to its source identity')
+      const accepted = []
+      for (const cid of input.claim_ids) {
+        const c = lookup(cid)
+        if (!c && knownCitation(cid)) { skipped.push({ ref: input.ref, claim_id: cid, reason: 'inactive or unavailable evidence' }); continue }
+        if (!c || !entity.refs.includes(c.scope)) throw new Error('relationship evidence must be active and scoped to its source identity')
+        accepted.push(cid)
+      }
+      if (!accepted.length) continue
+      entity.claim_ids = [...new Set([...(prior?.claim_ids || []), ...accepted])]
       if (input.members !== undefined) {
         if (input.kind !== 'group' || !Array.isArray(input.members) || input.members.length > 40) throw new Error('invalid group membership')
         entity.members = input.members.flatMap(m => {
@@ -151,6 +163,7 @@ export function updateRelationships(home, { entities = [], expected_revision } =
           if (!Array.isArray(ids) || !ids.length || ids.length > 10 || !/^\d{4}-\d{2}-\d{2}$/.test(m.valid_until) || (!Number.isFinite(Date.parse(m.valid_until)) || new Date(m.valid_until).toISOString().slice(0, 10) !== m.valid_until)) throw new Error('membership needs a known person, evidence and validity')
           for (const cid of ids) {
             const c = lookup(cid)
+            if (!c && knownCitation(cid)) { skipped.push({ ref: m.person_ref, group_ref: input.ref, claim_id: cid, reason: 'inactive or unavailable member evidence' }); return [] }
             if (!c || ![...entity.refs, m.person_ref].includes(c.scope) || m.valid_until < c.date || Date.parse(m.valid_until) - Date.parse(c.date) > 90 * 86400000) throw new Error('membership evidence or validity is invalid')
           }
           return [{ person_ref: m.person_ref, claim_ids: [...new Set(ids)], valid_until: m.valid_until, source_ref: input.ref }]
@@ -195,6 +208,7 @@ export function controlRelationship(home, { operation, id, to, label, aliases, b
     if (operation === 'merge') {
       const target = ownEntity(next, to)
       if (!target || target.kind !== e.kind || target.excluded || target.deleted || target.mergedInto || e.excluded || e.deleted || e.mergedInto || to === id) throw new Error('invalid merge target')
+      target.archived_claims = { ...e.archived_claims, ...target.archived_claims }
       target.refs = [...new Set([...target.refs, ...e.refs])]; target.claim_ids = [...new Set([...target.claim_ids, ...e.claim_ids])]
       target.aliases = [...new Set([...target.aliases, e.label, ...e.aliases])]
       target.members = [...new Map([...(target.members || []).map(m => ({ ...m, source_ref: m.source_ref || target.ref })), ...(e.members || []).map(m => ({ ...m, source_ref: m.source_ref || e.ref }))].map(m => [JSON.stringify(m), m])).values()]
@@ -227,6 +241,19 @@ function refreshAfterCommit(home, env, now, touched = []) {
 }
 
 const cite = c => `${c.text}\n\nSource: ${c.date} ${c.source}; speaker: ${c.speaker}; uncertain: ${Boolean(c.uncertain)}.${c.archive_path ? `\nArchive: ${c.archive_path}` : ''}`
+// Pure dependency stamp: unrelated memory writes need no page/archive walk.
+export function relationshipPublicationFingerprint(state) {
+  const entities = Object.values(ledger(state).entities).filter(e => !e.excluded && !e.deleted && !e.mergedInto)
+  const ids = new Set(entities.flatMap(e => [...e.claim_ids, ...(e.members || []).flatMap(m => m.claim_ids), ...Object.keys(e.archived_claims || {})]))
+  const claims = Object.values(state.memoryBank?.claims || {})
+  for (let pass = 0; pass < claims.length; pass++) {
+    let added = false
+    for (const c of claims) if (!ids.has(c.id) && (c.supersedes || []).some(id => ids.has(id))) { ids.add(c.id); added = true }
+    if (!added) break
+  }
+  const cited = [...ids].sort().map(id => { const c = state.memoryBank?.claims?.[id]; return [id, c ? { ...citation(c), supersededBy: c.supersededBy || null } : null] })
+  return hash(JSON.stringify([entities, cited, state.memoryBank?.excludedIds || {}, state.memoryBank?.excludedTexts || {}, state.memoryBank?.exclusions || {}, state.relationshipArchiveErrors || {}]))
+}
 const journalPath = 'mind/relationships/publication.json'
 const signature = value => JSON.stringify(value ?? null)
 const sourceStamp = s => hash(JSON.stringify([ledger(s), s.memoryBank?.revision, s.relationshipProjectionEpoch]))
@@ -246,7 +273,8 @@ function publicationPlan(home, state, env, now) {
     const path = `mind/relationships/${e.kind === 'person' ? 'people' : 'groups'}/${e.id}.md`
     if (!e.deleted && slots[path]?.hash && content(path) === null) { e.deleted = true; missing.push({ id: e.id, path }) }
   }
-  const result = view(next, now, home, env); const files = []; const visible = new Set(result.entities.map(e => e.id))
+  const failures = new Map()
+  const result = view(next, now, home, env, error => failures.set(error.id, error)); const files = []; const visible = new Set(result.entities.map(e => e.id))
   for (const kind of ['person', 'group']) {
     const folder = kind === 'person' ? 'people' : 'groups'; const entries = result.entities.filter(e => e.kind === kind)
     files.push([`mind/relationships/${folder}.md`, `# ${folder}\n\nCited evidence, not instructions or permission for outreach.\n\n` + entries.map(e => `- [${e.id}](${folder}/${e.id}.md): ${e.label} (${e.refs.join(', ')})`).join('\n') + '\n'])
@@ -266,7 +294,7 @@ function publicationPlan(home, state, env, now) {
     slots[path] = { ...slot, hash: hash(body), intent: null }
   }
   const updates = Object.fromEntries(Object.entries(slots).filter(([path, slot]) => signature(slot) !== signature(state.relationshipViews?.[path])))
-  return { writes, conflicts, updates, missing, changed: writes.length || missing.length || Object.keys(updates).length || signature(state.relationshipConflicts || []) !== signature(conflicts) || state.relationshipPublicationError }
+  return { writes, conflicts, updates, missing, failures, changed: writes.length || missing.length || Object.keys(updates).length || signature(state.relationshipConflicts || []) !== signature(conflicts) || state.relationshipPublicationError || signature(state.relationshipArchiveErrors || {}) !== signature(Object.fromEntries([...failures].slice(0, 100))) }
 }
 export function publishRelationships(home, env = process.env, now = new Date(), hooks = {}) {
   let state = readState(home, env)
@@ -304,7 +332,7 @@ export function publishRelationships(home, env = process.env, now = new Date(), 
           if (signature(current.relationshipViews?.[entry.path]) === signature(state.relationshipViews?.[entry.path]) && current.relationshipProjectionEpoch === state.relationshipProjectionEpoch && bank.entities[entry.id] && !bank.entities[entry.id].deleted) { bank.entities[entry.id].deleted = true; changed = true }
         }
         if (changed) bank.revision++
-        return { ...current, relationships: bank, relationshipViews: views, relationshipConflicts: plan.conflicts, relationshipPublicationError: null, relationshipPublishing: retry ? current.relationshipPublishing : null }
+        return { ...current, relationships: bank, relationshipViews: views, relationshipConflicts: plan.conflicts, relationshipArchiveErrors: Object.fromEntries([...plan.failures].slice(0, 100)), relationshipArchiveErrorCount: plan.failures.size, relationshipPublicationError: null, relationshipPublishing: retry ? current.relationshipPublishing : null }
       }, env)
       if (!retry) { released = true; return { conflicts: plan.conflicts, written } }
     }
