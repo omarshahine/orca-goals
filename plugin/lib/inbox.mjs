@@ -26,6 +26,10 @@ function sent(home, state, day) {
 }
 
 export function sourceCurrent(home, state, entry, env, now) {
+  if (entry.goal && entry.kind !== 'retirement') {
+    const goal = state.goals?.[entry.goal]
+    if (!goal || goal.muted || !['active', 'paused'].includes(goal.status) || (entry.deliveryEpoch || 0) !== (goal.deliveryEpoch || 0)) return false
+  }
   const source = entry.source
   if (!source) return true
   if (source.kind === 'lead') {
@@ -59,20 +63,49 @@ export function enqueueDecision(home, input, env = process.env, now = new Date()
   for (const [field, max] of [['subject', 200], ['body', 4000]]) {
     if (typeof input[field] !== 'string' || !input[field].trim() || input[field].length > max) throw new Error(`inbox ${field} is required (maximum ${max})`)
   }
-  const id = hash(input.identity || JSON.stringify([input.kind, input.source || null, input.subject.trim(), input.body.trim()])).slice(0, 32)
+  const state = readState(home, env)
+  if (input.goal !== undefined && (typeof input.goal !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(input.goal) || !Object.hasOwn(state.goals || {}, input.goal))) throw new Error('inbox goal must name an existing goal')
+  const goal = input.goal || null
+  const deliveryEpoch = goal ? state.goals[goal].deliveryEpoch || 0 : 0
+  const identity = input.identity || JSON.stringify([input.kind, input.source || null, input.subject.trim(), input.body.trim()])
+  const id = hash(goal ? JSON.stringify([identity, goal]) : identity).slice(0, 32)
   const existing = readState(home, env).inbox?.[id]
   if (existing) return { ...existing, enqueued: false }
-  const entry = { id, kind: input.kind, source: input.source || null, subject: input.subject.trim(), body: input.body.trim(), status: 'pending', createdAt: now.getTime(), priority: PRIORITY[input.kind] }
+  const entry = { id, kind: input.kind, source: input.source || null, subject: input.subject.trim(), body: input.body.trim(), status: 'pending', createdAt: now.getTime(), priority: PRIORITY[input.kind], ...(goal ? { goal, deliveryEpoch } : {}) }
   let enqueued = false
-  updateState(home, s => { enqueued = !s.inbox?.[id]; return enqueued ? { ...s, inbox: { ...(s.inbox || {}), [id]: entry } } : s }, env)
+  updateState(home, s => {
+    enqueued = !s.inbox?.[id]
+    if (!enqueued) return s
+    const current = s.goals?.[goal]
+    const suppressed = goal && input.kind !== 'retirement' && (current?.muted || (current?.deliveryEpoch || 0) !== deliveryEpoch || !['active', 'paused'].includes(current?.status))
+    return { ...s, inbox: { ...(s.inbox || {}), [id]: { ...entry, ...(suppressed ? { status: 'muted' } : {}) } } }
+  }, env)
   writeInHome(home, bodyPath(id), contextFor(entry) + '\n', env)
   return { ...readState(home, env).inbox[id], enqueued }
+}
+
+// Associate already-created suggestion receipts without changing their decision identity.
+export function linkDecisionGoal(home, id, goal, env = process.env) {
+  updateState(home, s => {
+    const entry = s.inbox?.[id]
+    const current = typeof goal === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(goal) && Object.hasOwn(s.goals || {}, goal) ? s.goals[goal] : null
+    if (!entry || !current) throw new Error('decision and goal must exist before linking')
+    if (entry.goal && entry.goal !== goal) throw new Error('decision already belongs to a different goal')
+    if (entry.goal) return s
+    const suppressed = current.muted || !['active', 'paused'].includes(current.status)
+    const next = { ...s, inbox: { ...s.inbox, [id]: { ...entry, goal, deliveryEpoch: current.deliveryEpoch || 0, ...(suppressed && ['pending', 'delivered'].includes(entry.status) ? { status: 'muted' } : {}) } } }
+    if (entry.source?.kind === 'lead' && s.leads?.[entry.source.id]) next.leads = { ...s.leads, [entry.source.id]: { ...s.leads[entry.source.id], goal } }
+    if (suppressed && s.deliveryReservation?.id === id) next.deliveryReservation = null
+    return next
+  }, env)
+  return readState(home, env).inbox[id]
 }
 
 export function enqueueLead(home, lead, env = process.env, now = new Date()) {
   if (lead?.status !== 'open' || typeof lead.id !== 'string' || typeof lead.statement !== 'string' || !lead.statement ||
       !['medium', 'high'].includes(lead.confidence) || !Array.isArray(lead.evidence) || !lead.evidence.length || !lead.evidence.every(e => typeof e === 'string')) return null
   const entry = enqueueDecision(home, { kind: 'lead', subject: lead.statement.slice(0, 200), body: `Possible standing goal: ${lead.statement}\n\nWhy: ${lead.evidence[0]}\n\nYes confirms the lead for discussion; it does not create or run a goal.`, source: { kind: 'lead', id: lead.id, snapshot: leadSnapshot(lead) } }, env, now)
+  if (lead.goal) linkDecisionGoal(home, entry.id, lead.goal, env)
   if (lead.snoozeUntil > now.getTime()) updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], snoozeUntil: lead.snoozeUntil } } }), env)
   return entry
 }

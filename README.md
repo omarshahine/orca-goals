@@ -87,6 +87,13 @@ If setup is interrupted, ask the bot to resume with the same saved candidate id.
 
 Ask the bot to pause, resume or stop a goal at a natural chat moment. `goal_control` offers a bound approval question for pause/resume. Pausing removes check-in jobs, keeps the cadence and files, and makes the precheck skip; resuming restores the saved schedule. `goal_close` stops the goal and retains its history. The existing `goal_search`, `goal_create`, `goal_link_item`, `goal_checkin_schedule` and Markdown flows remain available.
 
+Goals can have one level of subgoals. Pass an existing root goal slug as optional `parent` to `goal_capture` or `goal_create`; the owner approves the child's exact scope and schedule separately. Missing parents, cycles and grandchildren are rejected. Children keep their own item, files, checkpoint, cadence and action grants. A parent's grants never authorize child actions. Stopping or completing a parent leaves children unchanged, and the result, STATUS.md and panel show remaining child work. There is no automatic cascade.
+
+Use `goal_complete` with `slug` and a concrete `outcome` to record successful completion through the same owner-bound item buttons or exact typed fallback. It removes this goal's linked jobs and retains its files. The stored status remains `closed` for compatibility, with a separate completion record; the panel labels it completed. Existing closed goals keep their original meaning and are never relabeled as successes.
+
+`goal_control` also accepts `mute` and `unmute`. Mute suppresses ordinary goal-linked suggestions while check-ins, research and explicitly granted actions continue. It does not pause the goal or its children. Direct approval questions and retirement proposals remain available. Previously queued goal cards are retired when mute changes, so unmute never replays them; fresh suggestions can arrive after unmute. Goal check-in reports link their suggestions automatically; other reports can supply `message.goal`. Global, unlinked suggestions are unaffected. Pause still stops check-in work and retains the saved cadence. Hierarchy, completion and mute live in state and STATUS.md; upgrades never rewrite owner GOAL.md, notes or the quiz setting.
+
+
 ## Reflection and weekly skills
 
 Dream can send small cited deltas through `reflection_update`, alongside the existing `user_update` and `dream_write` Markdown tools. Claims retain their source dates and speakers. Repeated claims merge evidence instead of restamping the portrait; provisional interpretations expire after 14 days unless renewed (or use an explicit expiry within 90 days). Explicit cited owner corrections cannot be replaced by inferred claims. These classifications describe evidence and never authorize an action.

@@ -165,3 +165,18 @@ test('paused goals remain visible with their saved cadence rather than saying ch
   assert.ok(panel.find({ text: /paused, cadence saved/ }))
   assert.ok(panel.find({ type: 'Table', label: 'Goals' }))
 })
+
+test('goal rows show hierarchy, remaining child work, completion and notification mute', async () => {
+  const view = structuredClone(pendingBot)
+  view.bots[0].goals = [
+    { slug: 'parent', title: 'Parent goal', kind: 'project', status: 'closed', item: '1', itemStatus: null, checkpoint: null, noItem: false, completion: { outcome: 'Delivered.', at: '2026-12-05' }, openChildren: [{ slug: 'child', title: 'Child goal', status: 'active' }] },
+    { slug: 'child', title: 'Child goal', kind: 'project', status: 'active', item: '2', itemStatus: null, checkpoint: null, noItem: false, parent: 'parent', muted: true, checkin: 'FREQ=DAILY;BYHOUR=9' },
+  ]
+  const host = mockHost({ requests: { 'mind.overview': () => view } })
+  panel = await mount(panelModule, { host })
+  assert.ok(panel.find({ text: /remaining child work: Child goal \(active\)/ }))
+  assert.ok(panel.find({ text: /Child goal \(child of parent\)/ }))
+  assert.ok(panel.find({ text: /completed/ }))
+  assert.ok(panel.find({ text: /active, check-ins on, notifications muted/ }))
+  assert.deepEqual(panel.errors, [])
+})

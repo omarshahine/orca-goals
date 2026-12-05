@@ -172,6 +172,7 @@ test('bin/mcp.mjs answers tools/list over stdio for an enrolled bot', async () =
     'goal_checkin_save_pending',
     'goal_checkin_schedule',
     'goal_close',
+    'goal_complete',
     'goal_control',
     'goal_create',
     'goal_link_item',

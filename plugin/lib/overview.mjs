@@ -46,6 +46,10 @@ export function readGoals(home, env = process.env) {
     checkpoint: g.checkpoint,
     checkin: g.checkin,
     blocked: g.blocked,
+    parent: g.parent,
+    completion: g.completion,
+    muted: g.muted,
+    openChildren: g.openChildren,
     noItem: g.flags.includes('no-item'),
   }))
 }
@@ -117,7 +121,7 @@ export function botOverview(bot, { env = process.env, now = new Date(), expected
   let goals = []
   try {
     leads = readPanelLeads(home, env, now).filter((l) => l.open)
-    goals = readGoals(home, env).filter((g) => ['active', 'paused'].includes(g.status))
+    goals = readGoals(home, env).filter((g) => (['active', 'paused'].includes(g.status) || g.completion || g.openChildren?.length))
   } catch {}
   const proposals = pendingProposals(home)
   const today = localDate(now)

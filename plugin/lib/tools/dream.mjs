@@ -14,7 +14,7 @@ import { readState, updateState } from '../state.mjs'
 import { finishCoverageState, acknowledgeStudyReads } from '../coverage.mjs'
 import { studyInputs } from '../study-inputs.mjs'
 import { completionCheck, healthKey, pruneClosedGoalHealth } from '../health.mjs'
-import { deliveryCommand, enqueueDecision, enqueueLead, pendingDecisions, prepareDelivery, seedLeadInbox } from '../inbox.mjs'
+import { deliveryCommand, linkDecisionGoal, enqueueDecision, enqueueLead, pendingDecisions, prepareDelivery, seedLeadInbox } from '../inbox.mjs'
 
 export const DREAM_SECTIONS = ['Portrait of the owner', 'How to work with the owner', 'Current frictions', 'Relationship guidance', 'Interactions to repair']
 export const CITATION = /\[(chat|item|memory|digest|journal|run):[^\]\s][^\]]*\]/
@@ -136,7 +136,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
         coverage_batch: { type: 'string', description: 'Batch id from digest_read after all selected chunks have consumed receipts.' },
         no_change: { type: 'boolean', description: 'Explicitly confirm required artifacts need no update after reviewing the evidence.' },
         forget: { type: 'array', items: { type: 'string' }, description: 'exact MEMORY.md fact text that looks stale or wrong' },
-        message: { type: 'object', properties: { kind: { type: 'string', enum: MESSAGE_KINDS }, subject: { type: 'string' }, body: { type: 'string' }, lead_id: { type: 'string' } } },
+        message: { type: 'object', properties: { goal: { type: 'string', description: 'Existing goal slug this ordinary suggestion concerns, so its notification mute applies.' }, kind: { type: 'string', enum: MESSAGE_KINDS }, subject: { type: 'string' }, body: { type: 'string' }, lead_id: { type: 'string' } } },
       },
       required: ['job', 'status', 'summary'],
     },
@@ -183,10 +183,17 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
         str(message.subject, 'message.subject', 200)
         str(message.body, 'message.body', 4000)
         const lead = readState(home, env).leads?.[message.lead_id || session.lastLeadId]
-        if (message.kind === 'lead' && lead) enqueueLead(home, lead, env, now)
-        else if (!(message.kind === 'proposal' && session.lastProposalId)) enqueueDecision(home, { kind: message.kind, subject: message.subject, body: message.body }, env, now)
+        const targetGoal = job === 'goal-checkin' ? goal : message.goal
+        if (message.kind === 'lead' && lead) {
+          const entry = enqueueLead(home, lead, env, now)
+          if (targetGoal && entry) linkDecisionGoal(home, entry.id, targetGoal, env)
+        } else if (message.kind === 'proposal' && session.lastProposalId) {
+          if (targetGoal) linkDecisionGoal(home, session.lastProposalId, targetGoal, env)
+        } else enqueueDecision(home, { ...(job === 'goal-checkin' ? { goal } : message.goal ? { goal: message.goal } : {}), kind: message.kind, subject: message.subject, body: message.body }, env, now)
       }
-      const reservation = message ? prepareDelivery(home, env, now) : null
+      const messageGoal = job === 'goal-checkin' ? goal : message?.goal
+      const muted = messageGoal && readState(home, env).goals?.[messageGoal]?.muted
+      const reservation = message && !muted ? prepareDelivery(home, env, now) : null
       const decision = reservation ? 'send' : message || pendingDecisions(home, env, now).length ? 'hold' : 'none'
       const send = reservation ? deliveryCommand(home, bot, reservation, env) : null
 
@@ -195,7 +202,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       const lines = [`# ${job}${job === 'goal-checkin' ? ` ${goal}` : ''} run ${d}`, '', `- status: ${status}`, `- no_change: ${no_change}`, `- finished: ${now.toISOString()}`, `- message: ${decision}${message ? ` (${message.kind}: ${message.subject})` : ''}`, '', '## Summary', '', summary.trim(), '']
       if (coverage_batch) lines.push(status === 'ok' ? '## Processed source coverage' : `## Not processed: report ${status}`, '', `Batch: ${coverage_batch}`, '')
       if (forgets.length) lines.push('## Proposed MEMORY.md removals (the owner runs these, or says no)', '', ...forgets.map((f) => `- \`${f}\``), '')
-      if (decision === 'hold' && message) lines.push('## Held message', '', `${message.subject}: ${message.body}`, '')
+      if (decision === 'hold' && message) lines.push(muted ? '## Muted message (local record; not queued for replay)' : '## Held message', '', `${message.subject}: ${message.body}`, '')
       const base = reportBase(d, job, job === 'goal-checkin' ? goal : null)
       let rel = `${base}.md`
       // Continue the day's counter across both name formats: the old
@@ -273,7 +280,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       }
 
       if (coverage_batch) for (const id of effects) session.reportEffects.add(id)
-      return { report: rel, message: decision, ...(send ? { ...send, deliveryToken: reservation.token } : {}), forget: forgets }
+      return { report: rel, message: decision, ...(muted ? { delivery_muted: true } : {}), ...(send ? { ...send, deliveryToken: reservation.token } : {}), forget: forgets }
     },
   }
 

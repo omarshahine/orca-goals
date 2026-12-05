@@ -111,7 +111,7 @@ function Goals({ b }: { b: BotView }) {
       ]}
       rows={goals.map((g) => ({
         key: g.slug,
-        cells: { goal: g.title, item: g.item ? `#${g.item}` : 'none', status: g.status === 'paused' ? 'paused, cadence saved' : g.blocked ? `${g.status}, blocked` : g.checkin ? `${g.status}, check-ins on` : g.status }
+        cells: { goal: `${g.title}${g.parent ? ` (child of ${g.parent})` : ''}${g.openChildren?.length ? `; remaining child work: ${g.openChildren.map(c => `${c.title} (${c.status})`).join(', ')}` : ''}`, item: g.item ? `#${g.item}` : 'none', status: `${g.completion ? 'completed' : g.status === 'paused' ? 'paused, cadence saved' : g.blocked ? `${g.status}, blocked` : g.checkin ? `${g.status}, check-ins on` : g.status}${g.muted ? ', notifications muted' : ''}` }
       }))}
     />
   )
