@@ -10,7 +10,7 @@ import { displayCommand } from '../platform.mjs'
 import { localDate } from '../paths.mjs'
 import { parseReportName, reportBase } from '../reports.mjs'
 import { readState, updateState } from '../state.mjs'
-import { finishCoverageState } from '../coverage.mjs'
+import { finishCoverageState, acknowledgeStudyReads } from '../coverage.mjs'
 import { studyInputs } from '../study-inputs.mjs'
 import { completionCheck, healthKey, pruneClosedGoalHealth } from '../health.mjs'
 import { deliveryCommand, enqueueDecision, enqueueLead, pendingDecisions, prepareDelivery, seedLeadInbox } from '../inbox.mjs'
@@ -147,10 +147,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       if (typeof no_change !== 'boolean') throw new Error('no_change must be boolean')
       const verified = status === 'ok' && completionCheck(home, job, goal, no_change, env)
       if (status === 'ok' && coverage_batch && !finishCoverageState(readState(home, env), job, coverage_batch, session.coverageOwner).complete) throw new Error('read and consume every selected digest chunk before reporting this coverage batch complete')
-      const reviewedStudySources = {}
-      if (job === 'study' && coverage_batch) for (const chunk of readState(home, env).coverage?.batches?.[coverage_batch]?.chunks || []) {
-        if (session.readChunks?.has(`${job}:${coverage_batch}:${chunk.id}`)) for (const range of chunk.ranges || [chunk]) reviewedStudySources[range.source] = Math.max(reviewedStudySources[range.source] || 0, range.to)
-      }
+      const studyReadChunks = new Set(session.readChunks || [])
       if (status !== 'ok') {
         for (const key of session.readChunks || []) if (key.startsWith(`${job}:`)) session.readChunks.delete(key)
         updateState(home, s => s.coverage ? ({ ...s, coverage: { ...s.coverage, receipts: { ...(s.coverage.receipts || {}), [job]: Object.fromEntries(Object.entries(s.coverage.receipts?.[job] || {}).filter(([, r]) => r.owner !== session.coverageOwner)) } } }) : s, env)
@@ -226,7 +223,8 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
               next = result.state
               advanceLegacy = result.advanced
             }
-            if (status === 'ok' && advanceLegacy && next.pendingActivity[job]) {
+            if (job === 'study' && status === 'blocked' && coverage_batch) next = acknowledgeStudyReads(next, coverage_batch, studyReadChunks)
+            if ((status === 'ok' || (job === 'study' && status === 'blocked' && coverage_batch)) && advanceLegacy && next.pendingActivity[job]) {
               next.watermarks[job] = Math.max(next.watermarks[job] || 0, next.pendingActivity[job])
               delete next.pendingActivity[job]
               // Which chats at the watermark's edge this run already read
@@ -242,7 +240,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
               if (job === 'study' && ['ok', 'blocked'].includes(status)) {
                 const current = studyInputs(home, env, now)
                 studyBlocked = current.due
-                next.studyDueChecked = { fingerprint: current.dueFingerprint, goalFingerprint: next.pendingJobInputs[job], sources: reviewedStudySources, blocked: studyBlocked }
+                next.studyDueChecked = { fingerprint: current.dueFingerprint, goalFingerprint: next.pendingJobInputs[job], blocked: studyBlocked }
               }
               next.pendingJobInputs = { ...next.pendingJobInputs }
               delete next.pendingJobInputs[job]

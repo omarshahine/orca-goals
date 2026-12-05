@@ -351,6 +351,21 @@ export function writeCoverageDigest(home, job, sinceMs, { sessions, now = new Da
   return { path, rel, sessions: sessions.length, messages: new Set(batch.chunks.flatMap(ranges).map(c => c.source)).size, chunks: batch.chunks.length, omittedFrom: batch.backlog.oldest, read: [], coverage: batch.id, backlog: batch.backlog, gaps: batch.gaps.length }
 }
 
+// Read acknowledgements do not claim that a blocked review processed its evidence.
+export function acknowledgeStudyReads(state, batchId, readChunks) {
+  const coverage = state.coverage
+  const progress = coverage?.jobs?.study
+  const batch = coverage?.batches?.[batchId]
+  if (!batch || batch.job !== 'study' || progress?.pending !== batchId || batch.revision !== progress.revision) throw new Error('Study coverage changed before read acknowledgement; retry')
+  const offsets = { ...progress.offsets }
+  for (const chunk of batch.chunks) if (readChunks.has(`study:${batchId}:${chunk.id}`)) {
+    for (const range of ranges(chunk)) if ((offsets[range.source] || 0) === range.from) offsets[range.source] = range.to
+  }
+  const batches = { ...coverage.batches }
+  delete batches[batchId]
+  return { ...state, coverage: { ...coverage, jobs: { ...coverage.jobs, study: { ...progress, offsets, pending: null, revision: progress.revision + 1 } }, batches, receipts: { ...coverage.receipts, study: {} } } }
+}
+
 // A relevance skip acknowledges classified context, not model processing.
 export function acknowledgeStudyContext(home, batchId, env = process.env) {
   updateState(home, s => {

@@ -196,7 +196,7 @@ test('blocked due work does not retry already read evidence, but new evidence re
  for (const chunk of batch.chunks) tools.digest_read({ job: 'study', batch: batch.id, chunk: chunk.id })
  tools.run_report({ job: 'study', status: 'blocked', summary: 'Need new learning evidence', coverage_batch: first.digest.coverage })
  assert.equal((await runPrecheck({ ...w, job: 'study', orca, now })).run, false)
- assert.deepEqual(readState(w.home, w.env).coverage.jobs.study.offsets, {}, 'blocked work does not pretend its evidence was processed')
+ assert.ok(Object.values(readState(w.home, w.env).coverage.jobs.study.offsets).some(n => n > 0), 'blocked work acknowledges evidence read without claiming a processed report')
  orca.state.chats[0].lastActivityAt++
  orca.state.reads[chat.id].entries.push({ kind: 'message', role: 'user', text: 'I completed a new fixture exercise.' })
  assert.equal((await runPrecheck({ ...w, job: 'study', orca, now })).run, true)
@@ -225,4 +225,44 @@ test('an unverified ok report stays unverified when due work is blocked', async 
  const tools = Object.fromEntries(allTools({ ...w, clock: () => now }).map(t => [t.name, t.handler]))
  tools.run_report({ job: 'study', status: 'ok', summary: 'Completion has no matching precheck' })
  assert.equal(readState(w.home, w.env).health.study.status, 'unverified')
+})
+
+test('blocked evidence is acknowledged once and stays healthy through sixteen quiet nights', async () => {
+ const { jobHealth } = await import('../lib/health.mjs')
+ const w = world(); learning(w)
+ const orca = fakeOrca({ chats: [structuredClone(chat)] })
+ orca.state.reads[chat.id] = { entries: [{ kind: 'message', role: 'user', text: 'Still waiting for a fixture exercise.' }] }
+ const first = await runPrecheck({ ...w, job: 'study', orca, now })
+ const tools = Object.fromEntries(allTools({ ...w, clock: () => now }).map(t => [t.name, t.handler]))
+ const batch = tools.digest_read({ job: 'study' })
+ for (const chunk of batch.chunks) tools.digest_read({ job: 'study', batch: batch.id, chunk: chunk.id })
+ const report = tools.run_report({ job: 'study', status: 'blocked', summary: 'Waiting for learning evidence', coverage_batch: first.digest.coverage })
+ assert.match(readFileSync(join(w.home, report.report), 'utf8'), /Not processed: report blocked/)
+ for (let day = 1; day <= 16; day++) {
+  const later = new Date(now.getTime() + day * 86400000)
+  const result = await runPrecheck({ ...w, job: 'study', orca, now: later })
+  assert.equal(result.run, false)
+  assert.equal(result.digest, undefined, 'quiet blocked nights do not recollect or rebuild a digest')
+  assert.equal(jobHealth(w.home, 'study', null, w.env, later.getTime()).status, 'blocked')
+ }
+ assert.equal(orca.calls.filter(c => c[0] === 'agent').length, 1)
+ assert.ok(!readState(w.home, w.env).coverage.retention?.jobs?.includes('study'))
+})
+
+test('blocked acknowledgements cannot skip unread ranges or commit a superseded batch', async () => {
+ const w = world(); learning(w)
+ const orca = fakeOrca({ chats: [structuredClone(chat)] })
+ orca.state.reads[chat.id] = { entries: [{ kind: 'message', role: 'user', text: 'x'.repeat(9000) }] }
+ await runPrecheck({ ...w, job: 'study', orca, now })
+ const tools = Object.fromEntries(allTools({ ...w, clock: () => now }).map(t => [t.name, t.handler]))
+ const first = tools.digest_read({ job: 'study' })
+ tools.digest_read({ job: 'study', batch: first.id, chunk: first.chunks.at(-1).id })
+ tools.run_report({ job: 'study', status: 'blocked', summary: 'Read the end only', coverage_batch: first.id })
+ assert.deepEqual(readState(w.home, w.env).coverage.jobs.study.offsets, {})
+ assert.equal((await runPrecheck({ ...w, job: 'study', orca, now })).run, true)
+ const second = tools.digest_read({ job: 'study' })
+ tools.digest_read({ job: 'study', batch: second.id, chunk: second.chunks[0].id })
+ await runPrecheck({ ...w, job: 'study', orca, now })
+ assert.throws(() => tools.run_report({ job: 'study', status: 'blocked', summary: 'Stale blocked review', coverage_batch: second.id }), /coverage changed/)
+ assert.deepEqual(readState(w.home, w.env).coverage.jobs.study.offsets, {})
 })

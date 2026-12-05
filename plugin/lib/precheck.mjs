@@ -199,7 +199,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   if (study && !force && !backfill && !bf && !dueWork) {
     const coverage = readState(home, env).coverage
     const progress = coverage.jobs.study
-    const relevant = Object.values(coverage.sources).some(s => (!s.onlyJob || s.onlyJob === 'study') && (s.onlyJob || s.at > progress.since) && (progress.offsets[s.id] || 0) < s.length && (!dueBlocked || (state.studyDueChecked.sources?.[s.id] || 0) < s.length) && ['human-request', 'bot-response', 'legacy-context'].includes(s.provenance))
+    const relevant = Object.values(coverage.sources).some(s => (!s.onlyJob || s.onlyJob === 'study') && (s.onlyJob || s.at > progress.since) && (progress.offsets[s.id] || 0) < s.length && ['human-request', 'bot-response', 'legacy-context'].includes(s.provenance))
     if (!relevant && !Object.values(coverage.recovery || {}).some(g => !g.onlyJob || g.onlyJob === 'study') && !sessions?.skipped && !sessions?.deferred) {
       acknowledgeStudyContext(home, digest.coverage, env)
       if (!study.goals.length) emptyStudy(home, env)
