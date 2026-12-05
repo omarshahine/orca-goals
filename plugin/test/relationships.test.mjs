@@ -84,7 +84,7 @@ test('publication intent survives restart and excludes stale text from safe gene
  assert.equal(readState(w.home, w.env).relationshipViews[path].hash, reflectionHash(text))
  controlRelationship(w.home, { operation: 'exclude', id }, w.env, now, { item: 7, event: 'owner-exclude' })
  assert.doesNotMatch(readFileSync(join(w.home, path), 'utf8'), /A cited observation/)
- assert.throws(() => updateRelationships(w.home, { entities: [person(ref, 'one')] }, w.env, now), /excluded/)
+ assert.deepEqual(updateRelationships(w.home, { entities: [person(ref, 'one')] }, w.env, now).skipped, [{ ref, reason: 'excluded' }])
 })
 test('owner button merges bind to the identities, while injected evidence sends nothing', async () => {
  const { fakeOrca, fakeSession, BOT_ID } = await import('./helpers.mjs')

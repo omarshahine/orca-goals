@@ -86,6 +86,14 @@ export function previewMemoryUpdate(home, args, env = process.env, now = new Dat
 
 function compactMemory(home, bank, state, env, now, previewPins = [], preview = false) {
   const protectedIds = new Set([...previewPins, ...Object.values(state.approvals || {}).flatMap(a => [...(a.action?.startsWith('memory:') ? [a.action.slice(7)] : []), ...(Array.isArray(a.pins) ? a.pins : [])])])
+  // Live relationship projections must not lose their bank-backed evidence.
+  for (const entity of Object.values(state.relationships?.entities || {})) {
+    if (entity.excluded || entity.deleted || entity.mergedInto) continue
+    for (const id of [...entity.claim_ids, ...(entity.members || []).flatMap(m => m.claim_ids)]) {
+      let current = id; const seen = new Set()
+      while (current && !seen.has(current)) { seen.add(current); protectedIds.add(current); current = bank.claims[current]?.supersededBy }
+    }
+  }
   const rank = c => c.valid_until && c.valid_until < localDate(now) ? 0 : c.supersededBy ? 1 : 2
   const candidates = Object.values(bank.claims).filter(c => c.kind !== 'correction' && !bank.excludedIds?.[c.id] && !bank.excludedTexts?.[textKey(c)] && !protectedIds.has(c.id)).sort((a, b) => rank(a) - rank(b) || a.date.localeCompare(b.date) || a.id.localeCompare(b.id))
   for (const c of candidates) {
@@ -152,7 +160,7 @@ export function updateMemory(home, { claims = [], expected_revision, expected_cl
           other.uncertain = true; next.claims[c.id].uncertain = true }
       }
     }
-    compactMemory(home, next, s, env, now, preview ? [...Object.keys(expected_claims || {}), ...incoming.flatMap(c => [c.id, ...c.supersedes, ...c.contradicts]), exclude].filter(Boolean) : [], preview)
+    compactMemory(home, next, s, env, now, [...Object.keys(expected_claims || {}), ...incoming.flatMap(c => [c.id, ...c.supersedes, ...c.contradicts]), exclude].filter(Boolean), preview)
     if (JSON.stringify(next) !== JSON.stringify(old)) next.revision++
     result = next
     return { ...s, memoryBank: next }
