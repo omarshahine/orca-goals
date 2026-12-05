@@ -459,25 +459,27 @@ for (const mode of ['unreadable', 'deleted']) test(`${mode} uncertain post is qu
   const approval = await deliverInbox({ ...w, now })
   assert.equal(readState(w.home, w.env).inbox[approval.id].kind, 'retirement')
   assert.equal(reads, 3)
+  for (const card of cards) assert.equal(readState(w.home, w.env).inbox[card.decision].status, 'pending')
+  await deliverInbox({ ...w, now: new Date(now.getTime() + 86400000) })
   for (const card of cards) {
     const entry = readState(w.home, w.env).inbox[card.decision]
     assert.equal(entry.status, 'unrecoverable')
     assert.equal(entry.posting, null)
-    assert.equal(entry.recoveryError.attempts, 3)
+    assert.equal(entry.recoveryError.attempts, 6)
     assert.ok(existsSync(join(w.home, `mind/inbox/${card.decision}.md`)))
   }
   assert.equal(deliveryCount(w.home, readState(w.home, w.env), now), 0)
   const ordinary = enqueueDecision(w.home, { kind: 'repair', subject: 'Unrelated repair', body: 'Review independently.' }, w.env, now)
   const delivered = await deliverInbox({ ...w, now })
   assert.equal(delivered.id, ordinary.id)
-  assert.equal(reads, 3)
+  assert.equal(reads, 6)
   const health = jobHealth(w.home, 'inbox-delivery', null, w.env)
   assert.equal(health.status, 'source_failure')
-  assert.match(health.reason, new RegExp(`Item #${item} recovery failed after 3 attempts`))
+  assert.match(health.reason, new RegExp(`Item #${item} recovery failed after 6 attempts`))
   assert.match(health.reason, /Other deliveries continue/)
   assert.equal((await runPrecheck({ ...w, job: 'inbox-delivery', now: later })).run, false)
   assert.equal((await deliverInbox({ ...w, now: later })).status, 'hold')
-  assert.equal(reads, 3, 'quarantined posts never trigger more reads or re-posts')
+  assert.equal(reads, 6, 'quarantined posts never trigger more reads or re-posts')
 })
 
 test('an unreadable uncertain post alone stops starting model sessions after quarantine', async () => {
@@ -489,8 +491,10 @@ test('an unreadable uncertain post alone stops starting model sessions after qua
   w.orca.itemShow = async () => { reads++; throw new Error('item unreadable') }
   assert.equal((await runPrecheck({ ...w, job: 'inbox-delivery', now })).run, true)
   assert.equal((await deliverInbox({ ...w, now })).status, 'hold')
-  for (let day = 1; day <= 4; day++) assert.equal((await runPrecheck({ ...w, job: 'inbox-delivery', now: new Date(now.getTime() + day * 86400000) })).run, false)
-  assert.equal(reads, 3)
+  assert.equal((await runPrecheck({ ...w, job: 'inbox-delivery', now: new Date(now.getTime() + 86400000) })).run, true)
+  await deliverInbox({ ...w, now: new Date(now.getTime() + 86400000) })
+  for (let day = 2; day <= 4; day++) assert.equal((await runPrecheck({ ...w, job: 'inbox-delivery', now: new Date(now.getTime() + day * 86400000) })).run, false)
+  assert.equal(reads, 6)
   assert.equal(jobHealth(w.home, 'inbox-delivery', null, w.env).status, 'source_failure')
 })
 
@@ -612,7 +616,7 @@ test('unanswered Ideas expire after 30 days; pruning full archives keeps posted 
   maintainIdeas(w.home, w.env, afterArchive)
   assert.equal(existsSync(join(w.home, `mind/ideas/archive/${expired.id}.json`)), false)
   assert.equal(existsSync(join(w.home, `mind/ideas/archive/${rejected.id}.json`)), false)
-  assert.equal(readState(w.home, w.env).inbox[rejected.decision].answer.event, ownerEvent.id)
+  assert.equal((await import('../lib/idea-lifecycle.mjs')).readArchivedIdeaDecision(w.home, rejected.decision).answer.event, ownerEvent.id)
   assert.equal(writeIdeas(w.home, { ideas: [idea('Rejected identity')] }, w.env, afterArchive).ideas[0].status, 'rejected')
   // A late owner answer still binds to the exact original posted question.
   const lateQuestion = ask.data.ask.questions.find(q => q.prompt.includes(expired.decision.slice(0, 8)))
@@ -803,4 +807,61 @@ test('recreating delivery retains the last observed custom trigger', async () =>
   w.orca.state.automations = w.orca.state.automations.filter(a => a.id !== delivery.id)
   await apply(await plan({ ...w, pluginRoot, nodePath: process.execPath }), { ...w, pluginRoot })
   assert.equal(w.orca.state.automations.find(a => a.name.endsWith('inbox-delivery')).rrule, trigger)
+})
+
+test('a brief outage cannot quarantine a retirement; a sustained failure permits a fresh source ask', async () => {
+  const w = world(); seedRetirement(w)
+  const call = w.orca.call; let fail = true
+  w.orca.call = async args => { const result = await call(args); if (fail && args[2] === 'set') { fail = false; throw new Error('lost retirement reply') }; return result }
+  await assert.rejects(deliverInbox({ ...w, now }), /lost retirement reply/)
+  const original = Object.values(readState(w.home, w.env).inbox)[0]
+  const show = w.orca.itemShow; w.orca.itemShow = async () => { throw new Error('brief outage') }
+  await deliverInbox({ ...w, now })
+  for (let i = 1; i <= 4; i++) await deliverInbox({ ...w, now: new Date(now.getTime() + i * 60000) })
+  assert.equal(readState(w.home, w.env).inbox[original.id].status, 'pending')
+  assert.equal(readState(w.home, w.env).inbox[original.id].recoveryError.attempts, 3)
+  w.orca.itemShow = show
+  const afterHour = new Date(now.getTime() + 3600001)
+  assert.equal((await deliverInbox({ ...w, now: afterHour })).recovered, true)
+  assert.equal(Object.values(w.orca.state.items).flat().filter(e => e.data.ask).length, 1)
+  // A genuinely unrecoverable lead must not suppress its source forever.
+  const lead = { id: 'retry-lead', status: 'open', statement: 'A recurring synthetic check', confidence: 'high', evidence: ['[chat:synthetic]'] }
+  updateState(w.home, s => ({ ...s, leads: { [lead.id]: lead } }), w.env)
+  const { enqueueLead } = await import('../lib/inbox.mjs')
+  const first = enqueueLead(w.home, lead, w.env, now)
+  updateState(w.home, s => ({ ...s, inbox: { ...s.inbox, [first.id]: { ...s.inbox[first.id], status: 'unrecoverable', recoveryError: { attempts: 6, firstAt: now.getTime(), at: now.getTime() + 86400000 } } } }), w.env)
+  const retry = enqueueLead(w.home, lead, w.env, now)
+  assert.notEqual(retry.id, first.id)
+  assert.equal(retry.status, 'pending')
+  assert.equal(enqueueLead(w.home, lead, w.env, now).id, retry.id)
+  assert.equal(jobHealth(w.home, 'inbox-delivery', null, w.env).status, 'source_failure')
+})
+
+test('posted Idea bodies leave state under archive retention while late batch answers remain verifiable', async () => {
+  const { maintainIdeas, readArchivedIdeaDecision, ideaDecisionId } = await import('../lib/idea-lifecycle.mjs')
+  const w = world(); const cards = write(w, idea('Retained first'), idea('Retained second')).ideas
+  const posted = await deliverInbox({ ...w, now })
+  const expired = new Date(now.getTime() + 31 * 86400000)
+  maintainIdeas(w.home, w.env, expired)
+  const originals = readState(w.home, w.env).inbox
+  // Simulate many posted terminal days, each with the maximum card body.
+  updateState(w.home, s => ({ ...s, inbox: { ...s.inbox, ...Object.fromEntries(Array.from({ length: 600 }, (_, i) => { const id = i.toString(16).padStart(32, '0'); const decision = ideaDecisionId(id); return [decision, { ...originals[cards[0].decision], id: decision, source: { kind: 'idea', id, snapshot: 'old' }, batch: null, body: 'x'.repeat(4000) }] })) } }), w.env)
+  // Identities normally precede pruning. Seed synthetic immutable receipts.
+  const { createAtomicExclusiveInHome } = await import('../lib/files.mjs')
+  for (let i = 0; i < 600; i++) { const id = i.toString(16).padStart(32, '0'); createAtomicExclusiveInHome(w.home, `mind/ideas/identities/${id}.json`, JSON.stringify({ id, status: 'expired', archivedAt: expired.getTime() }), w.env) }
+  const old = new Date(expired.getTime() + 91 * 86400000)
+  maintainIdeas(w.home, w.env, old)
+  assert.deepEqual(readState(w.home, w.env).ideaRetentionErrors, [])
+  assert.equal(Object.keys(readState(w.home, w.env).inbox).length, 0)
+  assert.ok(Buffer.byteLength(JSON.stringify(readState(w.home, w.env))) < 20000)
+  maintainIdeas(w.home, w.env, new Date(old.getTime() + 86400000))
+  assert.equal(Object.keys(readState(w.home, w.env).inbox).length, 0)
+  assert.ok(readArchivedIdeaDecision(w.home, cards[0].decision))
+  const ask = w.orca.state.items[posted.item].find(e => e.data.ask)
+  const q = ask.data.ask.questions.find(q => q.prompt.includes(cards[0].decision.slice(0, 8)))
+  const reply = w.orca.comment(posted.item, `${q.prompt} → ${q.options[1].label}`, { at: old.toISOString() }); reply.data.answers = posted.askEvent
+  assert.equal((await resolveDecision({ ...w, id: cards[0].decision, now: old })).status, 'rejected')
+  maintainIdeas(w.home, w.env, old)
+  assert.equal(Object.keys(readState(w.home, w.env).inbox).length, 0)
+  assert.equal(writeIdeas(w.home, { ideas: [idea('Retained first')] }, w.env, old).ideas[0].status, 'rejected')
 })

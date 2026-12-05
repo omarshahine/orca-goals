@@ -12,6 +12,34 @@ const identityPath = id => `mind/ideas/identities/${id}.json`
 const archivePath = id => `mind/ideas/archive/${id}.json`
 const terminal = status => ['confirmed', 'rejected', 'closed', 'expired', 'stale', 'unrecoverable'].includes(status)
 const core = idea => JSON.stringify([idea.id, idea.title, idea.why_now, idea.expected_value, idea.evidence, idea.goal, idea.createdAt, idea.snapshot])
+// Full posted contexts live outside state after retention; explicit item mail
+// can hydrate a single decision (and its batch), without a growing state index.
+export function readArchivedIdeaDecision(home, id) {
+  if (!/^[a-f0-9]{32}$/.test(id)) return null
+  const dir = join(home, 'mind/ideas/decisions', id)
+  if (!existsSync(dir)) return null
+  const versions = readdirSync(dir).filter(n => /^\d+\.json$/.test(n)).sort((a, b) => Number(b.split('.')[0]) - Number(a.split('.')[0]))
+  const card = versions.length && readJson(join(dir, versions[0]), null)
+  if (card?.id !== id || card.kind !== 'idea') return null
+  const body = readText(join(dir, 'body.md'), null)
+  return body !== null && hash(body) === card.bodyHash ? { ...card, body } : null
+}
+function archiveDecision(home, card, env) {
+  const previous = readArchivedIdeaDecision(home, card.id)
+  const { archiveRevision: ignored, bodyHash: ignoredHash, ...content } = card
+  const { archiveRevision: previousRevision, bodyHash: previousHash, ...previousContent } = previous || {}
+  if (previous && JSON.stringify(content) === JSON.stringify(previousContent)) return
+  const archiveRevision = Math.max(card.archiveRevision || 0, previousRevision || 0) + 1
+  const bodyPath = `mind/ideas/decisions/${card.id}/body.md`
+  createAtomicExclusiveInHome(home, bodyPath, card.body, env)
+  if (readText(join(home, bodyPath), null) !== card.body) throw new Error('archived decision body differs; preserved live card')
+  const { body, ...receipt } = card
+  const saved = { ...receipt, bodyHash: hash(body), archiveRevision }
+  const path = `mind/ideas/decisions/${card.id}/${archiveRevision}.json`
+  const text = JSON.stringify(saved) + '\n'
+  createAtomicExclusiveInHome(home, path, text, env)
+  if (readText(join(home, path), null) !== text) throw new Error('archived decision differs; preserved live card')
+}
 export function renderIdea(idea, evidence = idea.evidence) {
   return `Why now: ${idea.why_now}\n\nExpected value: ${idea.expected_value}\n\nEvidence:\n${evidence.map(e => `- ${e}`).join('\n')}\n\nAccept opens a discussion. It does not create a goal, run tools or grant permission.`
 }
@@ -19,7 +47,7 @@ export function lookupIdea(home, state, id) {
   if (!/^[a-f0-9]{32}$/.test(id)) return null
   const record = state.ideas?.[id] || readJson(join(home, identityPath(id)), null) || readJson(join(home, archivePath(id)), null)
   if (!record) return null
-  const card = state.inbox?.[ideaDecisionId(id)]
+  const card = state.inbox?.[ideaDecisionId(id)] || readArchivedIdeaDecision(home, ideaDecisionId(id))
   const deferred = ['pending', 'delivered'].includes(card?.status) && card.answer?.answer === 'Not now' && record.status !== 'rejected'
   return { ...record, ...(deferred ? { status: 'open' } : {}), ...(card && terminal(card.status) ? { status: card.status } : {}) }
 }
@@ -130,7 +158,9 @@ function maintainOwnedIdeas(home, env, now, token) {
       if (text !== null) removeInHome(home, path, env)
       // Posted context, answers and their full detail file remain an audit.
       const card = currentState.inbox?.[ideaDecisionId(id)]
-      if (!card?.askEvent && !card?.answer) {
+      if (card?.askEvent || card?.answer) {
+        if (terminal(card.status)) { archiveDecision(home, card, env); pruned.push(id) }
+      } else {
         const fullPath = `mind/ideas/${id}.md`; const full = readText(join(home, fullPath), null)
         if (full !== null && hash(full) === receipt.markdownHash) removeInHome(home, fullPath, env)
         pruned.push(id)
@@ -139,11 +169,16 @@ function maintainOwnedIdeas(home, env, now, token) {
   }
   // Repair a crash after archive deletion but before the state checkpoint.
   for (const card of Object.values(currentState.inbox || {})) {
-    if (card.kind !== 'idea' || !terminal(card.status) || card.askEvent || card.answer || !/^[a-f0-9]{32}$/.test(card.source?.id || '')) continue
+    if (card.kind !== 'idea' || !terminal(card.status) || !/^[a-f0-9]{32}$/.test(card.source?.id || '')) continue
     const id = card.source.id; const receipt = readJson(join(home, identityPath(id)), null)
     if (!receipt || existsSync(join(home, archivePath(id)))) continue
     if (!ownsLease()) return
     try {
+      if (card.askEvent || card.answer) {
+        archiveDecision(home, card, env)
+        if (!pruned.includes(id)) pruned.push(id)
+        continue
+      }
       const path = `mind/ideas/${id}.md`; const text = readText(join(home, path), null)
       if (text !== null && hash(text) === receipt.markdownHash) removeInHome(home, path, env)
       if (!pruned.includes(id)) pruned.push(id)
@@ -152,7 +187,7 @@ function maintainOwnedIdeas(home, env, now, token) {
   if (pruned.length || JSON.stringify(readState(home, env).ideaRetentionErrors || []) !== JSON.stringify(errors.slice(0, 10))) updateState(home, state => {
     if (state.ideaMaintenance?.token !== token) return state
     const inbox = { ...state.inbox }
-    for (const id of pruned) { const card = inbox[ideaDecisionId(id)]; if (card && terminal(card.status) && !card.askEvent && !card.answer) delete inbox[card.id] }
+    for (const id of pruned) { const card = inbox[ideaDecisionId(id)]; if (card && terminal(card.status) && JSON.stringify(card) === JSON.stringify(currentState.inbox?.[card.id])) delete inbox[card.id] }
     return { ...state, inbox, ideaRetentionErrors: errors.slice(0, 10) }
   }, env)
 }

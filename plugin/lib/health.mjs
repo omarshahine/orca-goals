@@ -82,7 +82,7 @@ export function jobHealth(home, key, run = null, env = process.env, now = Date.n
   const lost = Object.values(readState(home, env).inbox || {}).filter(e => e.status === 'unrecoverable' && e.recoveryError && !e.recoveryAcknowledged)
   if (!lost.length) return facts
   const e = lost[0]
-  const reason = `Item #${e.item} recovery failed after ${e.recoveryError.attempts} attempts; ${lost.length} decision(s) retained without re-posting. Inspect mind/inbox/${e.id}.md and the original item. Other deliveries continue.`
+  const reason = `Item #${e.item} recovery failed after ${e.recoveryError.attempts} attempts; ${lost.length} quarantined decision(s) retained; current sources may be offered again. Inspect mind/inbox/${e.id}.md and the original item. Other deliveries continue.`
   // Retain a current timeout, missing report or failed run above this older
   // source warning; a quiet/successful run still exposes the unavailable post.
   return !facts || ['ok', 'no_change', 'quiet_skip'].includes(facts.status) ? { ...facts, status: 'source_failure', reason } : { ...facts, reason: `${facts.reason || facts.status}; ${reason}` }

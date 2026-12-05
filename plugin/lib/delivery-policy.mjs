@@ -49,7 +49,7 @@ export function spendDelivery(state, receipt, now, home) {
   const sentAt = new Date(receipt.at)
   const day = deliveryClock(state, sentAt).day
   const cutoff = now.getTime() - 32 * 86400000
-  const inherited = unknownLegacy(home, state, now) ? [{ id: 'legacy', askEvent: `legacy:${localDate(now)}`, at: now.toISOString(), migrated: true }] : []
+  const inherited = unknownLegacy(home, state, now) ? [{ id: 'legacy', askEvent: `legacy:${deliveryClock(state, now).day}`, at: now.toISOString(), migrated: true }] : []
   const previous = new Map((state.ordinaryDeliveries || []).map(r => [r.askEvent, r]))
   for (const [date, r] of Object.entries(state.deliveryReceipts || {})) {
     const askEvent = r.askEvent || r.id || `legacy:${date}`
