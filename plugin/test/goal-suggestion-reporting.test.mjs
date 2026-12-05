@@ -29,11 +29,11 @@ for (const kind of ['lead', 'proposal']) test(`a shared ${kind} citation saves b
  const message = { kind, subject: 'Review shared evidence', body: 'The same suggestion is relevant to both goals.', ...(kind === 'lead' ? { lead_id: 'example' } : {}) }
  report(w, 'first', message)
  const result = report(w, 'second', message)
- assert.ok(result.suggestion_warnings.some(warning => /first.*second/.test(warning)))
+ assert.ok(result.suggestion_warnings.some(warning => /second.*global/i.test(warning)))
  const text = readFileSync(join(w.home, result.report), 'utf8')
- assert.match(text, /Waiting for cited evidence/); assert.match(text, /first.*second/)
+ assert.match(text, /Waiting for cited evidence/); assert.match(text, /second.*global/i)
  const inbox = Object.values(readState(w.home, w.env).inbox)
- assert.equal(inbox.length, 1); assert.equal(inbox[0].goal, 'first')
+ assert.equal(inbox.length, 1); assert.equal(inbox[0].goal, undefined)
 })
 test('an unknown message goal is named in the saved report without queueing the suggestion', async () => {
  const w = await world(); lead(w)
@@ -72,13 +72,14 @@ test('an upgrade reuses a legacy suggestion identity rather than redelivering it
  assert.equal(entries.length, 1); assert.equal(entries[0].id, legacy.id); assert.equal(entries[0].status, 'delivered')
 })
 
-test('closing a linked goal marks the returned global lead but keeps its posted ask answerable', async () => {
+test('closing a goal never changes its referenced global lead or posted ask', async () => {
  const { readPanelLeads } = await import('../lib/overview.mjs')
  const w = await world(); const entry = lead(w)
  report(w, 'first', { kind: 'lead', lead_id: 'example', subject: 'A lead', body: 'Evidence.' })
  const delivered = await deliverInbox({ ...w, now, token: readState(w.home, w.env).deliveryReservation.token })
  await withApproval(() => w.t.goal_close({ slug: 'first', reason: 'Stopped.' }), w.orca, 1, '2026-12-05T10:01:00')
- assert.equal(readPanelLeads(w.home, w.env, now)[0].closedGoal, 'first')
+ assert.equal(readPanelLeads(w.home, w.env, now)[0].closedGoal, null)
+ assert.equal(readState(w.home, w.env).inbox[entry.id].goal, undefined)
  const answer = w.orca.comment(delivered.item, 'Yes', { at: '2026-12-05T10:02:00' }); answer.data.answers = delivered.askEvent
  assert.equal((await resolveDecision({ ...w, id: entry.id, now })).status, 'confirmed')
 })

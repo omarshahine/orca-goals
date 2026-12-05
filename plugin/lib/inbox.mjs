@@ -9,7 +9,6 @@ import { resolveWritable } from './guard.mjs'
 import { localDate } from './paths.mjs'
 import { readState, updateState } from './state.mjs'
 import { parseDoc } from './frontmatter.mjs'
-import { releaseGoalLeads } from './goal-hierarchy.mjs'
 import { pruneClosedGoalHealth } from './health.mjs'
 import { botShell, psq, shq } from './platform.mjs'
 
@@ -85,35 +84,22 @@ export function enqueueDecision(home, input, env = process.env, now = new Date()
   return { ...(goal && saved.goal !== goal ? linkDecisionGoal(home, id, goal, env) : saved), enqueued }
 }
 
-// Associate already-created suggestion receipts without changing their decision identity.
+// Existing cards are references. Only enqueueDecision can assign a goal at creation.
 export function linkDecisionGoal(home, id, goal, env = process.env) {
-  updateState(home, s => {
-    const entry = s.inbox?.[id]
-    const current = typeof goal === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(goal) && Object.hasOwn(s.goals || {}, goal) ? s.goals[goal] : null
-    if (!entry || !current) return s
-    if (entry.source?.kind === 'lead' && current.status === 'closed') return releaseGoalLeads(s, goal)
-    if (entry.goal && entry.goal !== goal) return s
-    if (entry.goal) return s
-    // A muted goal may cite a global card, but does not take over its delivery.
-    if (current.muted) return s
-    const next = { ...s, inbox: { ...s.inbox, [id]: { ...entry, goal, releasedFromGoal: null } } }
-    if (entry.source?.kind === 'lead' && s.leads?.[entry.source.id]) next.leads = { ...s.leads, [entry.source.id]: { ...s.leads[entry.source.id], goal, releasedFromGoal: null } }
-    return next
-  }, env)
   const state = readState(home, env)
   const entry = state.inbox?.[id]
+  const current = typeof goal === 'string' && Object.hasOwn(state.goals || {}, goal) ? state.goals[goal] : null
   if (!entry) return { id, linkWarning: `Suggestion ${id} is unavailable; reference from goal ${goal} was skipped.` }
-  if (entry.source?.kind === 'lead' && state.goals?.[goal]?.status === 'closed') return { ...entry, linkWarning: `Goal ${goal} is closed; shared lead ${id} stays in the global inbox.` }
-  if (!entry.goal && state.goals?.[goal]?.muted) return { ...entry, linkWarning: `Global suggestion ${id} is a reference for muted goal ${goal}; it stays in the global inbox (${entry.status}).` }
-  if (entry.goal !== goal) return { ...entry, linkWarning: entry.goal ? `Suggestion ${id} belongs to goal ${entry.goal}; goal ${goal} keeps it as a reference without moving its ask.` : `Suggestion ${id}: unknown goal ${goal}; association skipped.` }
-  return entry
+  if (!current) return { ...entry, linkWarning: `Suggestion ${id}: unknown goal ${goal}; reference skipped.` }
+  if (entry.goal === goal) return entry
+  if (entry.goal) return { ...entry, linkWarning: `Suggestion ${id} belongs to goal ${entry.goal}; goal ${goal} keeps it as a reference without moving its ask.` }
+  return { ...entry, linkWarning: `Suggestion ${id} is a reference for ${current.status === 'closed' ? 'closed ' : ''}goal ${goal}; it stays in the global inbox (${entry.status}).` }
 }
 
 export function enqueueLead(home, lead, env = process.env, now = new Date()) {
   if (lead?.status !== 'open' || typeof lead.id !== 'string' || typeof lead.statement !== 'string' || !lead.statement ||
       !['medium', 'high'].includes(lead.confidence) || !Array.isArray(lead.evidence) || !lead.evidence.length || !lead.evidence.every(e => typeof e === 'string')) return null
   const entry = enqueueDecision(home, { kind: 'lead', subject: lead.statement.slice(0, 200), body: `Possible standing goal: ${lead.statement}\n\nWhy: ${lead.evidence[0]}\n\nYes confirms the lead for discussion; it does not create or run a goal.`, source: { kind: 'lead', id: lead.id, snapshot: leadSnapshot(lead) } }, env, now)
-  if (lead.goal) linkDecisionGoal(home, entry.id, lead.goal, env)
   if (lead.snoozeUntil > now.getTime()) updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], snoozeUntil: lead.snoozeUntil } } }), env)
   return entry
 }
@@ -314,7 +300,7 @@ export async function resolveDecision({ home, id, orca, env = process.env, now =
       const slug = entry.source.slug
       const goal = s.goals[slug]
       next.goals = { ...s.goals, [slug]: { ...goal, status: 'closed', checkpointRevision: (goal.checkpointRevision || 0) + 1, closed: localDate(now), closedReason: 'Owner approved retirement after quiet check-ins', checkin: null, approvals: { ...goal.approvals, retired: { ...answer, item: entry.item } } } }
-      return pruneClosedGoalHealth(releaseGoalLeads(next, slug))
+      return pruneClosedGoalHealth(next)
     }
     return next
   }, env)

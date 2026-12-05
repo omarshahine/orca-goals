@@ -136,7 +136,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
         coverage_batch: { type: 'string', description: 'Batch id from digest_read after all selected chunks have consumed receipts.' },
         no_change: { type: 'boolean', description: 'Explicitly confirm required artifacts need no update after reviewing the evidence.' },
         forget: { type: 'array', items: { type: 'string' }, description: 'exact MEMORY.md fact text that looks stale or wrong' },
-        message: { type: 'object', properties: { goal: { type: ['string', 'null'], description: 'Existing goal slug this ordinary suggestion concerns, so its notification mute applies.' }, kind: { type: 'string', enum: MESSAGE_KINDS }, subject: { type: 'string' }, body: { type: 'string' }, lead_id: { type: 'string' } } },
+        message: { type: 'object', properties: { goal: { type: ['string', 'null'], description: 'Goal for a newly created suggestion. Existing global cards remain references without changing their ownership or delivery.' }, kind: { type: 'string', enum: MESSAGE_KINDS }, subject: { type: 'string' }, body: { type: 'string' }, lead_id: { type: 'string' } } },
       },
       required: ['job', 'status', 'summary'],
     },

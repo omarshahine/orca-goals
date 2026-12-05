@@ -26,13 +26,3 @@ export function muteGoalState(state, slug, muted, evidence) {
  const cancel = !reservation?.running && state.inbox?.[reservation?.id]?.goal === slug
  return { ...state, ...(cancel ? { deliveryReservation: null } : {}), goals: { ...state.goals, [slug]: { ...goal, muted, approvals: { ...goal.approvals, [muted ? 'muted' : 'unmuted']: evidence } } } }
 }
-
-// A global lead survives the goal that happened to cite it. Owner decisions stay intact.
-export function releaseGoalLeads(state, slug) {
- const inbox = { ...state.inbox }; const leads = { ...state.leads }
- for (const [id, entry] of Object.entries(inbox)) if (entry.goal === slug && entry.source?.kind === 'lead') {
-  inbox[id] = { ...entry, goal: null, releasedFromGoal: slug }
- }
- for (const [id, lead] of Object.entries(leads)) if (lead?.goal === slug) leads[id] = { ...lead, goal: null, releasedFromGoal: slug }
- return { ...state, inbox, leads }
-}

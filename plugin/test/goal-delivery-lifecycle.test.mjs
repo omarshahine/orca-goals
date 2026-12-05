@@ -22,17 +22,17 @@ function lead(w) {
  linkDecisionGoal(w.home, entry.id, 'first', w.env)
  return entry
 }
-for (const action of ['close', 'mute-unmute']) test(`an open global lead returns to delivery after ${action} without new evidence`, async () => {
+for (const action of ['close', 'mute-unmute']) test(`an open global lead stays independent through ${action} without new evidence`, async () => {
  const w = await world(); const entry = lead(w)
  if (action === 'close') {
   await withApproval(() => w.t.goal_close({ slug: 'first', reason: 'Stopped goal, not the lead.' }), w.orca, 1, at)
   const late = w.t.run_report({ job: 'goal-checkin', goal: 'first', status: 'blocked', summary: 'Late report.', message: { kind: 'lead', lead_id: 'example', subject: 'Existing lead', body: 'Existing evidence.' } })
   assert.ok(late.suggestion_warnings.some(warning => /closed.*global/.test(warning)))
-  assert.equal(readState(w.home, w.env).leads.example.goal, null)
+  assert.equal(readState(w.home, w.env).leads.example.goal, undefined)
  }
  else {
   await withApproval(() => w.t.goal_control({ slug: 'first', action: 'mute' }), w.orca, 1, at)
-  assert.equal(pendingDecisions(w.home, w.env, now).length, 0)
+  assert.equal(pendingDecisions(w.home, w.env, now).length, 1)
   await withApproval(() => w.t.goal_control({ slug: 'first', action: 'unmute' }), w.orca, 1, at)
  }
  assert.equal(readState(w.home, w.env).leads.example.status, 'open')
@@ -46,10 +46,10 @@ test('goal, cross-goal and global citations share one card, including legacy pen
  const first = enqueueDecision(w.home, { ...input, goal: 'first' }, w.env, now)
  const second = enqueueDecision(w.home, { ...input, goal: 'second' }, w.env, now)
  assert.equal(first.id, legacy.id); assert.equal(second.id, legacy.id)
- assert.equal(readState(w.home, w.env).inbox[legacy.id].goal, 'first')
+ assert.equal(readState(w.home, w.env).inbox[legacy.id].goal, undefined)
  assert.equal(Object.keys(readState(w.home, w.env).inbox).length, 1)
  await withApproval(() => w.t.goal_control({ slug: 'first', action: 'mute' }), w.orca, 1, at)
- assert.equal(pendingDecisions(w.home, w.env, now).length, 0)
+ assert.equal(pendingDecisions(w.home, w.env, now).length, 1)
  const fresh = { ...input, subject: 'Fresh shared card' }
  const scoped = enqueueDecision(w.home, { ...fresh, goal: 'first' }, w.env, now)
  assert.equal(enqueueDecision(w.home, { ...fresh, goal: 'second' }, w.env, now).id, scoped.id)
@@ -73,7 +73,8 @@ test('a completion approved alongside a concurrent close retains both owner outc
  assert.equal(readState(w.home, w.env).goals.first.closedReason, 'Concurrent owner stop.')
 })
 test('mute after Orca posts a running card preserves the receipt and its owner answer', async () => {
- const w = await world(); const entry = lead(w); const call = w.orca.call.bind(w.orca); let raced = false
+ const w = await world(); const entry = enqueueDecision(w.home, { goal: 'first', kind: 'repair', subject: 'Goal-created card', body: 'Goal evidence.' }, w.env, now); const call = w.orca.call.bind(w.orca); let raced = false
+ assert.equal(readState(w.home, w.env).inbox[entry.id].goal, 'first')
  w.orca.call = async args => {
   const result = await call(args)
   if (!raced && args.includes('--ask')) {
@@ -84,6 +85,6 @@ test('mute after Orca posts a running card preserves the receipt and its owner a
  }
  const delivered = await deliverInbox({ ...w, now })
  assert.equal(raced, true); assert.equal(delivered.status, 'delivered')
- const answer = w.orca.comment(delivered.item, 'Yes', { at: '2026-12-05T10:02:00' }); answer.data.answers = delivered.askEvent
+ const answer = w.orca.comment(delivered.item, 'Review', { at: '2026-12-05T10:02:00' }); answer.data.answers = delivered.askEvent
  assert.equal((await resolveDecision({ ...w, id: entry.id, now })).status, 'confirmed')
 })
