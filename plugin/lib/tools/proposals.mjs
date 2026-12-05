@@ -20,14 +20,17 @@
 // Phase 1 kept a skill proposal's status and evidence inside SKILL.md, with no
 // PROPOSAL.md. Those are read as proposals too, and migrated to the two-file
 // layout when they are refreshed or decided.
+import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { readText, writeInHome, yamlScalar } from '../files.mjs'
+import { createAtomicExclusiveInHome, readText, writeInHome, yamlScalar } from '../files.mjs'
 import { resolveWritable } from '../guard.mjs'
+import { workEvidence } from '../work.mjs'
 import { localDate } from '../paths.mjs'
 import { readState, updateState } from '../state.mjs'
 import { enqueueProposal } from '../inbox.mjs'
 
+const hash = text => createHash('sha256').update(text).digest('hex')
 export const KINDS = ['soul', 'user-core', 'skill']
 export const DECISIONS = ['applied', 'rejected']
 export const SKILL_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/
@@ -156,7 +159,7 @@ export function proposalStatus(home, ref, state) {
   const rec = state && state.proposals ? state.proposals[ref.key] : undefined
   const file = fileStatus(home, ref)
   if (!rec && !file) return null
-  if (rec) return { status: rec.status, date: rec.date ?? file?.date ?? null, decided: rec.decided ?? null, owner_words: rec.owner_words ?? null, rev: rec.rev || 0 }
+  if (rec) return { ...rec, status: rec.status, date: rec.date ?? file?.date ?? null, decided: rec.decided ?? null, owner_words: rec.owner_words ?? null, rev: rec.rev || 0 }
   return { status: file.status || 'proposed', date: file.date ?? null, decided: file.decided ?? null, owner_words: file.owner_words ?? null, rev: 0 }
 }
 
@@ -265,10 +268,10 @@ export function repairProposals(home, env = process.env) {
   return repaired
 }
 
-function terminal(cur, name) {
+function terminal(cur, name, payloadHash, baseHash) {
   if (!cur) return
   if (cur.status === 'rejected') throw new Error(`The owner rejected the skill "${name}" on ${cur.decided || 'an earlier day'}; do not propose it again`)
-  if (cur.status === 'applied') throw new Error(`the skill "${name}" was already applied; propose a change under a new name`)
+  if (cur.status === 'applied' && (!cur.payloadHash || cur.payloadHash === payloadHash || baseHash === payloadHash)) throw new Error(`the skill "${name}" was already applied; a revision needs a different reviewed payload and a known live base`)
 }
 
 export function proposalTools({ bot, home, env = process.env, clock = () => new Date(), session = {} }) {
@@ -283,11 +286,12 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
         name: { type: 'string', description: 'skill name, kebab-case (skill only)' },
         description: { type: 'string', description: 'one line: what the skill does and when to use it (skill only)' },
         markdown: { type: 'string' },
+        work_ids: { type: 'array', items: { type: 'string' }, description: 'Optional stable records from work_read; replaces evidence with dated reported outcomes, never observation time.' },
         evidence: { type: 'array', items: { type: 'string' }, description: 'dated, cited evidence lines that show the work repeats (skill only)' },
       },
       required: ['kind', 'markdown'],
     },
-    handler: ({ kind, name, description, markdown, evidence }) => {
+    handler: ({ kind, name, description, markdown, evidence, work_ids }) => {
       const md = str(markdown, 'markdown')
       const d = localDate(clock())
       if (kind === 'soul' || kind === 'user-core') {
@@ -299,11 +303,16 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
       if (kind !== 'skill') throw new Error('kind must be soul, user-core or skill')
       if (typeof name !== 'string' || !SKILL_NAME.test(name)) throw new Error('skill name must be kebab-case: lowercase letters, digits and dashes')
       const desc = str(description, 'description', 1000).trim().replace(/\s*\n\s*/g, ' ')
-      const lines = checkEvidence(evidence, d)
+      const lines = checkEvidence(work_ids === undefined ? evidence : workEvidence(home, work_ids, env, clock()), d)
       const ref = skillRef(name)
+      const body = md.replace(/^---\n[\s\S]*?\n---\n?/, '').replace(/^\n+/, '')
+      const skillMarkdown = renderFrontmatter({ name, description: desc }) + '\n' + nl(body)
+      const payloadHash = hash(skillMarkdown)
+      const liveText = readText(join(home, 'skills', name, 'SKILL.md'), null)
+      const baseHash = liveText === null ? null : hash(liveText)
       // Repair a projection an earlier crash left behind before deciding.
       if (recordOf(home, ref, env)) materialize(home, ref, env)
-      terminal(proposalStatus(home, ref, readState(home, env)), name)
+      terminal(proposalStatus(home, ref, readState(home, env)), name, payloadHash, baseHash)
       // Claim this revision in the versioned state first. A decision that
       // committed before this read makes the update throw; one that commits
       // after it gets a higher revision and wins in materialize below.
@@ -312,22 +321,27 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
         home,
         (s) => {
           const cur = proposalStatus(home, ref, s)
-          terminal(cur, name)
+          terminal(cur, name, payloadHash, baseHash)
           rev = (cur ? cur.rev : 0) + 1
           const proposals = { ...(s.proposals || {}) }
-          proposals[ref.key] = { status: 'proposed', rev, date: d }
+          const currentLive = readText(join(home, 'skills', name, 'SKILL.md'), null)
+          if ((currentLive === null ? null : hash(currentLive)) !== baseHash) throw new Error('live skill changed while preparing the revision; retry against its current content')
+          const history = [...(cur?.history || []), ...(cur && cur.status !== 'proposed' ? [{ status: cur.status, rev: cur.rev, date: cur.date, decided: cur.decided, owner_words: cur.owner_words, baseHash: cur.baseHash, payloadHash: cur.payloadHash }] : [])].slice(-20)
+          proposals[ref.key] = { status: 'proposed', rev, date: d, baseHash, payloadHash, history }
           return { ...s, proposals }
         },
         env,
       )
       const dir = `proposals/skills/${name}`
       const live = isDir(join(home, 'skills', name))
-      const body = md.replace(/^---\n[\s\S]*?\n---\n?/, '').replace(/^\n+/, '')
-      writeInHome(home, `${dir}/SKILL.md`, renderFrontmatter({ name, description: desc }) + '\n' + nl(body), env)
-      const meta = { status: 'proposed', kind: 'skill', name, date: d, bot, rev }
+      if (recordOf(home, ref, env)?.rev !== rev) return { superseded: true, written: [] }
+      createAtomicExclusiveInHome(home, `${dir}/history/${rev}/SKILL.md`, skillMarkdown, env)
+      writeInHome(home, `${dir}/SKILL.md`, skillMarkdown, env)
+      const meta = { status: 'proposed', kind: 'skill', name, date: d, bot, rev, base_hash: baseHash, payload_hash: payloadHash }
       if (live) meta.replaces = `skills/${name}`
       writeInHome(home, ref.rel, renderSkillProposal({ name, desc, meta, lines, live, bot }), env)
       materialize(home, ref, env)
+      if (recordOf(home, ref, env)?.rev !== rev) return { superseded: true, written: [] }
       session.lastProposalId = enqueueProposal(home, ref.rel, ref.key, env, clock()).id
       return { written: [`${dir}/SKILL.md`, ref.rel], decision: session.lastProposalId }
     },
@@ -369,7 +383,8 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
           }
           if (cur.status !== 'proposed') throw new Error(`this proposal is already ${cur.status}`)
           const proposals = { ...(s.proposals || {}) }
-          proposals[ref.key] = { status: decision, rev: cur.rev + 1, date: cur.date, decided, owner_words: words }
+          if (decision === 'applied' && ref.kind === 'skill' && cur.payloadHash && hash(readText(join(home, 'skills', ref.name, 'SKILL.md'), '')) !== cur.payloadHash) throw new Error('live skill must match the exact reviewed proposal before recording applied')
+          proposals[ref.key] = { ...cur, status: decision, rev: cur.rev + 1, date: cur.date, decided, owner_words: words }
           return { ...s, proposals }
         },
         env,
@@ -410,7 +425,10 @@ export function pendingProposals(home, state = stateOf(home)) {
     if (!SKILL_NAME.test(name) || !isDir(join(skills, name))) continue
     const cur = proposalStatus(home, skillRef(name), state)
     if (!cur || cur.status !== 'proposed') continue
-    out.push({ path: `proposals/skills/${name}`, kind: 'skill', title: name, date: cur.date || null })
+    const live = readText(join(home, 'skills', name, 'SKILL.md'), null)
+    const candidate = readText(join(home, 'proposals/skills', name, 'SKILL.md'), '')
+    const stale = cur.payloadHash && hash(candidate) !== cur.payloadHash || cur.baseHash !== undefined && (live === null ? null : hash(live)) !== cur.baseHash && (live === null || hash(live) !== cur.payloadHash)
+    out.push({ path: `proposals/skills/${name}`, kind: 'skill', title: stale ? `${name} (live skill changed; revise before applying)` : name, date: cur.date || null, ...(stale ? { stale: true } : {}) })
   }
   return out.sort((a, b) => String(b.date).localeCompare(String(a.date)))
 }

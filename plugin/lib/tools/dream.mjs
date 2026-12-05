@@ -4,10 +4,11 @@
 import { createHash } from 'node:crypto'
 import { existsSync, readdirSync } from 'node:fs'
 import { basename, dirname } from 'node:path'
-import { writeInHome } from '../files.mjs'
+import { readText, writeInHome } from '../files.mjs'
 import { resolveWritable } from '../guard.mjs'
 import { displayCommand } from '../platform.mjs'
 import { localDate } from '../paths.mjs'
+import { REFLECTION_FRAMING, writeReflection } from '../reflection.mjs'
 import { parseReportName, reportBase } from '../reports.mjs'
 import { readState, updateState } from '../state.mjs'
 import { finishCoverageState, acknowledgeStudyReads } from '../coverage.mjs'
@@ -60,8 +61,7 @@ export function sections(md) {
 // Fixed framing lines USER.md may carry without a citation. They are the
 // starter's own words, so a bot cannot slip a claim in as "framing".
 export const USER_FRAMING = [
-  'Shared core: `~/.orca-goals/USER-CORE.md`. Only the owner edits it. This file never contradicts it.',
-  'The nightly Dream refreshes this file. Every claim has a date and a source.',
+  ...REFLECTION_FRAMING,
   // Exact historical starter wording. Keep accepting existing portraits;
   // this exception does not allow arbitrary owner names or uncited claims.
   'Shared core: `~/.orca-goals/USER-CORE.md`. Only \u004f\u006d\u0061\u0072 edits it. This file never contradicts it.',
@@ -84,14 +84,14 @@ export function validateDream(md) {
   const missing = DREAM_SECTIONS.filter((s) => !secs.has(s.toLowerCase()))
   if (missing.length) throw new Error(`dream is missing sections: ${missing.join(', ')}`)
   const bad = uncitedClaims(md.split('\n'))
-  if (bad.length) throw new Error(`every claim needs a citation like [chat:<id> YYYY-MM-DD], [item:<n>] or [memory:<file>]. Uncited: ${bad.slice(0, 3).join(' | ')}`)
+  if (bad.length) throw new Error(`every claim needs a citation like [chat:<id> YYYY-MM-DD], [item:<n>] or [memory:<file>]. Uncited: ${bad.slice(0, 3).map(line => `line ${md.split('\n').indexOf(line) + 1}: ${line}`).join(' | ')}`)
 }
 
 export function validateUser(md) {
   if (!/^#\s+\S/m.test(md)) throw new Error('USER.md needs a top heading')
   if (!md.includes('USER-CORE.md')) throw new Error('USER.md must link to ~/.orca-goals/USER-CORE.md (R29)')
   const bad = uncitedClaims(md.split('\n'), { needDate: true, allowed: USER_FRAMING })
-  if (bad.length) throw new Error(`each claim needs a date and a source citation. Uncited: ${bad.slice(0, 3).join(' | ')}`)
+  if (bad.length) throw new Error(`each claim needs a date and a source citation. Uncited: ${bad.slice(0, 3).map(line => `line ${md.split('\n').indexOf(line) + 1}: ${line}`).join(' | ')}`)
 }
 
 export function dreamTools({ bot, home, env = process.env, clock = () => new Date(), session = {} }) {
@@ -102,8 +102,9 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
     handler: ({ markdown }) => {
       const md = str(markdown, 'markdown')
       validateUser(md)
-      writeInHome(home, 'USER.md', md.endsWith('\n') ? md : md + '\n', env)
-      return { written: 'USER.md' }
+      const result = writeReflection(home, 'user', md.endsWith('\n') ? md : md + '\n', env)
+      session.reflectionConflicts ||= new Set(); if (result.conflict) session.reflectionConflicts.add('user'); else session.reflectionConflicts.delete('user')
+      return result
     },
   }
 
@@ -116,9 +117,13 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       const d = checkDate(date, clock())
       validateDream(md)
       const body = md.endsWith('\n') ? md : md + '\n'
+      const previous = readText(resolveWritable(home, 'dreams/alignment/latest.md', env), '') || ''
+      const unchanged = previous.replace(/^<!-- orca-goals: copy of [^\n]+ -->\n/, '') === body
+      const result = writeReflection(home, 'dream', unchanged ? previous : `<!-- orca-goals: copy of ${d}.md -->\n${body}`, env)
+      session.reflectionConflicts ||= new Set(); if (result.conflict) { session.reflectionConflicts.add('dream'); return result }; session.reflectionConflicts.delete('dream')
+      if (result.unchanged || result.superseded) return { ...result, written: [] }
       writeInHome(home, `dreams/alignment/${d}.md`, body, env)
-      writeInHome(home, 'dreams/alignment/latest.md', `<!-- orca-goals: copy of ${d}.md -->\n${body}`, env)
-      return { written: [`dreams/alignment/${d}.md`, 'dreams/alignment/latest.md'] }
+      return { ...result, written: [`dreams/alignment/${d}.md`, 'dreams/alignment/latest.md'] }
     },
   }
 
@@ -140,6 +145,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       required: ['job', 'status', 'summary'],
     },
     handler: ({ job, goal, status, summary, forget, message, coverage_batch, no_change = false }) => {
+      if (status === 'ok' && session.reflectionConflicts?.size) throw new Error('owner reflection file conflict: report blocked and request review, not no_change')
       if (!JOB_NAMES.includes(job)) throw new Error(`unknown job: ${job}`)
       if (job === 'goal-checkin' && (typeof goal !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(goal))) throw new Error('goal-checkin reports need the goal slug')
       if (!['ok', 'blocked', 'failed'].includes(status)) throw new Error('status must be ok, blocked or failed')
@@ -169,11 +175,14 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
         if (coverage_batch && session.reportEffects.has(id)) message = null
         else effects.push(id)
       }
-      const forgets = (Array.isArray(forget) ? forget : []).filter((f) => typeof f === 'string' && f.trim()).map((f) => displayCommand(['bot', 'memory', 'forget', '--fact', f.trim(), '--bot', bot]))
+      forget = (Array.isArray(forget) ? forget : []).filter((fact, i, all) => all.indexOf(fact) === i && !Object.values(readState(home, env).inbox || {}).some(entry => entry.kind === 'forget' && entry.source?.fact?.trim().replace(/\s+/g, ' ') === fact.trim().replace(/\s+/g, ' ')))
+      const newlyProposed = []
       seedLeadInbox(home, env, now)
-      for (const fact of (Array.isArray(forget) ? forget : []).filter(f => typeof f === 'string' && f.trim())) {
-        enqueueDecision(home, { kind: 'forget', subject: 'Review a proposed memory removal', body: `Suggested removal:\n\n${fact.trim().slice(0, 3800)}\n\nOnly the owner authorizes removal.`, source: { kind: 'forget', fact: fact.trim() } }, env, now)
+      for (const fact of forget) {
+        const entry = enqueueDecision(home, { kind: 'forget', identity: `forget:${createHash('sha256').update(fact.replace(/\s+/g, ' ')).digest('hex')}`, subject: 'Review a proposed memory removal', body: `Suggested removal:\n\n${fact.slice(0, 3800)}\n\nOnly the owner authorizes removal.`, source: { kind: 'forget', fact } }, env, now)
+        if (entry.enqueued) newlyProposed.push(fact)
       }
+      const forgets = newlyProposed.map(f => displayCommand(['bot', 'memory', 'forget', '--fact', f, '--bot', bot]))
       if (message) {
         if (!MESSAGE_KINDS.includes(message.kind)) throw new Error(`message.kind must be one of ${MESSAGE_KINDS.join(', ')}`)
         str(message.subject, 'message.subject', 200)
@@ -188,7 +197,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
 
 
 
-      const lines = [`# ${job}${job === 'goal-checkin' ? ` ${goal}` : ''} run ${d}`, '', `- status: ${status}`, `- finished: ${now.toISOString()}`, `- message: ${decision}${message ? ` (${message.kind}: ${message.subject})` : ''}`, '', '## Summary', '', summary.trim(), '']
+      const lines = [`# ${job}${job === 'goal-checkin' ? ` ${goal}` : ''} run ${d}`, '', `- status: ${status}`, `- no_change: ${no_change}`, `- finished: ${now.toISOString()}`, `- message: ${decision}${message ? ` (${message.kind}: ${message.subject})` : ''}`, '', '## Summary', '', summary.trim(), '']
       if (coverage_batch) lines.push(status === 'ok' ? '## Processed source coverage' : `## Not processed: report ${status}`, '', `Batch: ${coverage_batch}`, '')
       if (forgets.length) lines.push('## Proposed MEMORY.md removals (the owner runs these, or says no)', '', ...forgets.map((f) => `- \`${f}\``), '')
       if (decision === 'hold' && message) lines.push('## Held message', '', `${message.subject}: ${message.body}`, '')

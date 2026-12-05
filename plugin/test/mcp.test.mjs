@@ -183,9 +183,11 @@ test('bin/mcp.mjs answers tools/list over stdio for an enrolled bot', async () =
     'lead_upsert',
     'proposal_decide',
     'proposal_write',
+    'reflection_update',
     'run_report',
     'study_write',
     'user_update',
+    'work_read',
   ])
 })
 

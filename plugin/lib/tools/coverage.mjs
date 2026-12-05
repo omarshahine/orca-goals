@@ -13,13 +13,13 @@ export function coverageTools({ home, env = process.env, session = {} }) {
           if (!previous.finished) throw new Error('report the current coverage batch before requesting the next')
           if (!session.coverageBatches.has(previous.id)) throw new Error('read the current batch in this session first')
           const used = [...session.coverageBatches.values()].reduce((n, v) => n + v, 0)
-          if (used + 64000 > 256000) throw new Error('session digest text budget exhausted; continue next run')
+          if (used + (session.workReadChars || 0) + 64000 > 256000) throw new Error('session digest text budget exhausted; continue next run')
           batch = prepareCoverage(home, job, { env }).id
         }
         const current = coverageBatch(home, job, batch, env)
         const size = current.chunks.reduce((n, c) => n + c.to - c.from, 0)
         const used = [...session.coverageBatches.entries()].reduce((n, [id, size]) => n + (id === current.id ? 0 : size), 0)
-        if (used + size > 256000) throw new Error('session digest text budget exhausted; continue next run')
+        if (used + (session.workReadChars || 0) + size > 256000) throw new Error('session digest text budget exhausted; continue next run')
         session.coverageBatches.set(current.id, size)
         if (!chunk) return current
         const result = readCoverageChunk(home, job, current.id, chunk, env)

@@ -32,10 +32,11 @@ function textOf(content) {
 }
 
 // Parse one session file. Returns { id, title, messages: [{ at, role, text }] }.
-export function readSession(path, sinceMs, { fullText = false } = {}) {
+export function readSession(path, sinceMs, { fullText = false, includeToolOutcomes = false } = {}) {
   const id = basename(path).replace(/\.jsonl$/, '')
   let title = null
   const messages = []
+  const toolNames = new Map()
   let raw
   try {
     raw = readFileSync(path, 'utf8')
@@ -55,6 +56,10 @@ export function readSession(path, sinceMs, { fullText = false } = {}) {
     if (d.isMeta || d.isSidechain) continue
     const at = Date.parse(d.timestamp)
     if (!Number.isFinite(at) || at <= sinceMs) continue
+    if (includeToolOutcomes && Array.isArray(d.message?.content)) for (const block of d.message.content) {
+      if (block.type === 'tool_use' && typeof block.id === 'string') toolNames.set(block.id, typeof block.name === 'string' && /^[A-Za-z0-9_.:-]{1,100}$/.test(block.name) ? block.name : 'Tool')
+      if (block.type === 'tool_result') messages.push({ at, role: 'assistant', provenance: 'tool-outcome', text: `Tool outcome: ${toolNames.get(block.tool_use_id) || 'Tool'} ${block.is_error ? 'failed' : 'returned'} (output omitted; not proof of task completion).` })
+    }
     const rawText = textOf(d.message?.content)
     const text = fullText ? rawText : rawText.trim()
     if (!text.trim()) continue
@@ -87,13 +92,13 @@ export function collect(home, sinceMs, env = process.env, options = {}) {
       continue
     }
     const version = `claude:${stat.mtimeMs}:${stat.size}`
-    const cached = options.cachedSession?.(f.slice(0, -6), version, sinceMs)
+    const cached = options.includeToolOutcomes ? null : options.cachedSession?.(f.slice(0, -6), version, sinceMs)
     const s = cached || readSession(p, sinceMs, options)
     if (cached) sessions.cacheHits++
     s.transportVersion = version
     s.collectionSince = sinceMs
     s.automationPrompt = automationOf(s.title, options.automations || [])?.prompt || null
-    if (isOwnRun(s.title) && !(options.includeHumanFollowups && s.messages.slice(1).some(m => m.role === 'user' && provenance(m, s) === 'human-request'))) continue
+    if (isOwnRun(s.title) && !options.includeWorkOutcomes && !(options.includeHumanFollowups && s.messages.slice(1).some(m => m.role === 'user' && provenance(m, s) === 'human-request'))) continue
     if (s.messages.length === 0) continue
     sessions.push(s)
   }
@@ -182,7 +187,7 @@ export async function collectFromOrca(
   for (const c of list) {
     if (!c || typeof c.id !== 'string' || !CHAT_ID.test(c.id)) continue
     const ownAutomation = automationOf(c.title, automations)
-    if (isOwnRun(c.title) && !(ownAutomation && humanInRun(c, ownAutomation))) continue
+    if (isOwnRun(c.title) && !includeWorkOutcomes && !(ownAutomation && humanInRun(c, ownAutomation))) continue
     if (!(typeof c.lastActivityAt === 'number' && c.lastActivityAt > sinceMs)) continue
     if (skip && c.lastActivityAt === skip.at && Array.isArray(skip.ids) && skip.ids.includes(c.id)) continue
     const a = automationOf(c.title, automations)

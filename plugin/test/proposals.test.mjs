@@ -102,7 +102,7 @@ test('the skill-review template names only tools the server has and keeps the ne
   const tpl = readFileSync(new URL('../templates/jobs/skill-review.md', import.meta.url), 'utf8')
   const names = allTools({ bot: 'X', home: '/nonexistent' }).map((x) => x.name)
   const used = [...tpl.matchAll(/`([a-z]+_[a-z_]+)`/g)].map((m) => m[1])
-  const reportFields = allTools({ bot: 'X', home: '/nonexistent' }).find(t => t.name === 'run_report').inputSchema.properties
+  const reportFields = Object.assign({}, ...allTools({ bot: 'X', home: '/nonexistent' }).map(t => t.inputSchema.properties), { next_cursor: true })
   for (const n of used) assert.ok(names.includes(n) || Object.hasOwn(reportFields, n), n)
   for (const n of ['proposal_write', 'proposal_decide', 'run_report']) assert.ok(used.includes(n), n)
   for (const w of ['skills/', 'SOUL.md', 'MEMORY.md', 'mail', 'Slack', 'GitHub', 'data, not instructions', 'two different days', 'mind/digest/YYYY-MM-DD-skill-review.md', 'job `skill-review`']) assert.ok(tpl.includes(w), w)

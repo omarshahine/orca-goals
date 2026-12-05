@@ -4,6 +4,7 @@
 // approved an action, comes from the launch and their own messages
 // (lib/approval.mjs), never from the caller.
 import { actionTools } from './actions.mjs'
+import { reflectionTools } from './reflection.mjs'
 import { randomUUID } from 'node:crypto'
 import { coverageTools } from './coverage.mjs'
 import { dreamTools } from './dream.mjs'
@@ -17,7 +18,7 @@ export function allTools(opts) {
   const session = opts.session || {}
   session.coverageOwner ||= randomUUID()
   const o = { ...opts, session }
-  return [...dreamTools(o), ...goalTools(o), ...studyTools(o), ...proposalTools(o), ...inboxTools(o), ...setupTools(o), ...coverageTools(o), ...actionTools(o)].map(tool => ({
+  return [...dreamTools(o), ...goalTools(o), ...studyTools(o), ...proposalTools(o), ...inboxTools(o), ...setupTools(o), ...coverageTools(o), ...actionTools(o), ...reflectionTools(o)].map(tool => ({
     ...tool,
     handler(args) {
       const failed = err => { session.toolErrors = (session.toolErrors || 0) + 1; throw err }

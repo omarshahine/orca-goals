@@ -36,6 +36,13 @@ export function sourceCurrent(home, state, entry, env, now) {
   if (source.kind === 'proposal') {
     const text = readText(resolveWritable(home, source.path, env), null)
     if (text === null) return false
+    const record = state.proposals?.[source.key]
+    if (source.key.startsWith('skills/') && record?.payloadHash) {
+      const name = source.key.slice(7)
+      const live = readText(join(home, 'skills', name, 'SKILL.md'), null)
+      const candidate = readText(join(home, 'proposals/skills', name, 'SKILL.md'), '')
+      if (hash(candidate) !== record.payloadHash || (live === null ? null : hash(live)) !== record.baseHash && (live === null || hash(live) !== record.payloadHash)) return false
+    }
     return hash(text) === source.snapshot && (state.proposals?.[source.key]?.status || /^status:\s*(\w+)/m.exec(text)?.[1]) === 'proposed'
   }
   if (source.kind === 'retirement') {
@@ -54,11 +61,12 @@ export function enqueueDecision(home, input, env = process.env, now = new Date()
   }
   const id = hash(input.identity || JSON.stringify([input.kind, input.source || null, input.subject.trim(), input.body.trim()])).slice(0, 32)
   const existing = readState(home, env).inbox?.[id]
-  if (existing) return existing
+  if (existing) return { ...existing, enqueued: false }
   const entry = { id, kind: input.kind, source: input.source || null, subject: input.subject.trim(), body: input.body.trim(), status: 'pending', createdAt: now.getTime(), priority: PRIORITY[input.kind] }
-  updateState(home, s => ({ ...s, inbox: { ...(s.inbox || {}), [id]: s.inbox?.[id] || entry } }), env)
+  let enqueued = false
+  updateState(home, s => { enqueued = !s.inbox?.[id]; return enqueued ? { ...s, inbox: { ...(s.inbox || {}), [id]: entry } } : s }, env)
   writeInHome(home, bodyPath(id), contextFor(entry) + '\n', env)
-  return readState(home, env).inbox[id]
+  return { ...readState(home, env).inbox[id], enqueued }
 }
 
 export function enqueueLead(home, lead, env = process.env, now = new Date()) {

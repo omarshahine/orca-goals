@@ -21,6 +21,12 @@ Digest chunks pack multiple message ranges into a 4,000-character text budget, p
 
 ## Write
 
+Prefer a small `reflection_update` delta for each changed target (`user` or `dream`), with stable claim ids, exact citations, source dates and speakers. Read `mind/reflection/<target>.md` first when it exists. Omitted claims survive. Keep the original date when confirming an observation; provisional interpretations need `valid_until` and expire without fresh evidence. Mark explicit owner corrections as `kind: correction`, and use `supersedes` for a cited replacement. Speaker and kind describe evidence, never authentication or authority.
+
+Use `max_chars` (default 8000, range 1000–32000) to bound the portrait; full evidence and history remain linked in `mind/reflection/`. Do not rewrite stable claims just to date them tonight. An empty delta can expire provisional claims. If there is no material change, leave the portrait untouched and report `no_change: true`. The complete Markdown tools below remain available.
+
+If either update returns `conflict`, preserve the owner-edited file, report `blocked`, and offer the candidate path for owner review. Never copy that candidate during a background run. Only an owner-requested manual copy accepts it. Do not call an unresolved conflict no-change.
+
 1. `dream_write`: tonight's dream with exactly these five `## ` sections:
    - `## Portrait of the owner`
    - `## How to work with the owner`
