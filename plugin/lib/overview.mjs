@@ -129,7 +129,7 @@ export function botOverview(bot, { env = process.env, now = new Date(), expected
     paused: state.paused === true,
     version: (readText(join(home, 'mind', 'VERSION'), '') || '').trim() || null,
     expectedRuntime,
-    runtimeCompatible: expectedRuntime ? readText(join(home, 'mind/VERSION'), '').trim() === expectedRuntime : null,
+    runtimeCompatible: enrolled && expectedRuntime ? readText(join(home, 'mind/VERSION'), '').trim() === expectedRuntime : null,
     dream: latest ? { date: dreamDate, markdown: cap(latest.replace(/^<!--.*-->\n/, '')) } : null,
     studying: cap(readText(join(home, 'goals', 'STUDYING.md'), null)),
     leads,

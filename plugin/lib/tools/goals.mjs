@@ -26,6 +26,7 @@ import { botCommandLine } from '../platform.mjs'
 import { localDate } from '../paths.mjs'
 import { publish } from '../projection.mjs'
 import { readState, updateState } from '../state.mjs'
+import { pruneClosedGoalHealth } from '../health.mjs'
 
 export const GOAL_KINDS = ['learning', 'project', 'habit']
 export const GOAL_DIRS = ['files', 'hidden_files/pending', 'hidden_files/processed', 'crons']
@@ -568,13 +569,13 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
           (st) => {
             const rec = goalRecord(st, g.slug)
             if (!rec) throw new Error(`no goal ${g.slug}`)
-            if (rec.status === 'closed') return st
-            return withGoal(st, g.slug, { ...rec, status: 'closed', closed: today(), closedReason: r, checkin: null, approvals: { ...(rec.approvals || {}), closed: ok.evidence } })
+            if (rec.status === 'closed') return pruneClosedGoalHealth(st)
+            return pruneClosedGoalHealth(withGoal(st, g.slug, { ...rec, status: 'closed', closed: today(), closedReason: r, checkin: null, approvals: { ...(rec.approvals || {}), closed: ok.evidence } }))
           },
           env,
         )
         publishGoalStatus(home, g.slug, env)
-      }
+      } else updateState(home, pruneClosedGoalHealth, env)
       // Remove the goal's jobs from Orca's own list, not from the mirrors,
       // which can be older than a job created minutes ago.
       const removed = []

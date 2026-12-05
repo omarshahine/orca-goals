@@ -9,7 +9,7 @@ import { botCommandLine, botShell, displayCommand } from '../platform.mjs'
 import { localDate } from '../paths.mjs'
 import { parseReportName, reportBase } from '../reports.mjs'
 import { updateState } from '../state.mjs'
-import { completionCheck, healthKey } from '../health.mjs'
+import { completionCheck, healthKey, pruneClosedGoalHealth } from '../health.mjs'
 
 export const DREAM_SECTIONS = ['Portrait of the owner', 'How to work with the owner', 'Current frictions', 'Relationship guidance', 'Interactions to repair']
 export const CITATION = /\[(chat|item|memory|digest|journal|run):[^\]\s][^\]]*\]/
@@ -224,7 +224,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       updateState(home, s => {
         const key = healthKey(job, goal)
         const healthStatus = status !== 'ok' ? status : verified || (no_change ? 'no_change' : 'unverified')
-        return { ...s, health: { ...(s.health || {}), [key]: { ...(s.health?.[key] || { started: now.getTime() }), finished: now.getTime(), status: healthStatus, reason: summary.trim(), report: rel, retries: session.toolErrors || 0 } } }
+        return pruneClosedGoalHealth({ ...s, health: { ...(s.health || {}), [key]: { ...(s.health?.[key] || { started: now.getTime() }), finished: now.getTime(), status: healthStatus, reason: summary.trim(), report: rel, retries: session.toolErrors || 0 } } })
       }, env)
       return { report: rel, message: decision, ...(send ? { command: send, shell } : {}), forget: forgets }
     },

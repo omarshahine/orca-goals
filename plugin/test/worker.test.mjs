@@ -41,6 +41,17 @@ test('mind.run reports bad_job before checking a stale runtime', async () => {
   await assert.rejects(requests['mind.run']({ bot: w.bot, job: 'unknown' }), { code: 'bad_job' })
 })
 
+test('unenrolled bots get enrollment guidance rather than an upgrade error', async () => {
+  const w = fakeWorld()
+  const { host, requests } = fakeHost({ bots: w.bot })
+  activate(host, { cli: fakeOrca(), env: w.env })
+  deactivate()
+  const bot = (await requests['mind.overview']({ refreshMirrors: false })).bots[0]
+  assert.equal(bot.enrolled, false)
+  assert.equal(bot.runtimeCompatible, null)
+  await assert.rejects(requests['mind.run']({ bot: w.bot, job: 'dream' }), /not enrolled/)
+})
+
 test('parseBots keeps valid names only', () => {
   assert.deepEqual(parseBots(' AlphaBot, BetaBot ,HelperBot,,../x'), ['AlphaBot', 'BetaBot', 'HelperBot'])
 })

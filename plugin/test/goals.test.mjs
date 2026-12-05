@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { recordPrecheck } from '../lib/health.mjs'
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -33,6 +34,20 @@ async function createSwift(w, extra = {}) {
   w.t.goal_search({ query: 'swift concurrency' })
   return withApproval(() => w.t.goal_create({ ...swift, ...extra }), w.orca, extra.item ?? swift.item)
 }
+
+test('closing a goal removes check-in health and late reports cannot recreate it', async () => {
+  const w = world()
+  await createSwift(w)
+  recordPrecheck(w.home, 'goal-checkin', SLUG, { started: Date.now(), status: 'awaiting_report' }, w.env)
+  recordPrecheck(w.home, 'dream', null, { started: Date.now(), status: 'ok' }, w.env)
+  await withApproval(() => w.t.goal_close({ slug: SLUG, reason: 'Completed' }), w.orca, swift.item)
+  assert.equal(readState(w.home, w.env).health[`goal-checkin ${SLUG}`], undefined)
+  assert.equal(readState(w.home, w.env).health.dream.status, 'ok')
+  recordPrecheck(w.home, 'goal-checkin', SLUG, { started: Date.now(), status: 'quiet_skip' }, w.env)
+  const report = w.t.run_report({ job: 'goal-checkin', goal: SLUG, status: 'failed', summary: 'Run finished after closure' })
+  assert.equal(readState(w.home, w.env).health[`goal-checkin ${SLUG}`], undefined)
+  assert.ok(existsSync(join(w.home, report.report)))
+})
 
 const record = (home, slug = SLUG) => readState(home).goals[slug]
 const goalMd = (home, slug = SLUG) => readFileSync(join(home, 'goals', slug, 'GOAL.md'), 'utf8')

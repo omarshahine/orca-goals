@@ -113,6 +113,7 @@ export default function activate(orca, deps = {}) {
     }
   })()
   function requireRuntime(bot) {
+    if (!existsSync(join(botHome(bot, env), 'mind/VERSION'))) throw new Error(`${bot} is not enrolled; run Enroll or reconcile bots`)
     if (runtimeErrors[bot]) throw new Error(`runtime upgrade incomplete: ${runtimeErrors[bot]}; run Enroll or reconcile bots`)
     if (readText(join(botHome(bot, env), 'mind/VERSION'), '').trim() !== expectedRuntime) throw new Error('runtime is incompatible; run Enroll or reconcile bots')
   }

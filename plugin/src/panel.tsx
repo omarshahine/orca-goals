@@ -179,7 +179,7 @@ function BotSection({ b, open }: { b: BotView; open: boolean }) {
             {b.mirrorError}
           </Callout>
         ) : null}
-        {b.runtimeCompatible === false || b.runtimeError ? (
+        {b.enrolled && (b.runtimeCompatible === false || b.runtimeError) ? (
           <Callout tone="warning" title="Runtime upgrade needed">
             {`Installed: ${b.version ?? 'missing'}. Plugin expects: ${b.expectedRuntime ?? 'unknown'}. ${b.runtimeError ?? ''} Run Enroll or reconcile bots before starting a job.`}
           </Callout>

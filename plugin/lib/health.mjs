@@ -8,6 +8,14 @@ import { readState, updateState } from './state.mjs'
 export const healthKey = (job, goal) => goal ? `${job} ${goal}` : job
 const required = { dream: ['dreams/alignment/latest.md', 'USER.md'], study: ['goals/STUDYING.md'] }
 
+export function pruneClosedGoalHealth(state) {
+  const health = { ...(state.health || {}) }
+  for (const [slug, goal] of Object.entries(state.goals || {})) {
+    if (goal?.status === 'closed') delete health[healthKey('goal-checkin', slug)]
+  }
+  return { ...state, health }
+}
+
 export function artifactSnapshot(home, job) {
   return Object.fromEntries((required[job] || []).map(rel => {
     const text = readText(join(home, rel), null)
@@ -17,7 +25,7 @@ export function artifactSnapshot(home, job) {
 
 export function recordPrecheck(home, job, goal, facts, env = process.env) {
   const key = healthKey(job, goal)
-  updateState(home, s => ({ ...s, health: { ...(s.health || {}), [key]: facts } }), env)
+  updateState(home, s => pruneClosedGoalHealth({ ...s, health: { ...(s.health || {}), [key]: facts } }), env)
   return facts
 }
 
@@ -49,19 +57,21 @@ export function completionCheck(home, job, goal, noChange, env = process.env) {
 
 export function jobHealth(home, key, run = null, env = process.env, now = Date.now()) {
   const facts = readState(home, env).health?.[key] || null
+  // Legacy runtimes wrote reports without structured health records.
+  if (!facts) return null
   const time = run?.precheckResult?.startedAt ?? run?.startedAt ?? run?.createdAt
   const runAt = typeof time === 'number' ? time : Date.parse(time) || 0
   let outcome = null
   try { outcome = JSON.parse(run?.precheckResult?.stdout?.trim().split('\n').at(-1)).precheck } catch {}
   // Orca starts its precheck process just before our local clock begins.
   // The exported ID joins those records without relying on clock equality.
-  if (run && (!facts || runAt >= facts.started || (outcome?.id && outcome.id === facts.id))) {
+  if (run && (runAt >= facts.started || (outcome?.id && outcome.id === facts.id))) {
     const status = run.status
     const precheck = run.precheckResult
     if (precheck?.timedOut) return { started: runAt, status: 'timeout', reason: 'Orca precheck timed out' }
     if (status === 'skipped_precheck' && typeof outcome?.status === 'string') return outcome
     if (status === 'failed' || status === 'timed_out') return { started: runAt, status: status === 'timed_out' ? 'timeout' : 'failed_run', reason: run.error || status }
-    if (status === 'skipped_precheck' && (!facts || runAt > facts.started + 60000)) return { started: runAt, status: 'unknown_skip', reason: 'Orca skipped the precheck; no matching local outcome' }
+    if (status === 'skipped_precheck' && runAt > facts.started + 60000) return { started: runAt, status: 'unknown_skip', reason: 'Orca skipped the precheck; no matching local outcome' }
     if (['completed', 'succeeded', 'success'].includes(status) && (!facts?.finished || facts.finished < runAt)) return { started: runAt, status: 'missing_report', reason: 'Automation finished without run_report' }
   }
   if (facts?.status === 'awaiting_report' && now - facts.started > 3600000) return { ...facts, status: 'missing_report', reason: 'No final report after one hour; inspect Orca run history' }

@@ -14,6 +14,8 @@ Prechecks also persist structured outcomes, elapsed time, collection counts, dig
 
 Manual backfills prepare input for a later run and leave scheduled-run health unchanged. Unknown job names are rejected before creating health records. The Jobs table keeps the run date and shows a bounded, single-line reason; full summaries remain in report files.
 
+Jobs upgraded without local health records retain report-only evidence rather than inferring a missing report from legacy run history. Unenrolled bots get enrollment guidance without runtime-upgrade warnings. Closing a goal removes its live check-in health, and late health writes cannot recreate that entry; report files stay intact.
+
 Report outcomes such as failed, blocked or unverified take precedence over collection warnings, while the underlying input metrics remain available. Backlog skips use structured deferred counts rather than reason wording. Concurrent panel requests share a limit of three history reads, and the CLI adapter shares one initial capability probe; transport or consent failures stay visible and can be retried. The adapter uses Orca's documented newest-first page order.
 
 Dream and Study `ok` reports compare required artifact hashes against their precheck snapshot. Missing or unchanged writes require explicit `no_change: true`; a no-change completion can leave an artifact untouched. Reports without a matching precheck are labeled unverified rather than proving artifact freshness. Tool errors recovered in the same MCP session are counted in completion health. Job templates require schema discovery and give minimal valid calls while preserving the existing Markdown tool interfaces.

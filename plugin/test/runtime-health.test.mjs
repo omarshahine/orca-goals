@@ -16,6 +16,25 @@ import { fakeHost } from './helpers.mjs'
 import { allTools } from '../lib/tools/index.mjs'
 const pluginRoot = fileURLToPath(new URL('..', import.meta.url))
 
+test('upgraded bots retain report-only evidence until local job health exists', async () => {
+  const w = fakeWorld()
+  mkdirSync(join(w.home, 'mind/reports'), { recursive: true })
+  writeFileSync(join(w.home, 'mind/VERSION'), '0.4.1')
+  writeFileSync(join(w.home, 'mind/reports/2026-12-04-dream.md'), '# Dream\n\n- status: ok\n')
+  const cli = fakeOrca({ automations: [{ id: 'legacy-dream', name: 'orca-goals: dream', bot: { botId: BOT_ID }, enabled: true }] })
+  let status = 'completed'
+  cli.automationRuns = async () => [{ status, startedAt: new Date('2026-12-04T04:00:00').getTime() }]
+  const { host, requests } = fakeHost({ bots: w.bot })
+  activate(host, { cli, env: w.env })
+  deactivate()
+  for (status of ['completed', 'skipped_precheck']) {
+    const job = (await requests['mind.overview']({})).bots[0].jobs[0]
+    assert.equal(job.health, null)
+    assert.equal(job.lastRun.status, 'ok')
+    assert.equal(job.lastRun.date, '2026-12-04')
+  }
+})
+
 test('failed, blocked and unverified report outcomes outrank partial-input metrics', () => {
   for (const status of ['failed', 'blocked', 'unverified']) {
     for (const metrics of [{ skipped: 1 }, { deferred: 2 }, { omittedFrom: Date.now() }]) {
@@ -162,7 +181,6 @@ test('quiet skip and failed precheck replace old success health', async () => {
 
 test('successful automation without final report is incomplete', () => {
   const w = fakeWorld()
-  assert.equal(jobHealth(w.home, 'dream', { status: 'completed', startedAt: Date.now(), finishedAt: Date.now() }, w.env).status, 'missing_report')
   const precheck = { id: 'synthetic-run', started: Date.now(), status: 'awaiting_report' }
   recordPrecheck(w.home, 'dream', null, precheck, w.env)
   assert.equal(jobHealth(w.home, 'dream', { status: 'completed', startedAt: precheck.started - 100, precheckResult: { stdout: JSON.stringify({ precheck }) } }, w.env).status, 'missing_report')

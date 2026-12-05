@@ -6,6 +6,15 @@ import * as panelModule from './panel'
 let panel: TestPanel | undefined
 afterEach(() => panel?.unmount())
 
+test('unenrolled bots show enrollment guidance without an upgrade warning', async () => {
+  const view = structuredClone(emptyBot)
+  view.bots[0].runtimeCompatible = false
+  const host = mockHost({ requests: { 'mind.overview': () => view } })
+  panel = await mount(panelModule, { host })
+  assert.ok(panel.find({ type: 'Callout', label: 'Not enrolled' }))
+  assert.ok(!panel.find({ type: 'Callout', label: 'Runtime upgrade needed' }))
+})
+
 test('health without a reason does not display undefined', async () => {
   const view = structuredClone(pendingBot)
   view.bots[0].jobs![0].health = { status: 'ok' }
