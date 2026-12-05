@@ -15,7 +15,7 @@ async function jobInvocation(cli,env,home,job,precheck) {
   return runs?.find(r=>{
    let id
    try { id=JSON.parse(r.precheckResult?.stdout?.trim().split('\n').at(-1)).precheck?.id } catch {}
-   return r.chatSessionId===sessionId && r.automationId===automation.id && ['dispatching','dispatched','running'].includes(r.status) && id===precheck.id
+   return r.chatSessionId===sessionId && r.automationId===automation.id && ['dispatching','dispatched','running'].includes(r.status) && (r.trigger==='manual' || id===precheck.id)
   }) || null
  } catch { return null }
 }
@@ -34,7 +34,7 @@ export function sourceSignalTools({ bot, home, session = {}, env = process.env, 
    const cli=orca || defaultOrca(env), invocation=c?.enabled ? await jobInvocation(cli,env,home,job,precheck) : null
    if (c?.enabled && precheck?.status==='awaiting_report' && precheck.metrics?.sourceSignalDue && !invocation) throw new Error('source polling completion requires this job’s matching live automation session and precheck; retry when run history is available')
    const result = await collectSignals({ home,env,bot,orca:cli,now:clock(),force:true })
-   if (!result.off && !result.busy && invocation) updateState(home,s => s.sourceSignals?.enabled && s.sourceSignals.revision === c?.revision && (s.health?.[job]?.id || null) === precheckId ? { ...s,sourceSignals:{...s.sourceSignals,checked:{...s.sourceSignals.checked,[job]:{at:precheck?.metrics?.sourceSignalCheckAt ?? clock().getTime(),revision:c.revision,precheckId}}}} : s,env)
+   if (!result.off && !result.busy && invocation && (invocation.trigger!=='manual' || precheck?.metrics?.force===true)) updateState(home,s => s.sourceSignals?.enabled && s.sourceSignals.revision === c?.revision && (s.health?.[job]?.id || null) === precheckId ? { ...s,sourceSignals:{...s.sourceSignals,checked:{...s.sourceSignals.checked,[job]:{at:precheck?.metrics?.sourceSignalCheckAt ?? clock().getTime(),revision:c.revision,precheckId}}}} : s,env)
    let batch = null
    if (!result.off && !result.busy) batch = writeCoverageDigest(home,job,clock().getTime()-2*86400000,{sessions:[],now:clock(),env,name:job,source:'approved-source'}).coverage
    else { try { batch = coverageBatch(home,job,null,env).id } catch {} }

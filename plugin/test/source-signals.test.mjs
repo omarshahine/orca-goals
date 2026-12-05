@@ -28,15 +28,15 @@ function world(count = 1) {
  const enable = (scopes=[scope]) => updateState(w.home,s => configureSignals(s,true,scopes,s.sourceSignals?.revision || 0,{ item:7,event:'fixture-approval' },BOT_ID),w.env)
  return { ...w,orca,reads,enable,change: value => { body=value },deny: code => { unavailable=code },count: value => { total=value } }
 }
-function bindRun(w,job) {
+function bindRun(w,job,{manual=false}={}) {
  const id='fixture-job-session', automationId=`fixture-${job}`, facts=readState(w.home,w.env).health[job]
  w.orca.state.automations=w.orca.state.automations.filter(a=>a.id!==automationId)
  w.orca.state.automations.push({id:automationId,name:`orca-goals: ${job}`,bot:{botId:BOT_ID}})
- w.orca.automationRuns=async key=>key===automationId?[{id:'fixture-run',automationId,chatSessionId:id,status:'running',precheckResult:{stdout:JSON.stringify({precheck:{id:facts.id}})}}]:[]
+ w.orca.automationRuns=async key=>key===automationId?[{id:'fixture-run',automationId,chatSessionId:id,status:'running',trigger:manual?'manual':'scheduled',...(!manual?{precheckResult:{stdout:JSON.stringify({precheck:{id:facts.id}})}}:{})}]:[]
  return {...w,env:{...w.env,ORCA_AGENT_SESSION_ID:id}}
 }
-async function finish(w,job,time=now) {
- const tools = Object.fromEntries(allTools({ ...bindRun(w,job), clock:()=>time }).map(t => [t.name,t.handler]))
+async function finish(w,job,time=now,manual=false) {
+ const tools = Object.fromEntries(allTools({ ...bindRun(w,job,{manual}), clock:()=>time }).map(t => [t.name,t.handler]))
  const collected=await tools.source_signal_collect({job}), reads=w.reads.length
  assert.equal((await tools.source_signal_collect({job})).batch,collected.batch)
  assert.equal(w.reads.length,reads,'one collection phase per job run')
@@ -96,11 +96,14 @@ test('local due checks launch bot-turn collection with independent receipts and 
  assert.equal(hasPendingCoverage(w.home,'study',w.env),false)
  w.change('A manually refreshed synthetic observation.')
 
- const {runNow}=await import('../lib/enroll.mjs'), count=w.reads.length
- assert.equal(await runNow({...w,orca:headless,job:'memory-upkeep'}),'fixture-memory-upkeep')
- assert.equal(w.reads.length,count,'Run now precheck stays local too')
- await finish(w,'memory-upkeep',new Date())
- assert.equal(w.reads.length,count+1,'the launched bot turn performs the read')
+ const {runNow}=await import('../lib/enroll.mjs')
+ for(const job of SIGNAL_JOBS){
+  const count=w.reads.length
+  assert.equal(await runNow({...w,orca:headless,job}),`fixture-${job}`)
+  assert.equal(w.reads.length,count,'Run now precheck stays local too')
+  await finish(w,job,new Date(),true)
+  assert.equal(w.reads.length,count+1,'the manual run has no precheckResult and still performs the scoped read')
+ }
  assert.deepEqual(['SOUL.md','MEMORY.md','AGENTS.md','CLAUDE.md','bot.json'].map(p=>readFileSync(join(w.home,p),'utf8')),originals)
 })
 test('source collection resumes within a provider page across restarts and never claims its unread tail', async () => {
@@ -388,4 +391,24 @@ test('source compaction clears stale offsets and transport references in the sam
  assert.ok(ids.every(id=>!Object.hasOwn(coverage.jobs['memory-upkeep'].offsets,id)))
  assert.equal(coverage.transport.fixture,undefined)
  assert.ok(ids.every(id=>coverage.jobs['memory-upkeep'].consumed[id]))
+})
+
+test('manual source collection rejects another automation and scheduled rows without a matching precheck',async()=>{
+ const w=world();w.enable()
+ await runPrecheck({...w,job:'memory-upkeep',now,force:true})
+ const bound=bindRun(w,'memory-upkeep',{manual:true}), original=w.orca.automationRuns
+ for(const patch of [{automationId:'another-automation'},{trigger:'scheduled'},{trigger:'manual',status:'completed'}]){
+  w.orca.automationRuns=async id=>(await original(id)).map(r=>({...r,...patch}))
+  const tools=Object.fromEntries(allTools({...bound,clock:()=>now}).map(t=>[t.name,t.handler]))
+  await assert.rejects(tools.source_signal_collect({job:'memory-upkeep'}),/automation session/)
+  assert.equal(readState(w.home,w.env).sourceSignals.checked,undefined)
+  assert.equal(w.reads.length,0)
+ }
+ w.orca.automationRuns=original
+ updateState(w.home,s=>({...s,health:{...s.health,'memory-upkeep':{...s.health['memory-upkeep'],metrics:{...s.health['memory-upkeep'].metrics,force:false}}}}),w.env)
+ const tools=Object.fromEntries(allTools({...bound,clock:()=>now}).map(t=>[t.name,t.handler]))
+ await tools.source_signal_collect({job:'memory-upkeep'})
+ assert.equal(readState(w.home,w.env).sourceSignals.checked,undefined,'a manual invocation cannot acknowledge a scheduled precheck')
+ const {completionCheck}=await import('../lib/health.mjs')
+ assert.throws(()=>completionCheck(w.home,'memory-upkeep',null,true,w.env),/source_signal_collect/)
 })
