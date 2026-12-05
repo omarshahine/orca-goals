@@ -7,12 +7,12 @@ import { jobName } from './paths.mjs'
 // model and effort are for Claude bots. agentModels sets other agents, as
 // "copilot=gpt-6.1-sol:high, codex=gpt-6.1-terra:medium"; an agent it does
 // not name runs background jobs on the bot's own model and effort.
-export const DEFAULTS = { model: 'sonnet', effort: 'medium', agentModels: '', nodePath: '', dreamTime: '04:00', studyTime: '04:30', skillReviewDay: 'SU', skillReviewTime: '05:00' }
+export const DEFAULTS = { model: 'sonnet', effort: 'medium', agentModels: '', nodePath: '', dreamTime: '04:00', studyTime: '04:30', skillReviewDay: 'DAILY', skillReviewTime: '05:00' }
 
 export const WEEKDAYS = ['MO', 'TU', 'WE', 'TH', 'FR', 'SA', 'SU']
 
 // System jobs, one automation per bot each (R19): nightly Dream and Study,
-// weekly skill review (KD6). Goal check-ins are per goal.
+// daily skill review for new enrollment. Goal check-ins are per goal.
 export const SYSTEM_JOBS = ['dream', 'study', 'skill-review', 'inbox-delivery']
 export const CHECKIN_JOB = 'goal-checkin'
 export const SLUG = /^[a-z0-9][a-z0-9-]{0,63}$/
@@ -98,8 +98,8 @@ const TRIGGERS = {
   'memory-upkeep': () => 'FREQ=HOURLY;BYMINUTE=15',
   dream: (s) => rrule(s.dreamTime),
   study: (s) => rrule(s.studyTime),
-  // Weekly (KD6): Sunday 05:00 by default, after the night's Dream and Study.
-  'skill-review': (s) => rrule(s.skillReviewTime, s.skillReviewDay),
+  // Daily at 05:00 for new enrollment; a named weekday remains supported.
+  'skill-review': (s) => rrule(s.skillReviewTime, s.skillReviewDay === 'DAILY' ? null : s.skillReviewDay),
   'inbox-delivery': s => s.ordinaryDeliveryTrigger || (s.ordinaryDeliveryLimit === 2 ? 'FREQ=DAILY;BYHOUR=8,16;BYMINUTE=5' : rrule('08:05')),
 }
 

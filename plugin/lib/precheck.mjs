@@ -1,3 +1,4 @@
+import { pruneUpkeepReports } from './reports.mjs'
 import { maintainIdeas } from './idea-lifecycle.mjs'
 import { pruneFeedInteractions } from './feed.mjs'
 // Precheck logic (R20, R23, KTD6, KTD7). Exit 0 runs the job, 1 skips it.
@@ -12,7 +13,7 @@ import { hasPendingCoverage, maintainCoverage, writeCoverageDigest, cachedSessio
 import { writeMirrors } from './mirror.mjs'
 import { JOB_PREFIX, localDate } from './paths.mjs'
 import { readState, updateState } from './state.mjs'
-import { goalItems, publishAllGoalStatus, readGoal, recoverCheckin } from './tools/goals.mjs'
+import { goalItems, publishAllGoalStatus, listGoals, readGoal, recoverCheckin } from './tools/goals.mjs'
 import { leadRecords, publishLeads, renderStudying } from './tools/study.mjs'
 import { trackedPrecheck } from './health.mjs'
 import { deliveryDue } from './inbox.mjs'
@@ -127,6 +128,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
       catch (error) { updateState(home, s => ({ ...s, memoryPublicationError: `Memory view refresh failed: ${error.message}` }), env) }
     }
   }
+  pruneUpkeepReports(home, env, now)
   const automations = await orca.listAutomations()
   const mirrors = writeMirrors(home, botId, automations, { goalItems: goalItems(home, env), env })
   if (job === 'inbox-delivery') {
@@ -160,6 +162,11 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
     const occurrence = cadenceOccurrence(rec, now)
     if (!force && (!occurrence || cadenceCompleted(rec, occurrence))) return { run: false, ...(occurrence && rec.cadenceResult?.result.status === 'blocked' ? { blocked: true } : {}), reason: occurrence ? `cadence already completed${rec.cadenceResult?.result.status === 'blocked' ? `: blocked: ${rec.blocked}` : ''}` : 'no cadence occurrence due', mirrors }
     return { run: true, reason: force ? 'forced' : 'scheduled check-in', mirrors }
+  }
+
+  if (job === 'study' && !force && !backfill && !listGoals(home, env).some(g => g.status === 'active')) {
+    emptyStudy(home, env)
+    return { run: false, reason: 'no active goals for Study', mirrors }
   }
 
   // Activity in a Home Chat Orca has since closed counts too (--all).

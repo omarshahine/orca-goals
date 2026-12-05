@@ -14,6 +14,10 @@ function world() {
  writeFileSync(join(w.home, 'bot.json'), JSON.stringify({ id: BOT_ID, name: w.bot, agent: 'copilot' }))
  return w
 }
+function signalGoal(w) {
+ mkdirSync(join(w.home, 'goals/context-fixture'), { recursive: true })
+ writeFileSync(join(w.home, 'goals/context-fixture/GOAL.md'), '---\ntitle: Legacy project\nkind: project\n---\nRead relevant input.\n')
+}
 function learning(w) {
  mkdirSync(join(w.home, 'goals/fixture'), { recursive: true })
  writeFileSync(join(w.home, 'goals/fixture/GOAL.md'), '---\ntitle: Fixture learning\nkind: learning\nquiz: off\n---\n## Outcome\nUnderstand fixtures.\n')
@@ -33,7 +37,7 @@ test('empty no-signal Study skips with a stable empty projection and structured 
  orca.state.reads[chat.id] = { entries: [] }
  const r = await runPrecheck({ ...w, job: 'study', orca, now })
  assert.equal(r.run, false)
- assert.match(r.reason, /no relevant/)
+ assert.match(r.reason, /no active goals/)
  const projection = readFileSync(join(w.home, 'goals/STUDYING.md'), 'utf8')
  const next = await runPrecheck({ ...w, job: 'study', orca, now: new Date(now.getTime() + 86400000) })
  assert.equal(next.run, false)
@@ -41,7 +45,7 @@ test('empty no-signal Study skips with a stable empty projection and structured 
  assert.equal(readState(w.home, w.env).health.study.status, 'quiet_skip')
 })
 test('Dream and Study share transport reads but not processing receipts', async () => {
- const w = world(); const orca = fakeOrca({ chats: [structuredClone(chat)] })
+ const w = world(); signalGoal(w); const orca = fakeOrca({ chats: [structuredClone(chat)] })
  orca.state.reads[chat.id] = { entries: [{ kind: 'message', role: 'user', text: 'I want to practice fixtures every day.' }] }
  const dream = await runPrecheck({ ...w, job: 'dream', orca, now })
  const study = await runPrecheck({ ...w, job: 'study', orca, now })
@@ -56,7 +60,7 @@ test('Dream and Study share transport reads but not processing receipts', async 
  assert.deepEqual(readState(w.home, w.env).coverage.jobs.study.offsets, {})
 })
 test('agent mail is not a discovery signal, but a human follow-up inside an automation chat is', async () => {
- const w = world(); const orca = fakeOrca({ chats: [structuredClone(chat)] })
+ const w = world(); signalGoal(w); const orca = fakeOrca({ chats: [structuredClone(chat)] })
  orca.state.reads[chat.id] = { entries: [{ kind: 'message', role: 'user', text: '──── From: RUN:FIXTURE (status) ────\nBuild finished.' }] }
  assert.equal((await runPrecheck({ ...w, job: 'study', orca, now })).run, false)
  orca.state.automations.push({ name: 'orca-goals: dream', prompt: 'Run the dream job' })
@@ -69,7 +73,7 @@ test('agent mail is not a discovery signal, but a human follow-up inside an auto
 
 
 test('transport retries failures and refreshes only changed chats', async () => {
- const w = world(); const orca = fakeOrca({ chats: [structuredClone(chat)] })
+ const w = world(); signalGoal(w); const orca = fakeOrca({ chats: [structuredClone(chat)] })
  const first = await runPrecheck({ ...w, job: 'dream', orca, now })
  assert.equal(first.sessions.skipped, 1)
  orca.state.reads[chat.id] = { entries: [{ kind: 'message', role: 'user', text: 'Practice fixtures daily.' }] }
@@ -82,7 +86,7 @@ test('transport retries failures and refreshes only changed chats', async () => 
  assert.equal(orca.calls.filter(c => c[0] === 'agent').length, 3)
 })
 test('a fresh unrelated work outcome remains discovery input without treating its prompt as owner speech', async () => {
- const w = world()
+ const w = world(); signalGoal(w)
  const orca = fakeOrca({ chats: [{ ...chat, title: 'Fixture build run 1', lastAsked: 'Build fixture' }], automations: [{ name: 'Fixture build', prompt: 'Build fixture' }] })
  orca.state.reads[chat.id] = { entries: [{ kind: 'message', role: 'user', text: 'Build fixture' }, { kind: 'message', role: 'assistant', text: 'Fixture work completed; tests pass.' }] }
  const r = await runPrecheck({ ...w, job: 'study', orca, now })
@@ -118,7 +122,7 @@ test('quiet scheduled standing check-ins run independently from Study signals', 
 })
 test('Claude jobs reuse parsed unchanged transcripts with independent coverage', async () => {
  const { claudeProjectDir } = await import('../lib/paths.mjs')
- const w = fakeWorld()
+ const w = fakeWorld(); signalGoal(w)
  const dir = claudeProjectDir(w.home, w.env)
  mkdirSync(dir, { recursive: true })
  writeFileSync(join(dir, 'fixture.jsonl'), JSON.stringify({ type: 'user', timestamp: new Date(at).toISOString(), message: { content: 'Practice fixtures daily.' } }) + '\n')
@@ -132,7 +136,7 @@ test('Claude jobs reuse parsed unchanged transcripts with independent coverage',
 
 
 test('corrupt cached text is reread and force/backfill keep their explicit read behavior', async () => {
- const w = world(); const orca = fakeOrca({ chats: [structuredClone(chat)] })
+ const w = world(); signalGoal(w); const orca = fakeOrca({ chats: [structuredClone(chat)] })
  orca.state.reads[chat.id] = { entries: [{ kind: 'message', role: 'user', text: 'A fixture request.' }] }
  await runPrecheck({ ...w, job: 'dream', orca, now })
  const source = Object.values(readState(w.home, w.env).coverage.sources)[0]
@@ -147,7 +151,7 @@ test('corrupt cached text is reread and force/backfill keep their explicit read 
 
 test('context-only Study acknowledgement stays quiet and healthy after text retention', async () => {
  const { jobHealth } = await import('../lib/health.mjs')
- const w = world(); const orca = fakeOrca({ chats: [structuredClone(chat)] })
+ const w = world(); signalGoal(w); const orca = fakeOrca({ chats: [structuredClone(chat)] })
  orca.state.reads[chat.id] = { entries: [{ kind: 'message', role: 'user', text: '──── From: RUN:FIXTURE (status) ────\nContext only.' }] }
  const first = await runPrecheck({ ...w, job: 'study', orca, now })
  assert.equal(first.run, false)
@@ -274,7 +278,7 @@ test('blocked acknowledgements cannot skip unread ranges or commit a superseded 
 for (const due of [false, true]) test(`a tool-failure block keeps the learning request queued (${due ? 'due review' : 'no due review'})`, async () => {
  const { jobHealth } = await import('../lib/health.mjs')
  const w = world()
- if (due) learning(w)
+ if (due) learning(w); else signalGoal(w)
  const orca = fakeOrca({ chats: [structuredClone(chat)] })
  orca.state.reads[chat.id] = { entries: [{ kind: 'message', role: 'user', text: 'I want to learn fixture ownership this month.' }] }
  const first = await runPrecheck({ ...w, job: 'study', orca, now })
@@ -294,7 +298,7 @@ for (const due of [false, true]) test(`a tool-failure block keeps the learning r
 })
 
 test('Study excludes own-run chats before spending its Orca read budget', async () => {
- const w = world()
+ const w = world(); signalGoal(w)
  const own = Array.from({ length: 40 }, (_, i) => ({ id: `bbbbbbbb-0000-4000-8000-${String(i).padStart(12, '0')}`, title: `orca-goals: dream run ${i}`, lastActivityAt: at + i }))
  const orca = fakeOrca({ chats: [...own, structuredClone(chat)] })
  orca.state.reads[chat.id] = { entries: [{ kind: 'message', role: 'user', text: '──── From: RUN:FIXTURE (status) ────\nNo new learning signal.' }] }

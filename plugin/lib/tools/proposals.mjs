@@ -20,6 +20,7 @@
 // Phase 1 kept a skill proposal's status and evidence inside SKILL.md, with no
 // PROPOSAL.md. Those are read as proposals too, and migrated to the two-file
 // layout when they are refreshed or decided.
+import { validateSkillDraft } from '../skill-pipeline.mjs'
 import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
@@ -394,7 +395,23 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
     },
   }
 
-  return [proposal_write, proposal_decide]
+  const draftSchema = { ...proposal_write.inputSchema, required: ['name', 'description', 'markdown'] }
+  const skill_validate = { name: 'skill_validate', description: 'Read-only static validation of a creator draft. Does not publish, apply, install or grant authority.', inputSchema: draftSchema, handler: validateSkillDraft }
+  const skill_draft = { name: 'skill_draft', description: 'Validate a skill-creator draft backed by repeated work, then queue it for owner review through the existing proposal inbox. Never applies or publishes a skill.', inputSchema: draftSchema, handler: args => {
+    const validation = validateSkillDraft(args)
+    if (!validation.valid) throw new Error(`invalid skill draft: ${validation.errors.join('; ')}`)
+    const body = args.markdown.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').replace(/^\n+/, '')
+    const payload = renderFrontmatter({ name: args.name, description: args.description.trim() }) + '\n' + nl(body)
+    // Recheck evidence on repeats too; a creator never supplies its own authority.
+    checkEvidence(args.work_ids === undefined ? args.evidence : workEvidence(home, args.work_ids, env, clock()), localDate(clock()))
+    const current = readState(home, env).proposals?.[`skills/${args.name}`]
+    const live = readText(join(home, 'skills', args.name, 'SKILL.md'), null)
+    const same = current?.status === 'proposed' && current.payloadHash === hash(payload) && current.baseHash === (live === null ? null : hash(live))
+    const result = same ? { written: [], decision: enqueueProposal(home, skillRef(args.name).rel, skillRef(args.name).key, env, clock()).id, repeated: true } : proposal_write.handler({ ...args, markdown: body, kind: 'skill' })
+    session.lastProposalId = result.decision
+    return { ...result, stage: 'owner-review', validation }
+  } }
+  return [proposal_write, proposal_decide, skill_validate, skill_draft]
 }
 
 function stateOf(home) {

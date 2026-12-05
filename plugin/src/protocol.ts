@@ -37,11 +37,13 @@ export type BotView = {
   messagedToday?: boolean
   awaiting: number
 }
+export type TaskDetail = { job: Job; health: Job['health']; historyAvailable: boolean; historyLabel: string; historyError: string | null; history: { id: string | null; status: string | null; at: string | number | null; finishedAt: string | number | null; error: string | null }[]; decisions: { id: string; kind: string; status: string; item: number | null }[]; grants: { id: string; kind: string; repository: string; issues: number[]; account: string; expires_at: string; used: number; max_actions: number; revoked: string | null; item: number }[]; scope: string }
 export type Overview = { bots: BotView[]; awaiting: number; at: number }
 
 declare module 'orca' {
   interface PluginRequests {
     /** Everything the panel shows, per bot in the Bots setting. Refreshes cron.d mirrors unless refreshMirrors is false. */
+    'mind.task.details': { input: { bot: string; id: string }; output: TaskDetail }
     'mind.overview': { input: { refreshMirrors?: boolean }; output: Overview }
     /** Runs one system job now for one bot (Run now bypasses the precheck; the worker writes the digest first). */
     'mind.feed.interact': { input: { bot: string; id?: string; ids?: string[]; event: 'impression' | 'click' | 'helpful' | 'unhelpful'; visible?: boolean }; output: { recorded: boolean } }

@@ -1,3 +1,4 @@
+import { taskDetails } from './lib/task-details.mjs'
 // orca-goals plugin worker. It never thinks: it runs enrollment, reconcile,
 // pause, resume, run-now and unenroll through the orca CLI (KD7, KTD1), answers the
 // panel through orca.panels.handle and keeps the status bar count (R27, R28).
@@ -226,6 +227,13 @@ export default function activate(orca, deps = {}) {
     })))
     await refreshStatus(o)
     return o
+  })
+
+  orca.panels.handle('mind.task.details', async input => {
+    await runtimeReady
+    const bot = await settingsBot(orca, input?.bot, env)
+    requireRuntime(bot)
+    return taskDetails(botHome(bot, env), input?.id, { env, history: cli.automationRuns ? historyFor : null })
   })
 
   orca.panels.handle('mind.feed.read', async input => { await runtimeReady; const bot = await settingsBot(orca, input?.bot, env); requireRuntime(bot); return feedPage(botHome(bot, env), input, env) })

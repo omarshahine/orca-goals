@@ -26,7 +26,7 @@ import {
   Text,
   type PanelContext
 } from 'orca'
-import type { FeedCard, BotView, Goal, Job, LastRunRef, Overview } from './protocol'
+import type { TaskDetail, FeedCard, BotView, Goal, Job, LastRunRef, Overview } from './protocol'
 
 const view = atom<Overview | null>(null)
 const failure = atom<string | null>(null)
@@ -35,6 +35,7 @@ const notice = atom<string | null>(null)
 let visibility: PanelContext['visible'] | null = null
 const feedViews = atom<Record<string, { cards: FeedCard[]; next_offset: number | null; retained: number }>>({})
 const feedFilters = atom<Record<string, string>>({})
+const taskViews = atom<Record<string, TaskDetail>>({})
 const feedDetails = atom<Record<string, boolean>>({})
 
 function message(err: unknown): string {
@@ -190,12 +191,36 @@ function lastRunText(job: Job, run?: LastRunRef | null): string {
   return job.ours ? 'none yet' : ''
 }
 
+async function showTask(bot: string, id: string): Promise<void> {
+  try { set(taskViews, { ...read(taskViews), [`${bot}:${id}`]: await plugin.request('mind.task.details', { bot, id }) }) }
+  catch (err) { set(notice, `Task details failed: ${message(err)}`) }
+}
+function TaskDetails({ b }: { b: BotView }) {
+  return <Stack>{(b.jobs || []).filter(j => j.ours).map(j => {
+    const detail = read(taskViews)[`${b.bot}:${j.id}`]
+    return <Collapsible key={j.id} title={`Task details: ${j.name}`} defaultOpen={false} onChange={open => { if (open) void showTask(b.bot, j.id) }}>
+      <Stack>
+        <Text>{`Schedule: ${j.schedule || 'unavailable'}; next run: ${j.nextRun || 'unavailable'}`}</Text>
+        {detail ? <Stack>
+          <Text>{detail.scope}</Text>
+          <Text>{`Local health: ${detail.health?.status || 'no local evidence'}${detail.health?.reason ? `: ${detail.health.reason}` : ''}`}</Text>
+          <Text>{detail.historyLabel}</Text>
+          {detail.historyError ? <Text>{detail.historyError}</Text> : null}
+          {detail.history.map((r, i) => <Text key={r.id || String(i)}>{`${r.at || 'Undated'}: ${r.status || 'unknown'}${r.error ? `; ${r.error}` : ''}`}</Text>)}
+          <Text>{`Delivery decisions (latest 20): ${detail.decisions.map(d => `${d.kind}: ${d.status}${d.item ? ` (item #${d.item})` : ''}`).join('; ') || 'none'}`}</Text>
+          <Text>{`Existing action grants: ${detail.grants.map(g => `${g.kind}, ${g.repository}, issues ${g.issues.join(', ')}, ${g.used}/${g.max_actions}, expires ${g.expires_at}${g.revoked ? ', revoked' : ''}; approval item #${g.item}`).join('; ') || 'none'}`}</Text>
+        </Stack> : <Text muted>Open to load bounded history and current local evidence.</Text>}
+      </Stack>
+    </Collapsible>
+  })}</Stack>
+}
+
 function Jobs({ b }: { b: BotView }) {
   const jobs = b.jobs ?? []
   const runs = b.lastRuns ?? {}
   if (!jobs.length) return <Text muted size="sm">No automations mirrored in cron.d yet.</Text>
   return (
-    <Table
+    <Stack><Table
       label="Jobs"
       columns={[
         { key: 'name', label: 'Job' },
@@ -211,7 +236,7 @@ function Jobs({ b }: { b: BotView }) {
           cells: { name: j.name, state: j.enabled ? 'on' : 'off', last: lastRunText(j, run) }
         }
       })}
-    />
+    /><TaskDetails b={b} /></Stack>
   )
 }
 
