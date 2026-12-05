@@ -1,0 +1,79 @@
+import { execFileSync } from 'node:child_process'
+import { readFileSync, existsSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+// These are the only identity-bearing public identifiers approved for this repo.
+const publicIdentifiers = ['https://github.com/omarshahine/orca-goals', 'omarshahine.goals']
+export function scanText(text, denylist = []) {
+  for (const identifier of publicIdentifiers) text = text.replaceAll(identifier, '')
+  const findings = []
+  const add = (rule, offset) => findings.push({ rule, line: text.slice(0, offset).split('\n').length })
+  for (const match of text.matchAll(/[A-Z0-9][A-Z0-9.!#$%&'*+/=?^_`{|}~-]*@([A-Z0-9-]+(?:\.[A-Z0-9-]+)+)/gi)) {
+    if (!/^(example\.(com|org|net)|(?:users\.)?noreply\.github\.com)$/i.test(match[1])) add('email', match.index)
+  }
+  for (const match of text.matchAll(/\/(?:Users|home)\/[\w.-]+/g)) add('home-path', match.index)
+  for (const match of text.matchAll(/(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])/g)) {
+    const octets = match[0].split('.').map(Number)
+    if (octets.some(value => value > 255)) continue
+    const [a, b, c] = octets
+    // Reserve the conventional 10.0.0.0/24 example subnet for synthetic tests.
+    if ((a === 100 && b >= 64 && b <= 127) || (a === 192 && b === 168) ||
+        (a === 172 && b >= 16 && b <= 31) || (a === 10 && !(b === 0 && c === 0))) add('private-ip', match.index)
+  }
+  const lower = text.toLowerCase()
+  for (const word of denylist) {
+    const offset = lower.indexOf(word.toLowerCase())
+    if (offset !== -1) add('denylist', offset)
+  }
+  return findings
+}
+
+export function loadDenylist(env = process.env, root = process.cwd()) {
+  const local = resolve(root, '.personal-data-denylist')
+  const parts = [env.PERSONAL_DATA_DENYLIST ?? '']
+  if (existsSync(local)) {
+    // Refuse a local private list unless Git confirms it cannot be committed normally.
+    execFileSync('git', ['check-ignore', '-q', '--', '.personal-data-denylist'], { cwd: root })
+    parts.push(readFileSync(local, 'utf8'))
+  }
+  return parts.join('\n').split(/\r?\n/).map(word => word.trim()).filter(Boolean)
+}
+
+export function collectPrText(event, git = args => execFileSync('git', args, { encoding: 'utf8' })) {
+  if (!event.pull_request) return []
+  const pr = event.pull_request
+  const sha = /^[a-f0-9]{40,64}$/i
+  if (!sha.test(pr.base?.sha ?? '') || !sha.test(pr.head?.sha ?? '')) throw new Error('Invalid PR range')
+  return [pr.title ?? '', pr.body ?? '', git(['log', '--format=%B', `${pr.base.sha}..${pr.head.sha}`, '--'])]
+}
+
+export function main() {
+  const denylist = loadDenylist()
+  if (!denylist.length) console.log('::notice::PERSONAL_DATA_DENYLIST is absent or empty; running pattern checks only.')
+  const paths = execFileSync('git', ['ls-files', '-z'], { encoding: 'utf8' }).split('\0').filter(Boolean)
+  let count = 0
+  const check = (text, label) => {
+    for (const finding of scanText(text, denylist)) {
+      console.error(`${label}:${finding.line}: ${finding.rule}`)
+      count++
+    }
+  }
+  paths.forEach((path, index) => {
+    if (path === 'LICENSE') return
+    check(path, `tracked filename #${index + 1}`)
+    check(readFileSync(path, 'utf8'), `tracked file #${index + 1}`)
+  })
+  if (process.env.GITHUB_ACTIONS === 'true') {
+    if (!process.env.GITHUB_EVENT_PATH) throw new Error('Missing Actions event payload')
+    const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'))
+    collectPrText(event).forEach((text, index) => check(text, ['PR title', 'PR body', 'PR commit messages'][index]))
+  }
+  if (count) {
+    console.error(`Personal data check failed: ${count} finding(s). Values are omitted for privacy.`)
+    process.exitCode = 1
+  } else console.log('Personal data check passed.')
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  try { main() } catch { console.error('Personal data check could not complete. Check repository and PR range availability.'); process.exitCode = 1 }
+}
