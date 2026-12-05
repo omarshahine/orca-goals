@@ -87,6 +87,18 @@ async function settingsBot(orca, bot, env) {
 export default function activate(orca, deps = {}) {
   const cli = deps.cli || createOrca()
   const env = deps.env || process.env
+  let historyReads = 0
+  const historyWaiters = []
+  async function historyFor(id) {
+    if (historyReads >= 3) await new Promise(resolve => historyWaiters.push(resolve))
+    else historyReads++
+    try { return await cli.automationRuns(id) }
+    finally {
+      const next = historyWaiters.shift()
+      if (next) next()
+      else historyReads--
+    }
+  }
   const expectedRuntime = runtimeStamp(pluginRoot)
   // Only homes carrying existing enrollment consent are eligible. This
   // updates plugin-owned files, never enrolls a bot or edits its schedules.
@@ -184,7 +196,7 @@ export default function activate(orca, deps = {}) {
     await Promise.all(o.bots.flatMap(b => (b.jobs || []).map(async job => {
       let latest = null
       if (job.ours && cli.automationRuns) {
-        try { latest = (await cli.automationRuns(job.id))?.[0] || null }
+        try { latest = (await historyFor(job.id))?.[0] || null }
         catch (err) { job.historyError = err.message }
       }
       if (job.ours) job.health = jobHealth(botHome(b.bot, env), job.key, latest, env)
@@ -196,9 +208,9 @@ export default function activate(orca, deps = {}) {
   orca.panels.handle('mind.run', async (input) => {
     await runtimeReady
     const bot = await settingsBot(orca, input && input.bot, env)
-    requireRuntime(bot)
     const job = input && input.job
     if (!RUN_JOBS.includes(job)) throw Object.assign(new Error(`unknown job: ${job}`), { code: 'bad_job' })
+    requireRuntime(bot)
     return { started: await runNow({ bot, job, orca: cli, env }) }
   })
 

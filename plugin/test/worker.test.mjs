@@ -3,7 +3,43 @@ import { test } from 'node:test'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import activate, { deactivate, enrolledBots, parseBots } from '../worker.mjs'
-import { fakeHost, fakeOrca, fakeWorld } from './helpers.mjs'
+import { BOT_ID, fakeHost, fakeOrca, fakeWorld } from './helpers.mjs'
+
+test('concurrent panel requests cap history reads across all job rows', async () => {
+  const w = fakeWorld()
+  const automations = Array.from({ length: 12 }, (_, i) => ({ id: `test-${i}`, name: `orca-goals: goal-checkin goal-${i}`, bot: { botId: BOT_ID }, enabled: true }))
+  const cli = fakeOrca({ automations })
+  let active = 0
+  let peak = 0
+  let count = 0
+  cli.automationRuns = async id => {
+    count++
+    active++
+    peak = Math.max(peak, active)
+    await new Promise(resolve => setImmediate(resolve))
+    active--
+    if (id === 'test-0') throw new Error('history read failed')
+    return []
+  }
+  mkdirSync(join(w.home, 'mind'), { recursive: true })
+  writeFileSync(join(w.home, 'mind/VERSION'), '0.4.1')
+  const { host, requests } = fakeHost({ bots: w.bot })
+  activate(host, { cli, env: w.env })
+  deactivate()
+  const views = await Promise.all([requests['mind.overview']({}), requests['mind.overview']({})])
+  assert.equal(count, 24)
+  assert.ok(peak <= 3, `history concurrency reached ${peak}`)
+  assert.ok(views.every(view => view.bots[0].jobs.length === 12))
+  assert.ok(views.every(view => view.bots[0].jobs.find(job => job.id === 'test-0').historyError === 'history read failed'))
+})
+
+test('mind.run reports bad_job before checking a stale runtime', async () => {
+  const w = fakeWorld()
+  const { host, requests } = fakeHost({ bots: w.bot })
+  activate(host, { cli: fakeOrca(), env: w.env })
+  deactivate()
+  await assert.rejects(requests['mind.run']({ bot: w.bot, job: 'unknown' }), { code: 'bad_job' })
+})
 
 test('parseBots keeps valid names only', () => {
   assert.deepEqual(parseBots(' AlphaBot, BetaBot ,HelperBot,,../x'), ['AlphaBot', 'BetaBot', 'HelperBot'])

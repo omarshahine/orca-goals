@@ -43,6 +43,7 @@ export function execRunner(bin = findOrca(), timeoutMs = 20000, platform = HOST.
 
 export function createOrca(runner = execRunner()) {
   let historySupported = null
+  let historyProbe = null
   async function call(args) {
     const res = await runner([...args, '--json'])
     let parsed
@@ -56,6 +57,20 @@ export function createOrca(runner = execRunner()) {
       throw new OrcaError(e.code || 'unknown', e.message || 'orca failed', e.data)
     }
     return parsed.result
+  }
+
+  async function readHistory(id) {
+    try {
+      const r = await call(['automations', 'runs', '--id', id, '--limit', '20'])
+      historySupported = true
+      return Array.isArray(r) ? r : r.runs || []
+    } catch (err) {
+      if (/unknown_command|unknown_option|unsupported|not_found/.test(err.code || '')) {
+        historySupported = false
+        return null
+      }
+      throw err
+    }
   }
 
   return {
@@ -79,17 +94,17 @@ export function createOrca(runner = execRunner()) {
     // ledger; transport/consent failures remain visible to the caller.
     async automationRuns(id) {
       if (historySupported === false) return null
-      try {
-        const r = await call(['automations', 'runs', '--id', id, '--limit', '20'])
-        historySupported = true
-        return Array.isArray(r) ? r : r.runs || []
-      } catch (err) {
-        if (/unknown_command|unknown_option|unsupported|not_found/.test(err.code || '')) {
-          historySupported = false
-          return null
+      if (historySupported === null) {
+        if (!historyProbe) historyProbe = { id, promise: readHistory(id) }
+        const probe = historyProbe
+        try {
+          const rows = await probe.promise
+          if (probe.id === id || historySupported === false) return rows
+        } finally {
+          if (historyProbe === probe) historyProbe = null
         }
-        throw err
       }
+      return readHistory(id)
     },
     async createAutomation(args) {
       return (await call(['automations', 'create', ...args])).automation

@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { reconcileRuntime, runtimeStamp } from '../lib/enroll.mjs'
 import { runPrecheck } from '../lib/precheck.mjs'
 import { readState, updateState } from '../lib/state.mjs'
-import { jobHealth, recordPrecheck } from '../lib/health.mjs'
+import { jobHealth, recordPrecheck, trackedPrecheck } from '../lib/health.mjs'
 import { dreamTools } from '../lib/tools/dream.mjs'
 import { BOT_ID, fakeWorld, fakeOrca } from './helpers.mjs'
 import { HOST, fsOps } from '../lib/platform.mjs'
@@ -15,6 +15,55 @@ import activate, { deactivate } from '../worker.mjs'
 import { fakeHost } from './helpers.mjs'
 import { allTools } from '../lib/tools/index.mjs'
 const pluginRoot = fileURLToPath(new URL('..', import.meta.url))
+
+test('failed, blocked and unverified report outcomes outrank partial-input metrics', () => {
+  for (const status of ['failed', 'blocked', 'unverified']) {
+    for (const metrics of [{ skipped: 1 }, { deferred: 2 }, { omittedFrom: Date.now() }]) {
+      const w = fakeWorld()
+      recordPrecheck(w.home, 'dream', null, { started: Date.now(), status: 'quiet_skip', reason: 'Partial input', metrics }, w.env)
+      dreamTools(w).find(t => t.name === 'run_report').handler({ job: 'dream', status: status === 'unverified' ? 'ok' : status, summary: 'Report outcome' })
+      const health = jobHealth(w.home, 'dream', null, w.env)
+      assert.equal(health.status, status)
+      assert.deepEqual(health.metrics, metrics)
+    }
+  }
+})
+
+test('backlog classification uses structured counts, independent of reason wording', async () => {
+  const w = fakeWorld()
+  const result = await trackedPrecheck({ ...w, job: 'study' }, async () => ({ run: false, reason: 'Sources remain unread', sessions: { read: 0, deferred: 3 } }))
+  assert.equal(result.precheck.status, 'unread_backlog')
+  const quiet = await trackedPrecheck({ ...w, job: 'study' }, async () => ({ run: false, reason: 'No budget needed today', sessions: { read: 0, deferred: 0 } }))
+  assert.equal(quiet.precheck.status, 'quiet_skip')
+})
+
+for (const supported of [true, false]) test(`concurrent history calls share one initial probe (supported: ${supported})`, async () => {
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const calls = []
+  const cli = createOrca(async args => {
+    calls.push(args)
+    if (calls.length === 1) await gate
+    return { code: supported ? 0 : 1, stdout: JSON.stringify(supported ? { ok: true, result: { runs: [{ id: args[3] }] } } : { ok: false, error: { code: 'unknown_command', message: 'unsupported' } }) }
+  })
+  const ids = ['one', 'two', 'three', 'four']
+  const pending = Promise.all(ids.map(id => cli.automationRuns(id)))
+  assert.equal(calls.length, 1)
+  release()
+  const results = await pending
+  assert.equal(calls.length, supported ? ids.length : 1)
+  assert.deepEqual(results, supported ? ids.map(id => [{ id }]) : ids.map(() => null))
+})
+
+test('a shared history probe failure remains visible and can be retried', async () => {
+  let calls = 0
+  const cli = createOrca(async () => ({ code: ++calls === 1 ? 1 : 0, stdout: JSON.stringify(calls === 1 ? { ok: false, error: { code: 'consent_required', message: 'consent required' } } : { ok: true, result: { runs: [] } }) }))
+  const attempts = await Promise.allSettled([cli.automationRuns('one'), cli.automationRuns('two')])
+  assert.equal(calls, 1)
+  assert.ok(attempts.every(attempt => attempt.status === 'rejected' && attempt.reason.code === 'consent_required'))
+  assert.deepEqual(await cli.automationRuns('one'), [])
+  assert.equal(calls, 2)
+})
 
 test('manual backfill preserves scheduled-run health and cannot create a missing report', async () => {
   const w = fakeWorld()

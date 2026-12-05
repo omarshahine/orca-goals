@@ -28,7 +28,7 @@ export async function trackedPrecheck(opts, run) {
   recordPrecheck(home, job, goal, { ...base, status: 'prechecking', reason: 'collecting inputs' }, env)
   try {
     const result = await run()
-    const status = result.run ? 'awaiting_report' : /budget/.test(result.reason) ? 'unread_backlog' : 'quiet_skip'
+    const status = result.run ? 'awaiting_report' : result.sessions?.deferred > 0 ? 'unread_backlog' : 'quiet_skip'
     const facts = recordPrecheck(home, job, goal, { ...base, status, reason: result.reason, elapsedMs: Date.now() - started, metrics: { ...(result.sessions || {}), digestBytes: result.digest ? Buffer.byteLength(readText(result.digest.path, ''), 'utf8') : 0, omittedFrom: result.digest?.omittedFrom ?? null } }, env)
     return { ...result, precheck: facts }
   } catch (err) {
@@ -66,7 +66,9 @@ export function jobHealth(home, key, run = null, env = process.env, now = Date.n
   }
   if (facts?.status === 'awaiting_report' && now - facts.started > 3600000) return { ...facts, status: 'missing_report', reason: 'No final report after one hour; inspect Orca run history' }
   if (facts?.status === 'prechecking' && now - facts.started > 60000) return { ...facts, status: 'timeout', reason: 'Precheck did not finish within one minute' }
-  if (facts?.metrics?.skipped) return { ...facts, status: 'source_failure', reason: `${facts.metrics.skipped} chat(s) could not be read; ${facts.reason}` }
-  if (facts?.metrics?.deferred || facts?.metrics?.omittedFrom) return { ...facts, status: 'unread_backlog', reason: `Unread input remains; ${facts.reason}` }
+  if (['ok', 'no_change', 'quiet_skip'].includes(facts?.status)) {
+    if (facts.metrics?.skipped) return { ...facts, status: 'source_failure', reason: `${facts.metrics.skipped} chat(s) could not be read; ${facts.reason || ''}` }
+    if (facts.metrics?.deferred || facts.metrics?.omittedFrom) return { ...facts, status: 'unread_backlog', reason: `Unread input remains; ${facts.reason || ''}` }
+  }
   return facts
 }

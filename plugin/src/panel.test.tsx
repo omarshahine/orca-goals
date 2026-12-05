@@ -6,6 +6,16 @@ import * as panelModule from './panel'
 let panel: TestPanel | undefined
 afterEach(() => panel?.unmount())
 
+test('health without a reason does not display undefined', async () => {
+  const view = structuredClone(pendingBot)
+  view.bots[0].jobs![0].health = { status: 'ok' }
+  const host = mockHost({ requests: { 'mind.overview': () => view } })
+  panel = await mount(panelModule, { host })
+  assert.ok(panel.find({ text: /ok 2026-11-29/ }))
+  assert.ok(!panel.find({ text: /undefined/ }))
+  assert.deepEqual(panel.errors, [])
+})
+
 test('job health retains the run date and bounds multiline report summaries', async () => {
   const view = structuredClone(pendingBot)
   view.bots[0].jobs![0].health = { status: 'ok', reason: 'Short outcome. ' + 'A'.repeat(200) + '\n' + 'Long detail. '.repeat(2000) + 'Hidden final detail.' }

@@ -142,9 +142,10 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
           clock,
           onProgress,
         })
+  const sessionMetrics = sessions ? { read: sessions.readCount, skipped: sessions.skipped, deferred: sessions.deferred, automationRuns: sessions.automationRuns } : null
   // The budget ran out before any chat was read: there is nothing to digest,
   // so skip and try again next time (the watermark stays).
-  if (sessions && sessions.deferred && sessions.readCount === 0 && !bf) return { run: false, reason: `read budget spent, ${sessions.deferred} chat(s) unread`, mirrors }
+  if (sessions && sessions.deferred && sessions.readCount === 0 && !bf) return { run: false, reason: `read budget spent, ${sessions.deferred} chat(s) unread`, mirrors, sessions: sessionMetrics }
   const digest = writeDigest(home, since, { now, env, name: OWN_DIGEST.has(job) ? job : null, sessions, base: bf ? bf.text : null })
   // The watermark moves only when the run reports success (run_report), so a
   // failed run's day is picked up by the next digest. What is not in this
@@ -175,7 +176,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
     env,
   )
   const reason = backfill ? 'backfill' : bf ? 'after backfill' : activity <= watermark ? 'forced' : 'new activity'
-  return { run: true, reason, mirrors, digest, activity, pending, pendingRead, sessions: sessions ? { read: sessions.readCount, skipped: sessions.skipped, deferred: sessions.deferred, automationRuns: sessions.automationRuns } : null }
+  return { run: true, reason, mirrors, digest, activity, pending, pendingRead, sessions: sessionMetrics }
 }
 
 // A backfill window: "30d", "48h" or an ISO date. Returns the start in ms.
