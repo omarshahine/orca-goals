@@ -25,7 +25,7 @@ import {
   Text,
   type PanelContext
 } from 'orca'
-import type { BotView, Job, LastRunRef, Overview } from './protocol'
+import type { BotView, Goal, Job, LastRunRef, Overview } from './protocol'
 
 const view = atom<Overview | null>(null)
 const failure = atom<string | null>(null)
@@ -83,7 +83,7 @@ function Awaiting({ b }: { b: BotView }) {
   return (
     <List label={`Awaiting the owner (${b.awaiting})`}>
       {leads.map((l) => (
-        <ListItem key={`lead:${l.id}`} icon="lightbulb" title={l.title} description={l.snoozed && l.snoozeUntil ? `Snoozed until ${new Date(l.snoozeUntil).toLocaleDateString()}. goals/LEADS.md` : `Lead to confirm, reject or defer${l.confidence ? `, ${l.confidence} confidence` : ''}. goals/LEADS.md`} />
+        <ListItem key={`lead:${l.id}`} icon="lightbulb" title={l.title} description={l.closedGoal ? `Goal ${l.closedGoal} is closed; this lead returns to the global inbox. Posted asks and owner-chat lead controls remain available. goals/LEADS.md` : l.snoozed && l.snoozeUntil ? `Snoozed until ${new Date(l.snoozeUntil).toLocaleDateString()}. goals/LEADS.md` : `Lead to confirm, reject or defer${l.confidence ? `, ${l.confidence} confidence` : ''}. goals/LEADS.md`} />
       ))}
       {proposals.map((p) => (
         <ListItem key={`proposal:${p.path}`} icon="file-text" title={p.kind === 'skill' ? `Skill: ${p.title}` : `${p.kind === 'soul' ? 'SOUL.md' : 'USER-CORE.md'}: ${p.title}`} description={`Proposal${p.date ? ` from ${p.date}` : ''}. ${p.path}`} />
@@ -98,12 +98,10 @@ function Awaiting({ b }: { b: BotView }) {
   )
 }
 
-function Goals({ b }: { b: BotView }) {
-  const goals = b.goals ?? []
-  if (!goals.length) return null
+function GoalTable({ goals, label = 'Goals' }: { goals: Goal[]; label?: string }) {
   return (
     <Table
-      label="Goals"
+      label={label}
       columns={[
         { key: 'goal', label: 'Goal' },
         { key: 'item', label: 'Item', width: 'xs' },
@@ -111,9 +109,26 @@ function Goals({ b }: { b: BotView }) {
       ]}
       rows={goals.map((g) => ({
         key: g.slug,
-        cells: { goal: g.title, item: g.item ? `#${g.item}` : 'none', status: g.status === 'paused' ? 'paused, cadence saved' : g.blocked ? `${g.status}, blocked` : g.checkin ? `${g.status}, check-ins on` : g.status }
+        cells: { goal: `${g.title}${g.parent ? ` (child of ${g.parent})` : ''}${g.openChildren?.length ? `; remaining child work: ${g.openChildren.map(c => `${c.title} (${c.status})`).join(', ')}` : ''}`, item: g.item ? `#${g.item}` : 'none', status: `${g.completion ? 'completed' : g.status === 'paused' ? 'paused, cadence saved' : g.blocked ? `${g.status}, blocked` : g.checkin ? `${g.status}, check-ins on` : g.status}${g.muted ? ', notifications muted' : ''}` }
       }))}
     />
+  )
+}
+
+function Goals({ b }: { b: BotView }) {
+  const goals = b.goals ?? []
+  if (!goals.length) return null
+  const completed = goals.filter(g => g.completion && !g.openChildren?.length)
+  const current = goals.filter(g => !g.completion || g.openChildren?.length)
+  return (
+    <Stack>
+      {current.length > 0 && <GoalTable goals={current} />}
+      {completed.length > 0 && (
+        <Collapsible title={`Completed goals (${completed.length})`} defaultOpen={false}>
+          <GoalTable goals={completed} label="Completed goals" />
+        </Collapsible>
+      )}
+    </Stack>
   )
 }
 

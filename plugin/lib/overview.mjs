@@ -30,7 +30,8 @@ function cap(text) {
 // Leads come from the bot's versioned state (U9, lib/tools/study.mjs), the
 // record LEADS.md is projected from. An open lead still waits for the owner.
 export function readPanelLeads(home, env = process.env, now = new Date()) {
-  return readLeads(home, env).map((l) => ({ id: l.id, title: l.statement, status: l.status, confidence: l.confidence, open: l.status === 'open', snoozeUntil: l.snoozeUntil || null, snoozed: l.snoozeUntil > now.getTime() }))
+  const state = readState(home, env)
+  return readLeads(home, env).map((l) => ({ closedGoal: l.releasedFromGoal || (l.goal && state.goals?.[l.goal]?.status === 'closed' ? l.goal : null), id: l.id, title: l.statement, status: l.status, confidence: l.confidence, open: l.status === 'open', snoozeUntil: l.snoozeUntil || null, snoozed: l.snoozeUntil > now.getTime() }))
 }
 
 // Goals: the state record joined with the owner's GOAL.md (U8, lib/tools/goals.mjs).
@@ -46,6 +47,10 @@ export function readGoals(home, env = process.env) {
     checkpoint: g.checkpoint,
     checkin: g.checkin,
     blocked: g.blocked,
+    parent: g.parent,
+    completion: g.completion,
+    muted: g.muted,
+    openChildren: g.openChildren,
     noItem: g.flags.includes('no-item'),
   }))
 }
@@ -117,7 +122,7 @@ export function botOverview(bot, { env = process.env, now = new Date(), expected
   let goals = []
   try {
     leads = readPanelLeads(home, env, now).filter((l) => l.open)
-    goals = readGoals(home, env).filter((g) => ['active', 'paused'].includes(g.status))
+    goals = readGoals(home, env).filter((g) => (['active', 'paused'].includes(g.status) || g.completion || g.openChildren?.length))
   } catch {}
   const proposals = pendingProposals(home)
   const today = localDate(now)

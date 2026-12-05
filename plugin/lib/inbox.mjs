@@ -25,7 +25,13 @@ function sent(home, state, day) {
   return Boolean(state.deliveryReceipts?.[day] || state.lastMessageDate === day || existsSync(join(home, `mind/messages/${day}.sent`)))
 }
 
-export function sourceCurrent(home, state, entry, env, now) {
+const mutedForDelivery = (state, entry) => entry.kind !== 'retirement' && entry.goal && state.goals?.[entry.goal]?.muted === true
+
+export function sourceCurrent(home, state, entry, env, now, forAnswer = false) {
+  if (!forAnswer && entry.goal && entry.kind !== 'retirement') {
+    const goal = state.goals?.[entry.goal]
+    if (!goal || !['active', 'paused'].includes(goal.status)) return false
+  }
   const source = entry.source
   if (!source) return true
   if (source.kind === 'lead') {
@@ -59,14 +65,35 @@ export function enqueueDecision(home, input, env = process.env, now = new Date()
   for (const [field, max] of [['subject', 200], ['body', 4000]]) {
     if (typeof input[field] !== 'string' || !input[field].trim() || input[field].length > max) throw new Error(`inbox ${field} is required (maximum ${max})`)
   }
-  const id = hash(input.identity || JSON.stringify([input.kind, input.source || null, input.subject.trim(), input.body.trim()])).slice(0, 32)
-  const existing = readState(home, env).inbox?.[id]
-  if (existing) return { ...existing, enqueued: false }
-  const entry = { id, kind: input.kind, source: input.source || null, subject: input.subject.trim(), body: input.body.trim(), status: 'pending', createdAt: now.getTime(), priority: PRIORITY[input.kind] }
+  const state = readState(home, env)
+  if (input.goal !== undefined && (typeof input.goal !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(input.goal) || !Object.hasOwn(state.goals || {}, input.goal))) throw new Error('inbox goal must name an existing goal')
+  const goal = input.goal || null
+  const identity = input.identity || JSON.stringify([input.kind, input.source || null, input.subject.trim(), input.body.trim()])
+  const id = hash(identity).slice(0, 32)
+  const existing = state.inbox?.[id]
+  if (existing) return { ...(goal ? linkDecisionGoal(home, existing.id, goal, env) : existing), enqueued: false }
+  const entry = { id, kind: input.kind, source: input.source || null, subject: input.subject.trim(), body: input.body.trim(), status: 'pending', createdAt: now.getTime(), priority: PRIORITY[input.kind], ...(goal ? { goal } : {}) }
   let enqueued = false
-  updateState(home, s => { enqueued = !s.inbox?.[id]; return enqueued ? { ...s, inbox: { ...(s.inbox || {}), [id]: entry } } : s }, env)
+  updateState(home, s => {
+    enqueued = !s.inbox?.[id]
+    if (!enqueued) return s
+    return { ...s, inbox: { ...(s.inbox || {}), [id]: entry } }
+  }, env)
   writeInHome(home, bodyPath(id), contextFor(entry) + '\n', env)
-  return { ...readState(home, env).inbox[id], enqueued }
+  const saved = readState(home, env).inbox[id]
+  return { ...(goal && saved.goal !== goal ? linkDecisionGoal(home, id, goal, env) : saved), enqueued }
+}
+
+// Existing cards are references. Only enqueueDecision can assign a goal at creation.
+export function linkDecisionGoal(home, id, goal, env = process.env) {
+  const state = readState(home, env)
+  const entry = state.inbox?.[id]
+  const current = typeof goal === 'string' && Object.hasOwn(state.goals || {}, goal) ? state.goals[goal] : null
+  if (!entry) return { id, linkWarning: `Suggestion ${id} is unavailable; reference from goal ${goal} was skipped.` }
+  if (!current) return { ...entry, linkWarning: `Suggestion ${id}: unknown goal ${goal}; reference skipped.` }
+  if (entry.goal === goal) return entry
+  if (entry.goal) return { ...entry, linkWarning: `Suggestion ${id} belongs to goal ${entry.goal}; goal ${goal} keeps it as a reference without moving its ask.` }
+  return { ...entry, linkWarning: `Suggestion ${id} is a reference for ${current.status === 'closed' ? 'closed ' : ''}goal ${goal}; it stays in the global inbox (${entry.status}).` }
 }
 
 export function enqueueLead(home, lead, env = process.env, now = new Date()) {
@@ -109,7 +136,7 @@ export function seedRetirementInbox(home, env = process.env, now = new Date()) {
 export function pendingDecisions(home, env = process.env, now = new Date()) {
   const state = readState(home, env)
   return Object.values(state.inbox || {}).filter(entry => entry.status === 'pending' &&
-    (!entry.snoozeUntil || entry.snoozeUntil <= now.getTime()) && sourceCurrent(home, state, entry, env, now))
+    (!entry.snoozeUntil || entry.snoozeUntil <= now.getTime()) && sourceCurrent(home, state, entry, env, now) && !mutedForDelivery(state, entry))
     .sort(byPriority)
 }
 
@@ -136,7 +163,7 @@ export function prepareDelivery(home, env = process.env, now = new Date()) {
     for (const [id, entry] of Object.entries(inbox)) {
       if (entry.status === 'pending' && (!entry.snoozeUntil || entry.snoozeUntil <= now.getTime()) && !sourceCurrent(home, s, entry, env, now)) inbox[id] = { ...entry, status: 'stale' }
     }
-    const entry = Object.values(inbox).filter(e => e.status === 'pending' && (!e.snoozeUntil || e.snoozeUntil <= now.getTime()) && sourceCurrent(home, s, e, env, now))
+    const entry = Object.values(inbox).filter(e => e.status === 'pending' && (!e.snoozeUntil || e.snoozeUntil <= now.getTime()) && sourceCurrent(home, s, e, env, now) && !mutedForDelivery(s, e))
       .sort(byPriority)[0]
     if (!entry) return { ...s, inbox }
     reserved = { id: entry.id, token: randomUUID(), day, until: now.getTime() + LEASE_MS, running: false }
@@ -178,7 +205,7 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
   try {
     let state = readState(home, env)
     let entry = state.inbox[reservation.id]
-    if (!sourceCurrent(home, state, entry, env, now)) return { status: 'hold' }
+    if (!sourceCurrent(home, state, entry, env, now) || mutedForDelivery(state, entry)) return { status: 'hold' }
     const botId = readJson(join(home, 'bot.json'), {}).id
     if (typeof botId !== 'string' || !botId) throw new Error('bot identity unavailable')
     const spec = askFor(entry, botId)
@@ -212,7 +239,7 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
       if (!Number.isInteger(shown.item?.version)) throw new Error('item version unavailable; refusing an unguarded ask')
       state = readState(home, env)
       entry = state.inbox[entry.id]
-      if (!sourceCurrent(home, state, entry, env, now) || state.deliveryReservation?.token !== token || state.paused || sent(home, state, localDate(now))) throw new Error('decision changed before delivery')
+      if (!sourceCurrent(home, state, entry, env, now) || mutedForDelivery(state, entry) || state.deliveryReservation?.token !== token || state.paused || sent(home, state, localDate(now))) throw new Error('decision changed before delivery')
       updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], posting: { version: shown.item.version, at: now.getTime() } } } }), env)
       await orca.call(['bot', 'item', 'set', String(item), '--expected-version', String(shown.item.version), '--status', 'needs-you', '--comment-file', file, '--ask', spec.question, ...spec.options.flatMap(option => ['--option', option])])
       events = await itemEvents(orca, item)
@@ -255,7 +282,7 @@ export async function resolveDecision({ home, id, orca, env = process.env, now =
     if (current?.status !== 'delivered' || current.askEvent !== entry.askEvent) throw new Error('decision changed while reading its answer')
     const lead = entry.source?.kind === 'lead' && s.leads?.[entry.source.id]
     const identityDecision = lead && lead.status === 'open' && lead.statement === JSON.parse(entry.source.snapshot)[0] && ['No', 'Not now'].includes(answer.answer)
-    if (!identityDecision && !sourceCurrent(home, s, entry, env, now)) {
+    if (!identityDecision && !sourceCurrent(home, s, entry, env, now, true)) {
       if (entry.source?.kind !== 'retirement') throw new Error('the suggestion changed; ask about the current version instead')
       status = 'stale'
       return { ...s, inbox: { ...s.inbox, [id]: { ...current, status, staleReason: 'Goal changed after retirement was proposed' } } }
