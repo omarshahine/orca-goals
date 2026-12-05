@@ -27,6 +27,19 @@ const jobs = [
 
 export const emptyBot: Overview = { bots: [{ ...base('Testbot'), enrolled: false, version: null }], awaiting: 0, at: 0 }
 
+export const unhealthyBot: Overview = {
+  bots: [{
+    ...base('Testbot'),
+    version: '0.4.1',
+    expectedRuntime: '1.0.0+example',
+    runtimeCompatible: false,
+    runtimeError: 'Interrupted copy',
+    jobs: [{ ...jobs[0], health: { status: 'missing_report', reason: 'Automation finished without run_report' } }]
+  }],
+  awaiting: 0,
+  at: 0
+}
+
 export const pendingBot: Overview = {
   bots: [
     {

@@ -18,12 +18,25 @@ The **Background mind on this host** panel shows pending leads, proposals, goals
 ## Install and enroll
 
 ```sh
-orca plugin install https://github.com/omarshahine/orca-goals
+orca plugin install omarshahine/orca-goals --ref main
 ```
 
 Review the requested access. Run the exact approval command Orca returns, including its `--approve <fingerprint>` value. This plugin runs trusted code with your account's filesystem and CLI access.
 
-In Orca's plugin settings, set **Bots** to the comma-separated names of the bots you want to enroll. Run **orca-goals: Enroll or reconcile bots** from the command palette. Reconcile again after upgrading the plugin or moving Node; it refreshes each bot's copied runtime and jobs while preserving its records and pause state.
+The installed key is `omarshahine.goals`. The repository and display name remain orca-goals. Orca reserves manifest IDs starting with `orca-` for official catalog plugins, so this plugin uses the ID `goals`. Select `--ref main` to follow merged changes, rather than an older version tag. Update nightly with `orca plugin update omarshahine.goals`; review any new access request Orca returns.
+
+In Orca's plugin settings, set **Bots** to the comma-separated names of the bots you want to enroll. Run **orca-goals: Enroll or reconcile bots** from the command palette. On activation, the plugin refreshes code and job templates for already enrolled bots. It preserves their owner files, approvals, pause state and schedules. Reconcile after moving Node or to retry an interrupted runtime upgrade.
+
+### Migrate an existing development install
+
+Before switching, unload the old development folder with `orca plugin dev unload <old-folder>`. Do not unenroll the bots or uninstall their runtime. From this checkout, preview the settings migration, then apply it using the same directory:
+
+```sh
+node plugin/scripts/migrate-settings.mjs --user-data "<Orca user-data directory>"
+node plugin/scripts/migrate-settings.mjs --user-data "<Orca user-data directory>" --apply
+```
+
+Use the Orca host's actual user-data directory (the directory containing `plugins-data`). The script copies only `plugins-data/local.orca-goals/settings.json` to `plugins-data/omarshahine.goals/settings.json`. It preserves the source, refuses conflicting destination settings and safely resumes after interruption. It does not copy approvals or change bots, automations or MCP registrations. If no legacy settings file exists, there are no saved overrides to copy; the new plugin defaults to already enrolled bots. Install from Git using the command above and review its new identity's approval request. Keep the bot MCP name `orca-goals`, existing automation names and Markdown paths unchanged. These are independent of the installed plugin key.
 
 The default, `@enrolled`, manages bots that already have an orca-goals runtime in their home. A new installation has none selected; an upgrade keeps controls for previously enrolled bots even if their names were never saved in settings. Explicitly saved names take precedence, and an empty setting selects no bots. Unenroll bots before removing them from the selection.
 
@@ -53,6 +66,8 @@ node plugin/scripts/enroll.mjs --bot MyBot --apply
 Saved settings on existing installations remain in effect. Goal check-ins use the configured background model and effort. Use the palette's Pause, Resume and Run now commands as needed.
 
 ## Operations and recovery
+
+Job health distinguishes quiet skips, unread input, failed reads, consent failures, timeouts and missing final reports. The panel shows the copied runtime stamp and flags an incomplete upgrade. Older reports remain visible as report-only evidence when structured history is unavailable. Background tools count recovered errors in the current MCP session. Dream and Study must write their required artifacts before reporting success, or explicitly report `no_change: true` after reviewing the evidence. A report without a matching precheck is unverified.
 
 Prechecks normally read within a time budget and catch up across runs. For Codex or Copilot bots, the first Dream and Study look back 48 hours; Skill review looks back seven days. If you need older context, run a one-time backfill from a source checkout on the bot's host:
 

@@ -226,7 +226,7 @@ test('the study precheck gates on its own watermark, writes its own digest and r
 
   const t = Object.fromEntries(allTools({ bot, home, clock, session: {} }).map((x) => [x.name, x.handler]))
   const before = readState(home).watermarks.dream
-  t.run_report({ job: 'study', status: 'ok', summary: 'done' })
+  t.run_report({ job: 'study', status: 'ok', no_change: true, summary: 'done' })
   assert.equal(readState(home).watermarks.study, T0 + 100)
   assert.equal(readState(home).watermarks.dream, before)
   assert.ok(existsSync(join(home, 'mind/reports/2026-11-30-study.md')))

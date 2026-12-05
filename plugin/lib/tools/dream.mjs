@@ -9,6 +9,7 @@ import { botCommandLine, botShell, displayCommand } from '../platform.mjs'
 import { localDate } from '../paths.mjs'
 import { parseReportName, reportBase } from '../reports.mjs'
 import { updateState } from '../state.mjs'
+import { completionCheck, healthKey } from '../health.mjs'
 
 export const DREAM_SECTIONS = ['Portrait of the owner', 'How to work with the owner', 'Current frictions', 'Relationship guidance', 'Interactions to repair']
 export const CITATION = /\[(chat|item|memory|digest|journal|run):[^\]\s][^\]]*\]/
@@ -127,16 +128,19 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
         goal: { type: 'string', description: 'goal slug (goal-checkin only)' },
         status: { type: 'string', enum: ['ok', 'blocked', 'failed'] },
         summary: { type: 'string' },
+        no_change: { type: 'boolean', description: 'Explicitly confirm required artifacts need no update after reviewing the evidence.' },
         forget: { type: 'array', items: { type: 'string' }, description: 'exact MEMORY.md fact text that looks stale or wrong' },
         message: { type: 'object', properties: { kind: { type: 'string', enum: MESSAGE_KINDS }, subject: { type: 'string' }, body: { type: 'string' } } },
       },
       required: ['job', 'status', 'summary'],
     },
-    handler: ({ job, goal, status, summary, forget, message }) => {
+    handler: ({ job, goal, status, summary, forget, message, no_change = false }) => {
       if (!JOB_NAMES.includes(job)) throw new Error(`unknown job: ${job}`)
       if (job === 'goal-checkin' && (typeof goal !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(goal))) throw new Error('goal-checkin reports need the goal slug')
       if (!['ok', 'blocked', 'failed'].includes(status)) throw new Error('status must be ok, blocked or failed')
       str(summary, 'summary', 20000)
+      if (typeof no_change !== 'boolean') throw new Error('no_change must be boolean')
+      const verified = status === 'ok' && completionCheck(home, job, goal, no_change, env)
       const now = clock()
       const d = today(now)
       const forgets = (Array.isArray(forget) ? forget : []).filter((f) => typeof f === 'string' && f.trim()).map((f) => displayCommand(['bot', 'memory', 'forget', '--fact', f.trim(), '--bot', bot]))
@@ -217,6 +221,11 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       if (top > 0) rel = `${base}~${top + 1}.md`
       for (let i = top + 2; existsSync(resolveWritable(home, rel, env)); i++) rel = `${base}~${i}.md`
       writeInHome(home, rel, lines.join('\n'), env)
+      updateState(home, s => {
+        const key = healthKey(job, goal)
+        const healthStatus = status !== 'ok' ? status : no_change ? 'no_change' : verified ? 'ok' : 'unverified'
+        return { ...s, health: { ...(s.health || {}), [key]: { ...(s.health?.[key] || { started: now.getTime() }), finished: now.getTime(), status: healthStatus, reason: summary.trim(), report: rel, retries: session.toolErrors || 0 } } }
+      }, env)
       return { report: rel, message: decision, ...(send ? { command: send, shell } : {}), forget: forgets }
     },
   }

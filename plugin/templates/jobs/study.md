@@ -6,6 +6,8 @@ Studying tracks what the owner is learning, not what you are learning. Work quie
 
 ## Read
 
+Before your first tool call, discover the orca-goals tools and load each tool's input schema. Never guess required fields. A minimal empty Study write is `study_write({"goals":[]})`; inspect the schema before supplying topics.
+
 1. `mind/digest/YYYY-MM-DD-study.md` for today's date. The precheck wrote it: your chats since the last Study, text only.
 2. The active learning goals: call `goal_search` (any query, for example `learning`) and take the goals in `active` whose `kind` is `learning`; each one lists its `quiz` flag. For each, read `goals/<slug>/STATUS.md` (status, current state, checkpoint, kept by the tools), `goals/<slug>/GOAL.md` (the owner's title, outcome and working notes) and `notes.md`.
 3. `goals/STUDYING.md` and `goals/LEADS.md`, if they exist.
@@ -21,6 +23,7 @@ Studying tracks what the owner is learning, not what you are learning. Work quie
    Keep topics that still hold. The prompts stay in the file. Never quiz the owner in chat unless their GOAL.md says `quiz: on`; you cannot turn it on, only the owner can.
 2. `lead_upsert`: for each goal you infer from what the owner does but that has no goal folder yet. Give a `confidence` (`low`, `medium`, `high`), cited `evidence`, what would confirm it (`confirm_if`) and what would reject it (`reject_if`). A lead is only a lead: never create a goal or an item from it. If the tool says a lead was rejected, leave it rejected and do not raise it again.
 3. Last, `run_report` with job `study`, your status and a short summary.
+   Use `no_change: true` only after checking that STUDYING.md needs no update; otherwise an `ok` report requires a fresh Study write. Example: `run_report({"job":"study","status":"ok","summary":"No learning updates.","no_change":true})`.
    - Add `message` with kind `lead` only for a new lead at `medium` or `high` confidence that the owner should confirm. If the answer is `send`, run the returned `command` once in the shell the answer names (`shell`: bash, or PowerShell on Windows). If it is `hold`, send nothing; the lead waits in LEADS.md.
 
 ## Never

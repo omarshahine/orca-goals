@@ -25,7 +25,7 @@ import {
   Text,
   type PanelContext
 } from 'orca'
-import type { BotView, Overview } from './protocol'
+import type { BotView, Job, LastRunRef, Overview } from './protocol'
 
 const view = atom<Overview | null>(null)
 const failure = atom<string | null>(null)
@@ -113,6 +113,17 @@ function Goals({ b }: { b: BotView }) {
   )
 }
 
+function lastRunText(job: Job, run?: LastRunRef | null): string {
+  if (job.health) {
+    const retries = job.health.retries ? ` (${job.health.retries} tool retries)` : ''
+    const history = job.historyError ? `; history unavailable: ${job.historyError}` : ''
+    return `${job.health.status}: ${job.health.reason}${retries}${history}`
+  }
+  if (job.historyError) return `History unavailable: ${job.historyError}`
+  if (run) return `${run.status} ${run.date} (report only)`
+  return job.ours ? 'none yet' : ''
+}
+
 function Jobs({ b }: { b: BotView }) {
   const jobs = b.jobs ?? []
   const runs = b.lastRuns ?? {}
@@ -131,7 +142,7 @@ function Jobs({ b }: { b: BotView }) {
         const run = j.lastRun ?? (j.key ? runs[j.key] : undefined)
         return {
           key: j.id,
-          cells: { name: j.name, state: j.enabled ? 'on' : 'off', last: run ? `${run.status} ${run.date}` : j.ours ? 'none yet' : '' }
+          cells: { name: j.name, state: j.enabled ? 'on' : 'off', last: lastRunText(j, run) }
         }
       })}
     />
@@ -161,6 +172,11 @@ function BotSection({ b, open }: { b: BotView; open: boolean }) {
         {b.mirrorError ? (
           <Callout tone="warning" title="Mirrors not refreshed">
             {b.mirrorError}
+          </Callout>
+        ) : null}
+        {b.runtimeCompatible === false || b.runtimeError ? (
+          <Callout tone="warning" title="Runtime upgrade needed">
+            {`Installed: ${b.version ?? 'missing'}. Plugin expects: ${b.expectedRuntime ?? 'unknown'}. ${b.runtimeError ?? ''} Run Enroll or reconcile bots before starting a job.`}
           </Callout>
         ) : null}
         <Row gap="xs" wrap>

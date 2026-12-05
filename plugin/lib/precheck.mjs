@@ -8,6 +8,7 @@ import { JOB_PREFIX } from './paths.mjs'
 import { readState, updateState } from './state.mjs'
 import { goalItems, publishAllGoalStatus, readGoal } from './tools/goals.mjs'
 import { leadRecords, publishLeads } from './tools/study.mjs'
+import { trackedPrecheck } from './health.mjs'
 
 // Jobs gated on chat activity, each with its own watermark and digest.
 export const ACTIVITY_JOBS = ['dream', 'study', 'skill-review']
@@ -68,7 +69,11 @@ function pendingBackfill(state, job, watermark, home) {
 // with no time budget (run by hand, outside Orca's 60 s precheck limit). It
 // writes the digest and records it, so the next precheck reads only the chats
 // after it. onProgress(done, total) reports each chat read.
-export async function runPrecheck({ bot, job, goal = null, home, orca, now = new Date(), env = process.env, force = false, clock = Date.now, backfill = null, onProgress = null }) {
+export async function runPrecheck(opts) {
+  return trackedPrecheck(opts, () => collectPrecheck(opts))
+}
+
+async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Date(), env = process.env, force = false, clock = Date.now, backfill = null, onProgress = null }) {
   const started = clock()
   if (!JOBS.includes(job)) throw new Error(`unknown job: ${job}`)
   const botId = botIdOf(home)

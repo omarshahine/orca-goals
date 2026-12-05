@@ -23,7 +23,7 @@ function copilotWorld() {
 }
 
 const report = (w, iso) =>
-  Object.fromEntries(allTools({ bot: w.bot, home: w.home, env: w.env, clock: () => new Date(iso) }).map((x) => [x.name, x.handler])).run_report({ job: 'dream', status: 'ok', summary: 'Done.' })
+  Object.fromEntries(allTools({ bot: w.bot, home: w.home, env: w.env, clock: () => new Date(iso) }).map((x) => [x.name, x.handler])).run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Done.' })
 
 // P1: the destination is re-checked before every Windows rename retry. A
 // parent folder swapped for a link to outside the home during the backoff

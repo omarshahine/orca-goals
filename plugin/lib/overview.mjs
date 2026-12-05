@@ -10,6 +10,7 @@ import { readState } from './state.mjs'
 import { listGoals } from './tools/goals.mjs'
 import { pendingProposals } from './tools/proposals.mjs'
 import { readLeads } from './tools/study.mjs'
+import { jobHealth } from './health.mjs'
 
 const MAX_DOC = 12 * 1024
 
@@ -91,12 +92,12 @@ export function lastRuns(home) {
 }
 
 // Each job row carries its own newest report, looked up by the same key.
-export function jobsWithRuns(home) {
+export function jobsWithRuns(home, env = process.env) {
   const runs = lastRuns(home)
-  return readJobs(home).map((j) => ({ ...j, lastRun: j.key && Object.hasOwn(runs, j.key) ? runs[j.key] : null }))
+  return readJobs(home).map((j) => ({ ...j, health: j.ours ? jobHealth(home, j.key, null, env) : null, lastRun: j.key && Object.hasOwn(runs, j.key) ? runs[j.key] : null }))
 }
 
-export function botOverview(bot, { env = process.env, now = new Date() } = {}) {
+export function botOverview(bot, { env = process.env, now = new Date(), expectedRuntime = null } = {}) {
   let home
   try {
     home = botHome(bot, env)
@@ -127,12 +128,14 @@ export function botOverview(bot, { env = process.env, now = new Date() } = {}) {
     enrolled,
     paused: state.paused === true,
     version: (readText(join(home, 'mind', 'VERSION'), '') || '').trim() || null,
+    expectedRuntime,
+    runtimeCompatible: expectedRuntime ? readText(join(home, 'mind/VERSION'), '').trim() === expectedRuntime : null,
     dream: latest ? { date: dreamDate, markdown: cap(latest.replace(/^<!--.*-->\n/, '')) } : null,
     studying: cap(readText(join(home, 'goals', 'STUDYING.md'), null)),
     leads,
     goals,
     proposals,
-    jobs: jobsWithRuns(home),
+    jobs: jobsWithRuns(home, env),
     lastRuns: lastRuns(home),
     messagedToday: existsSync(join(home, 'mind', 'messages', `${today}.sent`)),
     awaiting,

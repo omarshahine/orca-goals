@@ -4,15 +4,16 @@
 import { existsSync, readdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { DEFAULTS, apply, applyUnenroll, plan, planUnenroll, runNow, setPaused } from './lib/enroll.mjs'
+import { DEFAULTS, apply, applyUnenroll, plan, planUnenroll, reconcileRuntime, runtimeStamp, runNow, setPaused } from './lib/enroll.mjs'
 import { writeMirrors } from './lib/mirror.mjs'
 import { createOrca } from './lib/orca.mjs'
 import { overview, statusFor } from './lib/overview.mjs'
 import { goalItems } from './lib/tools/goals.mjs'
 import { botHome, botsRoot } from './lib/paths.mjs'
-import { readJson } from './lib/files.mjs'
+import { readJson, readText } from './lib/files.mjs'
 import { botIdOf } from './lib/precheck.mjs'
 import { repairProposals } from './lib/tools/proposals.mjs'
+import { jobHealth } from './lib/health.mjs'
 
 const pluginRoot = dirname(fileURLToPath(import.meta.url))
 export const RUN_JOBS = ['dream', 'study', 'skill-review']
@@ -44,12 +45,13 @@ export function enrolledBots(env = process.env) {
   }).sort()
 }
 
-async function readSettings(orca, env) {
+async function readSettings(orca, env, strict = false) {
   let s = {}
   try {
     s = (await orca.host.call('settings.get')).settings || {}
   } catch (err) {
     orca.log(`settings.get failed: ${err && err.message}`)
+    if (strict) throw err
   }
   const settings = { bots: '@enrolled', ...DEFAULTS, ...s }
   if (settings.bots === '@enrolled') settings.bots = enrolledBots(env).join(',')
@@ -85,12 +87,30 @@ async function settingsBot(orca, bot, env) {
 export default function activate(orca, deps = {}) {
   const cli = deps.cli || createOrca()
   const env = deps.env || process.env
+  const expectedRuntime = runtimeStamp(pluginRoot)
+  // Only homes carrying existing enrollment consent are eligible. This
+  // updates plugin-owned files, never enrolls a bot or edits its schedules.
+  const runtimeErrors = {}
+  const runtimeReady = (async () => {
+    let settings
+    try { settings = await readSettings(orca, env, true) }
+    catch { return } // Never guess the selected bots for an automatic write.
+    for (const bot of parseBots(settings.bots)) {
+      try { reconcileRuntime({ bot, pluginRoot, env }) }
+      catch (err) { runtimeErrors[bot] = err.message; orca.log(`runtime ${bot}: ${err.message}`) }
+    }
+  })()
+  function requireRuntime(bot) {
+    if (runtimeErrors[bot]) throw new Error(`runtime upgrade incomplete: ${runtimeErrors[bot]}; run Enroll or reconcile bots`)
+    if (readText(join(botHome(bot, env), 'mind/VERSION'), '').trim() !== expectedRuntime) throw new Error('runtime is incompatible; run Enroll or reconcile bots')
+  }
   const settingsOf = (s) => ({ model: s.model, effort: s.effort, agentModels: s.agentModels, nodePath: s.nodePath, dreamTime: s.dreamTime, studyTime: s.studyTime, skillReviewDay: s.skillReviewDay, skillReviewTime: s.skillReviewTime })
 
   // The status bar counts what awaits the owner across bots. Reading files only:
   // no orca CLI call, no writes.
   async function refreshStatus(o = null) {
     try {
+      await runtimeReady
       const view = o || overview(parseBots((await readSettings(orca, env)).bots), { env })
       await orca.host.call('statusBar.update', statusFor(view))
     } catch (err) {
@@ -100,8 +120,10 @@ export default function activate(orca, deps = {}) {
 
   orca.commands.register('reconcile', () =>
     eachBot(orca, async (bot, s) => {
+      await runtimeReady
       const p = await plan({ bot, orca: cli, pluginRoot, env, settings: settingsOf(s) })
-      const done = await apply(p, { orca: cli, pluginRoot })
+      const done = await apply(p, { orca: cli, pluginRoot, env })
+      delete runtimeErrors[bot]
       const notes = p.steps.filter((x) => x.note).map((x) => x.note)
       return `${done.length} steps (${[...new Set(done)].join(', ')})${notes.length ? `; ${notes.join('; ')}` : ''}`
     }, env),
@@ -110,13 +132,16 @@ export default function activate(orca, deps = {}) {
   orca.commands.register('resume', () => eachBot(orca, async (bot) => `resumed ${(await setPaused({ bot, orca: cli, env, paused: false })).length} automations`, env))
   orca.commands.register('unenroll', () =>
     eachBot(orca, async (bot) => {
+      await runtimeReady
       const p = await planUnenroll({ bot, orca: cli, env })
-      return `removed: ${(await applyUnenroll(p, { orca: cli })).join(', ')}; the bot's own files are kept`
+      return `removed: ${(await applyUnenroll(p, { orca: cli, env })).join(', ')}; the bot's own files are kept`
     }, env),
   )
-  orca.commands.register('dream-now', () => eachBot(orca, async (bot) => `started ${await runNow({ bot, job: 'dream', orca: cli, env })}`, env))
-  orca.commands.register('study-now', () => eachBot(orca, async (bot) => `started ${await runNow({ bot, job: 'study', orca: cli, env })}`, env))
-  orca.commands.register('skill-review-now', () => eachBot(orca, async (bot) => `started ${await runNow({ bot, job: 'skill-review', orca: cli, env })}`, env))
+  for (const job of RUN_JOBS) orca.commands.register(`${job}-now`, () => eachBot(orca, async (bot) => {
+    await runtimeReady
+    requireRuntime(bot)
+    return `started ${await runNow({ bot, job, orca: cli, env })}`
+  }, env))
   orca.commands.register('refresh-status', async () => {
     await refreshStatus()
     return 'refreshed'
@@ -125,6 +150,7 @@ export default function activate(orca, deps = {}) {
   // Panel: everything it shows, per bot. Opening the panel also refreshes the
   // cron.d mirrors of enrolled bots (KTD8), unless it asks not to.
   orca.panels.handle('mind.overview', async (input) => {
+    await runtimeReady
     const bots = parseBots((await readSettings(orca, env)).bots)
     const errors = {}
     if (!input || input.refreshMirrors !== false) {
@@ -150,14 +176,27 @@ export default function activate(orca, deps = {}) {
         }
       }
     }
-    const o = overview(bots, { env })
-    for (const b of o.bots) if (errors[b.bot]) b.mirrorError = errors[b.bot]
+    const o = overview(bots, { env, expectedRuntime })
+    for (const b of o.bots) {
+      if (errors[b.bot]) b.mirrorError = errors[b.bot]
+      if (runtimeErrors[b.bot]) b.runtimeError = runtimeErrors[b.bot]
+    }
+    await Promise.all(o.bots.flatMap(b => (b.jobs || []).map(async job => {
+      let latest = null
+      if (job.ours && cli.automationRuns) {
+        try { latest = (await cli.automationRuns(job.id))?.[0] || null }
+        catch (err) { job.historyError = err.message }
+      }
+      if (job.ours) job.health = jobHealth(botHome(b.bot, env), job.key, latest, env)
+    })))
     await refreshStatus(o)
     return o
   })
 
   orca.panels.handle('mind.run', async (input) => {
+    await runtimeReady
     const bot = await settingsBot(orca, input && input.bot, env)
+    requireRuntime(bot)
     const job = input && input.job
     if (!RUN_JOBS.includes(job)) throw Object.assign(new Error(`unknown job: ${job}`), { code: 'bad_job' })
     return { started: await runNow({ bot, job, orca: cli, env }) }

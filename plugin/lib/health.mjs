@@ -1,0 +1,71 @@
+// Local run facts supplement Orca history; a report from yesterday is not
+// evidence that today's automation completed its contract.
+import { createHash, randomUUID } from 'node:crypto'
+import { join } from 'node:path'
+import { readText } from './files.mjs'
+import { readState, updateState } from './state.mjs'
+
+export const healthKey = (job, goal) => goal ? `${job} ${goal}` : job
+const required = { dream: ['dreams/alignment/latest.md', 'USER.md'], study: ['goals/STUDYING.md'] }
+
+export function artifactSnapshot(home, job) {
+  return Object.fromEntries((required[job] || []).map(rel => {
+    const text = readText(join(home, rel), null)
+    return [rel, text === null ? null : createHash('sha256').update(text).digest('hex')]
+  }))
+}
+
+export function recordPrecheck(home, job, goal, facts, env = process.env) {
+  const key = healthKey(job, goal)
+  updateState(home, s => ({ ...s, health: { ...(s.health || {}), [key]: facts } }), env)
+  return facts
+}
+
+export async function trackedPrecheck(opts, run) {
+  const { home, job, goal, env = process.env } = opts
+  const started = Date.now()
+  const base = { id: randomUUID(), started, artifacts: artifactSnapshot(home, job) }
+  recordPrecheck(home, job, goal, { ...base, status: 'prechecking', reason: 'collecting inputs' }, env)
+  try {
+    const result = await run()
+    const status = result.run ? 'awaiting_report' : /budget/.test(result.reason) ? 'unread_backlog' : 'quiet_skip'
+    const facts = recordPrecheck(home, job, goal, { ...base, status, reason: result.reason, elapsedMs: Date.now() - started, metrics: { ...(result.sessions || {}), digestBytes: result.digest ? Buffer.byteLength(readText(result.digest.path, ''), 'utf8') : 0, omittedFrom: result.digest?.omittedFrom ?? null } }, env)
+    return { ...result, precheck: facts }
+  } catch (err) {
+    err.precheck = recordPrecheck(home, job, goal, { ...base, status: /consent|approval/i.test(err.message) ? 'consent_failure' : /timeout|timed out/i.test(err.message) ? 'timeout' : 'failed_precheck', reason: err.message, elapsedMs: Date.now() - started }, env)
+    throw err
+  }
+}
+
+export function completionCheck(home, job, goal, noChange, env = process.env) {
+  const facts = readState(home, env).health?.[healthKey(job, goal)]
+  if (!facts || facts.status !== 'awaiting_report') return false
+  const current = artifactSnapshot(home, job)
+  const missing = Object.keys(current).filter(rel => current[rel] === null || current[rel] === facts.artifacts?.[rel])
+  if (missing.length && !noChange) throw new Error(`required writes missing or unchanged: ${missing.join(', ')}; use no_change: true only after checking that no update is needed`)
+  return true
+}
+
+export function jobHealth(home, key, run = null, env = process.env, now = Date.now()) {
+  const facts = readState(home, env).health?.[key] || null
+  const time = run?.precheckResult?.startedAt ?? run?.startedAt ?? run?.createdAt
+  const runAt = typeof time === 'number' ? time : Date.parse(time) || 0
+  let outcome = null
+  try { outcome = JSON.parse(run?.precheckResult?.stdout?.trim().split('\n').at(-1)).precheck } catch {}
+  // Orca starts its precheck process just before our local clock begins.
+  // The exported ID joins those records without relying on clock equality.
+  if (run && (!facts || runAt >= facts.started || (outcome?.id && outcome.id === facts.id))) {
+    const status = run.status
+    const precheck = run.precheckResult
+    if (precheck?.timedOut) return { status: 'timeout', reason: 'Orca precheck timed out' }
+    if (status === 'skipped_precheck' && typeof outcome?.status === 'string') return outcome
+    if (status === 'failed' || status === 'timed_out') return { status: status === 'timed_out' ? 'timeout' : 'failed_run', reason: run.error || status }
+    if (status === 'skipped_precheck' && (!facts || runAt > facts.started + 60000)) return { status: 'unknown_skip', reason: 'Orca skipped the precheck; no matching local outcome' }
+    if (['completed', 'succeeded', 'success'].includes(status) && (!facts?.finished || facts.finished < runAt)) return { status: 'missing_report', reason: 'Automation finished without run_report' }
+  }
+  if (facts?.status === 'awaiting_report' && now - facts.started > 3600000) return { ...facts, status: 'missing_report', reason: 'No final report after one hour; inspect Orca run history' }
+  if (facts?.status === 'prechecking' && now - facts.started > 60000) return { ...facts, status: 'timeout', reason: 'Precheck did not finish within one minute' }
+  if (facts?.metrics?.skipped) return { ...facts, status: 'source_failure', reason: `${facts.metrics.skipped} chat(s) could not be read; ${facts.reason}` }
+  if (facts?.metrics?.deferred || facts?.metrics?.omittedFrom) return { ...facts, status: 'unread_backlog', reason: `Unread input remains; ${facts.reason}` }
+  return facts
+}

@@ -28,7 +28,7 @@ function copilotWorld() {
 }
 
 const report = (w, iso, job = 'dream') =>
-  Object.fromEntries(allTools({ bot: w.bot, home: w.home, env: w.env, clock: () => new Date(iso) }).map((x) => [x.name, x.handler])).run_report({ job, status: 'ok', summary: 'Done.' })
+  Object.fromEntries(allTools({ bot: w.bot, home: w.home, env: w.env, clock: () => new Date(iso) }).map((x) => [x.name, x.handler])).run_report({ job, status: 'ok', no_change: true, summary: 'Done.' })
 
 // A fake Orca whose reads take `delay` ms, counting reads and the most in flight.
 function slowOrca(opts, delay) {

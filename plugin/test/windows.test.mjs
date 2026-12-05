@@ -526,7 +526,7 @@ test('a chat that could not be read stays in the next digest', async () => {
   assert.equal(r1.run, true)
   assert.match(readFileSync(r1.digest.path, 'utf8'), /1 chat\(s\) could not be read/)
   assert.ok(r1.pending < day - 7200000, 'the watermark may only move to before the unread chat')
-  tools('2026-11-30T04:30:00').run_report({ job: 'dream', status: 'ok', summary: 'Done.' })
+  tools('2026-11-30T04:30:00').run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Done.' })
   assert.ok(readState(w.home, w.env).watermarks.dream < day - 7200000)
   // Next night the chat reads; it is in the digest although nothing new happened in it.
   orca.state.reads[flaky] = { entries: [{ kind: 'message', role: 'assistant', text: 'The text that was missed.' }] }
@@ -534,7 +534,7 @@ test('a chat that could not be read stays in the next digest', async () => {
   assert.equal(r2.run, true)
   assert.match(readFileSync(r2.digest.path, 'utf8'), /The text that was missed\./)
   assert.equal(r2.pending, day - 3600000)
-  tools('2026-12-01T04:30:00').run_report({ job: 'dream', status: 'ok', summary: 'Done.' })
+  tools('2026-12-01T04:30:00').run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Done.' })
   assert.equal(readState(w.home, w.env).watermarks.dream, day - 3600000)
   // All read: a quiet night skips.
   assert.equal((await runPrecheck({ bot: 'ResearchBot', job: 'dream', home: w.home, orca, now: new Date(day + 2 * 86400000), env: w.env })).run, false)

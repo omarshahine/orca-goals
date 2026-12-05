@@ -3,7 +3,7 @@
 import { homedir } from 'node:os'
 import { join, posix, resolve, win32 } from 'node:path'
 
-export const PLUGIN_ID = 'orca-goals'
+export const PLUGIN_ID = 'goals'
 export const MCP_NAME = 'orca-goals'
 export const JOB_PREFIX = 'orca-goals:'
 

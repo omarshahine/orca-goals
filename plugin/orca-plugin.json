@@ -1,6 +1,6 @@
 {
   "manifestVersion": 2,
-  "id": "orca-goals",
+  "id": "goals",
   "name": "orca-goals",
   "version": "1.0.0",
   "description": "A background mind for Orca bots: nightly Dreaming and Studying, owner-approved goals with check-ins, a USER.md portrait of the owner, weekly skill review, read-only cron.d mirrors and a review panel, all as markdown in each bot's home.",

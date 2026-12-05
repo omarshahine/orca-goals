@@ -1,10 +1,19 @@
 // `orca plugin test` runs this with Orca's test kit; the worker is faked.
 import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
-import { emptyBot, pausedBot, pendingBot } from './fixtures'
+import { emptyBot, pausedBot, pendingBot, unhealthyBot } from './fixtures'
 import * as panelModule from './panel'
 
 let panel: TestPanel | undefined
 afterEach(() => panel?.unmount())
+
+test('shows actual runtime mismatch and incomplete run instead of an old success', async () => {
+  const host = mockHost({ requests: { 'mind.overview': () => unhealthyBot } })
+  panel = await mount(panelModule, { host })
+  assert.ok(panel.find({ type: 'Callout', label: 'Runtime upgrade needed' }))
+  assert.ok(panel.find({ text: /Installed: 0.4.1. Plugin expects: 1.0.0\+example/ }))
+  assert.ok(panel.find({ text: /missing_report: Automation finished without run_report/ }))
+  assert.deepEqual(panel.errors, [])
+})
 
 test('shows what awaits the owner for a bot with a lead, a proposal and a goal without an item', async () => {
   const host = mockHost({ requests: { 'mind.overview': () => pendingBot } })
