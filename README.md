@@ -96,7 +96,7 @@ Requirements: Orca **1.4.283+**, its CLI, Node.js **20.6+**, and an Orca bot. Cl
 
 ```sh
 orca plugin install omarshahine/orca-goals --ref main
-orca plugin update
+orca plugin update omarshahine.goals
 ```
 
 Review the plugin’s approval request. It runs trusted code on that host. Nothing in this README authorizes installation, enrollment or connecting an account on another host.

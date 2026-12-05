@@ -1,6 +1,6 @@
 import { readState, updateState } from './state.mjs'
 import { createSourceReader } from './sources.mjs'
-import { researchGoals, researchHash, sourceFingerprint } from './research.mjs'
+import { researchGoals, researchHash, normalizeResearchSource } from './research.mjs'
 
 // Continuations are bound to the selected goal, source, batch and MCP session.
 // They attest a bounded collection of observations, not an atomic provider snapshot.
@@ -40,22 +40,9 @@ export async function readResearchSource({ home, env, session, bot, orca, clock 
     settle(result)
     updateState(home, s => { const b = s.research?.batch; return b?.id === batch && b.owner === session.researchOwner ? { ...s, research: { ...s.research, batch: { ...b, until: clock().getTime() + 5 * 60000 } } } : s }, env)
     const records = result.records.map(r => ({ ...r, citation: `[source:${result.scopeHash}:${researchHash([r.id,r.contentHash]).slice(0,16)}]` }))
-    const denied = ['scope_denied', 'forbidden', 'not_connected', 'signed_out', 'consent_required', 'connection_unavailable'].includes(result.reason) || prior && prior.scopeHash !== result.scopeHash
-    const observations = new Map(denied ? [] : prior?.observations || [])
-    let changed = Boolean(prior?.changed)
-    for (const record of records) {
-      const identity = record.range ? `${record.id}:${researchHash(record.range)}` : record.id
-      if (observations.has(identity) && observations.get(identity) !== record.contentHash) changed = true
-      observations.set(identity, record.contentHash)
-    }
-    const omitted = (prior?.omitted || 0) + (result.omitted?.length || 0)
-    const end = result.status === 'complete' || result.reason === 'resumed remainder only'
-    const complete = end && !denied && !changed && !omitted
-    const status = complete ? 'complete' : denied ? 'unavailable' : result.status === 'complete' ? 'partial' : result.status
-    const reason = denied ? result.reason || 'source scope changed' : changed ? 'source changed during collection; restart the selected read' : omitted ? 'collection omitted source records' : complete ? null : result.reason
-    const citations = denied ? [] : [...new Set([...(prior?.citations || []), ...records.map(r => r.citation)])]
-    const nextCursor = denied || changed ? null : result.nextCursor ?? null
-    session.researchSources[key][source] = { status, reason, scopeHash: result.scopeHash, observations: [...observations], omitted, changed, nextCursor, citations, fingerprint: sourceFingerprint({ status, reason, records: [...observations].map(([id, contentHash]) => ({ id, contentHash })) }) }
-    return { ...result, status, reason, records, total_records: observations.size, nextCursor, can_continue: nextCursor !== null && budget.calls < 32 && budget.characters < 256000 && budget.records < 1000, collection: 'Selected-source observations collected in this batch/session; provider content may change between reads.' }
+    const normalized = normalizeResearchSource({ ...result, records }, prior)
+    session.researchSources[key][source] = normalized
+    const { status, reason, nextCursor } = normalized
+    return { ...result, status, reason, records, total_records: normalized.observations.length, nextCursor, can_continue: nextCursor !== null && budget.calls < 32 && budget.characters < 256000 && budget.records < 1000, collection: 'Selected-source observations collected in this batch/session; provider content may change between reads.' }
   } finally { if (reserved) settle(null); session.researchSourceBusy.delete(busyKey) }
 }

@@ -6,7 +6,7 @@ import { fakeWorld, fakeOrca } from './helpers.mjs'
 import { allTools } from '../lib/tools/index.mjs'
 import { readState, updateState } from '../lib/state.mjs'
 import { localDate } from '../lib/paths.mjs'
-import { reuseResearch } from '../lib/research.mjs'
+import { normalizeResearchSource, reuseResearch } from '../lib/research.mjs'
 const now = new Date('2026-12-06T04:30:00Z'), account = 'reader@example.com'
 function world(count = 120) {
  const w = fakeWorld(), orca = fakeOrca()
@@ -105,4 +105,42 @@ test('an unchanged multi-read research source quiet-skips after probing the comp
  }
  await reuseResearch(w.home, w.env, new Date(tomorrow.getTime() + 86400000), { bot: w.bot, orca: w.orca })
  assert.equal(readState(w.home, w.env).research.records.project.day, localDate(tomorrow), 'a changed tail must remain due')
+})
+
+for (const shape of ['truncated', 'oversized', 'ranged']) test(`unchanged ${shape} source keeps its blocked outcome quiet`, async () => {
+ const w = world()
+ const scope = shape === 'oversized' ? { service: 'gmail', resource: 'gmail:thread:fixture', account } : { service: 'docs', resource: 'example-document', account }
+ writeFileSync(join(w.home, 'goals/project/GOAL.md'), `---\ntitle: Read project updates\nkind: project\nresearch_sources: ${JSON.stringify(JSON.stringify([scope]))}\n---\nRead only.\n`)
+ w.orca.call = async args => {
+  if (args.join(' ') === 'bot connectors') return { bot: w.bot, services: [{ source: 'google', signedIn: true, actsAs: 'owner' }] }
+  const offset = args.includes('--offset') ? Number(args[args.indexOf('--offset') + 1]) : 0
+  if (shape === 'oversized') return { account, messages: [{ ref: 'gmail:msg:large', body: 'x'.repeat(70000) }], nextOffset: null }
+  return { account, text: `Document range ${offset}`, limited: true, nextOffset: shape === 'ranged' && offset < 4 ? offset + 1 : null }
+ }
+ const batch = w.t.research_begin({}).batch, args = { batch, slug: 'project', source: 0 }
+ let result = await w.t.research_source_read(args)
+ while (result.can_continue) result = await w.t.research_source_read({ ...args, next: true })
+ assert.notEqual(result.status, 'complete')
+ w.t.research_write({ batch, slug: 'project', status: 'blocked', summary: 'Source remains incomplete.' })
+ const tomorrow = new Date(now.getTime() + 86400000)
+ await reuseResearch(w.home, w.env, tomorrow, { bot: w.bot, orca: w.orca })
+ assert.equal(readState(w.home, w.env).research.records.project.day, localDate(tomorrow))
+ assert.equal(readState(w.home, w.env).research.records.project.status, 'blocked')
+})
+for (const code of ['timeout', 'rate_limited']) test(`a ${code} continuation retains its cursor and earlier citations`, async () => {
+ const w = world(), batch = w.t.research_begin({}).batch, args = { batch, slug: 'project', source: 0 }
+ const first = await w.t.research_source_read(args), originalCall = w.orca.call
+ const normalized = normalizeResearchSource({ records: [], status: 'unavailable', reason: code, scopeHash: null, nextCursor: 100 }, { scopeHash: 'selected-scope', observations: [['first-record', 'first-hash']], citations: [first.records[0].citation], nextCursor: 100 })
+ assert.equal(normalized.scopeHash, 'selected-scope'); assert.equal(normalized.nextCursor, 100)
+ assert.deepEqual(normalized.citations, [first.records[0].citation])
+ let fail = true
+ w.orca.call = async argv => {
+  if (argv[0] !== 'bot' && fail) { fail = false; throw Object.assign(new Error('Temporary read failure'), { code }) }
+  return originalCall(argv)
+ }
+ const retry = await w.t.research_source_read({ ...args, next: true })
+ assert.equal(retry.reason, code); assert.equal(retry.can_continue, true)
+ const last = await w.t.research_source_read({ ...args, next: true })
+ assert.equal(last.status, 'complete'); assert.equal(last.total_records, 120)
+ assert.equal(w.t.research_write(outcome(batch, [first.records[0].citation, last.records.at(-1).citation])).status, 'brief')
 })
