@@ -81,6 +81,7 @@ export function reflectionTools({ home, env = process.env, clock = () => new Dat
         for (const c of incoming) {
           const equivalent = Object.values(entries).find(x => !x.supersededBy && canonical(x.text) === canonical(c.text))
           const id = equivalent?.id || c.id; const prior = entries[id]
+          if (prior?.supersededBy) throw new Error(`claim ${id} was superseded by ${prior.supersededBy}; restatement requires a new claim id with cited new evidence`)
           if (c.kind === 'provisional' && c.valid_until < today && (prior?.expiredAt || recentArchived.some(a => a.id === id))) c.valid_until = new Date(Date.parse(today) + 14 * 86400000).toISOString().slice(0, 10)
           if (prior?.kind === 'correction' && c.kind !== 'correction' && canonical(prior.text) !== canonical(c.text)) throw new Error(`claim ${id}: an explicit correction requires a new cited correction`)
           const evidence = { date: c.date, source: c.source, speaker: c.speaker }

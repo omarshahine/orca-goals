@@ -251,7 +251,7 @@ test('weekly-only transport evidence never enters Dream or Study coverage or cac
     assert.equal(cachedSession(w.home, 'own-run', `orca:${at}`, 0, w.env, job).messages.length, 0)
     assert.equal(cachedSession(w.home, 'home', `orca:${at}`, 0, w.env, job).messages.length, 1)
   }
-  assert.equal(cachedSession(w.home, 'home', `orca:${at}`, 0, w.env, 'skill-review').messages.length, 2)
+  assert.equal(cachedSession(w.home, 'home', `orca:${at}`, 0, w.env, 'skill-review').messages.length, 1)
 })
 
 test('claim cap archives complete oldest records, expired claims prune and explicit reassertion renews', () => {
@@ -347,4 +347,44 @@ test('superseded corrections archive before active corrections at the claim cap'
   assert.equal(Object.keys(ledger.claims).length, 1000)
   assert.equal(ledger.capacityWarning, false)
   assert.equal(ledger.claims.c1.kind, 'correction')
+})
+
+test('2100 weekly tool outcomes cannot evict unread Dream or Study owner evidence', () => {
+  const w = world(); const before = Date.parse('2026-12-03T10:00:00Z'); const after = before + 86400000
+  archiveSources(w.home, [{ id: 'owner-chat', title: 'Home', messages: [{ at: before, role: 'user', text: 'An unread owner learning request.' }] }], w.env, 'dream', { now: after })
+  const ownerId = Object.keys(readState(w.home, w.env).coverage.sources)[0]
+  const sessions = [{ id: 'coding-run', title: 'Fixture build', messages: Array.from({ length: 2100 }, (_, i) => ({ at: after + i, role: 'assistant', provenance: 'tool-outcome', text: `Tool fixture-${i} returned (output omitted).` })) }]
+  collectWork(w.home, sessions, w.env, new Date(after))
+  archiveSources(w.home, sessions, w.env, 'skill-review', { now: after + 5000 })
+  const state = readState(w.home, w.env)
+  assert.ok(state.coverage.sources[ownerId])
+  assert.equal(Object.keys(state.coverage.sources).length, 1)
+  assert.ok(Object.keys(state.workEvidence).length > 0)
+  assert.ok(!state.coverage.retention?.evictedMessages)
+  for (const job of ['dream', 'study']) assert.ok(prepareCoverage(w.home, job, { sinceMs: 0, env: w.env, now: after + 5000 }).chunks.some(c => (c.ranges || [c]).some(r => r.source === ownerId)))
+})
+
+test('identical Dream payload with retained local corrections leaves the file and dated archives unchanged', () => {
+  const w = world(); const t = w.tools()
+  const md = DREAM_SECTIONS.map(s => `## ${s}\n\n- A cited fixture. [chat:fixture 2026-12-04]\n`).join('\n')
+  t.dream_write({ markdown: md })
+  const path = join(w.home, 'dreams/alignment/latest.md')
+  writeFileSync(path, readFileSync(path, 'utf8') + '\nA retained local correction.\n')
+  t.dream_write({ markdown: md })
+  const content = readFileSync(path, 'utf8'); const modified = statSync(path).mtimeMs
+  w.setTime('2026-12-06T10:00:00')
+  const result = w.tools().dream_write({ markdown: md })
+  assert.equal(result.unchanged, true)
+  assert.equal(readFileSync(path, 'utf8'), content)
+  assert.equal(statSync(path).mtimeMs, modified)
+  assert.equal(existsSync(join(w.home, 'dreams/alignment/2026-12-06.md')), false)
+})
+
+test('restating a superseded claim without an id reports the supersession rather than silently succeeding', () => {
+  const w = world(); const t = w.tools()
+  const original = t.reflection_update({ target: 'user', claims: [fact()] }).delta.added[0]
+  t.reflection_update({ target: 'user', claims: [fact({ id: 'replacement', text: 'Prefers detailed updates.', kind: 'correction', supersedes: [original] })] })
+  const revision = readState(w.home, w.env).reflection.user.rev
+  assert.throws(() => t.reflection_update({ target: 'user', claims: [fact()] }), /was superseded by replacement/)
+  assert.equal(readState(w.home, w.env).reflection.user.rev, revision)
 })

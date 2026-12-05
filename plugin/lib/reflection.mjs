@@ -62,6 +62,8 @@ export function writeReflection(home, target, body, env = process.env, revision 
   const generated = body.split('\n').filter(line => !exclusions.includes(line))
   const missing = corrections.filter(line => !generated.includes(line))
   body = generated.join('\n').replace(/\n*$/, '\n') + (missing.length ? '\n' + missing.join('\n') + '\n' : '')
+  const withoutCopyHeader = text => (text || '').replace(/^<!-- orca-goals: copy of [^\n]+ -->\n/, '')
+  if (target === 'dream' && beforeText !== null && withoutCopyHeader(beforeText) === withoutCopyHeader(body)) body = beforeText
   const after = reflectionHash(body)
   if (before === after) {
     updateState(home, s => {

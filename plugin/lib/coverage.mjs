@@ -114,7 +114,9 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
     const firstHuman = session.messages.findIndex((m, i) => ((m.order ?? i) > 0 || Boolean(session.automationPrompt)) && m.role === 'user' && provenance(m, session) === 'human-request')
     const occurrences = new Map()
     for (const [order, message] of session.messages.entries()) {
-      if (typeof message.text !== 'string' || !message.text) continue
+      // Tool-return metadata belongs only in the bounded work ledger. It
+      // must never spend the shared source budget or evict unread owner input.
+      if (message.provenance === 'tool-outcome' || typeof message.text !== 'string' || !message.text) continue
       const onlyJob = message.onlyJob || session.onlyJob || (message.provenance === 'tool-outcome' || session.title?.startsWith(JOB_PREFIX) && (firstHuman < 0 || order < firstHuman) ? 'skill-review' : null)
       const identity = digest(JSON.stringify([...(onlyJob ? [onlyJob] : []), session.id, message.id ?? null, message.role, message.at ?? null, message.text]))
       const occurrence = occurrences.get(identity) || 0
