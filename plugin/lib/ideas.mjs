@@ -1,8 +1,8 @@
 // Suggestions are discussion cards, never action grants or exempt task reports.
 import { createHash } from 'node:crypto'
-import { join } from 'node:path'
-import { readJson, createAtomicExclusiveInHome } from './files.mjs'
+import { createAtomicExclusiveInHome } from './files.mjs'
 import { readState, updateState } from './state.mjs'
+import { maintainIdeas, lookupIdea, renderIdea, ideaDecisionId } from './idea-lifecycle.mjs'
 import { enqueueDecision } from './inbox.mjs'
 export const ideaIdentity = text => createHash('sha256').update(text.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim().replace(/[.!?]+$/u, '').trim()).digest('hex').slice(0, 32)
 export function writeIdeas(home, { ideas }, env = process.env, now = new Date()) {
@@ -15,50 +15,35 @@ export function writeIdeas(home, { ideas }, env = process.env, now = new Date())
     const id = ideaIdentity(input.title)
     return { id, title: input.title.trim(), why_now: input.why_now.trim(), expected_value: input.expected_value.trim(), evidence: input.evidence, goal, status: 'open', createdAt: now.getTime(), snapshot: id }
   })
-  compactIdeas(home, env)
+  maintainIdeas(home, env, now)
   const results = []
   for (const idea of prepared) {
-    const archived = readJson(join(home, 'mind/ideas/archive', `${idea.id}.json`), null)
-    let current = readState(home, env).ideas?.[idea.id] || archived
+    let current = lookupIdea(home, readState(home, env), idea.id)
     if (!current) {
       updateState(home, s => {
         if (s.ideas?.[idea.id]) return s
-        if (Object.keys(s.ideas || {}).length >= 500) throw new Error('idea ledger full; resolve pending ideas before adding more')
+        if (Object.values(s.ideas || {}).filter(i => i.status === 'open').length >= 500) throw new Error('idea ledger full; resolve pending ideas before adding more')
         return { ...s, ideas: { ...s.ideas, [idea.id]: idea } }
       }, env)
       current = readState(home, env).ideas[idea.id]
     }
     // Repeated, dismissed and accepted identities stay quiet. enqueueDecision
     // also repairs an interrupted first write without making a second card.
-    if (current.status === 'open') {
-      const ending = 'Accept opens a discussion. It does not create a goal, run tools or grant permission.'
-      const render = evidence => `Why now: ${current.why_now}\n\nExpected value: ${current.expected_value}\n\nEvidence:\n${evidence.map(e => `- ${e}`).join('\n')}\n\n${ending}`
-      const full = render(current.evidence)
+    if (current.status === 'open' && !current.evidence) {
+      const card = readState(home, env).inbox[ideaDecisionId(idea.id)]
+      results.push({ id: idea.id, decision: card.id, status: card.status, repeated: true })
+    } else if (current.status === 'open') {
+      const full = renderIdea(current)
       const path = `mind/ideas/${idea.id}.md`
       createAtomicExclusiveInHome(home, path, `# ${current.title}\n\n${full}\n`, env)
       // Preserve whole citations in a bounded preview; the complete immutable
       // idea remains readable even when every input field is at its limit.
-      const body = full.length <= 4000 ? full : `${render(current.evidence.slice(0, 2))}\n\nEvidence preview: 2 of ${current.evidence.length} citations. Full idea: ${path}`
+      const body = full.length <= 4000 ? full : `${renderIdea(current, current.evidence.slice(0, 2))}\n\nEvidence preview: 2 of ${current.evidence.length} citations. Full idea: ${path}`
       const card = enqueueDecision(home, { kind: 'idea', identity: `idea:${idea.id}`, ...(current.goal ? { goal: current.goal } : {}), subject: current.title,
         body, source: { kind: 'idea', id: idea.id, snapshot: current.snapshot } }, env, now)
       results.push({ id: idea.id, decision: card.id, status: card.status })
     } else results.push({ id: idea.id, status: current.status, repeated: true })
   }
-  compactIdeas(home, env)
+  maintainIdeas(home, env, now)
   return { ideas: results }
-}
-
-function compactIdeas(home, env) {
-  // Archive resolved descriptions, keeping durable identities independent of
-  // the bounded Feed interaction log. Pending asks are never pruned.
-  for (const idea of Object.values(readState(home, env).ideas || {})) if (idea.status !== 'open') {
-    const path = `mind/ideas/archive/${idea.id}.json`
-    createAtomicExclusiveInHome(home, path, JSON.stringify(idea) + '\n', env)
-    if (JSON.stringify(readJson(join(home, path), null)) !== JSON.stringify(idea)) throw new Error('idea archive unavailable or changed; keeping the live record')
-    updateState(home, s => {
-      if (s.ideas?.[idea.id]?.status !== idea.status) return s
-      const records = { ...s.ideas }; delete records[idea.id]
-      return { ...s, ideas: records }
-    }, env)
-  }
 }

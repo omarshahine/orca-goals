@@ -75,7 +75,7 @@ export function completionCheck(home, job, goal, noChange, env = process.env) {
 export function jobHealth(home, key, run = null, env = process.env, now = Date.now()) {
   const facts = runHealth(home, key, run, env, now)
   if (key !== 'inbox-delivery') return facts
-  const lost = Object.values(readState(home, env).inbox || {}).filter(e => e.status === 'unrecoverable' && e.recoveryError)
+  const lost = Object.values(readState(home, env).inbox || {}).filter(e => e.status === 'unrecoverable' && e.recoveryError && !e.recoveryAcknowledged)
   if (!lost.length) return facts
   const e = lost[0]
   const reason = `Item #${e.item} recovery failed after ${e.recoveryError.attempts} attempts; ${lost.length} decision(s) retained without re-posting. Inspect mind/inbox/${e.id}.md and the original item. Other deliveries continue.`
@@ -88,6 +88,7 @@ function runHealth(home, key, run, env, now) {
   const state = readState(home, env)
   const facts = state.health?.[key] || null
   if (key === 'memory-upkeep' && state.memoryUpkeepError && (!facts || ['ok', 'no_change', 'quiet_skip'].includes(facts.status))) return { ...facts, status: 'source_failure', reason: state.memoryUpkeepError }
+  if (key === 'ideas' && state.ideaRetentionErrors?.length) return { ...facts, status: 'source_failure', reason: state.ideaRetentionErrors[0] }
   if (key === 'ideas' && state.ideasUpkeepError && (!facts || ['ok', 'no_change', 'quiet_skip'].includes(facts.status))) return { ...facts, status: 'source_failure', reason: state.ideasUpkeepError }
   if (key === 'study' && Object.keys(state.learningArchiveErrors || {}).length && (!facts || ['ok','no_change','quiet_skip','blocked'].includes(facts.status))) return {...facts,status:'source_failure',reason:Object.values(state.learningArchiveErrors)[0]}
   if (key === 'study' && state.studyPublicationError && (!facts || ['ok','no_change','quiet_skip'].includes(facts.status))) return {...facts,status:'blocked',reason:state.studyPublicationError}

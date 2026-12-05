@@ -1,3 +1,4 @@
+import { refreshGoalIdeas } from '../idea-lifecycle.mjs'
 // Goal tools (R12 to R16, R30, F3): goal_search, goal_create, goal_link_item,
 // goal_checkin_schedule, goal_checkin_save_pending, goal_checkin_advance and
 // goal_close. A goal is a folder goals/<slug>/ linked one-to-one to an Orca
@@ -764,7 +765,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       )
       publishGoalStatus(home, g.slug, env)
     } else updateState(home, pruneClosedGoalHealth, env)
-    return { slug: g.slug, status: 'closed', ...hierarchyView(readState(home, env), g.slug), ...await removeGoalAutomations({ home, slug: g.slug, item: g.item, orca: cli() }) }
+    return { slug: g.slug, status: 'closed', ...refreshGoalIdeas(home, env, clock()), ...hierarchyView(readState(home, env), g.slug), ...await removeGoalAutomations({ home, slug: g.slug, item: g.item, orca: cli() }) }
   }
 
   const goal_close = {

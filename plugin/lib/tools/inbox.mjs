@@ -1,6 +1,6 @@
-import { defaultOrca, requireChat } from '../approval.mjs'
+import { defaultOrca, requireChat, itemEvents } from '../approval.mjs'
 import { deliverInbox, enqueueProposal, resolveDecision, seedLeadInbox, seedRetirementInbox } from '../inbox.mjs'
-import { readState } from '../state.mjs'
+import { readState, updateState } from '../state.mjs'
 import { publishLeads } from './study.mjs'
 import { pendingProposals, proposalStatusFile } from './proposals.mjs'
 
@@ -40,6 +40,17 @@ export function inboxTools({ bot, home, env = process.env, clock = () => new Dat
       inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
       handler: async ({ id }) => {
         await requireChat(home, env, { bot, orca: cli() })
+        const entry = readState(home, env).inbox?.[id]
+        if (entry?.status === 'unrecoverable') {
+          let evidence = null
+          try {
+            await cli().itemShow(entry.item)
+            const owner = (await itemEvents(cli(), entry.item)).find(e => e.actor?.kind === 'owner' && typeof e.id === 'string' && Number(e.at) > entry.recoveryError.at)
+            if (owner) evidence = { event: owner.id, at: new Date(Number(owner.at)).toISOString(), reason: 'owner acted on the original item' }
+          } catch (error) { if (['not_found', 'item_not_found'].includes(error.code)) evidence = { at: clock().toISOString(), reason: 'original item is gone' } }
+          if (evidence) updateState(home, s => s.inbox?.[id]?.status === 'unrecoverable' ? { ...s, inbox: { ...s.inbox, [id]: { ...s.inbox[id], recoveryAcknowledged: evidence } } } : s, env)
+          return { id, status: 'unrecoverable', recovery_acknowledged: Boolean(evidence || entry.recoveryAcknowledged), next: 'The post stays quarantined and will not be re-posted. Owner action tools remain available separately.' }
+        }
         const result = await resolveDecision({ home, id, env, orca: cli(), now: clock() })
         publishLeads(home, env)
         return { ...result, next: result.status === 'stale' ? 'This retirement question is stale because its goal changed. Do not approve the old ask.' : result.goal_status === 'closed' ? result.cleanup?.error ? 'The goal is closed, but automation cleanup is incomplete. Retry goal_close or run any commands in cleanup.remove_by_hand.' : 'The owner approved retirement. The goal is closed; its files remain.' : 'Discuss confirmed suggestions with the owner. Further actions need their own approval.' }

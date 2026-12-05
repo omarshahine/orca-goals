@@ -1,3 +1,4 @@
+import { maintainIdeas, lookupIdea, IDEA_RETENTION, refreshGoalIdeas } from './idea-lifecycle.mjs'
 // Durable owner decisions. Ordinary slots are spent only after Orca confirms
 // the ask. Approval asks have separate receipts; retries recover by file link.
 import { deliveryAwake, deliveryFull, deliveryClock, spendDelivery } from './delivery-policy.mjs'
@@ -23,7 +24,7 @@ const hash = text => createHash('sha256').update(text).digest('hex')
 export const leadSnapshot = lead => JSON.stringify([lead.statement, lead.kind, lead.confidence, lead.evidence, lead.confirmIf, lead.rejectIf, lead.status])
 const bodyPath = id => `mind/inbox/${id}.md`
 
-const mutedForDelivery = (state, entry) => entry.kind !== 'retirement' && entry.goal && state.goals?.[entry.goal]?.muted === true
+const mutedForDelivery = (state, entry) => entry.kind !== 'retirement' && entry.goal && (state.goals?.[entry.goal]?.muted === true || entry.kind === 'idea' && state.goals?.[entry.goal]?.status === 'paused')
 
 export function sourceCurrent(home, state, entry, env, now, forAnswer = false) {
   if (!forAnswer && entry.goal && entry.kind !== 'retirement') {
@@ -32,7 +33,13 @@ export function sourceCurrent(home, state, entry, env, now, forAnswer = false) {
   }
   const source = entry.source
   if (!source) return true
-  if (source.kind === 'idea') return state.ideas?.[source.id]?.status === 'open' && state.ideas[source.id].snapshot === source.snapshot
+  if (source.kind === 'idea') {
+    const idea = lookupIdea(home, state, source.id)
+    if (!idea || idea.snapshot !== source.snapshot) return false
+    if (forAnswer) return ['open', 'expired', 'closed', 'stale'].includes(idea.status)
+    const lastSignal = Math.max(idea.createdAt, Date.parse(entry.answer?.at || '') || 0)
+    return idea.status === 'open' && now.getTime() - lastSignal < IDEA_RETENTION.unansweredMs
+  }
   if (source.kind === 'lead') {
     const lead = state.leads?.[source.id]
     return Boolean(lead && lead.status === 'open' && ['medium', 'high'].includes(lead.confidence) &&
@@ -158,6 +165,7 @@ export function deliveryCommand(home, bot, reservation, env = process.env) {
 }
 
 export function prepareDelivery(home, env = process.env, now = new Date()) {
+  maintainIdeas(home, env, now)
   if (!deliveryAwake(readState(home, env), now)) return null
   let reserved = null
   updateState(home, s => {
@@ -274,10 +282,11 @@ async function recoverPosts(home, orca, env, now) {
 }
 
 export async function deliverInbox({ home, bot, orca, env = process.env, now = new Date(), token = null }) {
+  maintainIdeas(home, env, now)
   const recovered = await recoverPosts(home, orca, env, now)
   // Consume authenticated owner decisions before considering refreshed lead snapshots.
   for (const entry of Object.values(readState(home, env).inbox || {})) {
-    if (entry.status === 'delivered') {
+    if (entry.status === 'delivered' || entry.kind === 'idea' && entry.askEvent && ['expired', 'closed'].includes(entry.status)) {
       try { await resolveDecision({ home, id: entry.id, orca, env, now }) }
       catch (err) {
         // One inaccessible or changed suggestion must not block unrelated work.
@@ -367,7 +376,9 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
 export async function resolveDecision({ home, id, orca, env = process.env, now = new Date() }) {
   const entry = readState(home, env).inbox?.[id]
   if (!entry) throw new Error('no inbox decision with that id')
-  if (entry.status !== 'delivered') return { id, status: entry.status, ...(entry.source?.kind === 'retirement' && entry.status === 'confirmed' ? { goal: entry.source.slug, goal_status: 'closed', cleanup: entry.cleanup } : {}) }
+  const archivedIdea = entry.kind === 'idea' && entry.askEvent && ['expired', 'closed'].includes(entry.status)
+  if (archivedIdea && entry.answer?.askEvent === entry.askEvent) return { id, status: entry.status }
+  if (entry.status !== 'delivered' && !archivedIdea) return { id, status: entry.status, ...(entry.source?.kind === 'retirement' && entry.status === 'confirmed' ? { goal: entry.source.slug, goal_status: 'closed', cleanup: entry.cleanup } : {}) }
   if (entry.source?.kind === 'retirement' && !sourceCurrent(home, readState(home, env), entry, env, now)) {
     updateState(home, s => {
       const current = s.inbox?.[id]
@@ -384,7 +395,7 @@ export async function resolveDecision({ home, id, orca, env = process.env, now =
   let status
   updateState(home, s => {
     const current = s.inbox?.[id]
-    if (current?.status !== 'delivered' || current.askEvent !== entry.askEvent) throw new Error('decision changed while reading its answer')
+    if (current?.status !== entry.status || current.askEvent !== entry.askEvent) throw new Error('decision changed while reading its answer')
     const lead = entry.source?.kind === 'lead' && s.leads?.[entry.source.id]
     const identityDecision = lead && lead.status === 'open' && lead.statement === JSON.parse(entry.source.snapshot)[0] && ['No', 'Not now'].includes(answer.answer)
     if (!identityDecision && !sourceCurrent(home, s, entry, env, now, true)) {
@@ -394,8 +405,11 @@ export async function resolveDecision({ home, id, orca, env = process.env, now =
     }
     const snooze = answer.answer === 'Not now'
     status = snooze ? 'snoozed' : ['No', 'Dismiss'].includes(answer.answer) ? 'rejected' : 'confirmed'
-    const next = { ...s, inbox: { ...s.inbox, [id]: { ...current, status: snooze ? 'pending' : status, snoozeUntil: snooze ? now.getTime() + WEEK_MS : null, ...(snooze && entry.batch ? { batch: null, item: null, askEvent: null, deliveryKey: `${entry.id}-after-${hash(entry.askEvent).slice(0, 16)}` } : {}), answer, answerError: null } } }
-    if (entry.source?.kind === 'idea') next.ideas = { ...s.ideas, [entry.source.id]: { ...s.ideas[entry.source.id], status: snooze ? 'open' : status, answer } }
+    const history = entry.kind === 'idea' ? [...(current.answerHistory || [])] : null
+    if (history && current.answer && !history.some(a => a.event === current.answer.event)) history.push({ ...current.answer, item: current.answer.item || null })
+    if (history && !history.some(a => a.event === answer.event)) history.push({ ...answer, item: entry.item })
+    const next = { ...s, inbox: { ...s.inbox, [id]: { ...current, ...(history ? { answerHistory: history } : {}), status: snooze ? 'pending' : status, snoozeUntil: snooze ? now.getTime() + WEEK_MS : null, ...(snooze && entry.batch ? { batch: null, item: null, askEvent: null, deliveryKey: `${entry.id}-after-${hash(entry.askEvent).slice(0, 16)}` } : {}), answer, answerError: null } } }
+    if (entry.source?.kind === 'idea' && s.ideas?.[entry.source.id]) next.ideas = { ...s.ideas, [entry.source.id]: { ...s.ideas[entry.source.id], status: snooze ? 'open' : status, answer } }
     if (entry.source?.kind === 'lead') {
       const lead = s.leads[entry.source.id]
       next.leads = { ...s.leads, [lead.id]: { ...lead, ...(snooze ? { snoozeUntil: now.getTime() + WEEK_MS } : { status, decided: localDate(now), ownerSaid: answer.answer, approval: { ...answer, item: entry.item } }) } }
@@ -420,5 +434,5 @@ export async function resolveDecision({ home, id, orca, env = process.env, now =
     try { updateState(home, s => ({ ...s, inbox: { ...s.inbox, [id]: { ...s.inbox[id], cleanup, cleanupError: cleanup.error || null } } }), env) }
     catch (err) { cleanup = { ...cleanup, error: `Could not record retirement cleanup: ${err.message}. The recorded pending marker remains; retry goal_close.` } }
   }
-  return { id, status, answer, ...(entry.source?.kind === 'retirement' && status === 'confirmed' ? { goal: entry.source.slug, goal_status: 'closed', cleanup } : {}) }
+  return { id, status, answer, ...(entry.source?.kind === 'retirement' && status === 'confirmed' ? refreshGoalIdeas(home, env, now) : {}), ...(entry.source?.kind === 'retirement' && status === 'confirmed' ? { goal: entry.source.slug, goal_status: 'closed', cleanup } : {}) }
 }

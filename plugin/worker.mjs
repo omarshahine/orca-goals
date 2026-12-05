@@ -228,8 +228,9 @@ export default function activate(orca, deps = {}) {
     return o
   })
 
-  orca.panels.handle('mind.feed.read', async input => { const bot = await settingsBot(orca, input?.bot, env); return feedPage(botHome(bot, env), input, env) })
+  orca.panels.handle('mind.feed.read', async input => { await runtimeReady; const bot = await settingsBot(orca, input?.bot, env); return feedPage(botHome(bot, env), input, env) })
   orca.panels.handle('mind.feed.interact', async input => {
+    await runtimeReady
     const bot = await settingsBot(orca, input?.bot, env)
     requireRuntime(bot)
     return feedInteraction(botHome(bot, env), input, env)

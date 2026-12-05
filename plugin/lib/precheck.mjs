@@ -1,3 +1,4 @@
+import { maintainIdeas } from './idea-lifecycle.mjs'
 import { pruneFeedInteractions } from './feed.mjs'
 // Precheck logic (R20, R23, KTD6, KTD7). Exit 0 runs the job, 1 skips it.
 // It refreshes the cron.d mirrors on every call, then skips a quiet day.
@@ -110,6 +111,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   const botId = botIdOf(home)
   if (!botId) throw new Error('bot.json has no id')
   if (readState(home, env).coverage) maintainCoverage(home, env, { now: now.getTime() })
+  maintainIdeas(home, env, now)
   pruneFeedInteractions(home, env, now)
   let state = readState(home, env)
   if (state.paused && !force) return { run: false, reason: 'paused' }

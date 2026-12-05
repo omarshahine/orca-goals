@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fakeWorld, fakeOrca, fakeSession } from './helpers.mjs'
-import { writeIdeas } from '../lib/ideas.mjs'
+import { writeIdeas, ideaIdentity } from '../lib/ideas.mjs'
 import { feedPage, feedInteraction } from '../lib/feed.mjs'
 import { deliveryClock, deliveryCount, deliveryFull, validatePolicy } from '../lib/delivery-policy.mjs'
 import { deliverInbox, resolveDecision, enqueueDecision } from '../lib/inbox.mjs'
@@ -553,7 +553,7 @@ test('an idea created for a goal is already fenced when that goal closes before 
   const c = write(w, { ...idea(), goal: 'example' }).ideas[0]
   updateState(w.home, s => ({ ...s, goals: { example: { status: 'closed' } } }), w.env)
   assert.equal((await deliverInbox({ ...w, now })).status, 'hold')
-  assert.equal(readState(w.home, w.env).inbox[c.decision].status, 'stale')
+  assert.equal(readState(w.home, w.env).inbox[c.decision].status, 'closed')
   assert.equal(w.orca.calls.length, 0)
 })
 
@@ -565,4 +565,178 @@ test('an unrecoverable post warning cannot hide a newer failed automation or mis
     assert.equal(health.status, status === 'failed' ? 'failed_run' : 'missing_report')
     assert.match(health.reason, /recovery failed after 3 attempts/)
   }
+})
+
+test('paused goal Ideas are held, including an old stale card, and deliver after resume', async () => {
+  const w = world()
+  updateState(w.home, s => ({ ...s, goals: { example: { status: 'active' } } }), w.env)
+  const c = write(w, { ...idea(), goal: 'example' }).ideas[0]
+  updateState(w.home, s => ({ ...s, goals: { example: { status: 'paused' } }, inbox: { ...s.inbox, [c.decision]: { ...s.inbox[c.decision], status: 'stale' } } }), w.env)
+  assert.equal((await deliverInbox({ ...w, now: later })).status, 'hold')
+  let state = readState(w.home, w.env)
+  assert.equal(state.ideas[c.id].status, 'open')
+  assert.equal(state.inbox[c.decision].status, 'pending')
+  assert.equal(state.inbox[c.decision].ideaHeld, true)
+  updateState(w.home, s => ({ ...s, goals: { example: { status: 'active' } } }), w.env)
+  w.orca.state.now = later.getTime()
+  assert.equal((await deliverInbox({ ...w, now: later })).status, 'delivered')
+  state = readState(w.home, w.env)
+  assert.equal(state.inbox[c.decision].ideaHeld, false)
+})
+
+test('closed goal Ideas leave the live bank and enter the cited archive', async () => {
+  const w = world()
+  updateState(w.home, s => ({ ...s, goals: { example: { status: 'active' } } }), w.env)
+  const c = write(w, { ...idea(), goal: 'example' }).ideas[0]
+  updateState(w.home, s => ({ ...s, goals: { example: { status: 'closed' } } }), w.env)
+  await deliverInbox({ ...w, now: later })
+  assert.equal(readState(w.home, w.env).ideas[c.id], undefined)
+  const record = JSON.parse(readFileSync(join(w.home, `mind/ideas/archive/${c.id}.json`)))
+  assert.equal(record.status, 'closed'); assert.deepEqual(record.evidence, idea().evidence)
+  assert.equal(write(w, idea()).ideas[0].status, 'closed')
+})
+
+test('unanswered Ideas expire after 30 days; pruning full archives keeps posted answers and rejection identities', async () => {
+  const { maintainIdeas, IDEA_RETENTION } = await import('../lib/idea-lifecycle.mjs')
+  const w = world(); const [expired, rejected] = write(w, idea('Unanswered'), idea('Rejected identity')).ideas
+  const d = await deliverInbox({ ...w, now })
+  const ask = w.orca.state.items[d.item].find(e => e.data.ask)
+  const q = ask.data.ask.questions.find(q => q.prompt.includes(rejected.decision.slice(0, 8)))
+  const ownerEvent = answer(w, d, `${q.prompt} → ${q.options[1].label}`)
+  await resolveDecision({ ...w, id: rejected.decision, now: later })
+  const day31 = new Date(now.getTime() + 31 * 86400000)
+  maintainIdeas(w.home, w.env, day31)
+  assert.equal(readState(w.home, w.env).inbox[expired.decision].status, 'expired')
+  assert.equal(readState(w.home, w.env).ideas[expired.id], undefined)
+  const afterArchive = new Date(day31.getTime() + IDEA_RETENTION.archiveMs + 1)
+  maintainIdeas(w.home, w.env, afterArchive)
+  assert.equal(existsSync(join(w.home, `mind/ideas/archive/${expired.id}.json`)), false)
+  assert.equal(existsSync(join(w.home, `mind/ideas/archive/${rejected.id}.json`)), false)
+  assert.equal(readState(w.home, w.env).inbox[rejected.decision].answer.event, ownerEvent.id)
+  assert.equal(writeIdeas(w.home, { ideas: [idea('Rejected identity')] }, w.env, afterArchive).ideas[0].status, 'rejected')
+  // A late owner answer still binds to the exact original posted question.
+  const lateQuestion = ask.data.ask.questions.find(q => q.prompt.includes(expired.decision.slice(0, 8)))
+  const late = w.orca.comment(d.item, `${lateQuestion.prompt} → ${lateQuestion.options[0].label}`, { at: new Date(afterArchive.getTime() + 1000).toISOString() }); late.data.answers = d.askEvent
+  assert.equal((await resolveDecision({ ...w, id: expired.decision, now: afterArchive })).status, 'confirmed')
+  assert.equal(readState(w.home, w.env).inbox[expired.decision].answer.event, late.id)
+})
+
+test('500 stranded Ideas plus 100 later writes never block; archive count and age stay bounded', async () => {
+  const { maintainIdeas, IDEA_RETENTION, ideaDecisionId } = await import('../lib/idea-lifecycle.mjs')
+  const { readdirSync } = await import('node:fs')
+  const w = world(); const old = now.getTime() - 31 * 86400000
+  // Reproduce a full pre-fix bank of stranded, closed-goal cards in one legacy fixture.
+  const records = Array.from({ length: 500 }, (_, n) => {
+    const input = idea(`Stranded ${n}`); const id = ideaIdentity(input.title)
+    return { ...input, id, goal: 'closed-goal', status: 'open', createdAt: old, snapshot: id }
+  })
+  updateState(w.home, s => ({ ...s, goals: { 'closed-goal': { status: 'closed' } }, ideas: Object.fromEntries(records.map(i => [i.id, i])), inbox: Object.fromEntries(records.map(i => { const id = ideaDecisionId(i.id); return [id, { id, kind: 'idea', goal: i.goal, source: { kind: 'idea', id: i.id, snapshot: i.id }, subject: i.title, body: 'A cited legacy discussion card.', status: 'stale', createdAt: old }] })) }), w.env)
+  for (let day = 0; day < 100; day++) {
+    writeIdeas(w.home, { ideas: [idea(`Later ${day}`)] }, w.env, new Date(now.getTime() + day * 86400000))
+    assert.ok(Object.values(readState(w.home, w.env).ideas).filter(i => i.status === 'open').length <= 30)
+    assert.ok(readdirSync(join(w.home, 'mind/ideas/archive')).length <= IDEA_RETENTION.maxArchive)
+  }
+  const final = new Date(now.getTime() + 131 * 86400000)
+  maintainIdeas(w.home, w.env, final)
+  assert.equal(Object.keys(readState(w.home, w.env).ideas).length, 0)
+  assert.equal(readdirSync(join(w.home, 'mind/ideas/identities')).length, 600)
+  assert.equal(writeIdeas(w.home, { ideas: [idea('Stranded 0')] }, w.env, final).ideas[0].status, 'closed')
+  maintainIdeas(w.home, w.env, new Date(final.getTime() + IDEA_RETENTION.archiveMs + 1))
+  assert.equal(readdirSync(join(w.home, 'mind/ideas/archive')).length, 0)
+  assert.equal(Object.keys(readState(w.home, w.env).inbox).length, 0)
+})
+
+for (const mode of ['owner', 'gone']) test(`owner-chat inspection clears recovery health after ${mode}, without re-posting or applying anything`, async () => {
+  const w = world(); const session = fakeSession(w)
+  w.orca.addItem(7)
+  updateState(w.home, s => ({ ...s, inbox: { lost: { id: 'lost', item: 7, status: 'unrecoverable', recoveryError: { at: now.getTime(), attempts: 3 } } } }), w.env)
+  const t = Object.fromEntries(allTools({ ...w, env: session.env, clock: () => now }).map(t => [t.name, t.handler]))
+  assert.equal(jobHealth(w.home, 'inbox-delivery', null, w.env).status, 'source_failure')
+  if (mode === 'owner') {
+    w.orca.comment(7, 'Bot comment is not owner acknowledgement', { actor: { kind: 'bot' }, at: later.toISOString() })
+    assert.equal((await t.decision_resolve({ id: 'lost' })).recovery_acknowledged, false)
+    w.orca.comment(7, 'I have handled this item.', { at: later.toISOString() })
+  } else { delete w.orca.state.items[7]; w.orca.state.missingItems.add('7') }
+  assert.equal((await t.decision_resolve({ id: 'lost' })).recovery_acknowledged, true)
+  assert.equal(jobHealth(w.home, 'inbox-delivery', null, w.env), null)
+  assert.equal(readState(w.home, w.env).inbox.lost.status, 'unrecoverable')
+  assert.ok(!w.orca.calls.some(a => a[2] === 'set' || a[2] === 'add'))
+})
+
+test('archive cleanup preserves owner-edited files and reports the retention exception', async () => {
+  const { maintainIdeas, IDEA_RETENTION } = await import('../lib/idea-lifecycle.mjs')
+  const w = world(); const c = write(w, idea('Keep owner text')).ideas[0]
+  maintainIdeas(w.home, w.env, new Date(now.getTime() + 31 * 86400000))
+  const archive = join(w.home, `mind/ideas/archive/${c.id}.json`)
+  const ownerText = readFileSync(archive, 'utf8') + '\nOwner annotation\n'
+  writeFileSync(archive, ownerText)
+  const markdown = join(w.home, `mind/ideas/${c.id}.md`)
+  writeFileSync(markdown, 'Owner replacement.\n')
+  maintainIdeas(w.home, w.env, new Date(now.getTime() + 31 * 86400000 + IDEA_RETENTION.archiveMs + 1))
+  assert.equal(readFileSync(archive, 'utf8'), ownerText)
+  assert.equal(readFileSync(markdown, 'utf8'), 'Owner replacement.\n')
+  assert.match(jobHealth(w.home, 'ideas', null, w.env).reason, /archive was edited/)
+})
+
+test('maintenance serializes archive writes and pruning, and recovers an expired maintenance lease', async () => {
+  const { maintainIdeas } = await import('../lib/idea-lifecycle.mjs')
+  const w = world(); const c = write(w, idea()).ideas[0]
+  const expired = new Date(now.getTime() + 31 * 86400000)
+  updateState(w.home, s => ({ ...s, ideaMaintenance: { token: 'another-writer', until: expired.getTime() + 60000 } }), w.env)
+  maintainIdeas(w.home, w.env, expired)
+  assert.equal(readState(w.home, w.env).ideas[c.id].status, 'open')
+  maintainIdeas(w.home, w.env, new Date(expired.getTime() + 60001))
+  assert.equal(readState(w.home, w.env).ideas[c.id], undefined)
+  assert.equal(readState(w.home, w.env).ideaMaintenance, null)
+})
+
+test('owner pause/resume and close tools reconcile Idea lifecycle immediately', async () => {
+  const { withApproval } = await import('./helpers.mjs')
+  const w = world(); const session = fakeSession(w)
+  mkdirSync(join(w.home, 'goals/example'), { recursive: true })
+  writeFileSync(join(w.home, 'goals/example/GOAL.md'), '---\ntitle: Example\nkind: project\n---\nRead only.\n')
+  updateState(w.home, s => ({ ...s, goals: { example: { status: 'active', item: 7, title: 'Example', kind: 'project', files: true, checkin: null } } }), w.env)
+  w.orca.addItem(7)
+  const c = write(w, { ...idea(), goal: 'example' }).ideas[0]
+  const t = Object.fromEntries(allTools({ ...w, env: session.env, clock: () => now }).map(t => [t.name, t.handler]))
+  for (const action of ['pause', 'resume']) {
+    await withApproval(() => t.goal_control({ slug: 'example', action }), w.orca, 7, later.toISOString())
+    assert.equal(readState(w.home, w.env).inbox[c.decision].ideaHeld, action === 'pause')
+  }
+  await withApproval(() => t.goal_close({ slug: 'example', reason: 'Finished this example.' }), w.orca, 7, later.toISOString())
+  assert.equal(readState(w.home, w.env).ideas[c.id], undefined)
+  assert.equal(readState(w.home, w.env).inbox[c.decision].status, 'closed')
+})
+
+test('retention repairs a crash between archive pruning and the state checkpoint', async () => {
+  const { maintainIdeas } = await import('../lib/idea-lifecycle.mjs')
+  const { removeInHome } = await import('../lib/files.mjs')
+  const w = world(); const c = write(w, idea('Prune checkpoint')).ideas[0]
+  const at = new Date(now.getTime() + 31 * 86400000)
+  maintainIdeas(w.home, w.env, at)
+  removeInHome(w.home, `mind/ideas/archive/${c.id}.json`, w.env)
+  assert.ok(readState(w.home, w.env).inbox[c.decision])
+  maintainIdeas(w.home, w.env, at)
+  assert.equal(readState(w.home, w.env).inbox[c.decision], undefined)
+  assert.equal(writeIdeas(w.home, { ideas: [idea('Prune checkpoint')] }, w.env, at).ideas[0].status, 'expired')
+})
+
+test('a late owner deferral after archive pruning still snoozes the original Idea and can be decided later', async () => {
+  const { maintainIdeas } = await import('../lib/idea-lifecycle.mjs')
+  const w = world(); const c = write(w, idea('Late deferral')).ideas[0]
+  const d = await deliverInbox({ ...w, now })
+  maintainIdeas(w.home, w.env, new Date(now.getTime() + 31 * 86400000))
+  const lateTime = new Date(now.getTime() + 122 * 86400000)
+  maintainIdeas(w.home, w.env, lateTime)
+  assert.equal(existsSync(join(w.home, `mind/ideas/archive/${c.id}.json`)), false)
+  const deferred = w.orca.comment(d.item, 'Not now', { at: lateTime.toISOString() }); deferred.data.answers = d.askEvent
+  assert.equal((await resolveDecision({ ...w, id: c.decision, now: lateTime })).status, 'snoozed')
+  assert.equal(writeIdeas(w.home, { ideas: [idea('Late deferral')] }, w.env, lateTime).ideas[0].status, 'pending')
+  assert.equal((await deliverInbox({ ...w, now: new Date(lateTime.getTime() + 86400000) })).status, 'hold')
+  const next = new Date(lateTime.getTime() + 8 * 86400000); w.orca.state.now = next.getTime()
+  const again = await deliverInbox({ ...w, now: next })
+  assert.equal(again.status, 'delivered')
+  const reply = w.orca.comment(again.item, 'Dismiss', { at: new Date(next.getTime() + 1000).toISOString() }); reply.data.answers = again.askEvent
+  assert.equal((await resolveDecision({ ...w, id: c.decision, now: next })).status, 'rejected')
+  assert.deepEqual(readState(w.home, w.env).inbox[c.decision].answerHistory.map(a => a.event), [deferred.id, reply.id])
 })

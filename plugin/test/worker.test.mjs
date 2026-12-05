@@ -147,3 +147,21 @@ test('a relationship setup failure warns independently and leaves panel controls
  assert.equal((await requests['mind.pause']({ bot: w.bot, paused: false })).paused, false)
  assert.equal((await requests['mind.run']({ bot: w.bot, job: 'dream' })).started, 'existing-dream')
 })
+
+test('Feed reads wait for activation runtime reconciliation', async () => {
+  const w = fakeWorld(); const cli = fakeOrca()
+  mkdirSync(join(w.home, 'mind'), { recursive: true }); writeFileSync(join(w.home, 'mind/VERSION'), 'legacy')
+  let release
+  const pending = new Promise(resolve => { release = resolve })
+  const list = cli.listAutomations
+  cli.listAutomations = async () => { await pending; return list() }
+  const { host, requests } = fakeHost({ bots: w.bot })
+  activate(host, { cli, env: w.env }); deactivate()
+  let finished = false
+  const read = requests['mind.feed.read']({ bot: w.bot }).then(result => { finished = true; return result })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(finished, false)
+  release()
+  const result = await read
+  assert.equal(finished, true); assert.deepEqual(result.cards, [])
+})
