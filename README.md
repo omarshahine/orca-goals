@@ -87,9 +87,21 @@ If setup is interrupted, ask the bot to resume with the same saved candidate id.
 
 Ask the bot to pause, resume or stop a goal at a natural chat moment. `goal_control` offers a bound approval question for pause/resume. Pausing removes check-in jobs, keeps the cadence and files, and makes the precheck skip; resuming restores the saved schedule. `goal_close` stops the goal and retains its history. The existing `goal_search`, `goal_create`, `goal_link_item`, `goal_checkin_schedule` and Markdown flows remain available.
 
+## Digest coverage
+
+Dream, Study and Skill review receive bounded source chunks. Each batch alternates a fresh slice with older backlog and shares turns across chats, so one long conversation cannot crowd out a new request. Available text is deduplicated into private per-message blobs under `mind/coverage/sources/`; clipping a digest no longer discards the remainder of a message. The usual dated Markdown digest paths remain available.
+
+The bot loads the batch with `digest_read`, expands each selected chunk, processes it and records a `digest_consume` receipt. A successful `run_report` with `coverage_batch` commits only ranges receipted by that MCP session for that batch issue. Failed or blocked reports and reissued batches discard their receipts. Failed, incomplete and superseded batches cannot advance processing coverage. Dream and Study retain independent positions. Existing `run_report` calls remain valid; their legacy watermarks track collection, while chunks without completed receipts remain pending and job health shows unread backlog.
+
+Source labels distinguish human-request user messages, agent mail, automation prompts, system context and bot responses. A user-role label is not authenticated owner identity and cannot approve an action. Orca currently returns up to 100 entries without historical pagination or reliable per-message timestamps. Available text can be expanded; an explicitly truncated (`limited: true`) response is shown as a history gap, with no claim that unavailable messages were processed. A 100-entry result alone is not treated as truncation. Current warnings clear when available coverage catches up, on a complete recollection, or after the 14-day gap horizon; unread backlog takes precedence. Backlog counts describe cached available text. The oldest observed source time uses a message timestamp when available, chat activity otherwise, or archive time for legacy backfill context; it is not an invented message time. The coverage cache retains sources for 14 days, capped at 2,048 source records and 32 MiB of referenced text blobs. It keeps 16 batch records and at most 4,096 collection markers per job. Unreferenced blobs are pruned (newly published blobs have a one-hour grace period for concurrent state commits); expired or capacity-evicted unprocessed ranges are reported as retention gaps and never marked processed. Dated Markdown digests retain their existing 14-day policy.
+
+Consumed identities survive text expiry in compact markers, capped at 8,192 per digest job for 90 days. Reobserved identities refresh their retention, so a live chat window does not replay solely because its first capture is old. Only digest jobs receive history-gap health; retention gaps identify the affected jobs. Precheck drops recovery entries whose chat or legacy source file no longer exists.
+
+Digest chunks pack multiple message ranges into a 4,000-character text budget, preserving each message’s provenance in `digest_read.messages`. A batch holds up to 64,000 characters. After processing and reporting a batch, use `digest_read` with `next: true` and that batch id to continue within the same run, up to 256,000 characters per MCP session. Process and report each new batch before requesting another; stop when no backlog remains or the tool reports the session budget exhausted. Continuation reports skip message and memory-removal identities already recorded in that MCP run. A lost coverage commit releases its own delivery reservation.
+
 ## Operations and recovery
 
-Job health distinguishes quiet skips, unread input, failed reads, consent failures, timeouts and missing final reports. The panel shows the copied runtime stamp and flags an incomplete upgrade. Older reports remain visible as report-only evidence when structured history is unavailable. Background tools count recovered errors in the current MCP session. Dream and Study must write their required artifacts before reporting success, or explicitly report `no_change: true` after reviewing the evidence. A report without a matching precheck is unverified.
+Job health distinguishes quiet skips, unread input, history gaps (`history_gap`), failed reads, consent failures, timeouts and missing final reports. The panel shows the copied runtime stamp and flags an incomplete upgrade. Older reports remain visible as report-only evidence when structured history is unavailable. Background tools count recovered errors in the current MCP session. Dream and Study must write their required artifacts before reporting success, or explicitly report `no_change: true` after reviewing the evidence. A report without a matching precheck is unverified.
 
 Prechecks normally read within a time budget and catch up across runs. For Codex or Copilot bots, the first Dream and Study look back 48 hours; Skill review looks back seven days. If you need older context, run a one-time backfill from a source checkout on the bot's host:
 
@@ -114,7 +126,7 @@ Reports can queue an owner decision item, with deduplication, quiet hours and a 
 
 ## Uninstall
 
-First run **orca-goals: Unenroll bots** while your Bots setting still lists the enrolled bots. This removes their plugin automations, MCP registrations and copied runtime. It keeps portraits, dreams, goals, proposals, mirrors, reports, digests, state and the shared core.
+First run **orca-goals: Unenroll bots** while your Bots setting still lists the enrolled bots. This removes their plugin automations, MCP registrations and copied runtime. It keeps portraits, dreams, goals, proposals, mirrors, reports, digests, source archives, coverage state and the shared core.
 
 Find the plugin key with `orca plugin list`, then remove it:
 

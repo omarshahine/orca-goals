@@ -3,6 +3,8 @@
 // the same session. Whether the session is a chat with the owner, and whether they
 // approved an action, comes from the launch and their own messages
 // (lib/approval.mjs), never from the caller.
+import { randomUUID } from 'node:crypto'
+import { coverageTools } from './coverage.mjs'
 import { dreamTools } from './dream.mjs'
 import { goalTools } from './goals.mjs'
 import { proposalTools } from './proposals.mjs'
@@ -12,8 +14,9 @@ import { inboxTools } from './inbox.mjs'
 
 export function allTools(opts) {
   const session = opts.session || {}
+  session.coverageOwner ||= randomUUID()
   const o = { ...opts, session }
-  return [...dreamTools(o), ...goalTools(o), ...studyTools(o), ...proposalTools(o), ...inboxTools(o), ...setupTools(o)].map(tool => ({
+  return [...dreamTools(o), ...goalTools(o), ...studyTools(o), ...proposalTools(o), ...inboxTools(o), ...setupTools(o), ...coverageTools(o)].map(tool => ({
     ...tool,
     handler(args) {
       const failed = err => { session.toolErrors = (session.toolErrors || 0) + 1; throw err }

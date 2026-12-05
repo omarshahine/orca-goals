@@ -1,8 +1,9 @@
 // Precheck logic (R20, R23, KTD6, KTD7). Exit 0 runs the job, 1 skips it.
 // It refreshes the cron.d mirrors on every call, then skips a quiet day.
 import { join } from 'node:path'
-import { collectFromOrca, readBudget, readConcurrency, writeDigest } from './digest.mjs'
+import { collect, collectFromOrca, readBudget, readConcurrency, prune } from './digest.mjs'
 import { appendInHome, botAgentOf, readJson, readText, writeInHome } from './files.mjs'
+import { hasPendingCoverage, maintainCoverage, writeCoverageDigest } from './coverage.mjs'
 import { writeMirrors } from './mirror.mjs'
 import { JOB_PREFIX } from './paths.mjs'
 import { readState, updateState } from './state.mjs'
@@ -82,7 +83,8 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   const started = clock()
   const botId = botIdOf(home)
   if (!botId) throw new Error('bot.json has no id')
-  const state = readState(home, env)
+  if (readState(home, env).coverage) maintainCoverage(home, env, { now: now.getTime() })
+  let state = readState(home, env)
   if (state.paused && !force) return { run: false, reason: 'paused' }
 
   const automations = await orca.listAutomations()
@@ -123,16 +125,31 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   // A Claude bot's chats are Claude Code transcripts on this machine; any
   // other agent's are read through Orca (agent neutral).
   const agent = botAgentOf(home) || 'claude'
+  // Recovery can force a reread only while its source still exists.
+  if (Object.keys(state.coverage?.recovery || {}).length) {
+    const liveChats = new Set((agent === 'claude' ? collect(home, 0, env) : chats).map(c => c.id))
+    updateState(home, s => ({ ...s, coverage: { ...s.coverage, recovery: Object.fromEntries(Object.entries(s.coverage?.recovery || {}).filter(([, g]) => {
+      if (g.reference?.startsWith('digest:backfill-')) {
+        const name = g.reference.slice('digest:backfill-'.length)
+        return ['dream', 'study', 'skill-review'].includes(name) && Boolean(readText(join(home, backfillRel(name)), null))
+      }
+      return liveChats.has(g.chat)
+    })) } }), env)
+    state = readState(home, env)
+  }
   if (backfill && agent === 'claude') throw new Error('backfill is for bots read through Orca (Codex, Copilot); a Claude bot reads its transcripts directly')
-  if (activity <= watermark && !force && !backfill) return { run: false, reason: 'no new activity', mirrors }
+  const pendingCoverage = hasPendingCoverage(home, job, env)
+  if (activity <= watermark && !force && !backfill && !pendingCoverage) return { run: false, reason: 'no new activity', mirrors }
 
   const readAt = (state.readAt || {})[job] || null
   const bf = agent === 'claude' || backfill ? null : pendingBackfill(state, job, watermark, home)
   const lookback = agent === 'claude' ? LOOKBACK_MS[job] : ORCA_LOOKBACK_MS[job]
   let since = lookback ? Math.max(watermark, now.getTime() - lookback) : watermark
-  // A group of chats with the same last activity that the size cap is still
-  // working through (readAt) is finished first, however old.
+  // Keep an existing boundary marker eligible during migration; archived
+  // snapshots and range receipts supersede its old whole-chat skip list.
   if (agent !== 'claude' && readAt && readAt.at === watermark + 1) since = watermark
+  const recoveries = Object.values(state.coverage?.recovery || {}).filter(g => !g.onlyJob || g.onlyJob === job)
+  for (const recovery of recoveries) if (typeof recovery.at === 'number') since = Math.min(since, recovery.at - 1)
   if (backfill) since = backfill.sinceMs
   // After a backfill only the chats past it are read; its digest has the rest.
   if (bf) since = Math.max(watermark, bf.pending)
@@ -141,26 +158,30 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
     agent === 'claude'
       ? null
       : await collectFromOrca(orca, bot, since, {
-          skip: bf ? null : readAt,
-          chats,
+          skip: null,
+          chats: backfill ? chats : chats.filter(c => state.coverage?.collections?.[job]?.[c.id] !== c.lastActivityAt),
           automations: ownAutomations,
           deadline: backfill ? Infinity : started + readBudget(env),
           concurrency: readConcurrency(env),
           clock,
           onProgress,
+          fullText: true,
+          fair: true,
         })
   const sessionMetrics = sessions ? { read: sessions.readCount, skipped: sessions.skipped, deferred: sessions.deferred, automationRuns: sessions.automationRuns } : null
   // The budget ran out before any chat was read: there is nothing to digest,
   // so skip and try again next time (the watermark stays).
-  if (sessions && sessions.deferred && sessions.readCount === 0 && !bf) return { run: false, reason: `read budget spent, ${sessions.deferred} chat(s) unread`, mirrors, sessions: sessionMetrics }
-  const digest = writeDigest(home, since, { now, env, name: OWN_DIGEST.has(job) ? job : null, sessions, base: bf ? bf.text : null })
-  // The watermark moves only when the run reports success (run_report), so a
-  // failed run's day is picked up by the next digest. What is not in this
-  // digest (a chat Orca could not read or the time budget left, text the size
-  // cap left out, or what the backfill held back) keeps the watermark just
-  // below its earliest activity, so the next digest reads it again.
+  if (sessions && sessions.deferred && sessions.readCount === 0 && !bf && !pendingCoverage) return { run: false, reason: `read budget spent, ${sessions.deferred} chat(s) unread`, mirrors, sessions: sessionMetrics }
+  const available = sessions || collect(home, since, env, { fullText: true })
+  const legacyRecovery = recoveries.find(g => g.reference === `digest:backfill-${job}`)
+  const legacyText = bf?.text || (legacyRecovery ? readText(join(home, backfillRel(job)), null) : null)
+  if ((bf && !state.coverage?.jobs?.[job] || legacyRecovery) && legacyText) available.push({ id: `legacy-backfill-${job}`, kind: 'legacy-digest', reference: `digest:backfill-${job}`, onlyJob: job, title: 'Legacy pending backfill (unverified provenance)', archiveTime: bf?.at || now.getTime(), limited: true, messages: [{ at: null, role: 'context', text: legacyText }] })
+  const digest = writeCoverageDigest(home, job, since, { now, env, name: OWN_DIGEST.has(job) ? job : null, extendHistory: Boolean(backfill), source: agent === 'claude' ? 'transcripts' : 'orca', sessions: available })
+  prune(home, now, env)
+  // Legacy watermarks describe collection only. Unread or deferred chats
+  // hold collection back; archived text has its own consumed-range ledger.
   const unreadFrom = sessions && typeof sessions.unreadFrom === 'number' ? sessions.unreadFrom : null
-  const holds = [unreadFrom, digest.omittedFrom, bf ? bf.holdFrom : null].filter((t) => typeof t === 'number')
+  const holds = [unreadFrom, bf ? bf.holdFrom : null].filter((t) => typeof t === 'number')
   const pending = holds.length ? Math.max(watermark, Math.min(activity, ...holds.map((t) => t - 1))) : activity
   // When the hold falls inside a group of chats with the same last activity
   // (the watermark stops just below it), remember which of them this digest
@@ -182,7 +203,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
     }),
     env,
   )
-  const reason = backfill ? 'backfill' : bf ? 'after backfill' : activity <= watermark ? 'forced' : 'new activity'
+  const reason = backfill ? 'backfill' : bf ? 'after backfill' : activity <= watermark ? pendingCoverage ? 'unconsumed coverage' : 'forced' : 'new activity'
   return { run: true, reason, mirrors, digest, activity, pending, pendingRead, sessions: sessionMetrics }
 }
 
