@@ -1,3 +1,4 @@
+import { reportConsumed } from './coverage-helpers.mjs'
 // 0.4.1: a Codex or Copilot bot with hundreds of chats (ResearchBot on Windows host had
 // 604, most of them automation runs, each `orca agent read` ~1.5 s). The
 // precheck must stay well inside Orca's 60 s limit: a capped first-run
@@ -27,8 +28,7 @@ function copilotWorld() {
   return w
 }
 
-const report = (w, iso, job = 'dream') =>
-  Object.fromEntries(allTools({ bot: w.bot, home: w.home, env: w.env, clock: () => new Date(iso) }).map((x) => [x.name, x.handler])).run_report({ job, status: 'ok', no_change: true, summary: 'Done.' })
+const report = reportConsumed
 
 // A fake Orca whose reads take `delay` ms, counting reads and the most in flight.
 function slowOrca(opts, delay) {
@@ -80,11 +80,11 @@ test('600 slow chats: the precheck stops at its read budget, keeps what it read,
   assert.equal(r.sessions.deferred, 600 - read)
   const text = readFileSync(r.digest.path, 'utf8')
   assert.match(text, new RegExp(`${600 - read} chat\\(s\\) were left for the next run \\(time budget\\)`))
-  // Oldest first: the read chats are the oldest ones, and the watermark stops
-  // just below the first chat left.
+  // Fresh and backlog reads share the budget; collection holds below unread chats.
   assert.match(text, /Text of chat 1\./)
-  assert.doesNotMatch(text, /Text of chat 600\./)
-  const firstLeft = orca.state.chats[read].lastActivityAt
+  assert.match(text, /Text of chat 600\./)
+  const cached = new Set(Object.values(readState(w.home, env).coverage.sources).map(s => s.chat))
+  const firstLeft = Math.min(...orca.state.chats.filter(c => !cached.has(c.id)).map(c => c.lastActivityAt))
   assert.equal(r.pending, firstLeft - 1)
   report(w, '2026-11-30T04:30:00')
   assert.equal(readState(w.home, w.env).watermarks.dream, firstLeft - 1)
@@ -92,7 +92,8 @@ test('600 slow chats: the precheck stops at its read budget, keeps what it read,
   orca.reads.length = 0
   const r2 = await runPrecheck({ bot: 'ResearchBot', job: 'dream', home: w.home, orca, now: new Date(NOW.getTime() + HOUR), env })
   assert.equal(r2.run, true)
-  assert.equal(orca.reads[0], id(read + 1))
+  assert.ok(!orca.reads.some(id => cached.has(id)), 'available snapshots must not be fetched again while other chats wait')
+  assert.ok(orca.reads.includes(orca.state.chats.find(c => !cached.has(c.id)).id))
   assert.ok(r2.pending > r.pending)
 })
 
@@ -201,8 +202,12 @@ test('a watermark older than the cap is capped too; a recent one is not', async 
   assert.equal(orca.reads.length, 2)
   orca.reads.length = 0
   updateState(w.home, (s) => ({ ...s, watermarks: { dream: NOW.getTime() - 40 * HOUR } }), w.env)
-  await runPrecheck({ bot: 'ResearchBot', job: 'dream', home: w.home, orca, now: NOW, env: w.env })
-  assert.equal(orca.reads.length, 2)
+  const r = await runPrecheck({ bot: 'ResearchBot', job: 'dream', home: w.home, orca, now: NOW, env: w.env })
+  assert.equal(orca.reads.length, 0, 'unchanged available snapshots are already archived')
+  const text = readFileSync(r.digest.path, 'utf8')
+  assert.match(text, /Chat 3/)
+  assert.match(text, /Chat 4/)
+  assert.doesNotMatch(text, /Chat 1|Chat 2/)
 })
 
 test('a Claude bot keeps its transcript lookback: a first Dream reads a 5-day-old message', async () => {
@@ -290,8 +295,10 @@ test('a chat that arrives between the backfill and its run is added after the ba
   const r = await runPrecheck({ bot: 'ResearchBot', job: 'study', home: w.home, orca, now: new Date(NOW.getTime() + 120000), env: w.env })
   assert.deepEqual(orca.reads, [late.id])
   const text = readFileSync(r.digest.path, 'utf8')
-  assert.ok(text.indexOf('Text of chat 3.') < text.indexOf('# Chats since the backfill'))
-  assert.ok(text.indexOf('# Chats since the backfill') < text.indexOf('Arrived after the backfill.'))
+  assert.match(text, /Text of chat 3\./)
+  assert.match(text, /Arrived after the backfill\./)
+  assert.ok(text.indexOf('Arrived after the backfill.') < text.indexOf('Text of chat 3.'))
+  assert.equal((text.match(/Text of chat 3\./g) || []).length, 1)
   assert.equal(r.pending, late.lastActivityAt)
   assert.match(r.digest.path, /-study\.md$/)
 })

@@ -156,6 +156,8 @@ test('bin/mcp.mjs answers tools/list over stdio for an enrolled bot', async () =
     'decision_deliver',
     'decision_list',
     'decision_resolve',
+    'digest_consume',
+    'digest_read',
     'dream_write',
     'goal_capture',
     'goal_checkin_advance',

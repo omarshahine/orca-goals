@@ -37,7 +37,7 @@ export async function trackedPrecheck(opts, run) {
   try {
     const result = await run()
     const status = result.run ? 'awaiting_report' : result.sessions?.deferred > 0 ? 'unread_backlog' : 'quiet_skip'
-    const facts = recordPrecheck(home, job, goal, { ...base, status, reason: result.reason, elapsedMs: Date.now() - started, metrics: { ...(result.sessions || {}), digestBytes: result.digest ? Buffer.byteLength(readText(result.digest.path, ''), 'utf8') : 0, omittedFrom: result.digest?.omittedFrom ?? null } }, env)
+    const facts = recordPrecheck(home, job, goal, { ...base, status, reason: result.reason, elapsedMs: Date.now() - started, metrics: { ...(result.sessions || {}), digestBytes: result.digest ? Buffer.byteLength(readText(result.digest.path, ''), 'utf8') : 0, omittedFrom: result.digest?.omittedFrom ?? null, backlogCharacters: result.digest?.backlog?.characters ?? 0, oldestUnread: result.digest?.backlog?.oldest ?? null, oldestUnreadBasis: result.digest?.backlog?.oldestBasis ?? null, historyGaps: result.digest?.gaps ?? 0, coverageBatch: result.digest?.coverage ?? null } }, env)
     return { ...result, precheck: facts }
   } catch (err) {
     err.precheck = recordPrecheck(home, job, goal, { ...base, status: /consent|approval/i.test(err.message) ? 'consent_failure' : /timeout|timed out/i.test(err.message) ? 'timeout' : 'failed_precheck', reason: err.message, elapsedMs: Date.now() - started }, env)
@@ -78,6 +78,9 @@ export function jobHealth(home, key, run = null, env = process.env, now = Date.n
   if (facts?.status === 'prechecking' && now - facts.started > 60000) return { ...facts, status: 'timeout', reason: 'Precheck did not finish within one minute' }
   if (['ok', 'no_change', 'quiet_skip'].includes(facts?.status)) {
     if (facts.metrics?.skipped) return { ...facts, status: 'source_failure', reason: `${facts.metrics.skipped} chat(s) could not be read; ${facts.reason || ''}` }
+    if (facts.metrics?.historyGaps) return { ...facts, status: 'history_gap', reason: 'Orca returned a limited history window; coverage of older entries is unknown' }
+    const batch = facts.metrics?.coverageBatch && readState(home, env).coverage?.batches?.[facts.metrics.coverageBatch]
+    if (batch?.chunks.length && !batch.finished) return { ...facts, status: 'unread_backlog', reason: 'Digest chunks were collected but have no completed consumption receipt' }
     if (facts.metrics?.deferred || facts.metrics?.omittedFrom) return { ...facts, status: 'unread_backlog', reason: `Unread input remains; ${facts.reason || ''}` }
   }
   return facts

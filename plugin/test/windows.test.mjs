@@ -1,3 +1,4 @@
+import { reportConsumed } from './coverage-helpers.mjs'
 // Windows and other agents (0.4.0): command lines, paths, the state commit
 // under Windows errors, and agent-aware job arguments. Everything runs on a
 // Mac: path.win32 for paths, HOST.platform = 'win32' for the Windows branches,
@@ -468,8 +469,10 @@ test('a Copilot bot\'s digest is read through Orca: chat text only, own runs and
   assert.equal(r.run, true)
   const text = readFileSync(r.digest.path, 'utf8')
   assert.match(text, /read through Orca/)
-  assert.match(text, /- the owner: Can you check the build\?/)
-  assert.match(text, /- Bot: The build is green\./)
+  assert.match(text, /human-request/)
+  assert.match(text, /Can you check the build\?/)
+  assert.match(text, /bot-response/)
+  assert.match(text, /The build is green\./)
   assert.doesNotMatch(text, /SHOULD NOT APPEAR|powershell|Old chat/)
   assert.match(text, /1 chat\(s\) could not be read/)
   assert.equal(orca.calls.filter((c) => c[0] === 'agent').length, 2)
@@ -530,7 +533,7 @@ test('a chat that could not be read stays in the next digest', async () => {
   assert.equal(r1.run, true)
   assert.match(readFileSync(r1.digest.path, 'utf8'), /1 chat\(s\) could not be read/)
   assert.ok(r1.pending < day - 7200000, 'the watermark may only move to before the unread chat')
-  tools('2026-11-30T04:30:00').run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Done.' })
+  reportConsumed(w, '2026-11-30T04:30:00')
   assert.ok(readState(w.home, w.env).watermarks.dream < day - 7200000)
   // Next night the chat reads; it is in the digest although nothing new happened in it.
   orca.state.reads[flaky] = { entries: [{ kind: 'message', role: 'assistant', text: 'The text that was missed.' }] }
@@ -538,7 +541,7 @@ test('a chat that could not be read stays in the next digest', async () => {
   assert.equal(r2.run, true)
   assert.match(readFileSync(r2.digest.path, 'utf8'), /The text that was missed\./)
   assert.equal(r2.pending, day - 3600000)
-  tools('2026-12-01T04:30:00').run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Done.' })
+  reportConsumed(w, '2026-12-01T04:30:00')
   assert.equal(readState(w.home, w.env).watermarks.dream, day - 3600000)
   // All read: a quiet night skips.
   assert.equal((await runPrecheck({ bot: 'ResearchBot', job: 'dream', home: w.home, orca, now: new Date(day + 2 * 86400000), env: w.env })).run, false)

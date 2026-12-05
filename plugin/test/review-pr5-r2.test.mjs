@@ -1,3 +1,4 @@
+import { reportConsumed, selectedChunks } from './coverage-helpers.mjs'
 // PR #5 review round 2 regressions. Each test fails on b03d078.
 import assert from 'node:assert/strict'
 import { readFileSync, writeFileSync } from 'node:fs'
@@ -21,47 +22,59 @@ function copilotWorld() {
   return w
 }
 
-const report = (w, iso) =>
-  Object.fromEntries(allTools({ bot: w.bot, home: w.home, env: w.env, clock: () => new Date(iso) }).map((x) => [x.name, x.handler])).run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Done.' })
+const report = reportConsumed
 
 // About 240 KB of chat text: more than the digest's 200 KiB cap on its own.
 const big = (role) => Array.from({ length: 120 }, (_, i) => ({ kind: 'message', role, text: `${i} ${'x'.repeat(1990)}` }))
 
 // P1: text the size cap leaves out keeps the watermark below it.
-test('P1: a chat the digest size cap left out is read again next time (Orca digest)', async () => {
+test('P1: oversized Orca backlog drains without starving newer text or losing messages', async () => {
   const w = copilotWorld()
   const older = 'cccccccc-0000-4000-8000-000000000001'
   const newer = 'cccccccc-0000-4000-8000-000000000002'
-  const orca = fakeOrca({ chats: [{ id: older, title: 'Long chat', lastActivityAt: DAY - 2 * HOUR }, { id: newer, title: 'Short chat', lastActivityAt: DAY - HOUR }] })
-  orca.state.reads[older] = { entries: big('user') }
+  const messages = Array.from({ length: 120 }, (_, i) => `${i} ${'x'.repeat(1990)}`)
+  const orca = fakeOrca({ chats: [{ id: older, title: 'Long chat', lastActivityAt: DAY - 2 * HOUR }, { id: newer, title: 'New chat', lastActivityAt: DAY - HOUR }] })
+  orca.state.reads[older] = { entries: messages.map(text => ({ kind: 'message', role: 'user', text })) }
   orca.state.reads[newer] = { entries: [{ kind: 'message', role: 'user', text: 'The newer chat text.' }] }
-  const r1 = await runPrecheck({ bot: 'ResearchBot', job: 'dream', home: w.home, orca, now: new Date(DAY), env: w.env })
-  const d1 = readFileSync(r1.digest.path, 'utf8')
-  assert.match(d1, /\[digest cut at size limit\]/)
-  assert.doesNotMatch(d1, /The newer chat text\./)
-  assert.equal(r1.digest.omittedFrom, DAY - HOUR)
-  assert.equal(r1.pending, DAY - HOUR - 1)
-  report(w, '2026-11-30T04:30:00')
-  assert.equal(readState(w.home, w.env).watermarks.dream, DAY - HOUR - 1)
-  const r2 = await runPrecheck({ bot: 'ResearchBot', job: 'dream', home: w.home, orca, now: new Date(DAY + 24 * HOUR), env: w.env })
-  assert.equal(r2.run, true)
-  assert.match(readFileSync(r2.digest.path, 'utf8'), /The newer chat text\./)
-  assert.equal(r2.pending, DAY - HOUR)
+  const observed = []
+  const ids = new Set()
+  let quiet = false
+  for (let night = 0; night < 16; night++) {
+    const r = await runPrecheck({ ...w, orca, job: 'dream', now: new Date(DAY + night * 86400000) })
+    if (!r.run) { quiet = true; break }
+    const text = readFileSync(r.digest.path, 'utf8')
+    if (night === 0) { assert.match(text, /The newer chat text\./); assert.ok(r.digest.backlog.characters > 0) }
+    for (const chunk of selectedChunks(w)) {
+      assert.ok(!ids.has(chunk.id), 'a consumed chunk must not be repeated')
+      ids.add(chunk.id)
+      if (chunk.chat === older) observed.push(chunk.text)
+    }
+    report(w, new Date(DAY + night * 86400000 + HOUR).toISOString())
+  }
+  assert.equal(quiet, true)
+  assert.deepEqual(new Set(observed), new Set(messages))
+  assert.equal(ids.size, 121)
 })
 
-test('P1: messages the digest size cap left out are read again next time (Claude transcripts)', async () => {
+test('P1: Claude backlog retains every message while newer text has a fresh slice', async () => {
   const w = fakeWorld()
   const long = fakeSession(w, { title: 'Long chat' })
   const short = fakeSession(w, { title: 'Short chat' })
   const t0 = DAY - 3 * HOUR
-  for (let i = 0; i < 120; i++) long.add({ type: 'user', timestamp: new Date(t0 + i * 1000).toISOString(), message: { content: `${i} ${'y'.repeat(1990)}` } })
-  const late = DAY - HOUR
-  short.add({ type: 'user', timestamp: new Date(late).toISOString(), message: { content: 'The later message.' } })
-  const orca = fakeOrca({ chats: [{ id: 'c1', title: 'Long chat', lastActivityAt: t0 + 119000 }, { id: 'c2', title: 'Short chat', lastActivityAt: late }] })
-  const r = await runPrecheck({ bot: w.bot, job: 'dream', home: w.home, orca, now: new Date(DAY), env: w.env })
-  assert.doesNotMatch(readFileSync(r.digest.path, 'utf8'), /The later message\./)
-  assert.ok(r.digest.omittedFrom >= t0 && r.digest.omittedFrom < late)
-  assert.equal(r.pending, r.digest.omittedFrom - 1)
+  const messages = Array.from({ length: 120 }, (_, i) => `${i} ${'y'.repeat(1990)}`)
+  for (let i = 0; i < messages.length; i++) long.add({ type: 'user', timestamp: new Date(t0 + i * 1000).toISOString(), message: { content: messages[i] } })
+  short.add({ type: 'user', timestamp: new Date(DAY - HOUR).toISOString(), message: { content: 'The later message.' } })
+  const orca = fakeOrca({ chats: [{ id: 'c1', title: 'Long chat', lastActivityAt: t0 + 119000 }, { id: 'c2', title: 'Short chat', lastActivityAt: DAY - HOUR }] })
+  const observed = []
+  for (let night = 0; night < 16; night++) {
+    const r = await runPrecheck({ ...w, orca, job: 'dream', now: new Date(DAY + night * 86400000) })
+    if (!r.run) break
+    if (night === 0) assert.match(readFileSync(r.digest.path, 'utf8'), /The later message\./)
+    for (const chunk of selectedChunks(w)) if (chunk.text !== 'The later message.') observed.push(chunk.text)
+    report(w, new Date(DAY + night * 86400000 + HOUR).toISOString())
+  }
+  assert.equal(observed.length, messages.length)
+  assert.deepEqual(new Set(observed), new Set(messages))
 })
 
 // P2: dropping the effort from Other agent models clears it, once.

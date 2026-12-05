@@ -31,7 +31,7 @@ function textOf(content) {
 }
 
 // Parse one session file. Returns { id, title, messages: [{ at, role, text }] }.
-export function readSession(path, sinceMs) {
+export function readSession(path, sinceMs, { fullText = false } = {}) {
   const id = basename(path).replace(/\.jsonl$/, '')
   let title = null
   const messages = []
@@ -54,9 +54,10 @@ export function readSession(path, sinceMs) {
     if (d.isMeta || d.isSidechain) continue
     const at = Date.parse(d.timestamp)
     if (!Number.isFinite(at) || at <= sinceMs) continue
-    const text = textOf(d.message?.content).trim()
-    if (!text) continue
-    messages.push({ at, role: d.type, text: cut(text) })
+    const rawText = textOf(d.message?.content)
+    const text = fullText ? rawText : rawText.trim()
+    if (!text.trim()) continue
+    messages.push({ at, role: d.type, text: fullText ? text : cut(text) })
   }
   return { id, title, messages }
 }
@@ -65,7 +66,7 @@ export function isOwnRun(title) {
   return typeof title === 'string' && title.startsWith(JOB_PREFIX)
 }
 
-export function collect(home, sinceMs, env = process.env) {
+export function collect(home, sinceMs, env = process.env, options = {}) {
   const dir = claudeProjectDir(home, env)
   let files = []
   try {
@@ -81,7 +82,7 @@ export function collect(home, sinceMs, env = process.env) {
     } catch {
       continue
     }
-    const s = readSession(p, sinceMs)
+    const s = readSession(p, sinceMs, options)
     if (isOwnRun(s.title) || s.messages.length === 0) continue
     sessions.push(s)
   }
@@ -152,12 +153,13 @@ export async function collectFromOrca(
   orca,
   bot,
   sinceMs,
-  { limit = ORCA_READ_LIMIT, skip = null, chats = null, automations = [], deadline = Infinity, concurrency = ORCA_READ_CONCURRENCY, clock = Date.now, onProgress = null } = {},
+  { limit = ORCA_READ_LIMIT, skip = null, chats = null, automations = [], deadline = Infinity, concurrency = ORCA_READ_CONCURRENCY, clock = Date.now, onProgress = null, fullText = false, fair = false } = {},
 ) {
   let skipped = 0
   let deferred = 0
   let automationRuns = 0
   let readCount = 0
+  const collected = []
   let unreadFrom = null
   const hold = (c) => {
     unreadFrom = unreadFrom === null ? c.lastActivityAt : Math.min(unreadFrom, c.lastActivityAt)
@@ -181,6 +183,16 @@ export async function collectFromOrca(
   // Oldest first, so a budget cut leaves the newest chats, and the watermark
   // can move up to the first of them.
   todo.sort((a, b) => a.lastActivityAt - b.lastActivityAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+  if (fair) {
+    const sorted = [...todo]
+    todo.length = 0
+    let first = 0
+    let last = sorted.length - 1
+    while (first <= last) {
+      todo.push(sorted[last--])
+      if (first <= last) todo.push(sorted[first++])
+    }
+  }
   const results = new Array(todo.length).fill(null)
   let next = 0
   let done = 0
@@ -227,11 +239,12 @@ export async function collectFromOrca(
     readCount++
     const r = res.r
     const entries = r && Array.isArray(r.entries) ? r.entries : []
+    collected.push({ chat: c.id, activity: c.lastActivityAt, limited: r?.limited === true || (r?.limited !== false && entries.length >= limit) })
     const messages = entries
       .filter((e) => e && e.kind === 'message' && (e.role === 'user' || e.role === 'assistant') && typeof e.text === 'string' && e.text.trim())
-      .map((e) => ({ at: null, role: e.role, text: cut(e.text.trim()) }))
+      .map((e) => ({ at: null, role: e.role, text: fullText ? e.text : cut(e.text.trim()) }))
     if (messages.length === 0) continue
-    sessions.push({ id: c.id, title: typeof c.title === 'string' ? c.title : null, lastActivityAt: c.lastActivityAt, messages })
+    sessions.push({ id: c.id, title: typeof c.title === 'string' ? c.title : null, lastActivityAt: c.lastActivityAt, messages, limited: r?.limited === true || (r?.limited !== false && entries.length >= limit), automationPrompt: automationOf(c.title, automations)?.prompt || null })
   }
   // Oldest first; chats with the same last activity in id order, so a cut
   // falls at the same place in a group every time and skip moves past it.
@@ -239,6 +252,7 @@ export async function collectFromOrca(
   sessions.skipped = skipped
   sessions.deferred = deferred
   sessions.automationRuns = automationRuns
+  sessions.collected = collected
   sessions.readCount = readCount
   sessions.unreadFrom = unreadFrom
   return sessions

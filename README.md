@@ -87,6 +87,14 @@ If setup is interrupted, ask the bot to resume with the same saved candidate id.
 
 Ask the bot to pause, resume or stop a goal at a natural chat moment. `goal_control` offers a bound approval question for pause/resume. Pausing removes check-in jobs, keeps the cadence and files, and makes the precheck skip; resuming restores the saved schedule. `goal_close` stops the goal and retains its history. The existing `goal_search`, `goal_create`, `goal_link_item`, `goal_checkin_schedule` and Markdown flows remain available.
 
+## Digest coverage
+
+Dream, Study and Skill review receive bounded source chunks. Each batch alternates a fresh slice with older backlog and shares turns across chats, so one long conversation cannot crowd out a new request. Full available text is cached privately under `mind/coverage/sources/`; clipping a digest no longer discards the remainder of a message. The usual dated Markdown digest paths remain available.
+
+The bot loads the batch with `digest_read`, expands each selected chunk, processes it and records a `digest_consume` receipt. A successful `run_report` with `coverage_batch` commits those ranges for that job. Failed, incomplete and superseded batches cannot advance processing coverage. Dream and Study retain independent positions. Existing `run_report` calls remain valid; their legacy watermarks track collection, while chunks without completed receipts remain pending and job health shows unread backlog.
+
+Source labels distinguish human-request user messages, agent mail, automation prompts, system context and bot responses. A user-role label is not authenticated owner identity and cannot approve an action. Orca currently returns up to 100 entries without historical pagination or reliable per-message timestamps. Available text can be expanded; a `limited` response is shown as a history gap, with no claim that unavailable messages were processed. Backlog counts describe cached available text. The oldest observed source time uses a message timestamp when available, chat activity otherwise, or archive time for legacy backfill context; it is not an invented message time. Source archives and coverage records are retained for audit, while dated Markdown digests retain their existing 14-day policy.
+
 ## Operations and recovery
 
 Job health distinguishes quiet skips, unread input, failed reads, consent failures, timeouts and missing final reports. The panel shows the copied runtime stamp and flags an incomplete upgrade. Older reports remain visible as report-only evidence when structured history is unavailable. Background tools count recovered errors in the current MCP session. Dream and Study must write their required artifacts before reporting success, or explicitly report `no_change: true` after reviewing the evidence. A report without a matching precheck is unverified.
@@ -114,7 +122,7 @@ Reports can queue an owner decision item, with deduplication, quiet hours and a 
 
 ## Uninstall
 
-First run **orca-goals: Unenroll bots** while your Bots setting still lists the enrolled bots. This removes their plugin automations, MCP registrations and copied runtime. It keeps portraits, dreams, goals, proposals, mirrors, reports, digests, state and the shared core.
+First run **orca-goals: Unenroll bots** while your Bots setting still lists the enrolled bots. This removes their plugin automations, MCP registrations and copied runtime. It keeps portraits, dreams, goals, proposals, mirrors, reports, digests, source archives, coverage state and the shared core.
 
 Find the plugin key with `orca plugin list`, then remove it:
 

@@ -1,3 +1,4 @@
+import { reportConsumed, selectedChunks } from './coverage-helpers.mjs'
 // PR #5 review round 3 regressions. Each test fails on d6a259f.
 import assert from 'node:assert/strict'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -22,8 +23,7 @@ function copilotWorld() {
   return w
 }
 
-const report = (w, iso) =>
-  Object.fromEntries(allTools({ bot: w.bot, home: w.home, env: w.env, clock: () => new Date(iso) }).map((x) => [x.name, x.handler])).run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Done.' })
+const report = reportConsumed
 
 // P1: the destination is re-checked before every Windows rename retry. A
 // parent folder swapped for a link to outside the home during the backoff
@@ -95,28 +95,25 @@ test('P2: tied chats past the digest cap are all read, one run after another', a
   orca.state.reads[id(1)] = { entries: [{ kind: 'message', role: 'user', text: 'Text of chat one.' }] }
   orca.state.reads[id(2)] = big('two')
   orca.state.reads[id(3)] = { entries: [{ kind: 'message', role: 'user', text: 'Text of chat three.' }] }
-  const night = async (n) => {
-    const r = await runPrecheck({ bot: 'ResearchBot', job: 'dream', home: w.home, orca, now: new Date(T + n * 86400000), env: w.env })
-    if (r.run) report(w, new Date(T + n * 86400000 + 1800000).toISOString())
-    return r
+  const seen = new Set()
+  let quiet = false
+  for (let n = 1; n <= 16; n++) {
+    const r = await runPrecheck({ ...w, orca, job: 'dream', now: new Date(T + n * 86400000) })
+    if (!r.run) { quiet = true; break }
+    const text = readFileSync(r.digest.path, 'utf8')
+    if (n === 1) {
+      assert.match(text, /Text of chat one\./)
+      assert.match(text, /Text of chat three\./)
+    }
+    for (const chunk of selectedChunks(w)) {
+      assert.ok(!seen.has(chunk.id), 'a completed chunk must not reappear')
+      seen.add(chunk.id)
+    }
+    report(w, new Date(T + n * 86400000 + 1800000).toISOString())
   }
-  const r1 = await night(1)
-  const d1 = readFileSync(r1.digest.path, 'utf8')
-  assert.match(d1, /Text of chat one\./)
-  assert.doesNotMatch(d1, /Text of chat three\./)
-  assert.deepEqual(r1.pendingRead, { at: T, ids: [id(1)] })
-  const r2 = await night(2)
-  const d2 = readFileSync(r2.digest.path, 'utf8')
-  assert.doesNotMatch(d2, /Text of chat one\./)
-  assert.match(d2, /two 0 /)
-  assert.deepEqual(r2.pendingRead, { at: T, ids: [id(1), id(2)] })
-  const r3 = await night(3)
-  const d3 = readFileSync(r3.digest.path, 'utf8')
-  assert.match(d3, /Text of chat three\./)
-  assert.doesNotMatch(d3, /Text of chat one\.|two 0 /)
-  assert.equal(r3.pending, T)
+  assert.equal(quiet, true)
+  assert.equal(seen.size, 122)
   assert.equal(readState(w.home, w.env).watermarks.dream, T)
-  assert.equal((await night(4)).run, false)
 })
 
 // P2: a Node path override must be an executable file. On d6a259f a folder
