@@ -89,7 +89,7 @@ test('owner-edited or deleted learning projection is preserved and publication c
  const a=w.t.topic_read({slug:'learn'}).topics[0]
  const saved=w.t.topic_upsert({slug:'learn',id:a.id,revision:a.revision,last_evidence:'Owner answered correctly [chat:answer 2026-12-05]'})
  assert.equal(readFileSync(path,'utf8'),'# Owner learning correction\n');assert.ok(saved.proposed)
- unlinkSync(path);w.t.study_write({goals:[]});assert.throws(()=>readFileSync(path,'utf8'),/ENOENT/)
+ unlinkSync(path);w.t.study_write({goals:[]});assert.throws(()=>readFileSync(path,'utf8'),/ENOENT/);w.t.study_write({goals:[]});assert.match(readFileSync(path,'utf8'),/### Actors/)
 })
 
 test('mastery needs a new performance observation and stable ids survive topic renaming',()=>{
@@ -103,7 +103,7 @@ test('mastery needs a new performance observation and stable ids survive topic r
 test('projection crash recovery and overlapping writers retain the newest durable topic',async()=>{
  const { fsOps }=await import('../lib/platform.mjs');const w=world();const rename=fsOps.rename;let crash=true
  fsOps.rename=(from,to)=>{if(crash && String(to).endsWith('/goals/STUDYING.md')) {crash=false;throw new Error('projection crash')}return rename(from,to)}
- try {assert.throws(()=>w.t.topic_upsert({slug:'learn',revision:0,...topic()}),/projection crash/)} finally {fsOps.rename=rename}
+ try {assert.match(w.t.topic_upsert({slug:'learn',revision:0,...topic()}).publication_warning,/projection crash/)} finally {fsOps.rename=rename}
  w.t.study_write({goals:[]});assert.match(readFileSync(join(w.home,'goals/STUDYING.md'),'utf8'),/### Actors/)
  const a=w.t.topic_read({slug:'learn'}).topics[0];let overlap=true
  fsOps.rename=(from,to)=>{
@@ -144,4 +144,82 @@ test('legacy topics at the existing 200-character name limit keep a stable bound
  w.t.study_write(args);const first=w.t.topic_read({slug:'learn'}).topics[0]
  w.t.study_write(args);const next=w.t.topic_read({slug:'learn'}).topics[0]
  assert.equal(first.topic,name);assert.equal(first.id,next.id);assert.ok(first.id.length<=120)
+})
+
+test('owner projection edits and deletion recover after adoption with archived owner text',async()=>{
+ const {jobHealth}=await import('../lib/health.mjs');const w=world();w.t.topic_upsert({slug:'learn',revision:0,...topic()})
+ const path=join(w.home,'goals/STUDYING.md');const owner='# Owner correction to retain\n';writeFileSync(path,owner)
+ assert.ok(w.t.study_write({goals:[]}).proposed)
+ assert.ok(readState(w.home,w.env).learningTopics.proposed)
+ assert.equal(jobHealth(w.home,'study',null,w.env).status,'blocked')
+ const archived=readState(w.home,w.env).learningTopics.ownerArchive;unlinkSync(join(w.home,archived))
+ const {fsOps}=await import('../lib/platform.mjs');const rename=fsOps.rename
+ fsOps.rename=(from,to)=>{if(String(to).endsWith('/goals/STUDYING.md'))throw new Error('owner replacement interrupted');return rename(from,to)}
+ try {assert.match(w.t.study_write({goals:[]}).publication_warning,/owner replacement interrupted/)} finally {fsOps.rename=rename}
+ assert.equal(readFileSync(path,'utf8'),owner);unlinkSync(join(w.home,archived))
+ w.t.study_write({goals:[]});assert.match(readFileSync(path,'utf8'),/### Actors/)
+ assert.equal(readState(w.home,w.env).studyPublicationError,null)
+ const dir=join(w.home,'goals/hidden_files/learning');assert.ok(readdirSync(dir).some(f=>f.endsWith('.owner.md') && readFileSync(join(dir,f),'utf8')===owner))
+ unlinkSync(path);assert.ok(w.t.study_write({goals:[]}).proposed);w.t.study_write({goals:[]});assert.match(readFileSync(path,'utf8'),/### Actors/)
+})
+test('legacy mastery promotions use the same owner-performance rule as topic deltas',()=>{
+ for(const source of ['Bot summarized a language proposal [run:study 2026-12-05]','Bot read a paper [digest:2026-12-05]']) for(const kind of [undefined,'owner-report']) {
+  const w=world();assert.throws(()=>w.t.study_write({goals:[{slug:'learn',topics:[topic({band:'mastered',last_evidence:source,evidence_type:kind})]}]}),/performance|mastery/)
+ }
+ const w=world();w.t.study_write({goals:[{slug:'learn',topics:[topic({band:'mastered',evidence_type:'owner-performance'})]}]})
+ const a=w.t.topic_read({slug:'learn'}).topics[0]
+ assert.doesNotThrow(()=>w.t.topic_upsert({slug:'learn',id:a.id,revision:a.revision,band:'solid'}))
+})
+test('legacy case and spacing changes keep identity and stale snapshots keep newer prompts',()=>{
+ const w=world();w.t.study_write({goals:[{slug:'learn',topics:[topic()]}]})
+ assert.doesNotThrow(()=>w.t.study_write({goals:[{slug:'learn',topics:[topic({topic:' actors  '})]}]}))
+ const a=w.t.topic_read({slug:'learn'}).topics[0]
+ w.t.topic_upsert({slug:'learn',id:'basics',revision:0,...topic({topic:'Basics'})})
+ w.t.topic_upsert({slug:'learn',id:a.id,revision:a.revision,prerequisites:['basics'],last_evidence:'New performance [chat:new 2026-12-05]',prompts:['New first?','New second?']})
+ w.tools().study_write({goals:[{slug:'learn',topics:[topic({band:'mastered'})]}]})
+ assert.equal(w.t.topic_read({slug:'learn'}).topics[0].band,'learning')
+ assert.deepEqual(w.t.topic_read({slug:'learn'}).topics[0].prompts,['New first?','New second?'])
+ assert.deepEqual(w.t.topic_read({slug:'learn'}).topics[0].prerequisites,['basics'])
+})
+test('a publication failure returns the committed topic revision and a warning',async()=>{
+ const {fsOps}=await import('../lib/platform.mjs');const w=world();const rename=fsOps.rename
+ fsOps.rename=(from,to)=>{if(String(to).endsWith('/goals/STUDYING.md'))throw new Error('projection unavailable');return rename(from,to)}
+ let saved
+ try {saved=w.t.topic_upsert({slug:'learn',revision:0,...topic()})} finally {fsOps.rename=rename}
+ assert.equal(saved.revision,1);assert.match(saved.publication_warning,/projection unavailable/)
+ w.t.study_write({goals:[]});assert.match(readFileSync(join(w.home,'goals/STUDYING.md'),'utf8'),/### Actors/)
+})
+
+test('empty Study preserves owner text, migrates legacy history and keeps an empty ledger projection stable',async()=>{
+ const {runPrecheck}=await import('../lib/precheck.mjs');const {fakeOrca}=await import('./helpers.mjs')
+ for(const mode of ['missing','legacy','owner','ledger']) {
+  const w=world();const path=join(w.home,'goals/STUDYING.md')
+  if(mode==='legacy') {const md=legacy(w);writeFileSync(path,'<!-- Written by orca-goals (study_write). -->\n'+md)}
+  if(mode==='owner') writeFileSync(path,'# Owner text\n')
+  if(mode==='ledger') w.t.topic_upsert({slug:'learn',revision:0,...topic()})
+  updateState(w.home,s=>({...s,goals:{learn:{...s.goals.learn,status:'paused'}}}),w.env)
+  const orca=fakeOrca();const result=await runPrecheck({...w,orca,job:'study',now})
+  assert.equal(result.run,false);const before=readFileSync(path,'utf8')
+  if(mode==='owner') assert.equal(before,'# Owner text\n');else assert.match(before,/No active learning goals/)
+  if(mode==='legacy') assert.equal(w.t.topic_read({slug:'learn',include_archived:true}).topics.length,2)
+  assert.equal((await runPrecheck({...w,orca,job:'study',now:new Date('2026-12-06T03:00:00')})).run,false)
+  assert.equal(readFileSync(path,'utf8'),before)
+ }
+})
+test('a stale generated projection after a crash is repaired without a false owner conflict',()=>{
+ const w=world();const a=w.t.topic_upsert({slug:'learn',revision:0,...topic()});const path=join(w.home,'goals/STUDYING.md');const old=readFileSync(path,'utf8')
+ w.t.topic_upsert({slug:'learn',id:a.id,revision:a.revision,last_evidence:'Newest owner performance [chat:newest 2026-12-05]'})
+ writeFileSync(path,old)
+ const result=w.t.study_write({goals:[]});assert.equal(result.proposed,undefined)
+ assert.match(readFileSync(path,'utf8'),/Newest owner performance/);assert.equal(readState(w.home,w.env).studyPublicationError,null)
+})
+test('normalized misconception restatements and publication failure after archive preserve committed results',async()=>{
+ const w=world();const a=w.t.topic_upsert({slug:'learn',revision:0,...topic(),misconceptions:[{id:'thread',text:'Actor owns a thread.',evidence:'Owner said this [chat:claim]',status:'open'}]})
+ const b=w.t.topic_upsert({slug:'learn',id:a.id,revision:a.revision,misconceptions:[{id:'thread',text:'actor  owns a thread.  ',evidence:'Owner said this [chat:claim]  ',status:'open'}]})
+ const {fsOps}=await import('../lib/platform.mjs');const rename=fsOps.rename
+ fsOps.rename=(from,to)=>{if(String(to).endsWith('/goals/STUDYING.md'))throw new Error('archive projection failure');return rename(from,to)}
+ let saved
+ try {saved=w.t.topic_archive({slug:'learn',id:a.id,revision:b.revision,reason:'Retired topic'})} finally {fsOps.rename=rename}
+ assert.equal(saved.status,'archived');assert.match(saved.publication_warning,/archive projection failure/)
+ assert.equal(w.t.topic_read({slug:'learn',include_archived:true}).topics[0].revision,saved.revision)
 })

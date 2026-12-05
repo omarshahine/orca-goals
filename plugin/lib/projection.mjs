@@ -7,8 +7,9 @@
 // committed meanwhile, it renders and installs again. So a slow writer whose
 // old copy lands late is always followed by a fresh copy, and the last copy
 // standing matches the newest state.
+import { createHash } from 'node:crypto'
 import { join } from 'node:path'
-import { readText, writeInHome } from './files.mjs'
+import { createAtomicExclusiveInHome, readText, writeInHome } from './files.mjs'
 import { readVersioned } from './state.mjs'
 
 const STAMP = /^<!-- orca-goals state version (\d+) -->/
@@ -32,4 +33,14 @@ export function publish(home, rel, render, env = process.env, hooks = {}) {
     if (readVersioned(home, env).version === version) return true
   }
   throw new Error(`${rel} kept changing while publishing`)
+}
+
+// Preserve exact owner bytes before adopting a generated projection baseline.
+// Both research and learning projections use the same verified archive rule.
+export function archiveProjection(home, dir, text, suffix, env = process.env) {
+  const digest = createHash('sha256').update(JSON.stringify(text)).digest('hex')
+  const path = `${dir}/${digest}.${suffix}`
+  createAtomicExclusiveInHome(home,path,text,env)
+  if (readText(join(home,path),null) !== text) throw new Error('projection archive could not be verified; publication stopped')
+  return path
 }

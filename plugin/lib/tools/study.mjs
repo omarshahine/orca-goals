@@ -92,6 +92,10 @@ export function publishLeads(home, env = process.env, date = localDate(), hooks 
 
 export function studyTools({ home, env = process.env, clock = () => new Date(), session = {}, stateHooks = {}, orca = null }) {
   const today = () => localDate(clock())
+  const publication = () => {
+    try { return publishLearning(home,env,clock()) }
+    catch(error) { let warning=`Learning topics committed; publication failed: ${error.message}`; try { updateState(home,s=>({...s,studyPublicationError:warning}),env) } catch(stateError) { warning+=`; health record failed: ${stateError.message}` } return {publication_warning:warning} }
+  }
 
   const study_write = {
     name: 'study_write',
@@ -148,8 +152,8 @@ export function studyTools({ home, env = process.env, clock = () => new Date(), 
         }
       }
       changeTopics(home,requests,env,clock(),{legacy:true,hooks:stateHooks})
-      const publication=publishLearning(home,env,clock()); const r=learningLedger(home,env)
-      return {...publication,goals:active.map(g=>({slug:g.slug,quiz:g.quiz,topics:Object.values(r.goals[g.slug]?.topics || {}).filter(t=>t.status==='active').length}))}
+      const published=publication(); const r=learningLedger(home,env)
+      return {...published,goals:active.map(g=>({slug:g.slug,quiz:g.quiz,topics:Object.values(r.goals[g.slug]?.topics || {}).filter(t=>t.status==='active').length}))}
     },
   }
   const topic_read = {
@@ -171,12 +175,12 @@ export function studyTools({ home, env = process.env, clock = () => new Date(), 
   const topic_upsert = {
     name:'topic_upsert',description:'Create or update one learning topic with its current revision (0 for new). Preserves omitted fields, evidence and misconceptions. Research cannot promote owner mastery; solid/mastered promotions require owner-performance evidence. Prerequisites refer to stable topic ids in this goal. Resolve misconceptions only with new cited owner-performance evidence.',
     inputSchema:{type:'object',properties:{slug:{type:'string'},id:{type:'string'},revision:{type:'integer',minimum:0},topic:{type:'string'},band:{type:'string',enum:BANDS},last_evidence:{type:'string'},evidence_type:{type:'string',enum:['research','owner-report','owner-performance']},next_review:{type:'string'},prompts:{type:'array',items:{type:'string'}},prerequisites:{type:'array',items:{type:'string'}},misconceptions:{type:'array',items:{type:'object',properties:{id:{type:'string'},text:{type:'string'},evidence:{type:'string'},status:{type:'string',enum:['open','resolved']},resolution_evidence:{type:'string'}},required:['id']}}},required:['slug','revision']},
-    handler:args=>{ const [result]=changeTopics(home,[args],env,clock(),{hooks:stateHooks}); return {...result,...publishLearning(home,env,clock())} },
+    handler:args=>{ const [result]=changeTopics(home,[args],env,clock(),{hooks:stateHooks}); return {...result,...publication()} },
   }
   const topic_archive = {
     name:'topic_archive',description:'Explicitly archive a topic at its current revision, retaining all evidence, dates and misconceptions in history. Omission from study_write never archives it. Archival does not change owner goal files or quiz settings.',
     inputSchema:{type:'object',properties:{slug:{type:'string'},id:{type:'string'},revision:{type:'integer',minimum:1},reason:{type:'string'}},required:['slug','id','revision','reason']},
-    handler:args=>{ const [result]=changeTopics(home,[{...args,archive:true}],env,clock(),{hooks:stateHooks}); return {...result,...publishLearning(home,env,clock())} },
+    handler:args=>{ const [result]=changeTopics(home,[{...args,archive:true}],env,clock(),{hooks:stateHooks}); return {...result,...publication()} },
   }
 
   const lead_upsert = {
