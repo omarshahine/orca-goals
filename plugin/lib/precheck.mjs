@@ -15,6 +15,7 @@ import { leadRecords, publishLeads, renderStudying } from './tools/study.mjs'
 import { trackedPrecheck } from './health.mjs'
 import { deliveryDue } from './inbox.mjs'
 import { researchDue, reuseResearch, researchProgress } from './research.mjs'
+import { changeTopics, publishLearning } from './topics.mjs'
 import { studyInputs } from './study-inputs.mjs'
 import { seedDecisionInbox } from './tools/inbox.mjs'
 
@@ -73,9 +74,15 @@ function pendingBackfill(state, job, watermark, home) {
 }
 
 function emptyStudy(home, env) {
+  if (readState(home,env).learningTopics) return publishLearning(home,env,new Date())
   const rel = 'goals/STUDYING.md'
   const markdown = renderStudying([], new Map(), '').replace(', updated .', '.')
-  if (readText(join(home, rel), null) !== markdown) writeInHome(home, rel, markdown, env)
+  const current=readText(join(home,rel),null)
+  if (current !== null && current !== markdown) {
+    if (!current.startsWith('<!-- Written by orca-goals')) return
+    changeTopics(home,[],env,new Date()); return publishLearning(home,env,new Date())
+  }
+  if (current !== markdown) writeInHome(home, rel, markdown, env)
 }
 
 // clock: the real time, for the read budget (now may be a test's fixed date).

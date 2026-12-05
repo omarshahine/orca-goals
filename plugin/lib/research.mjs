@@ -7,6 +7,7 @@ import { resolveWritable } from './guard.mjs'
 import { localDate } from './paths.mjs'
 import { readState, updateState } from './state.mjs'
 import { parseDoc } from './frontmatter.mjs'
+import { archiveProjection } from './projection.mjs'
 import { createSourceReader } from './sources.mjs'
 import { listGoals } from './tools/goals.mjs'
 export const researchHash = value => createHash('sha256').update(JSON.stringify(value) ?? 'undefined').digest('hex')
@@ -49,9 +50,7 @@ export function recoverResearch(home, env = process.env) {
      if (current === null) createAtomicExclusiveInHome(home, rel, next, env)
      else {
       if (ownerBase) {
-       const archive = `goals/${slug}/hidden_files/research/${researchHash(current)}.owner.md`
-       createAtomicExclusiveInHome(home, archive, current, env)
-       if (readText(resolveWritable(home, archive, env), null) !== current) throw new Error('owner research archive could not be verified; publication stopped')
+       archiveProjection(home,`goals/${slug}/hidden_files/research`,current,'owner.md',env)
       }
       writeInHome(home, rel, next, env)
      }

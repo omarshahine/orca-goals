@@ -3,20 +3,19 @@
 // leads themselves live in the bot's versioned state (mind/state/), so two
 // runs never lose each other's lead and a rejected lead stays rejected.
 import { defaultOrca, gate, requireChat } from '../approval.mjs'
-import { writeInHome } from '../files.mjs'
 import { SLUG } from '../jobs.mjs'
 import { localDate } from '../paths.mjs'
 import { publish } from '../projection.mjs'
 import { readState, updateState } from '../state.mjs'
 import { CITATION } from './dream.mjs'
-import { listGoals, slugify } from './goals.mjs'
-import { studyInputs } from '../study-inputs.mjs'
+import { slugify } from './goals.mjs'
+import { BANDS, activeLearning, learningLedger, changeTopics, publishLearning, topicIssues, topicId, findTopic } from '../topics.mjs'
+export { renderStudying } from '../topics.mjs'
 import { enqueueLead, leadSnapshot } from '../inbox.mjs'
 export { leadSnapshot } from '../inbox.mjs'
 
-export const BANDS = ['new', 'learning', 'solid', 'mastered']
+export { BANDS } from '../topics.mjs'
 export const CONFIDENCE = ['low', 'medium', 'high']
-const DATE = /^\d{4}-\d{2}-\d{2}$/
 const one = (s) => String(s).trim().replace(/\s*\n+\s*/g, ' ')
 
 function text(v, name, max = 4000) {
@@ -91,37 +90,17 @@ export function publishLeads(home, env = process.env, date = localDate(), hooks 
   return publish(home, 'goals/LEADS.md', (st) => renderLeads(sortLeads(Object.values(leadRecords(st))), date), env, hooks)
 }
 
-export function renderStudying(goals, entries, date) {
-  const out = [
-    '<!-- Written by orca-goals (study_write). Do not edit; the nightly Study rewrites it. -->',
-    '# Studying',
-    '',
-    `The owner's learning state, updated ${date}. Retrieval prompts stay in this file. Quizzing in chat happens only for a goal whose GOAL.md says \`quiz: on\`, and only the owner turns it on.`,
-    '',
-  ]
-  if (goals.length === 0) out.push('No active learning goals.', '')
-  for (const g of goals) {
-    out.push(`## ${g.title} (\`goals/${g.slug}\`)`, '')
-    out.push(g.quiz === 'on' ? '- Quiz in chat: on (the owner turned it on in GOAL.md).' : '- Quiz in chat: off. Prompts stay in this file.')
-    out.push('')
-    const topics = entries.get(g.slug) || []
-    if (topics.length === 0) out.push('No topics yet.', '')
-    for (const t of topics) {
-      out.push(`### ${t.topic}`, '', `- Mastery: ${t.band}`, `- Last evidence: ${t.lastEvidence}`, `- Next review: ${t.nextReview}`)
-      if (g.quiz === 'on') out.push(`- Quiz due: ${t.nextReview}`)
-      out.push('- Retrieval prompts:', ...t.prompts.map((p, i) => `  ${i + 1}. ${p}`), '')
-    }
-  }
-  return out.join('\n')
-}
-
 export function studyTools({ home, env = process.env, clock = () => new Date(), session = {}, stateHooks = {}, orca = null }) {
   const today = () => localDate(clock())
+  const publication = () => {
+    try { return publishLearning(home,env,clock()) }
+    catch(error) { let warning=`Learning topics committed; publication failed: ${error.message}`; try { updateState(home,s=>({...s,studyPublicationError:warning}),env) } catch(stateError) { warning+=`; health record failed: ${stateError.message}` } return {publication_warning:warning} }
+  }
 
   const study_write = {
     name: 'study_write',
     description:
-      'Rewrite goals/STUDYING.md, the projection of the owner\'s learning state (R9). Learning goals only. Per topic: band (new, learning, solid, mastered), last evidence with its source, next review date (YYYY-MM-DD, today or later) and two or three retrieval prompts. Quizzing follows each goal\'s quiz flag; you cannot turn it on.',
+      'Merge learning topics and refresh goals/STUDYING.md. Omitted topics survive; archive explicitly with topic_archive. Learning goals only. Per topic: band (new, learning, solid, mastered), last evidence with its source, next review date (YYYY-MM-DD, today or later) and two or three retrieval prompts. Quizzing follows each goal\'s quiz flag; you cannot turn it on.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -136,6 +115,8 @@ export function studyTools({ home, env = process.env, clock = () => new Date(), 
                 items: {
                   type: 'object',
                   properties: {
+                    id: { type: 'string' },
+                    evidence_type: { type: 'string', enum: ['research','owner-report','owner-performance'] },
                     topic: { type: 'string' },
                     band: { type: 'string', enum: BANDS },
                     last_evidence: { type: 'string' },
@@ -154,41 +135,54 @@ export function studyTools({ home, env = process.env, clock = () => new Date(), 
     },
     handler: ({ goals }) => {
       if (!Array.isArray(goals)) throw new Error('goals must be a list')
-      const d = today()
-      const priorTopics = studyInputs(home, env, clock()).topics
-      const learning = listGoals(home).filter((g) => g.kind === 'learning' && g.status === 'active')
-      const bySlug = new Map(learning.map((g) => [g.slug, g]))
-      const entries = new Map()
-      for (const g of goals) {
-        if (!g || typeof g.slug !== 'string' || !SLUG.test(g.slug)) throw new Error('each entry needs a goal slug')
-        if (!bySlug.has(g.slug)) throw new Error(`${g.slug} is not an active learning goal; Studying covers learning goals only`)
-        if (entries.has(g.slug)) throw new Error(`${g.slug} is listed twice`)
-        if (!Array.isArray(g.topics)) throw new Error(`${g.slug}: topics must be a list`)
-        entries.set(
-          g.slug,
-          g.topics.map((t, i) => {
-            const where = `${g.slug} topic ${i + 1}`
-            if (!t || typeof t !== 'object') throw new Error(`${where}: bad topic`)
-            if (!BANDS.includes(t.band)) throw new Error(`${where}: band must be one of ${BANDS.join(', ')}`)
-            if (typeof t.next_review !== 'string' || !DATE.test(t.next_review) || Number.isNaN(Date.parse(t.next_review))) throw new Error(`${where}: next_review must be YYYY-MM-DD`)
-            const prior = priorTopics.get(`${g.slug}:${t.topic?.trim()}`)
-            const unchangedEvidence = prior?.lastEvidence === (typeof t.last_evidence === 'string' ? one(t.last_evidence) : null)
-            if (prior?.nextReview <= d && t.next_review !== prior.nextReview && unchangedEvidence) throw new Error(`${where}: overdue review needs new evidence before rescheduling`)
-            if (t.next_review < d && prior?.nextReview !== t.next_review) throw new Error(`${where}: next_review is in the past`)
-            if (!Array.isArray(t.prompts) || t.prompts.length < 2 || t.prompts.length > 3) throw new Error(`${where}: give two or three retrieval prompts`)
-            return {
-              topic: text(t.topic, `${where} topic`, 200),
-              band: t.band,
-              lastEvidence: cited(t.last_evidence, `${where} last_evidence`),
-              nextReview: t.next_review,
-              prompts: t.prompts.map((p, j) => text(p, `${where} prompt ${j + 1}`, 500)),
-            }
-          }),
-        )
+      const seen = new Set(); const requests = []
+      const active = activeLearning(home,env)
+      for(const g of goals) {
+        if(!g || typeof g.slug !== 'string' || !SLUG.test(g.slug)) throw new Error('each entry needs a goal slug')
+        if(!active.some(x=>x.slug===g.slug)) throw new Error(`${g.slug} is not an active learning goal; Studying covers learning goals only`)
+        if(seen.has(g.slug)) throw new Error(`${g.slug} is listed twice`)
+        seen.add(g.slug)
+        if(!Array.isArray(g.topics)) throw new Error(`${g.slug}: topics must be a list`)
+        const topicIds = new Set()
+        for(const t of g.topics) {
+          if(!t || typeof t !== 'object') throw new Error('bad topic')
+          const id=t.id ?? topicId(t.topic || '')
+          if(topicIds.has(id)) throw new Error('topic is listed twice')
+          topicIds.add(id); requests.push({...t,slug:g.slug,where:`${g.slug} topic ${requests.filter(r=>r.slug===g.slug).length+1}`})
+        }
       }
-      writeInHome(home, 'goals/STUDYING.md', renderStudying(learning, entries, d), env)
-      return { written: 'goals/STUDYING.md', goals: learning.map((g) => ({ slug: g.slug, quiz: g.quiz, topics: (entries.get(g.slug) || []).length })) }
+      const changed=changeTopics(home,requests,env,clock(),{legacy:true,hooks:stateHooks})
+      const published=publication(); const r=learningLedger(home,env)
+      return {...published,warnings:changed.filter(t=>t.warning).map(t=>`${t.slug} topic ${t.id}: ${t.warning}`),goals:active.map(g=>({slug:g.slug,quiz:g.quiz,topics:Object.values(r.goals[g.slug]?.topics || {}).filter(t=>t.status==='active').length}))}
     },
+  }
+  const topic_read = {
+    name:'topic_read', description:'Read durable learning topics, revisions, evidence history, prerequisites and misconceptions. Omitted topics are retained. Archived or inactive goal topics are history, never active review. Results are bounded; use next_offset for another page.',
+    inputSchema:{type:'object',properties:{slug:{type:'string'},id:{type:'string'},include_archived:{type:'boolean'},offset:{type:'integer',minimum:0},limit:{type:'integer',minimum:1,maximum:25}},required:['slug']},
+    handler:({slug,id,include_archived=false,offset=0,limit=20})=>{
+      if(typeof slug !== 'string' || !SLUG.test(slug) || typeof include_archived !== 'boolean' || !Number.isInteger(offset) || offset<0 || !Number.isInteger(limit) || limit<1 || limit>25) throw new Error('invalid topic read page')
+      const bucket=learningLedger(home,env).goals[slug]?.topics || {}
+      const selected=id === undefined ? Object.values(bucket) : [findTopic(bucket,id)].filter(Boolean)
+      const all=selected.filter(t=>include_archived || t.status==='active').sort((a,b)=>a.id.localeCompare(b.id)); const topics=[]; let bytes=0; let cursor=offset
+      for(const t of all.slice(offset,offset+limit)) {
+        let value=t; let size=Buffer.byteLength(JSON.stringify(value))
+        if(size>60000) { value={...t,evidencePending:undefined,evidenceArchives:undefined,evidence:t.evidence.slice(-3),misconceptions:t.misconceptions.slice(-3),evidence_total:t.evidence.length,misconceptions_total:t.misconceptions.length,limited:true}; size=Buffer.byteLength(JSON.stringify(value)) }
+        if(size>64000 && !topics.length) {value={id:String(t.id).slice(0,120),topic:String(t.topic).slice(0,200),revision:t.revision,status:t.status,band:t.band,limited:true,evidence_total:t.evidence.length};size=Buffer.byteLength(JSON.stringify(value))}
+        if(bytes+size>64000) break
+        topics.push(value); bytes+=size;cursor++
+      }
+      return {slug,schema:1,active:activeLearning(home,env).some(g=>g.slug===slug),topics,issues:topicIssues(bucket),total:all.length,next_offset:cursor<all.length?cursor:null}
+    },
+  }
+  const topic_upsert = {
+    name:'topic_upsert',description:'Create or update one learning topic with its current revision (0 for new). Preserves omitted fields, evidence and misconceptions. Research cannot promote owner mastery; solid/mastered promotions require owner-performance evidence. Prerequisites refer to stable topic ids in this goal. Resolve misconceptions only with new cited owner-performance evidence.',
+    inputSchema:{type:'object',properties:{slug:{type:'string'},id:{type:'string'},revision:{type:'integer',minimum:0},topic:{type:'string'},band:{type:'string',enum:BANDS},last_evidence:{type:'string'},evidence_type:{type:'string',enum:['research','owner-report','owner-performance']},next_review:{type:'string'},prompts:{type:'array',items:{type:'string'}},prerequisites:{type:'array',items:{type:'string'}},misconceptions:{type:'array',items:{type:'object',properties:{id:{type:'string'},text:{type:'string'},evidence:{type:'string'},status:{type:'string',enum:['open','resolved']},resolution_evidence:{type:'string'}},required:['id']}}},required:['slug','revision']},
+    handler:args=>{ const [result]=changeTopics(home,[args],env,clock(),{hooks:stateHooks}); return {...result,...publication()} },
+  }
+  const topic_archive = {
+    name:'topic_archive',description:'Explicitly archive a topic at its current revision, retaining all evidence, dates and misconceptions in history. Omission from study_write never archives it. Archival does not change owner goal files or quiz settings.',
+    inputSchema:{type:'object',properties:{slug:{type:'string'},id:{type:'string'},revision:{type:'integer',minimum:1},reason:{type:'string'}},required:['slug','id','revision','reason']},
+    handler:args=>{ const [result]=changeTopics(home,[{...args,archive:true}],env,clock(),{hooks:stateHooks}); return {...result,...publication()} },
   }
 
   const lead_upsert = {
@@ -298,5 +292,5 @@ export function studyTools({ home, env = process.env, clock = () => new Date(), 
     },
   }
 
-  return [study_write, lead_upsert, lead_decide]
+  return [study_write, topic_read, topic_upsert, topic_archive, lead_upsert, lead_decide]
 }
