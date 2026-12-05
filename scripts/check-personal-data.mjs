@@ -11,6 +11,7 @@ export function scanText(text, denylist = []) {
   const findings = []
   const add = (rule, offset) => findings.push({ rule, line: text.slice(0, offset).split('\n').length })
   for (const match of text.matchAll(/[A-Z0-9][A-Z0-9.!#$%&'*+/=?^_`{|}~-]*@([A-Z0-9-]+(?:\.[A-Z0-9-]+)+)/gi)) {
+    if (/^no-?reply$/i.test(match[0].split('@')[0])) continue
     if (!/^(example\.(com|org|net)|(?:users\.)?noreply\.github\.com)$/i.test(match[1])) add('email', match.index)
   }
   for (const match of text.matchAll(/\/(?:Users|home)\/[\w.-]+/g)) add('home-path', match.index)
@@ -49,12 +50,25 @@ export function collectPrText(event, git = args => execFileSync('git', args, { e
   return [pr.title ?? '', pr.body ?? '', git(['log', '--format=%B', `${pr.base.sha}..${pr.head.sha}`, '--'])]
 }
 
-export function collectPushText(event, git = args => execFileSync('git', args, { encoding: 'utf8' })) {
+export function collectPushText(event, git = args => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })) {
   const sha = /^[a-f0-9]{40,64}$/i
   if (!sha.test(event.before ?? '') || !sha.test(event.after ?? '')) throw new Error('Invalid push range')
   if (/^0+$/.test(event.after)) return [] // A deleted ref introduces no commits.
-  // New refs have no previous tip. Check every commit reachable from the new tip.
-  const range = /^0+$/.test(event.before) ? event.after : `${event.before}..${event.after}`
+  let base = event.before
+  let available = !/^0+$/.test(base)
+  if (available) {
+    try { git(['cat-file', '-e', `${base}^{commit}`]) } catch { available = false }
+  }
+  if (!available) {
+    // New refs and force-pushes may have no locally available previous tip.
+    // Exclude published default-branch history rather than rescanning it.
+    const branch = event.repository?.default_branch
+    if (typeof branch !== 'string' || !branch) throw new Error('Missing default branch')
+    git(['check-ref-format', `refs/heads/${branch}`])
+    base = git(['rev-parse', '--verify', `refs/remotes/origin/${branch}^{commit}`]).trim()
+    if (!sha.test(base)) throw new Error('Invalid default branch revision')
+  }
+  const range = `${base}..${event.after}`
   return [git(['log', '--format=%B', range, '--'])]
 }
 

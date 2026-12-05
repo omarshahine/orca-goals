@@ -49,15 +49,47 @@ test('approved public identifiers pass with the repository handle denied', () =>
   assert.deepEqual(scanText(`${url}/issues/1 ${url}.git orca plugin install ${short}`, [handle]), [])
   assert.equal(scanText(handle, [handle]).length, 1)
 })
-test('push commits include normal ranges and new refs and reject malformed ranges', () => {
-  const before = 'a'.repeat(40), after = 'b'.repeat(40), zero = '0'.repeat(40)
-  for (const [start, range] of [[before, `${before}..${after}`], [zero, after]]) {
-    const messages = collectPushText({ before: start, after }, args => {
-      assert.deepEqual(args, ['log', '--format=%B', range, '--'])
-      return 'Synthetic subject\n\nAlex Example'
+test('push commits use the previous tip when available', () => {
+  const before = 'a'.repeat(40), after = 'b'.repeat(40)
+  const calls = []
+  const messages = collectPushText({ before, after }, args => {
+    calls.push(args)
+    return args[0] === 'log' ? 'Synthetic subject\n\nAlex Example' : ''
+  })
+  assert.deepEqual(calls, [['cat-file', '-e', `${before}^{commit}`], ['log', '--format=%B', `${before}..${after}`, '--']])
+  assert.equal(scanText(messages[0], ['Alex Example']).length, 1)
+})
+test('new refs and unavailable force-push tips exclude default-branch history', () => {
+  const after = 'b'.repeat(40), base = 'c'.repeat(40)
+  for (const before of ['0'.repeat(40), 'a'.repeat(40)]) {
+    const calls = []
+    const messages = collectPushText({ before, after, repository: { default_branch: 'stable' } }, args => {
+      calls.push(args)
+      if (args[0] === 'cat-file') throw new Error('unavailable previous tip')
+      if (args[0] === 'rev-parse') return base + '\n'
+      if (args[0] === 'log') return 'Synthetic subject'
+      return ''
     })
-    assert.equal(scanText(messages[0], ['Alex Example']).length, 1)
+    assert.deepEqual(calls.filter(args => args[0] !== 'cat-file'), [
+      ['check-ref-format', 'refs/heads/stable'],
+      ['rev-parse', '--verify', 'refs/remotes/origin/stable^{commit}'],
+      ['log', '--format=%B', `${base}..${after}`, '--'],
+    ])
+    assert.deepEqual(messages, ['Synthetic subject'])
   }
-  assert.deepEqual(collectPushText({ before, after: zero }, () => assert.fail('deleted ref should not read commits')), [])
+})
+test('deleted refs do not read commits and invalid push ranges fail closed', () => {
+  const before = 'a'.repeat(40), after = 'b'.repeat(40)
+  assert.deepEqual(collectPushText({ before, after: '0'.repeat(40) }, () => assert.fail('deleted ref')), [])
   assert.throws(() => collectPushText({ before: '--invalid', after }), /Invalid push range/)
+  assert.throws(() => collectPushText({ before: '0'.repeat(40), after }), /Missing default branch/)
+  assert.throws(() => collectPushText({ before: '0'.repeat(40), after, repository: { default_branch: 'stable' } }, () => 'invalid'), /Invalid default branch revision/)
+})
+test('standard noreply mailboxes pass while personal mailboxes remain blocked', () => {
+  for (const mailbox of ['noreply', 'no-reply', 'NOREPLY']) {
+    assert.deepEqual(scanText(`Co-authored-by: Example Agent <${mailbox + '@' + 'notifications.test'}>`), [])
+  }
+  for (const mailbox of ['alex', 'alex-noreply', 'noreply-alex']) {
+    assert.equal(scanText(mailbox + '@notifications.test')[0].rule, 'email')
+  }
 })
