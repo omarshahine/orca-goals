@@ -72,7 +72,7 @@ test('pagination, record and character limits remain partial and expose a resuma
  assert.equal(result.status, 'partial')
  assert.equal(result.reason, 'page budget')
  assert.equal(result.nextCursor, 10)
- const tooBig = world({ maxCharacters: 10, response })
+ const tooBig = world({ maxCharacters: 10, response: () => ({ ...response(), nextOffset: null }) })
  assert.equal((await tooBig.reader.read(tooBig.request)).reason, 'oversized record')
  const duplicate = world({ response: (_, n) => ({ account, messages: [{ ref: 'gmail:msg:same', at: null, body: 'Same record.' }], ...(n === 1 ? { nextOffset: 10 } : {}) }) })
  assert.equal((await duplicate.reader.read(duplicate.request)).records.length, 1)
@@ -203,10 +203,10 @@ test('time-budget exhaustion after reading preserves the fetched-page cursor', a
 })
 
 test('oversized records report the omission and advance to a supported next page instead of looping', async () => {
- const w = world({ maxCharacters: 10, response: () => ({ account, messages: [{ ref: 'gmail:msg:large', at: null, body: 'x'.repeat(100) }], nextOffset: 100 }) })
+ const w = world({ maxPages: 1, maxCharacters: 10, response: () => ({ account, messages: [{ ref: 'gmail:msg:large', at: null, body: 'x'.repeat(100) }], nextOffset: 100 }) })
  const result = await w.reader.read(w.request)
  assert.equal(result.status, 'partial')
- assert.equal(result.reason, 'oversized record')
+ assert.equal(result.reason, 'page budget')
  assert.equal(result.nextCursor, 100)
  assert.equal(result.omitted[0].id, 'gmail:msg:large')
  const last = world({ maxCharacters: 10, response: () => ({ account, messages: [{ ref: 'gmail:msg:large', at: null, body: 'x'.repeat(100) }], nextOffset: null }) })
@@ -222,22 +222,26 @@ test('Gmail null nextOffset means a complete final page', async () => {
  assert.equal((await w.reader.read(w.request)).status, 'complete')
 })
 
-for (const kind of ['characters', 'records']) test(`a mid-page ${kind} stop terminates honest partial resumes instead of replaying the page`, async () => {
- const messages = ['a', 'b', 'c'].map(id => ({ ref: `gmail:msg:${id}`, at: null, body: 'x'.repeat(30) }))
- const w = world({ ...(kind === 'characters' ? { maxCharacters: JSON.stringify(messages[0]).length + 1 } : { maxRecords: 1 }), response: () => ({ account, messages, nextOffset: 100 }) })
- let cursor = 0; let attempts = 0; const ids = []
- do {
-  const result = await w.reader.read({ ...w.request, cursor }); attempts++
-  ids.push(...result.records.map(r => r.id))
-  assert.equal(result.status, 'partial')
-  assert.equal(result.reason, 'evidence budget')
-  assert.equal(result.omitted[0].id, 'gmail:msg:b')
-  if (result.nextCursor !== null) assert.ok(result.nextCursor > cursor)
-  cursor = result.nextCursor
- } while (cursor !== null && attempts < 5)
- assert.equal(attempts, 1)
- assert.equal(cursor, null)
- assert.deepEqual(ids, ['gmail:msg:a'])
+test('paging across varied budgets accounts for every record exactly once and terminates', async () => {
+ for (const pageSize of [1, 2, 3, 7]) for (const maxRecords of [1, 2, 4, 9]) for (const maxCharacters of [1, 70, 120, 300]) {
+  const messages = Array.from({ length: 19 }, (_, i) => ({ ref: `gmail:msg:r${i}`, at: null, body: 'x'.repeat([0, 10, 80, 250][i % 4]) }))
+  const w = world({ maxPages: 2, maxRecords, maxCharacters, response: args => {
+   const offset = args.includes('--offset') ? Number(args.at(-1)) : 0
+   return { account, messages: messages.slice(offset, offset + pageSize), nextOffset: offset + pageSize < messages.length ? offset + pageSize : null }
+  } })
+  const accounted = []; let cursor = 0; let attempts = 0
+  do {
+   const result = await w.reader.read({ ...w.request, cursor })
+   accounted.push(...result.records.map(r => r.id), ...result.omitted.map(r => r.id))
+   const next = result.nextCursor
+   const rank = value => typeof value === 'object' ? value.page * 100 + value.record : value * 100
+   if (next !== null) assert.ok(rank(next) > rank(cursor), JSON.stringify({ pageSize, maxRecords, maxCharacters, cursor, next }))
+   cursor = next
+   assert.ok(++attempts <= messages.length)
+  } while (cursor !== null)
+  assert.equal(accounted.length, messages.length)
+  assert.deepEqual(new Set(accounted), new Set(messages.map(m => m.ref)))
+ }
 })
 
 test('an oversized record does not hide later readable records on the same page', async () => {
@@ -278,4 +282,36 @@ test('unsupported provider continuation remains explicit without attempting anot
   assert.equal((await unsupported.reader.read({ ...unsupported.request, cursor: 10 })).reason, 'unsupported continuation')
   assert.equal(unsupported.calls.length, 0)
  }
+})
+
+test('discovery timeout preserves earlier evidence and its continuation', async () => {
+ let discoveries = 0
+ const reader = createSourceReader({ bot: 'Fixturebot', authorize: async () => ({ service: 'gmail', resources: [resources.gmail], account }), orca: { async call(args) {
+  if (args[0] === 'bot') {
+   if (++discoveries === 2) throw Object.assign(new Error('Timeout'), { code: 'timeout' })
+   return { bot: 'Fixturebot', services: [capability('google')] }
+  }
+  return { account, messages: [{ ref: 'gmail:msg:one', body: 'Fixture' }], nextOffset: 10 }
+ } } })
+ const result = await reader.read({ service: 'gmail', resource: resources.gmail })
+ assert.equal(result.reason, 'timeout'); assert.equal(result.records.length, 1); assert.equal(result.nextCursor, 10)
+})
+
+test('a throwing authorization callback revokes earlier evidence', async () => {
+ let checks = 0
+ const w = world({ policy: async () => {
+  if (++checks === 3) throw new Error('Private policy failure')
+  return { service: 'gmail', resources: [resources.gmail], account }
+ }, response: () => ({ account, messages: [{ ref: 'gmail:msg:one', body: 'Fixture' }], nextOffset: 10 }) })
+ const result = await w.reader.read(w.request)
+ assert.equal(result.reason, 'scope_denied'); assert.deepEqual(result.records, []); assert.equal(result.nextCursor, null)
+})
+
+test('an exactly full character budget stops before fetching the next page', async () => {
+ const message = { ref: 'gmail:msg:exact', at: null, body: 'Fixture' }
+ const w = world({ maxCharacters: JSON.stringify(message).length, response: () => ({ account, messages: [message], nextOffset: 10 }) })
+ const result = await w.reader.read(w.request)
+ assert.equal(result.reason, 'evidence budget')
+ assert.equal(result.nextCursor, 10)
+ assert.equal(w.reads, 1)
 })
