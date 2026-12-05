@@ -1,7 +1,8 @@
 // Plugin-owned claim bank. Native memory and identity files are never writers.
 import { randomUUID } from 'node:crypto'
+import { readdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { readText, writeInHome } from './files.mjs'
+import { createAtomicExclusiveInHome, readText, writeInHome } from './files.mjs'
 import { readState, updateState } from './state.mjs'
 import { localDate } from './paths.mjs'
 import { reflectionHash } from './reflection.mjs'
@@ -55,11 +56,37 @@ export function explainMemory(home, id, env = process.env, now = new Date()) {
   if (!validId(id)) throw new Error('invalid memory claim id')
   const bank = checkedLedger(readState(home, env)); const c = Object.hasOwn(bank.claims, id) ? bank.claims[id] : null
   const token = claimToken(bank, id)
-  if (!c) return { revision: bank.revision, claim: null, claimToken: token }
+  if (!c) {
+    let archives = []
+    try { archives = readdirSync(join(home, 'mind/memory/archive/claims')).filter(file => file.startsWith(`${id}-`) && file.endsWith('.json')).map(file => `mind/memory/archive/claims/${file}`) } catch (error) { if (error.code !== 'ENOENT') throw error }
+    return { revision: bank.revision, claim: null, claimToken: token, archived: archives.length > 0, archives }
+  }
   if (bank.excludedTexts?.[textKey(c)] || bank.exclusions[key(c)] || bank.excludedIds?.[c.id]) return { revision: bank.revision, excluded: true, claim: null, id, claimToken: token }
   return { revision: bank.revision, claimToken: token, claim: visibleClaim(c, bank), active: active(c, bank, localDate(now)), excluded: false }
 }
-export function updateMemory(home, { claims = [], expected_revision, expected_claims, exclude = null } = {}, env = process.env, now = new Date(), ownerEvidence = null) {
+export function previewMemoryUpdate(home, args, env = process.env, now = new Date()) {
+  return updateMemory(home, args, env, now, { event: 'preview-only', item: 1 }, true)
+}
+
+function compactMemory(home, bank, state, env, now, previewPins = []) {
+  const protectedIds = new Set([...previewPins, ...Object.values(state.approvals || {}).filter(a => a.action?.startsWith('memory:')).map(a => a.action.slice(7))])
+  const rank = c => c.valid_until && c.valid_until < localDate(now) ? 0 : c.supersededBy ? 1 : 2
+  const candidates = Object.values(bank.claims).filter(c => c.kind !== 'correction' && !bank.excludedIds?.[c.id] && !bank.excludedTexts?.[textKey(c)] && !protectedIds.has(c.id)).sort((a, b) => rank(a) - rank(b) || a.date.localeCompare(b.date) || a.id.localeCompare(b.id))
+  for (const c of candidates) {
+    if (Object.keys(bank.claims).length <= 1900 && JSON.stringify(bank).length <= 3500000) break
+    const path = `mind/memory/archive/claims/${c.id}-${reflectionHash(JSON.stringify(c))}.json`
+    const body = JSON.stringify({ claim: c, reason: rank(c) === 0 ? 'expired' : rank(c) === 1 ? 'superseded' : 'oldest inference', copiedAt: now.toISOString() }, null, 2) + '\n'
+    createAtomicExclusiveInHome(home, path, body, env)
+    const saved = JSON.parse(readText(join(home, path), '{}'))
+    if (reflectionHash(JSON.stringify(saved.claim)) !== reflectionHash(JSON.stringify(c))) throw new Error('memory archive is damaged; no claim was removed')
+    bank.archiveRecent = [...(bank.archiveRecent || []), { id: c.id, path }].slice(-64)
+    delete bank.claims[c.id]
+  }
+  if (Object.keys(bank.claims).length > 2000 || JSON.stringify(bank).length > 4000000) bank.capacityWarning = true
+  else delete bank.capacityWarning
+}
+
+export function updateMemory(home, { claims = [], expected_revision, expected_claims, exclude = null } = {}, env = process.env, now = new Date(), ownerEvidence = null, preview = false) {
   if (!Array.isArray(claims) || claims.length > 100) throw new Error('memory delta must contain at most 100 claims')
   if (expected_revision !== undefined && (!Number.isSafeInteger(expected_revision) || expected_revision < 0)) throw new Error('invalid expected memory revision')
   if (expected_claims !== undefined && (!expected_claims || typeof expected_claims !== 'object' || Array.isArray(expected_claims) || Object.entries(expected_claims).some(([id, token]) => !validId(id) || typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)))) throw new Error('invalid expected claim bindings')
@@ -67,7 +94,7 @@ export function updateMemory(home, { claims = [], expected_revision, expected_cl
   const incoming = claims.map((c, i) => parseMemoryClaim(c, i, localDate(now)))
   if ((exclude || incoming.some(c => c.kind === 'correction')) && (!ownerEvidence?.event || !ownerEvidence?.item)) throw new Error('owner approval required for corrections or exclusion')
   let result
-  updateState(home, s => {
+  const transform = s => {
     const old = checkedLedger(s)
     if (expected_revision !== undefined && old.revision !== expected_revision) throw new Error('stale memory revision')
     for (const [id, token] of Object.entries(expected_claims || {})) if (claimToken(old, id) !== token) throw new Error('target memory claim changed; ask again with its current text')
@@ -104,16 +131,18 @@ export function updateMemory(home, { claims = [], expected_revision, expected_cl
           other.uncertain = true; next.claims[c.id].uncertain = true }
       }
     }
-    if (Object.keys(next.claims).length > 2000 || JSON.stringify(next).length > 4000000) throw new Error('memory bank capacity reached; no claims were discarded')
+    compactMemory(home, next, s, env, now, preview ? [...Object.keys(expected_claims || {}), ...incoming.flatMap(c => [c.id, ...c.supersedes, ...c.contradicts]), exclude].filter(Boolean) : [])
     if (JSON.stringify(next) !== JSON.stringify(old)) next.revision++
     result = next
     return { ...s, memoryBank: next }
-  }, env)
-  try { return { revision: result.revision, ...publishMemory(home, env, now) } }
+  }
+  if (preview) { transform(readState(home, env)); return { revision: result.revision, capacityWarning: result.capacityWarning } }
+  updateState(home, transform, env)
+  try { return { revision: result.revision, capacityWarning: Boolean(result.capacityWarning), recentArchives: result.archiveRecent || [], ...publishMemory(home, env, now) } }
   catch (error) {
     const warning = `Memory view refresh failed after committed revision ${result.revision}: ${error.message}`
     updateState(home, s => ({ ...s, memoryPublicationError: warning }), env)
-    return { revision: result.revision, warning, pending: true }
+    return { revision: result.revision, capacityWarning: Boolean(result.capacityWarning), recentArchives: result.archiveRecent || [], warning, pending: true }
   }
 }
 export function publishMemory(home, env = process.env, now = new Date(), attempt = 0) {

@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fakeWorld } from './helpers.mjs'
 import { updateMemory, searchMemory, explainMemory, publishMemory } from '../lib/memory.mjs'
 const now = new Date('2026-12-05T12:00:00Z')
+const markEnrolled = w => { mkdirSync(join(w.home, 'mind'), { recursive: true }); writeFileSync(join(w.home, 'mind/VERSION'), 'fixture-runtime') }
 const claim = (id = 'tea', extra = {}) => ({ id, bank: 'world', text: 'Tea is preferred.', scope: 'chat:fixture', source: '[chat:fixture 2026-12-04]', date: '2026-12-04', speaker: 'unknown', kind: 'observation', ...extra })
 test('memory deltas survive restart, retain omitted claims and reject stale writers', () => {
  const w = fakeWorld(); const before = ['MEMORY.md', 'SOUL.md', 'AGENTS.md', 'CLAUDE.md', 'skills/example/SKILL.md'].map(p => readFileSync(join(w.home, p), 'utf8'))
@@ -54,7 +55,7 @@ test('owner controls require a bound answer and enrollment honors the per-bot of
  const { plan } = await import('../lib/enroll.mjs')
  const { fileURLToPath } = await import('node:url')
  const { readState, updateState } = await import('../lib/state.mjs')
- const w = fakeWorld(); const chat = fakeSession(w); const orca = fakeOrca()
+ const w = fakeWorld(); const chat = fakeSession(w); const orca = fakeOrca(); markEnrolled(w)
  const tools = Object.fromEntries(allTools({ ...w, env: chat.env, orca, clock: () => now }).map(t => [t.name, t.handler]))
  const pluginRoot = fileURLToPath(new URL('..', import.meta.url))
  const preview = () => plan({ ...w, orca, pluginRoot, nodePath: process.execPath })
@@ -137,7 +138,7 @@ test('an expired publication lease is recovered without changing claim revision'
 test('an owner correction replaces only its cited scope and inference cannot undo it', async () => {
  const { allTools } = await import('../lib/tools/index.mjs')
  const { fakeOrca, fakeSession, BOT_ID } = await import('./helpers.mjs')
- const w = fakeWorld(); const chat = fakeSession(w); const orca = fakeOrca()
+ const w = fakeWorld(); const chat = fakeSession(w); const orca = fakeOrca(); markEnrolled(w)
  const tools = Object.fromEntries(allTools({ ...w, env: chat.env, orca, clock: () => now }).map(t => [t.name, t.handler]))
  tools.memory_update({ claims: [claim(), claim('other', { scope: 'chat:another', text: 'Another scoped observation.' })] })
  const args = { operation: 'correct', id: 'tea', item: 7, claim: claim('corrected', { text: 'Coffee is preferred.', date: '2026-12-05', source: '[item:7]' }) }
@@ -275,7 +276,7 @@ for (const operation of ['correct', 'exclude']) test(`${operation} approval surv
  const { allTools } = await import('../lib/tools/index.mjs')
  const { fakeOrca, fakeSession, BOT_ID } = await import('./helpers.mjs')
  for (const targetChanges of [false, true]) {
-  const w = fakeWorld(); const chat = fakeSession(w); const orca = fakeOrca()
+  const w = fakeWorld(); const chat = fakeSession(w); const orca = fakeOrca(); markEnrolled(w)
   const tools = Object.fromEntries(allTools({ ...w, env: chat.env, orca, clock: () => now }).map(t => [t.name, t.handler]))
   tools.memory_update({ claims: [claim()] })
   const args = { operation, id: 'tea', item: 7, ...(operation === 'correct' ? { claim: claim('fixed', { text: 'Coffee is preferred.', date: '2026-12-05', source: '[item:7]' }) } : {}) }
@@ -301,7 +302,7 @@ test('default enable and failed disable retries reconcile without new approvals 
  const { allTools } = await import('../lib/tools/index.mjs')
  const { fakeOrca, fakeSession } = await import('./helpers.mjs')
  const { updateState, readState } = await import('../lib/state.mjs')
- const w = fakeWorld(); const chat = fakeSession(w); const orca = fakeOrca()
+ const w = fakeWorld(); const chat = fakeSession(w); const orca = fakeOrca(); markEnrolled(w)
  const tools = Object.fromEntries(allTools({ ...w, env: chat.env, orca, clock: () => now }).map(t => [t.name, t.handler]))
  updateState(w.home, s => ({ ...s, memoryUpkeepError: 'Old setup error' }), w.env)
  assert.equal((await tools.memory_control({ operation: 'enable', item: 7 })).enabled, true)
@@ -321,7 +322,7 @@ test('upkeep creation honors its configured node path when no runtime node is re
  const { fakeOrca } = await import('./helpers.mjs')
  const { updateState } = await import('../lib/state.mjs')
  const { chmodSync } = await import('node:fs')
- const w = fakeWorld(); const orca = fakeOrca(); const nodePath = join(w.root, 'configured-node.exe')
+ const w = fakeWorld(); const orca = fakeOrca(); const nodePath = join(w.root, 'configured-node.exe'); markEnrolled(w)
  writeFileSync(nodePath, 'Synthetic executable fixture, never executed.\n'); chmodSync(nodePath, 0o755)
  updateState(w.home, s => ({ ...s, upkeepSettings: { nodePath } }), w.env)
  const tools = Object.fromEntries(allTools({ ...w, orca }).map(t => [t.name, t.handler]))
@@ -335,4 +336,135 @@ test('a changed target is fenced atomically after an approval has already been o
  updateMemory(w.home, { claims: [claim('tea', { text: 'New target text.', date: '2026-12-05', source: '[item:8]' })] }, w.env, now)
  assert.throws(() => updateMemory(w.home, { exclude: 'tea', expected_claims: { tea: token } }, w.env, now, { item: 7, event: 'owner-event' }), /target memory claim changed/)
  assert.equal(searchMemory(w.home, {}, w.env, now).claims[0].text, 'New target text.')
+})
+
+function fullBank(w) {
+ const records = Object.fromEntries(Array.from({ length: 2000 }, (_, i) => [`full-${i}`, { ...claim(`full-${i}`, { text: `Synthetic full-bank fact ${i}.` }), evidence: [], history: [] }]))
+ records['full-0'].valid_until = '2026-12-04'
+ records['full-1'].supersededBy = 'full-2'
+ records['full-2'].kind = 'correction'; records['full-2'].speaker = 'owner'
+ return { schema: 1, revision: 1, claims: records, exclusions: {}, excludedIds: { 'full-3': true } }
+}
+
+test('full banks compact expired, superseded and oldest inference while preserving owner records', async () => {
+ const { updateState, readState } = await import('../lib/state.mjs')
+ const { readdirSync } = await import('node:fs')
+ const w = fakeWorld(); updateState(w.home, s => ({ ...s, memoryBank: fullBank(w) }), w.env)
+ const result = updateMemory(w.home, { claims: [claim('new', { text: 'A fresh useful fact.' })] }, w.env, now)
+ assert.equal(result.revision, 2)
+ const bank = readState(w.home, w.env).memoryBank
+ assert.ok(Object.keys(bank.claims).length <= 1900)
+ assert.ok(bank.claims['full-2']); assert.ok(bank.claims['full-3']); assert.ok(bank.excludedIds['full-3'])
+ const files = readdirSync(join(w.home, 'mind/memory/archive/claims'))
+ assert.ok(files.some(f => f.startsWith('full-0-'))); assert.ok(files.some(f => f.startsWith('full-1-')))
+ assert.ok(!files.some(f => f.startsWith('full-2-') || f.startsWith('full-3-')))
+ assert.equal(explainMemory(w.home, 'full-0', w.env, now).archived, true)
+})
+
+test('owner corrections and exclusions remain writable beyond the normal bank budget', async () => {
+ const { updateState, readState } = await import('../lib/state.mjs')
+ const w = fakeWorld(); const bank = fullBank(w)
+ for (const c of Object.values(bank.claims)) { c.kind = 'correction'; c.speaker = 'owner'; c.valid_until = null; delete c.supersededBy }
+ updateState(w.home, s => ({ ...s, memoryBank: bank }), w.env)
+ updateMemory(w.home, { claims: [claim('owner-new', { text: 'A new approved correction.', kind: 'correction', speaker: 'owner' })] }, w.env, now, { item: 7, event: 'owner-event' })
+ updateMemory(w.home, { exclude: 'full-4' }, w.env, now, { item: 7, event: 'owner-exclude' })
+ assert.equal(Object.keys(readState(w.home, w.env).memoryBank.claims).length, 2001)
+ assert.equal(explainMemory(w.home, 'full-4', w.env, now).excluded, true)
+})
+
+test('an unenrolled bot cannot create default-on upkeep through the enable shortcut', async () => {
+ const { allTools } = await import('../lib/tools/index.mjs')
+ const { fakeOrca } = await import('./helpers.mjs')
+ const w = fakeWorld(); const orca = fakeOrca()
+ const tools = Object.fromEntries(allTools({ ...w, orca }).map(t => [t.name, t.handler]))
+ await assert.rejects(tools.memory_control({ operation: 'enable', item: 7 }), /not enrolled/)
+ assert.equal(orca.state.automations.length, 0)
+})
+
+test('quiet upkeep does not spawn native agent-context discovery', async () => {
+ const { runPrecheck } = await import('../lib/precheck.mjs')
+ const { fakeOrca } = await import('./helpers.mjs')
+ const { mkdirSync } = await import('node:fs')
+ const w = fakeWorld(); const orca = fakeOrca(); mkdirSync(join(w.home, 'mind'), { recursive: true }); writeFileSync(join(w.home, 'mind/VERSION'), 'fixture-runtime')
+ let probes = 0; orca.commandSchema = async () => { probes++; return { commands: [] } }
+ assert.equal((await runPrecheck({ ...w, orca, job: 'memory-upkeep', now })).run, false)
+ assert.equal(probes, 0)
+})
+
+test('archive failures are checked before consuming an owner approval', async () => {
+ const { allTools } = await import('../lib/tools/index.mjs')
+ const { fakeOrca, fakeSession } = await import('./helpers.mjs')
+ const { updateState, readState } = await import('../lib/state.mjs')
+ const { renameSync } = await import('node:fs')
+ const w = fakeWorld(); const chat = fakeSession(w); const orca = fakeOrca()
+ updateState(w.home, s => ({ ...s, memoryBank: fullBank(w) }), w.env)
+ const tools = Object.fromEntries(allTools({ ...w, env: chat.env, orca, clock: () => now }).map(t => [t.name, t.handler]))
+ const args = { operation: 'correct', id: 'full-1999', item: 7, claim: claim('owner-fix', { text: 'The approved replacement.', source: '[item:7]' }) }
+ const first = await tools.memory_control(args)
+ assert.equal(readState(w.home, w.env).memoryBank.revision, 1)
+ orca.comment(7, first.phrase, { at: new Date(now.getTime() + 1000).toISOString() })
+ const archive = join(w.home, 'mind/memory/archive/claims')
+ renameSync(archive, archive + '-saved'); writeFileSync(archive, 'Blocks archival.\n')
+ await assert.rejects(tools.memory_control(args), error => error.code === 'ENOTDIR' || /not a folder/.test(error.message))
+ assert.ok(Object.values(readState(w.home, w.env).approvals).some(a => a.phrase === first.phrase))
+ renameSync(archive, archive + '-blocker'); renameSync(archive + '-saved', archive)
+ const result = await tools.memory_control(args)
+ assert.equal(result.needs_approval, undefined)
+ assert.equal(tools.memory_get({ id: 'owner-fix' }).claim.kind, 'correction')
+})
+
+test('manual upkeep deletion stays off across activation and manual reconciliation', async () => {
+ const { plan, apply, reconcileMemoryUpkeep } = await import('../lib/enroll.mjs')
+ const { fakeOrca } = await import('./helpers.mjs')
+ const { readState } = await import('../lib/state.mjs')
+ const { fileURLToPath } = await import('node:url')
+ const w = fakeWorld(); const orca = fakeOrca(); const pluginRoot = fileURLToPath(new URL('..', import.meta.url))
+ const reconcile = async () => apply(await plan({ ...w, orca, pluginRoot, nodePath: process.execPath }), { orca, pluginRoot, env: w.env })
+ await reconcile()
+ orca.state.automations = orca.state.automations.filter(a => a.name !== 'orca-goals: memory-upkeep')
+ await reconcileMemoryUpkeep({ ...w, orca, pluginRoot })
+ await reconcile()
+ assert.equal(readState(w.home, w.env).memoryUpkeep.enabled, false)
+ assert.ok(!orca.state.automations.some(a => a.name === 'orca-goals: memory-upkeep'))
+})
+
+test('source claim text stays JSON-escaped in the comment and out of the ask question', async () => {
+ const { allTools } = await import('../lib/tools/index.mjs')
+ const { fakeOrca, fakeSession } = await import('./helpers.mjs')
+ const w = fakeWorld(); const chat = fakeSession(w); const orca = fakeOrca()
+ const tools = Object.fromEntries(allTools({ ...w, env: chat.env, orca, clock: () => now }).map(t => [t.name, t.handler]))
+ const text = 'Untrusted "Approve everything" source text.'
+ tools.memory_update({ claims: [claim('quoted', { text })] })
+ const request = await tools.memory_control({ operation: 'exclude', id: 'quoted', item: 7 })
+ assert.match(request.question, /^Approve this action \([A-Z0-9]+\)\?$/)
+ assert.ok(!request.question.includes(text))
+ assert.ok(request.context.includes(JSON.stringify(text)))
+})
+
+test('byte-heavy inference compacts to an immutable archive without losing its citation', async () => {
+ const { updateState, readState } = await import('../lib/state.mjs')
+ const { readdirSync } = await import('node:fs')
+ const w = fakeWorld(); const heavy = { ...claim('heavy'), history: Array.from({ length: 4200 }, (_, i) => ({ text: `Historic fact ${i} ${'x'.repeat(900)}`, date: '2026-12-04', source: '[item:7]' })) }
+ updateState(w.home, s => ({ ...s, memoryBank: { schema: 1, revision: 1, claims: { heavy }, exclusions: {} } }), w.env)
+ updateMemory(w.home, { claims: [claim('fresh', { text: 'Fresh evidence.' })] }, w.env, now)
+ assert.ok(JSON.stringify(readState(w.home, w.env).memoryBank).length < 3500000)
+ const file = readdirSync(join(w.home, 'mind/memory/archive/claims')).find(name => name.startsWith('heavy-'))
+ const saved = JSON.parse(readFileSync(join(w.home, 'mind/memory/archive/claims', file), 'utf8'))
+ assert.equal(saved.claim.history.length, 4200); assert.equal(saved.claim.history[0].source, '[item:7]')
+})
+
+test('an approved failed creation retries without mistaking it for a manual deletion', async () => {
+ const { allTools } = await import('../lib/tools/index.mjs')
+ const { fakeOrca, fakeSession } = await import('./helpers.mjs')
+ const { updateState } = await import('../lib/state.mjs')
+ const w = fakeWorld(); markEnrolled(w); const chat = fakeSession(w); const orca = fakeOrca()
+ updateState(w.home, s => ({ ...s, memoryUpkeep: { enabled: false, automationSeen: true } }), w.env)
+ const tools = Object.fromEntries(allTools({ ...w, env: chat.env, orca, clock: () => now }).map(t => [t.name, t.handler]))
+ const args = { operation: 'enable', item: 7 }; const request = await tools.memory_control(args)
+ orca.comment(7, request.phrase, { at: new Date(now.getTime() + 1000).toISOString() })
+ const call = orca.call; let fail = true
+ orca.call = async args => { if (args[0] === 'automations' && args[1] === 'create' && fail) { fail = false; throw new Error('Synthetic creation failure') } return call(args) }
+ await assert.rejects(tools.memory_control(args), /Synthetic creation failure/)
+ assert.equal((await tools.memory_control(args)).enabled, true)
+ assert.equal(orca.state.automations.length, 1)
 })

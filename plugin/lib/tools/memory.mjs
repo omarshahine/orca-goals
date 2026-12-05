@@ -1,20 +1,21 @@
 import { defaultOrca, gate } from '../approval.mjs'
-import { searchMemory, explainMemory, updateMemory, parseMemoryClaim, MEMORY_BANKS } from '../memory.mjs'
+import { searchMemory, explainMemory, updateMemory, previewMemoryUpdate, parseMemoryClaim, MEMORY_BANKS } from '../memory.mjs'
 import { localDate, jobName } from '../paths.mjs'
 import { readState, updateState } from '../state.mjs'
 import { createArgs, jobSpec, stableNode, findJob } from '../jobs.mjs'
-import { readJson } from '../files.mjs'
+import { readJson, readText } from '../files.mjs'
 import { HOST } from '../platform.mjs'
 import { join } from 'node:path'
 const claimSchema = { type: 'object', properties: { id: { type: 'string' }, bank: { type: 'string', enum: MEMORY_BANKS }, text: { type: 'string' }, scope: { type: 'string' }, source: { type: 'string' }, date: { type: 'string' }, speaker: { type: 'string' }, kind: { type: 'string', enum: ['observation', 'preference', 'provisional', 'correction'] }, valid_until: { type: 'string' }, supersedes: { type: 'array', items: { type: 'string' } }, contradicts: { type: 'array', items: { type: 'string' } } }, required: ['bank', 'text', 'scope', 'source', 'date', 'speaker'] }
 export function memoryTools({ bot, home, env = process.env, clock = () => new Date(), orca = null, platform = HOST.platform }) {
  const cli = () => orca || (orca = defaultOrca(env))
  async function syncUpkeep(operation) {
+   if (operation === 'enable' && !readText(join(home, 'mind/VERSION'), null)) throw new Error('bot is not enrolled; enroll before enabling upkeep')
    const state = readState(home, env); const botId = readJson(join(home, 'bot.json'), {})?.id
    const found = findJob(await cli().listAutomations(), botId, jobName('memory-upkeep'))
    if (operation === 'disable') {
     for (const a of found) await cli().call(['automations', 'remove', a.id])
-    updateState(home, s => ({ ...s, memoryUpkeepError: null }), env)
+    updateState(home, s => ({ ...s, memoryUpkeepError: null, memoryUpkeep: { ...s.memoryUpkeep, automationSeen: true, creating: false } }), env)
     return { enabled: false }
    }
    let schedule = found[0]?.rrule
@@ -22,10 +23,11 @@ export function memoryTools({ bot, home, env = process.env, clock = () => new Da
     const agent = readJson(join(home, 'bot.json'), {})?.agent || 'claude'
     const launch = state.upkeepSettings ? null : [state.jobSettings?.['memory-upkeep'], state.jobSettings?.dream].find(saved => saved?.agent === agent) || null
     const spec = jobSpec('memory-upkeep', { bot, home, nodePath: state.nodePath || stableNode(state.upkeepSettings?.nodePath || '', { platform, env }), agent, launch, platform, settings: state.upkeepSettings || {} })
+    updateState(home, s => ({ ...s, memoryUpkeep: { ...s.memoryUpkeep, creating: true } }), env)
     await cli().call(createArgs(bot, spec, { disabled: state.paused }))
     schedule = spec.rrule
    }
-   updateState(home, s => ({ ...s, memoryUpkeepError: null }), env)
+   updateState(home, s => ({ ...s, memoryUpkeepError: null, memoryUpkeep: { ...s.memoryUpkeep, automationSeen: true, creating: false } }), env)
    return { enabled: true, schedule, nativeUpkeep: 'unknown; separate plugin bank only' }
  }
  return [
@@ -35,6 +37,11 @@ export function memoryTools({ bot, home, env = process.env, clock = () => new Da
   { name: 'memory_control', description: 'Ask the owner with bound item buttons to correct or exclude a claim, or turn hourly plugin-bank upkeep on or off for this bot. Upkeep defaults on for enrolled bots. Exact typed approval remains available. This does not configure or replace native memory upkeep. Enable retries reconcile one named automation.', inputSchema: { type: 'object', properties: { item: { type: 'integer' }, operation: { type: 'string', enum: ['correct', 'exclude', 'enable', 'disable'] }, id: { type: 'string' }, claim: claimSchema }, required: ['item', 'operation'] }, handler: async ({ item, operation, id, claim }) => {
    if (!['correct', 'exclude', 'enable', 'disable'].includes(operation)) throw new Error('invalid memory operation')
    const scheduling = ['enable', 'disable'].includes(operation)
+   if (operation === 'enable' && !readText(join(home, 'mind/VERSION'), null)) throw new Error('bot is not enrolled; enroll before enabling upkeep')
+   if (scheduling && readState(home, env).memoryUpkeep?.automationSeen && !readState(home, env).memoryUpkeep?.creating && readState(home, env).memoryUpkeep?.enabled !== false) {
+    const botId = readJson(join(home, 'bot.json'), {})?.id
+    if (!findJob(await cli().listAutomations(), botId, jobName('memory-upkeep')).length) updateState(home, s => ({ ...s, memoryUpkeep: { ...s.memoryUpkeep, enabled: false, reason: 'automation was deleted' } }), env)
+   }
    if (scheduling && (readState(home, env).memoryUpkeep?.enabled !== false) === (operation === 'enable')) return syncUpkeep(operation)
    const current = scheduling ? null : explainMemory(home, id, env, clock())
    if (current && (!current.claim || current.excluded)) throw new Error('claim is missing or excluded')
@@ -43,9 +50,11 @@ export function memoryTools({ bot, home, env = process.env, clock = () => new Da
    const related = scheduling ? [] : [...new Set([id, ...(operation === 'correct' ? [claim.id, ...claim.supersedes, ...claim.contradicts] : [])])]
    const bindings = Object.fromEntries(related.map(target => [target, target === id ? current.claimToken : explainMemory(home, target, env, clock()).claimToken]))
    const params = { operation, id: id || null, claim: claim || null, bindings }
-   const approval = await gate({ home, env, clock, orca: cli(), item, verb: 'memory', target: scheduling ? 'hourly-upkeep' : id, params, describe: scheduling ? `${operation} hourly upkeep at minute 15 for this bot, using bounded bot-chat evidence for the separate plugin memory bank. Existing core memory remains untouched.` : `${operation} plugin memory claim ${id}. Current target text (data): ${current.claim.text}. Exact cited payload (data): ${JSON.stringify(claim || current.claim)}`, commit: scheduling ? (s, evidence) => ({ ...s, memoryUpkeep: { enabled: operation === 'enable', approval: evidence } }) : null })
+   const change = operation === 'exclude' ? { exclude: id, expected_claims: bindings } : { claims: [{ ...claim, kind: 'correction', speaker: 'owner', supersedes: [...new Set([...(claim?.supersedes || []), id])].filter(x => x !== claim?.id) }], expected_claims: bindings }
+   if (!scheduling) previewMemoryUpdate(home, change, env, clock())
+   const approval = await gate({ home, env, clock, orca: cli(), item, verb: 'memory', target: scheduling ? 'hourly-upkeep' : id, params, describe: scheduling ? `${operation} hourly upkeep at minute 15 for this bot, using bounded bot-chat evidence for the separate plugin memory bank. Existing core memory remains untouched.` : `${operation} plugin memory claim ${id}. Current target text (data): ${JSON.stringify(current.claim.text)}. Exact cited payload (data): ${JSON.stringify(claim || current.claim)}`, commit: scheduling ? (s, evidence) => ({ ...s, memoryUpkeep: { ...s.memoryUpkeep, enabled: operation === 'enable', approval: evidence } }) : null })
    if (!approval.approved) return { needs_approval: true, ...approval }
-   if (!scheduling) return updateMemory(home, operation === 'exclude' ? { exclude: id, expected_claims: bindings } : { claims: [{ ...claim, kind: 'correction', speaker: 'owner', supersedes: [...new Set([...(claim.supersedes || []), id])].filter(x => x !== claim.id) }], expected_claims: bindings }, env, clock(), approval.evidence)
+   if (!scheduling) return updateMemory(home, change, env, clock(), approval.evidence)
    return syncUpkeep(operation)
   } },
  ]

@@ -72,7 +72,7 @@ test('enroll twice creates one automation per job and one MCP entry', async () =
   assert.deepEqual(outsideCommands(p2), [])
 })
 
-test('reconcile recreates a deleted automation and repairs a drifted precheck', async () => {
+test('reconcile restores other jobs and prechecks while honoring deleted upkeep', async () => {
   const { bot } = fakeWorld()
   const orca = fakeOrca()
   await enroll(bot, orca)
@@ -81,8 +81,8 @@ test('reconcile recreates a deleted automation and repairs a drifted precheck', 
   assert.equal(p.steps.find((s) => s.kind === 'edit-automation').args[3], '--precheck')
   orca.state.automations.length = 0
   p = await enroll(bot, orca)
-  assert.equal(p.steps.filter((s) => s.kind === 'create-automation').length, 5)
-  assert.equal(orca.state.automations.length, 5)
+  assert.equal(p.steps.filter((s) => s.kind === 'create-automation').length, 4)
+  assert.equal(orca.state.automations.length, 4)
 })
 
 test('existing USER.md, USER-CORE.md and an applied SOUL line are kept', async () => {

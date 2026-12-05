@@ -86,7 +86,14 @@ export async function runPrecheck(opts) {
   if (!JOBS.includes(opts.job)) throw new Error(`unknown job: ${opts.job}`)
   // Backfill prepares input for a later run; it does not start a report contract.
   if (opts.backfill) return collectPrecheck(opts)
-  return trackedPrecheck(opts, () => collectPrecheck(opts))
+  return trackedPrecheck(opts, async () => {
+    const result = await collectPrecheck(opts)
+    if (opts.job === 'memory-upkeep' && result.run) {
+      const native = await discoverNativeMemory(opts.orca)
+      updateState(opts.home, s => ({ ...s, nativeMemory: native }), opts.env)
+    }
+    return result
+  })
 }
 
 async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Date(), env = process.env, force = false, clock = Date.now, backfill = null, onProgress = null }) {
@@ -100,8 +107,6 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   if (job === 'memory-upkeep' && !readText(join(home, 'mind/VERSION'), null)) return { run: false, reason: 'bot is not enrolled' }
   if (job === 'memory-upkeep' && state.memoryUpkeep?.enabled === false) return { run: false, reason: 'plugin memory upkeep is switched off for this bot' }
   if (job === 'memory-upkeep') {
-    const native = await discoverNativeMemory(orca)
-    updateState(home, s => ({ ...s, nativeMemory: native }), env)
     if (state.memoryBank) {
       try { publishMemory(home, env, now) }
       catch (error) { updateState(home, s => ({ ...s, memoryPublicationError: `Memory view refresh failed: ${error.message}` }), env) }
