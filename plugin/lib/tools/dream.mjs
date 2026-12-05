@@ -14,7 +14,7 @@ import { parseReportName, reportBase, markedUpkeepReport, pruneUpkeepReports } f
 import { readState, updateState } from '../state.mjs'
 import { finishCoverageState, acknowledgeStudyReads } from '../coverage.mjs'
 import { studyInputs } from '../study-inputs.mjs'
-import { completionCheck, healthKey, pruneClosedGoalHealth } from '../health.mjs'
+import { completionCheck, jobHealth, healthKey, pruneClosedGoalHealth } from '../health.mjs'
 import { researchProgress } from '../research.mjs'
 import { deliveryCommand, linkDecisionGoal, enqueueDecision, enqueueLead, pendingDecisions, prepareDelivery, seedLeadInbox } from '../inbox.mjs'
 
@@ -296,7 +296,10 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
             }
             const research = job === 'study' ? researchProgress(home, env, now, next) : null
             if (research?.expected) Object.assign(metrics, { researchActive: research.active, researchReviewed: research.reviewed, researchRemaining: research.remaining, researchBlocked: research.blocked })
-            const healthStatus = status !== 'ok' ? status : pendingCoverageState(next, job) ? 'unread_backlog' : research?.expected && research.remaining ? 'unverified' : research?.expected && research.blocked ? 'blocked' : !verified ? (no_change ? 'no_change' : 'unverified') : studyBlocked ? 'blocked' : verified
+            const unreadBacklog = pendingCoverageState(next, job)
+            if (unreadBacklog) metrics.unreadBacklog = true
+            else delete metrics.unreadBacklog
+            const healthStatus = status !== 'ok' ? status : research?.expected && research.remaining ? 'unverified' : research?.expected && research.blocked ? 'blocked' : !verified && !no_change ? 'unverified' : studyBlocked ? 'blocked' : unreadBacklog ? 'unread_backlog' : !verified ? 'no_change' : verified
             return pruneClosedGoalHealth({ ...next, health: { ...(next.health || {}), [key]: { ...(next.health?.[key] || { started: now.getTime() }), finished: now.getTime(), status: healthStatus, reason: research?.expected && (research.remaining || research.blocked) ? `${research.reason} ${summary.trim()}` : summary.trim(), report: rel, metrics, retries: session.toolErrors || 0 } } })
           },
           env,
@@ -309,11 +312,11 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
         throw err
       }
 
-      const outcome = readState(home, env).health?.[healthKey(job, goal)]?.status
-      if (status === 'ok' && outcome === 'unread_backlog') saveReport(lines.join('\n').replace('- status: ok', '- status: unread_backlog'))
-      pruneUpkeepReports(home, env, now)
+      const outcome = jobHealth(home, healthKey(job, goal), null, env, now.getTime())?.status
+      if (status === 'ok' && pendingCoverageState(readState(home, env), job)) saveReport(lines.join('\n').replace('- status: ok', `- status: ${outcome}`) + '\nUnread digest input remains for continuation.\n')
+      const retention = pruneUpkeepReports(home, env, now)
       if (coverage_batch) for (const id of effects) session.reportEffects.add(id)
-      return { report: rel, status: outcome, message: decision, ...(suggestionWarnings.length ? { suggestion_warnings: suggestionWarnings } : {}), ...(muted ? { delivery_muted: true } : {}), ...(send ? { ...send, deliveryToken: reservation.token } : {}), forget: forgets }
+      return { report: rel, status: outcome, ...(retention.warning ? { health_note: retention.warning } : {}), message: decision, ...(suggestionWarnings.length ? { suggestion_warnings: suggestionWarnings } : {}), ...(muted ? { delivery_muted: true } : {}), ...(send ? { ...send, deliveryToken: reservation.token } : {}), forget: forgets }
     },
   }
 

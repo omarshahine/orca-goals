@@ -7,6 +7,7 @@
 // YYYY-MM-DD-<job>[--<goal>][~<n>].md: "--" separates the goal slug (job names
 // never contain it) and "~" the counter, so a slug with digits (learn-swift-6)
 // is never mistaken for a counter.
+import { readState, updateState } from './state.mjs'
 import { createHash } from 'node:crypto'
 import { existsSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
@@ -58,6 +59,17 @@ export function markedUpkeepReport(text) {
   return `<!-- orca-goals upkeep sha256:${createHash('sha256').update(text).digest('hex')} -->\n${text}`
 }
 export function pruneUpkeepReports(home, env, now = new Date()) {
+  let warning = null
+  try { pruneReports(home, env, now) }
+  catch (err) { warning = `Report retention deferred: ${String(err.message).slice(0, 500)}` }
+  // A cleanup or warning-write failure must never invalidate a committed run
+  // or prevent an unrelated job from reaching its own gate.
+  try {
+    if ((readState(home, env).reportRetentionWarning || null) !== warning) updateState(home, s => ({ ...s, reportRetentionWarning: warning }), env)
+  } catch {}
+  return { warning }
+}
+function pruneReports(home, env, now) {
   const dir = join(home, 'mind/reports')
   if (!existsSync(dir)) return
   const files = readdirSync(dir).filter(f => parseReportName(f)?.job === 'memory-upkeep').sort((a, b) => { const x = parseReportName(a), y = parseReportName(b); return y.date.localeCompare(x.date) || y.n - x.n })
