@@ -1,0 +1,87 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { fakeWorld, fakeOrca } from './helpers.mjs'
+import { allTools } from '../lib/tools/index.mjs'
+import { updateState } from '../lib/state.mjs'
+const now = new Date('2026-12-06T04:30:00Z'), account = 'reader@example.com'
+function world(count = 120) {
+ const w = fakeWorld(), orca = fakeOrca()
+ mkdirSync(join(w.home, 'goals/project'), { recursive: true })
+ const doc = `---\ntitle: Read project updates\nkind: project\nresearch_sources: ${JSON.stringify(JSON.stringify([{ service: 'gmail', resource: 'gmail:thread:fixture', account }]))}\n---\nRead the source without taking action.\n`
+ writeFileSync(join(w.home, 'goals/project/GOAL.md'), doc)
+ writeFileSync(join(w.home, 'goals/project/notes.md'), '# Owner notes\n')
+ updateState(w.home, s => ({ ...s, goals: { project: { status: 'active', kind: 'project', item: 7, files: true, checkpointRevision: 3 } } }), w.env)
+ const offsets = []; let unavailable = false
+ orca.call = async args => {
+  if (args.join(' ') === 'bot connectors') return { bot: w.bot, services: [{ source: 'google', signedIn: true, actsAs: 'owner' }] }
+  const offset = args.includes('--offset') ? Number(args[args.indexOf('--offset') + 1]) : 0
+  offsets.push(offset)
+  if (unavailable) throw Object.assign(new Error('Source access unavailable'), { code: 'scope_denied' })
+  return { account, messages: Array.from({ length: Math.min(100, count - offset) }, (_, i) => ({ ref: `gmail:msg:record${offset + i}`, body: `Project update ${offset + i}`, at: '2026-12-05T10:00:00Z' })), nextOffset: offset + 100 < count ? offset + 100 : null }
+ }
+ const tools = () => Object.fromEntries(allTools({ ...w, orca, clock: () => now }).map(t => [t.name, t.handler]))
+ return { ...w, orca, offsets, tools, t: tools(), deny: () => { unavailable = true } }
+}
+const outcome = (batch, citations) => ({ batch, slug: 'project', status: 'brief', summary: 'Reviewed the complete selected source.', brief: '# Project research\nThe source has a useful update.', next_question: 'What should be checked next?', evidence: citations.map(citation => ({ citation, text: 'A retrieved project update.' })) })
+test('Study resumes a scoped source and only accepts a brief after the whole collection completes', async () => {
+ const w = world(), batch = w.t.research_begin({}).batch
+ const args = { batch, slug: 'project', source: 0 }
+ const first = await w.t.research_source_read(args)
+ assert.equal(first.status, 'partial'); assert.equal(first.can_continue, true)
+ assert.throws(() => w.t.research_write(outcome(batch, [first.records[0].citation])), /source unavailable or incomplete/)
+ const last = await w.t.research_source_read({ ...args, next: true })
+ assert.equal(last.status, 'complete'); assert.equal(last.total_records, 120); assert.equal(last.can_continue, false)
+ assert.deepEqual(w.offsets, [0, 100])
+ assert.equal(w.t.research_write(outcome(batch, [first.records[0].citation, last.records.at(-1).citation])).status, 'brief')
+})
+test('a fresh session cannot call a remainder complete and denied access clears prior source authorization', async () => {
+ const w = world(), batch = w.t.research_begin({}).batch, args = { batch, slug: 'project', source: 0 }
+ await assert.rejects(w.t.research_source_read({ ...args, next: true }), /no continuation/)
+ const first = await w.t.research_source_read(args)
+ w.deny()
+ const denied = await w.t.research_source_read({ ...args, next: true })
+ assert.notEqual(denied.status, 'complete'); assert.equal(denied.can_continue, false)
+ assert.throws(() => w.t.research_write(outcome(batch, [first.records[0].citation])), /source unavailable or incomplete/)
+})
+test('the source continuation budget is bounded without pretending an unread tail is complete', async () => {
+ const w = world(1200), batch = w.t.research_begin({}).batch, args = { batch, slug: 'project', source: 0 }
+ let result = await w.t.research_source_read(args)
+ for (let i = 1; i < 10; i++) result = await w.t.research_source_read({ ...args, next: true })
+ assert.equal(result.status, 'partial'); assert.equal(result.total_records, 1000)
+ await assert.rejects(w.t.research_source_read({ ...args, next: true }), /source session budget/)
+ assert.throws(() => w.t.research_write(outcome(batch, [result.records[0].citation])), /source unavailable or incomplete/)
+ assert.equal(w.offsets.length, 10)
+})
+test('parallel selected sources reserve the shared character budget before reading', async () => {
+ const w = world()
+ const sources = Array.from({ length: 5 }, (_, i) => ({ service: 'gmail', resource: `gmail:thread:fixture${i}`, account }))
+ const path = join(w.home, 'goals/project/GOAL.md')
+ writeFileSync(path, `---\ntitle: Read project updates\nkind: project\nresearch_sources: ${JSON.stringify(JSON.stringify(sources))}\n---\nRead only.\n`)
+ w.orca.call = async args => args.join(' ') === 'bot connectors' ? { bot: w.bot, services: [{ source: 'google', signedIn: true, actsAs: 'owner' }] } : { account, messages: Array.from({ length: 100 }, (_, i) => ({ ref: `gmail:msg:record${i}`, body: 'x'.repeat(1000) })), nextOffset: null }
+ const batch = w.t.research_begin({}).batch
+ const results = await Promise.allSettled(sources.map((_, source) => w.t.research_source_read({ batch, slug: 'project', source })))
+ assert.equal(results.filter(r => r.status === 'fulfilled').length, 4)
+ assert.match(results.find(r => r.status === 'rejected').reason.message, /source session budget/)
+ assert.ok(results.filter(r => r.status === 'fulfilled').reduce((n, r) => n + r.value.characters, 0) <= 256000)
+})
+test('opaque document ranges can continue without pretending unknown coverage is complete', async () => {
+ const w = world(), path = join(w.home, 'goals/project/GOAL.md')
+ const scopes = [{ service: 'docs', resource: 'example-document', account }]
+ writeFileSync(path, `---\ntitle: Read project updates\nkind: project\nresearch_sources: ${JSON.stringify(JSON.stringify(scopes))}\n---\nRead only.\n`)
+ const offsets = []
+ w.orca.call = async args => {
+  if (args.join(' ') === 'bot connectors') return { bot: w.bot, services: [{ source: 'google', signedIn: true, actsAs: 'owner' }] }
+  const offset = args.includes('--offset') ? Number(args[args.indexOf('--offset') + 1]) : 0
+  offsets.push(offset)
+  return { account, text: `Document range ${offset}`, nextOffset: offset < 4 ? offset + 1 : null }
+ }
+ const batch = w.t.research_begin({}).batch, args = { batch, slug: 'project', source: 0 }
+ const first = await w.t.research_source_read(args)
+ assert.equal(first.can_continue, true)
+ const last = await w.t.research_source_read({ ...args, next: true })
+ assert.deepEqual(offsets, [0, 1, 2, 3, 4]); assert.equal(last.total_records, 5)
+ assert.notEqual(last.status, 'complete'); assert.doesNotMatch(last.reason || '', /source changed/)
+ assert.throws(() => w.t.research_write(outcome(batch, [last.records[0].citation])), /source unavailable or incomplete/)
+})
