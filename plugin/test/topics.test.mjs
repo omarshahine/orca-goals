@@ -6,7 +6,7 @@ import { allTools } from '../lib/tools/index.mjs'
 import { readState, updateState } from '../lib/state.mjs'
 import { studyInputs } from '../lib/study-inputs.mjs'
 import { fakeWorld } from './helpers.mjs'
-const now=new Date('2026-12-05T03:00:00')
+const now=new Date('2026-12-05T12:00:00Z')
 const topic=(over={})=>({topic:'Actors',band:'learning',last_evidence:'Owner explained isolation [chat:fixture 2026-12-04]',next_review:'2026-12-08',prompts:['Explain isolation.','Give an example.'],...over})
 function world() {
  const w=fakeWorld(); mkdirSync(join(w.home,'goals/learn'),{recursive:true})
@@ -61,9 +61,10 @@ test('misconception resolution requires new cited owner evidence and retains its
 test('reading a paper cannot promote mastery and unchanged evidence cannot move an overdue review',()=>{
  const w=world();const a=w.t.topic_upsert({slug:'learn',id:'actors',revision:0,...topic({next_review:'2026-12-05'})})
  assert.throws(()=>w.t.topic_upsert({slug:'learn',id:'actors',revision:a.revision,band:'mastered',last_evidence:'Bot read a paper [digest:2026-12-05]',evidence_type:'research'}),/mastery|performance/)
- assert.throws(()=>w.t.study_write({goals:[{slug:'learn',topics:[topic({band:'mastered',last_evidence:'Bot read a paper [digest:2026-12-05]'})]}]}),/mastery|performance/)
- assert.throws(()=>w.t.topic_upsert({slug:'learn',id:'actors',revision:a.revision,next_review:'2026-12-09'}),/new evidence/)
- assert.throws(()=>w.t.topic_upsert({slug:'learn',id:'actors',revision:a.revision,last_evidence:'Same event reworded [chat:fixture 2026-12-04]',next_review:'2026-12-09'}),/new evidence/)
+ const held=w.t.study_write({goals:[{slug:'learn',topics:[topic({band:'mastered',last_evidence:'Bot read a paper [digest:2026-12-05]',next_review:'2026-12-05'})]}]});assert.match(held.warnings.join(' '),/mastery|performance/);assert.equal(w.t.topic_read({slug:'learn'}).topics[0].band,'learning')
+ const revision=w.t.topic_read({slug:'learn'}).topics[0].revision
+ assert.throws(()=>w.t.topic_upsert({slug:'learn',id:'actors',revision:revision,next_review:'2026-12-09'}),/new evidence/)
+ assert.throws(()=>w.t.topic_upsert({slug:'learn',id:'actors',revision:revision,last_evidence:'Same event reworded [chat:fixture 2026-12-04]',next_review:'2026-12-09'}),/new evidence/)
  assert.ok(studyInputs(w.home,w.env,now).due)
 })
 test('paused or deleted goals retain topics but cannot appear in active review or accept writes',()=>{
@@ -165,7 +166,7 @@ test('owner projection edits and deletion recover after adoption with archived o
 })
 test('legacy mastery promotions use the same owner-performance rule as topic deltas',()=>{
  for(const source of ['Bot summarized a language proposal [run:study 2026-12-05]','Bot read a paper [digest:2026-12-05]']) for(const kind of [undefined,'owner-report']) {
-  const w=world();assert.throws(()=>w.t.study_write({goals:[{slug:'learn',topics:[topic({band:'mastered',last_evidence:source,evidence_type:kind})]}]}),/performance|mastery/)
+  const w=world();const held=w.t.study_write({goals:[{slug:'learn',topics:[topic({band:'mastered',last_evidence:source,evidence_type:kind})]}]});assert.match(held.warnings.join(' '),/performance|mastery/);assert.equal(w.t.topic_read({slug:'learn'}).topics[0].band,'new')
  }
  const w=world();w.t.study_write({goals:[{slug:'learn',topics:[topic({band:'mastered',evidence_type:'owner-performance'})]}]})
  const a=w.t.topic_read({slug:'learn'}).topics[0]
@@ -239,23 +240,23 @@ test('imported non-ASCII and punctuation headings stay reachable by original nam
 test('mastery requires a distinct newer primary owner event, including after demotion',()=>{
  for(const legacyCall of [false,true]) {
   const w=world();const a=w.t.topic_upsert({slug:'learn',id:'actors',revision:0,...topic()})
-  const promote=(source,rev=a.revision)=>legacyCall ? w.t.study_write({goals:[{slug:'learn',topics:[topic({id:'actors',band:'mastered',last_evidence:source,evidence_type:'owner-performance'})]}]}) : w.t.topic_upsert({slug:'learn',id:'actors',revision:rev,band:'mastered',last_evidence:source,evidence_type:'owner-performance'})
-  assert.throws(()=>promote('Reworded same observation [chat:fixture 2026-12-04]'),/new.*event|new.*evidence/)
-  assert.throws(()=>promote('Same event restamped [chat:fixture 2026-12-05]'),/new.*event|new.*evidence/)
-  assert.throws(()=>promote('Bot result [run:study 2026-12-05] owner context [chat:new 2026-12-05]'),/owner|performance/)
-  const b=w.t.topic_upsert({slug:'learn',id:'actors',revision:a.revision,band:'mastered',evidence_type:'owner-performance',last_evidence:'Owner solved exercise [chat:exam 2026-12-05]'})
-  const c=w.t.topic_upsert({slug:'learn',id:'actors',revision:b.revision,band:'learning'})
-  assert.throws(()=>promote('Old exercise paraphrased [chat:exam 2026-12-05]',c.revision),/new.*event|new.*evidence/)
-  if(legacyCall) { promote('Different old event [chat:old 2026-12-04]',c.revision);assert.equal(w.t.topic_read({slug:'learn'}).topics[0].band,'learning') }
-  else assert.throws(()=>promote('Different old event [chat:old 2026-12-04]',c.revision),/newer|new.*event|new.*evidence/)
+  const promote=(source,rev)=>legacyCall ? w.t.study_write({goals:[{slug:'learn',topics:[topic({id:'actors',band:'mastered',last_evidence:source,evidence_type:'owner-performance'})]}]}) : w.t.topic_upsert({slug:'learn',id:'actors',revision:rev,band:'mastered',last_evidence:source,evidence_type:'owner-performance'})
+  const reject=source=>{const row=w.t.topic_read({slug:'learn'}).topics[0];if(legacyCall){assert.ok(promote(source,row.revision).warnings.length);assert.equal(w.t.topic_read({slug:'learn'}).topics[0].band,'learning')}else assert.throws(()=>promote(source,row.revision),/new.*event|new.*evidence|owner|performance/)}
+  reject('Reworded same observation [chat:fixture 2026-12-04]')
+  reject('Bot result [run:study 2026-12-05] owner context [chat:new 2026-12-05]')
+  reject('Journal assessment [journal:note 2026-12-05]')
   const current=w.t.topic_read({slug:'learn'}).topics[0]
-  const later=Object.fromEntries(allTools({...w,clock:()=>new Date('2026-12-06T03:00:00')}).map(t=>[t.name,t.handler]))
-  later.topic_upsert({slug:'learn',id:current.id,revision:current.revision,band:'mastered',evidence_type:'owner-performance',last_evidence:'New independent performance [chat:new-exam 2026-12-06]'})
+  const b=w.t.topic_upsert({slug:'learn',id:'actors',revision:current.revision,band:'mastered',evidence_type:'owner-performance',last_evidence:'Owner solved exercise [chat:exam 2026-12-05]'})
+  w.t.topic_upsert({slug:'learn',id:'actors',revision:b.revision,band:'learning'})
+  reject('Old exercise paraphrased [chat:exam 2026-12-05]')
+  const next=w.t.topic_read({slug:'learn'}).topics[0]
+  const later=Object.fromEntries(allTools({...w,clock:()=>new Date('2026-12-06T12:00:00Z')}).map(t=>[t.name,t.handler]))
+  later.topic_upsert({slug:'learn',id:next.id,revision:next.revision,band:'mastered',evidence_type:'owner-performance',last_evidence:'New independent performance [chat:new-exam 2026-12-06]'})
  }
 })
 test('misconception resolution cannot launder a bot-run citation through an owner citation',()=>{
  const w=world();const a=w.t.topic_upsert({slug:'learn',id:'actors',revision:0,...topic(),misconceptions:[{id:'thread',text:'Actor owns a thread.',evidence:'Owner said it [chat:mistake]',status:'open'}]})
- for(const source of ['Bot resolved [run:study]','Bot resolved [run:study] with context [chat:owner]']) assert.throws(()=>w.t.topic_upsert({slug:'learn',id:'actors',revision:a.revision,evidence_type:'owner-performance',misconceptions:[{id:'thread',status:'resolved',resolution_evidence:source}]}),/owner|performance/)
+ for(const source of ['Bot resolved [run:study]','Bot resolved [run:study] with context [chat:owner]','Unverified authorship [journal:note]']) assert.throws(()=>w.t.topic_upsert({slug:'learn',id:'actors',revision:a.revision,evidence_type:'owner-performance',misconceptions:[{id:'thread',status:'resolved',resolution_evidence:source}]}),/owner|performance/)
 })
 
 test('learning evidence stays bounded and older citations remain in verified archives',()=>{
@@ -273,4 +274,41 @@ test('quiet precheck adopts an owner edit with no active learning goals and reta
  const opts={...w,orca:fakeOrca(),job:'study',now};assert.equal((await runPrecheck(opts)).run,false);assert.equal(readFileSync(path,'utf8'),owner)
  assert.equal((await runPrecheck(opts)).run,false);assert.match(readFileSync(path,'utf8'),/No active learning goals/)
  const archive=readState(w.home,w.env).learningTopics.ownerArchive;assert.equal(readFileSync(join(w.home,archive),'utf8'),owner)
+})
+
+test('later turns in a persistent owner chat remain new evidence and can reschedule overdue topics',()=>{
+ const w=world();const first=Object.fromEntries(allTools({...w,clock:()=>new Date('2026-12-01T12:00:00Z')}).map(t=>[t.name,t.handler]))
+ first.study_write({goals:[{slug:'learn',topics:[topic({last_evidence:'First observation [chat:S1-2026-12-01 2026-12-01T10:00:00Z]',next_review:'2026-12-02'})]}]})
+ const later=Object.fromEntries(allTools({...w,clock:()=>new Date('2026-12-10T12:00:00Z')}).map(t=>[t.name,t.handler]))
+ later.study_write({goals:[{slug:'learn',topics:[topic({band:'solid',evidence_type:'owner-performance',last_evidence:'Later owner exercise [chat:S1-2026-12-01 2026-12-10T09:00:00Z]',next_review:'2026-12-11'})]}]})
+ const row=later.topic_read({slug:'learn'}).topics[0];assert.equal(row.band,'solid');assert.equal(row.evidence.length,2);assert.equal(row.nextReview,'2026-12-11')
+})
+test('a rejected legacy promotion keeps evidence and the rest of the batch with an explanation',()=>{
+ const w=world();const saved=w.t.study_write({goals:[{slug:'learn',topics:[topic({band:'mastered',last_evidence:'Bot summary [run:study 2026-12-05]'}),topic({topic:'Other'})]}]})
+ const rows=w.t.topic_read({slug:'learn'}).topics;assert.equal(rows.length,2);assert.equal(rows.find(t=>t.topic==='Actors').band,'new');assert.equal(rows.find(t=>t.topic==='Actors').evidence.length,1);assert.match(saved.warnings.join(' '),/performance|owner/)
+})
+test('date-only owner evidence uses the local calendar in both western and eastern timezones',()=>{
+ const original=process.env.TZ
+ try {for(const tz of ['America/Los_Angeles','Asia/Tokyo']) {process.env.TZ=tz;const w=world();const t=Object.fromEntries(allTools({...w,clock:()=>new Date('2026-12-05T00:30:00+09:00')}).map(t=>[t.name,t.handler]));const date=tz==='Asia/Tokyo'?'2026-12-05':'2026-12-04';t.topic_upsert({slug:'learn',revision:0,...topic({band:'mastered',last_evidence:`Owner performance [chat:today ${date}]`,evidence_type:'owner-performance'})});assert.equal(t.topic_read({slug:'learn'}).topics[0].band,'mastered')}}finally{if(original===undefined)delete process.env.TZ;else process.env.TZ=original}
+})
+test('archived event dedupe and archive references survive more than one evidence slice',()=>{
+ const w=world();let a=w.t.topic_upsert({slug:'learn',id:'actors',revision:0,...topic()})
+ for(let i=0;i<55;i++)a=w.t.topic_upsert({slug:'learn',id:'actors',revision:a.revision,last_evidence:`Observation [chat:turn-${i} 2026-12-05]`})
+ const before=w.t.topic_read({slug:'learn'}).topics[0]
+ a=w.t.topic_upsert({slug:'learn',id:'actors',revision:a.revision,last_evidence:'Same archived observation reworded [chat:fixture 2026-12-04]'})
+ const after=w.t.topic_read({slug:'learn'}).topics[0];assert.equal(after.evidenceArchived,before.evidenceArchived);assert.equal(after.evidence.length,before.evidence.length);assert.equal(after.evidenceArchives.length,after.evidenceArchived)
+})
+test('name lookup prefers an active replacement and legacy errors identify the topic',()=>{
+ const w=world();const a=w.t.topic_upsert({slug:'learn',id:'old',revision:0,...topic()});w.t.topic_archive({slug:'learn',id:'old',revision:a.revision,reason:'Replaced'})
+ w.t.topic_upsert({slug:'learn',id:'replacement',revision:0,...topic()});assert.equal(w.t.topic_read({slug:'learn',id:'Actors'}).topics[0].id,'replacement')
+ assert.throws(()=>w.t.study_write({goals:[{slug:'learn',topics:[topic({prompts:['only one']})]}]}),/learn topic 1:/)
+})
+
+test('a later precise turn after a same-day date-only observation is ordered correctly locally',()=>{
+ const original=process.env.TZ
+ try {process.env.TZ='Asia/Tokyo';const w=world();const tools=time=>Object.fromEntries(allTools({...w,clock:()=>new Date(time)}).map(t=>[t.name,t.handler]))
+ tools('2026-12-05T00:30:00+09:00').study_write({goals:[{slug:'learn',topics:[topic({last_evidence:'Earlier today [chat:persistent 2026-12-05]',next_review:'2026-12-05'})]}]})
+ const later=tools('2026-12-05T01:30:00+09:00');later.study_write({goals:[{slug:'learn',topics:[topic({band:'solid',evidence_type:'owner-performance',last_evidence:'Later precise performance [chat:persistent 2026-12-04T16:00:00Z]',next_review:'2026-12-06'})]}]})
+ const row=later.topic_read({slug:'learn'}).topics[0];assert.equal(row.band,'solid');assert.equal(row.evidence.length,2);assert.equal(row.nextReview,'2026-12-06')
+ }finally{if(original===undefined)delete process.env.TZ;else process.env.TZ=original}
 })

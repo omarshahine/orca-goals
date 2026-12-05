@@ -148,12 +148,12 @@ export function studyTools({ home, env = process.env, clock = () => new Date(), 
           if(!t || typeof t !== 'object') throw new Error('bad topic')
           const id=t.id ?? topicId(t.topic || '')
           if(topicIds.has(id)) throw new Error('topic is listed twice')
-          topicIds.add(id); requests.push({...t,slug:g.slug})
+          topicIds.add(id); requests.push({...t,slug:g.slug,where:`${g.slug} topic ${requests.filter(r=>r.slug===g.slug).length+1}`})
         }
       }
-      changeTopics(home,requests,env,clock(),{legacy:true,hooks:stateHooks})
+      const changed=changeTopics(home,requests,env,clock(),{legacy:true,hooks:stateHooks})
       const published=publication(); const r=learningLedger(home,env)
-      return {...published,goals:active.map(g=>({slug:g.slug,quiz:g.quiz,topics:Object.values(r.goals[g.slug]?.topics || {}).filter(t=>t.status==='active').length}))}
+      return {...published,warnings:changed.filter(t=>t.warning).map(t=>`${t.slug} topic ${t.id}: ${t.warning}`),goals:active.map(g=>({slug:g.slug,quiz:g.quiz,topics:Object.values(r.goals[g.slug]?.topics || {}).filter(t=>t.status==='active').length}))}
     },
   }
   const topic_read = {

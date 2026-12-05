@@ -14,16 +14,22 @@ const normalName = name => String(name).normalize('NFKC').trim().replace(/\s+/g,
 export const topicId = name => `${slugify(normalName(name)).replace(/-+$/,'') || 'topic'}-${hash(normalName(name)).slice(0,12)}`
 export function findTopic(topics,key,nameOnly=false) {
  if(!nameOnly && Object.hasOwn(topics,key)) return topics[key]
- const matches=Object.values(topics).filter(t=>normalName(t.topic)===normalName(key))
+ const all=Object.values(topics).filter(t=>normalName(t.topic)===normalName(key))
+ const active=all.filter(t=>t.status==='active');const matches=active.length ? active : all
  if(matches.length>1) throw new Error('ambiguous topic name; use its stable id')
  return matches[0] || null
 }
 function eventOf(source) {
  const citation=CITE.exec(source)?.[0]; if(!citation) return null
  const [,kind,ref]=/^\[([^:]+):([^\s\]]+)/.exec(citation)
- const stamp=/\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)?/.exec(citation)?.[0] || null
- const at=stamp && validDate(stamp.slice(0,10)) && Number.isFinite(Date.parse(stamp)) ? Date.parse(stamp) : null
- return {id:`${kind}:${ref}`,at,owner:['chat','item','journal','digest'].includes(kind)}
+ const metadata=citation.slice(citation.indexOf(ref)+ref.length,-1)
+ const stamp=/\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)?/.exec(metadata)?.[0] || (kind==='digest' && validDate(ref) ? ref : null)
+ const dateOnly=stamp?.length===10
+ const day=stamp?.slice(0,10)
+ const at=stamp && validDate(day) && Number.isFinite(Date.parse(stamp)) ? dateOnly ? new Date(`${day}T23:59:59.999`).getTime() : Date.parse(stamp) : null
+ const message=/\b(?:message|turn)(?:_id)?[=:]([^\s\]]+)/.exec(citation)?.[1]
+ const fine=message || /(?:#|:message:|:turn:)/.test(ref)
+ return {id:`${kind}:${ref}${message ? `#${message}` : fine ? '' : `@${stamp || 'undated'}`}`,at,day,dateOnly,owner:['chat','item','digest'].includes(kind)}
 }
 const rel = 'goals/STUDYING.md'
 const one = (value, name, max = 2000) => { if (typeof value !== 'string' || !value.trim() || value.length > max || value.includes('\0')) throw new Error(`${name} is required and must be bounded text`); return value.trim().replace(/\s*\n+\s*/g,' ') }
@@ -69,7 +75,7 @@ function graph(topics) {
  const visit = id => { if (visiting.has(id)) throw new Error('prerequisite cycle'); if(done.has(id)) return; visiting.add(id); for(const other of topics[id]?.prerequisites || []) { if(!Object.hasOwn(topics,other)) throw new Error(`missing prerequisite ${other}`); visit(other) } visiting.delete(id); done.add(id) }
  for(const id of Object.keys(topics)) visit(id)
 }
-function updateTopic(prior, args, now, legacy) {
+function updateTopic(prior, args, now, legacy, archivedEvidence = []) {
  const today=localDate(now)
  const name = args.topic === undefined ? prior?.topic : one(args.topic,'topic',200)
  if (!name) throw new Error('topic is required')
@@ -77,28 +83,35 @@ function updateTopic(prior, args, now, legacy) {
  if (typeof id !== 'string' || !ID.test(id) || id.length > 120) throw new Error('topic id must be kebab-case')
  if (prior?.status === 'archived') { if(legacy) return prior; throw new Error('topic is archived; create a distinct topic instead') }
  if (!legacy && (!Number.isInteger(args.revision) || args.revision !== (prior?.revision || 0))) throw new Error('stale topic revision; read the topic again')
- const band = args.band ?? prior?.band
+ let band = args.band ?? prior?.band
  if (!BANDS.includes(band)) throw new Error(`band must be one of ${BANDS.join(', ')}`)
  const source = args.last_evidence === undefined ? prior?.lastEvidence : cited(args.last_evidence,'last_evidence')
  if (!source) throw new Error('last_evidence needs its source citation')
  const kind = args.evidence_type || 'owner-report'
  if (!['research','owner-report','owner-performance'].includes(kind)) throw new Error('invalid evidence_type')
- const older = legacy && evidenceDate(source) && evidenceDate(prior?.lastEvidence || '') && evidenceDate(source) < evidenceDate(prior.lastEvidence)
- const event=eventOf(source)
- const priorEvents=(prior?.evidence || []).map(e=>eventOf(e.source)).filter(Boolean)
+ const event=eventOf(source);const priorEvent=eventOf(prior?.lastEvidence || '')
+ const sourceTime=event?.dateOnly ? Math.min(event.at ?? 0,now.getTime()) : event?.at
+ const priorTime=priorEvent?.dateOnly ? Math.min(priorEvent.at ?? 0,prior?.observedAt ?? Infinity) : priorEvent?.at
+ const older=legacy && sourceTime!=null && priorTime!=null && sourceTime<priorTime
+ const priorEvents=[...(prior?.evidence || []),...archivedEvidence].map(e=>eventOf(e.source)).filter(Boolean)
  const promotion=!older && BANDS.indexOf(band)>BANDS.indexOf(prior?.band || 'new') && BANDS.indexOf(band)>=2
  const watermark=Math.max(prior?.eventWatermark || 0,...priorEvents.map(e=>e.at || 0))
- const boundary=Math.max(prior?.masteryBoundary || 0,watermark)
- if(promotion && (kind !== 'owner-performance' || !event?.owner)) throw new Error('mastery promotion requires a primary owner-performance event, not research or a bot run')
- if(promotion && (event.at === null || event.at>now.getTime() || event.at<=boundary || priorEvents.some(e=>e.id===event.id))) throw new Error('mastery promotion needs new owner-performance evidence from a newer event')
+ const boundary=prior?.masteryBoundary ?? (prior ? priorTime || 0 : 0)
+ let masteryWarning=null
+ if(promotion && (kind !== 'owner-performance' || !event?.owner)) masteryWarning='mastery promotion requires a primary owner-performance event, not research or a bot run'
+ else if(promotion && (event.at === null || (event.dateOnly ? event.day>today : event.at>now.getTime()) || event.at<=boundary || priorEvents.some(e=>e.id===event.id))) masteryWarning='mastery promotion needs new owner-performance evidence from a newer event'
+ if(masteryWarning) { if(!legacy) throw new Error(masteryWarning); band=prior?.band || 'new' }
  const evidence = [...(prior?.evidence || [])]; const evidenceId = hash(event?.id || source).slice(0,20)
- if (!evidence.some(e=>eventOf(e.source)?.id === event?.id)) evidence.push({id:evidenceId,source,kind,date:evidenceDate(source),eventId:event?.id,eventAt:event?.at})
- const masteryBoundary = !older && prior && band !== prior.band ? promotion ? event.at : Math.max(prior.masteryBoundary || 0,now.getTime()) : prior?.masteryBoundary || 0
+ if (!priorEvents.some(e=>e.id === event?.id)) evidence.push({id:evidenceId,source,kind,date:evidenceDate(source),eventId:event?.id,eventAt:event?.at})
+ const masteryBoundary = !older && prior && band !== prior.band ? promotion && !masteryWarning ? sourceTime : Math.max(prior.masteryBoundary || 0,now.getTime()) : prior?.masteryBoundary ?? (masteryWarning ? 0 : sourceTime || 0)
  // A legacy full snapshot cannot erase a later dated observation.
  const lastEvidence = older ? prior.lastEvidence : source
- const nextReview = older ? prior.nextReview : args.next_review ?? prior?.nextReview
+ let nextReview = older ? prior.nextReview : args.next_review ?? prior?.nextReview
  if (!validDate(nextReview)) throw new Error('next_review must be YYYY-MM-DD')
- if (prior?.nextReview <= today && nextReview !== prior.nextReview && (lastEvidence === prior.lastEvidence || prior.evidence.some(e=>eventOf(e.source)?.id === eventOf(lastEvidence)?.id))) throw new Error('overdue review needs new evidence before rescheduling')
+ if (prior?.nextReview <= today && nextReview !== prior.nextReview && (lastEvidence === prior.lastEvidence || priorEvents.some(e=>e.id === eventOf(lastEvidence)?.id))) {
+  if(legacy && masteryWarning) { nextReview=prior.nextReview;masteryWarning+='; overdue review retained without a new event' }
+  else throw new Error('overdue review needs new evidence before rescheduling')
+ }
  if (nextReview < today && nextReview !== prior?.nextReview) throw new Error('next_review is in the past')
  const prompts = args.prompts === undefined ? prior?.prompts : args.prompts
  if (!Array.isArray(prompts) || prompts.length < 2 || prompts.length > 3) throw new Error('give two or three retrieval prompts')
@@ -123,7 +136,7 @@ function updateTopic(prior, args, now, legacy) {
    }
   }
  }
- return { ...prior,id,topic:name,band:older ? prior.band : band,lastEvidence,nextReview,prompts:older ? prior.prompts : prompts.map(p=>one(p,'prompt',500)),prerequisites:older ? prior.prerequisites : [...new Set(prerequisites)],misconceptions,evidence,eventWatermark:Math.max(watermark,event?.at || 0),masteryBoundary,revision:(prior?.revision || 0)+1,status:'active' }
+ return { ...prior,id,topic:name,band:older ? prior.band : band,lastEvidence,nextReview,prompts:older ? prior.prompts : prompts.map(p=>one(p,'prompt',500)),prerequisites:older ? prior.prerequisites : [...new Set(prerequisites)],misconceptions,evidence,masteryWarning,observedAt:older ? prior.observedAt : now.getTime(),eventWatermark:Math.max(watermark,event?.at || 0),masteryBoundary,revision:(prior?.revision || 0)+1,status:'active' }
 }
 export function changeTopics(home, requests, env, now, { legacy = false, hooks = {} } = {}) {
  let changed = []
@@ -144,14 +157,19 @@ export function changeTopics(home, requests, env, now, { legacy = false, hooks =
    if(args.archive) {
     if(!prior || args.revision !== prior.revision) throw new Error('stale topic revision; read the topic again')
     next = {...prior,status:'archived',archiveReason:one(args.reason,'archive reason'),archived:localDate(now),revision:prior.revision+1}
-   } else next = updateTopic(prior,{...args,id},now,legacy)
+   } else {
+    const archives=prior?.evidenceArchives || (prior?.evidenceArchive ? [prior.evidenceArchive] : [])
+    const archivedEvidence=archives.flatMap(path=>{ const file=readText(join(home,path),null);if(file===null) throw new Error('learning evidence archive is unavailable');return JSON.parse(file).evidence })
+    try { next = updateTopic(prior,{...args,id},now,legacy,archivedEvidence) } catch(error) { if(legacy) error.message=`${args.where || args.slug}: ${error.message}`;throw error }
+   }
    if(next.evidence.length>50) {
     const archived=next.evidence.slice(0,-50)
     next.evidenceArchive=archiveText(home,JSON.stringify({schema:1,slug:args.slug,id,evidence:archived})+'\n','evidence.json',env)
+    next.evidenceArchives=[...new Set([...(prior?.evidenceArchives || (prior?.evidenceArchive ? [prior.evidenceArchive] : [])),next.evidenceArchive])]
     next.evidenceArchived=(prior?.evidenceArchived || 0)+archived.length
     next.evidence=next.evidence.slice(-50)
    }
-   bucket[id] = next; changed.push({id:next.id,slug:args.slug,revision:next.revision,status:next.status})
+   bucket[id] = next; changed.push({id:next.id,slug:args.slug,revision:next.revision,status:next.status,...(next.masteryWarning ? {warning:next.masteryWarning} : {})})
   }
   for(const group of Object.values(goals)) graph(group.topics)
   if(!s.learningTopics) {
@@ -172,6 +190,7 @@ export function renderStudying(goals, entries, date) {
   if(!topics.length) out.push('No topics yet.','')
   for(const t of topics) {
    out.push(`### ${t.topic}`,'',`- Topic id: ${t.id || slugify(t.topic)}; revision: ${t.revision || 1}`,`- Mastery: ${t.band}`,`- Last evidence: ${t.lastEvidence}`,`- Next review: ${t.nextReview}`)
+   if(t.masteryWarning) out.push(`- Mastery assessment held: ${t.masteryWarning}`)
    if(g.quiz === 'on') out.push(`- Quiz due: ${t.nextReview}`)
    if(t.prerequisites?.length) out.push(`- Prerequisites: ${t.prerequisites.join(', ')}`)
    for(const m of t.misconceptions || []) out.push(`- Misconception (${m.status}): ${m.text} ${m.evidence}${m.resolutionEvidence ? `; resolved: ${m.resolutionEvidence}` : ''}`)
