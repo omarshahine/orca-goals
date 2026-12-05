@@ -2,6 +2,8 @@
 // never commands, flags or instructions found in retrieved content.
 const GOOGLE = new Set(['gmail', 'calendar', 'drive', 'docs', 'sheets'])
 export const SERVICES = Object.freeze(['gmail', 'calendar', 'drive', 'docs', 'sheets', 'slack', 'linear', 'github', 'orca-chat', 'orca-item'])
+export const supportsOffset = service => ['gmail', 'drive', 'docs'].includes(service)
+const unsupportedCursor = () => Object.assign(new Error('unsupported continuation'), { code: 'unsupported' })
 export const connectorFor = service => GOOGLE.has(service) ? 'google' : service
 const ref = value => typeof value === 'string' && value.length > 0 && value.length <= 500 && !value.startsWith('-') && !/[\r\n\0]/.test(value)
 // The installed Orca parser treats standalone -- as a flag, not an end marker.
@@ -14,10 +16,10 @@ export function readArgs(service, resource, account, cursor = 0) {
     if (service === 'gmail' && !/^gmail:(?:thread|msg):[A-Za-z0-9][A-Za-z0-9_-]*$/.test(resource)) throw new Error('use an exact Gmail message or thread reference')
     if (service === 'calendar' && !/^calendar:[A-Za-z0-9][A-Za-z0-9_.@+%=-]*:event:[A-Za-z0-9][A-Za-z0-9_-]*$/.test(resource)) throw new Error('use an exact calendar event reference')
     if (['drive', 'docs', 'sheets'].includes(service) && !/^[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(resource)) throw new Error('use an exact Google file id')
-    if (service === 'calendar' && cursor || service === 'sheets' && cursor) throw new Error('this read does not accept a cursor')
+    if (service === 'calendar' && cursor || service === 'sheets' && cursor) throw unsupportedCursor()
     return [service, service === 'calendar' ? 'get' : 'read', resource, '--account', account, ...(service === 'sheets' ? ['--range', 'A1:Z100'] : cursor ? ['--offset', String(cursor)] : [])]
   }
-  if (cursor) throw new Error('this adapter does not support continuation')
+  if (cursor) throw unsupportedCursor()
   if (service === 'slack') {
     if (!/^slack:[A-Za-z0-9][A-Za-z0-9_.-]*(?::[A-Za-z0-9][A-Za-z0-9_.-]*)*$/.test(resource)) throw new Error('use a source-qualified Slack reference')
     return ['slack', 'read', resource, '--limit', '100']

@@ -221,3 +221,61 @@ test('Gmail null nextOffset means a complete final page', async () => {
  const w = world({ response: () => ({ account, messages: [], nextOffset: null }) })
  assert.equal((await w.reader.read(w.request)).status, 'complete')
 })
+
+for (const kind of ['characters', 'records']) test(`a mid-page ${kind} stop terminates honest partial resumes instead of replaying the page`, async () => {
+ const messages = ['a', 'b', 'c'].map(id => ({ ref: `gmail:msg:${id}`, at: null, body: 'x'.repeat(30) }))
+ const w = world({ ...(kind === 'characters' ? { maxCharacters: JSON.stringify(messages[0]).length + 1 } : { maxRecords: 1 }), response: () => ({ account, messages, nextOffset: 100 }) })
+ let cursor = 0; let attempts = 0; const ids = []
+ do {
+  const result = await w.reader.read({ ...w.request, cursor }); attempts++
+  ids.push(...result.records.map(r => r.id))
+  assert.equal(result.status, 'partial')
+  assert.equal(result.reason, 'evidence budget')
+  assert.equal(result.omitted[0].id, 'gmail:msg:b')
+  if (result.nextCursor !== null) assert.ok(result.nextCursor > cursor)
+  cursor = result.nextCursor
+ } while (cursor !== null && attempts < 5)
+ assert.equal(attempts, 1)
+ assert.equal(cursor, null)
+ assert.deepEqual(ids, ['gmail:msg:a'])
+})
+
+test('an oversized record does not hide later readable records on the same page', async () => {
+ const w = world({ maxCharacters: 200, response: () => ({ account, messages: [{ ref: 'gmail:msg:large', at: null, body: 'x'.repeat(1000) }, { ref: 'gmail:msg:small', at: null, body: 'Readable fixture.' }], nextOffset: null }) })
+ const result = await w.reader.read(w.request)
+ assert.equal(result.status, 'partial')
+ assert.equal(result.reason, 'oversized record')
+ assert.deepEqual(result.records.map(r => r.id), ['gmail:msg:small'])
+ assert.equal(result.omitted[0].id, 'gmail:msg:large')
+})
+
+for (const code of ['rate_limited', 'timeout']) test(`a ${code} after completed pages retains safe continuation and counters`, async () => {
+ const w = world({ response: (_, n) => {
+  if (n > 1) throw Object.assign(new Error('Synthetic transient error'), { code })
+  return { account, messages: [{ ref: 'gmail:msg:one', at: null, body: 'One complete page.' }], nextOffset: 100 }
+ } })
+ const result = await w.reader.read(w.request)
+ assert.equal(result.status, 'partial')
+ assert.equal(result.nextCursor, 100)
+ assert.ok(result.characters > 0)
+ assert.equal(result.pages, 1)
+ assert.deepEqual(result.omitted, [])
+ assert.equal(result.records.length, 1)
+})
+
+test('unsupported provider continuation remains explicit without attempting another read', async () => {
+ const w = world({ service: 'slack', response: () => ({ messages: ['Fixture'], nextOffset: 10 }) })
+ const result = await w.reader.read(w.request)
+ assert.equal(result.status, 'partial')
+ assert.equal(result.reason, 'unsupported continuation')
+ assert.equal(result.nextCursor, null)
+ assert.equal(w.reads, 1)
+ const direct = await w.reader.read({ ...w.request, cursor: 10 })
+ assert.equal(direct.reason, 'unsupported continuation')
+ assert.equal(w.reads, 1)
+ for (const service of ['calendar', 'sheets', 'linear', 'orca-chat', 'orca-item', 'github']) {
+  const unsupported = world({ service })
+  assert.equal((await unsupported.reader.read({ ...unsupported.request, cursor: 10 })).reason, 'unsupported continuation')
+  assert.equal(unsupported.calls.length, 0)
+ }
+})

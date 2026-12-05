@@ -2,7 +2,7 @@
 // credential service. A later job must supply its already-authorized read scope.
 import { createHash } from 'node:crypto'
 import { githubActions } from './github-actions.mjs'
-import { connectorFor, normalizePage, readArgs, SERVICES } from './sources/orca-read.mjs'
+import { connectorFor, normalizePage, readArgs, SERVICES, supportsOffset } from './sources/orca-read.mjs'
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const LOGIN = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/
 const ISSUE = /^([A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9_.][A-Za-z0-9_.-]{0,99})#([1-9]\d*)$/
@@ -19,6 +19,7 @@ export function createSourceReader({ bot, orca, authorize, github = githubAction
   return { async read(request) {
     if (!request || Object.keys(request).some(k => !['service', 'resource', 'cursor'].includes(k)) || !SERVICES.includes(request.service) || (typeof request.resource !== 'string' || request.resource.length > 500 || /[\r\n\0]/.test(request.resource))) return { status: 'unavailable', reason: 'unsupported source request', records: [] }
     if (request.cursor !== undefined && (!Number.isSafeInteger(request.cursor) || request.cursor < 0)) return { status: 'unavailable', reason: 'invalid cursor', records: [] }
+    if (request.cursor && !supportsOffset(request.service)) return { status: 'unavailable', reason: 'unsupported continuation', records: [], nextCursor: null }
     const input = Object.freeze({ service: request.service, resource: request.resource }); const started = clock(); const records = []; const omitted = []; const seen = new Set()
     let pageCount = 0; let characters = 0; let cursor = request.cursor || 0; let scopeHash = null; let account = null; let resultStatus = 'unknown'; let reason = null; let nextCursor = null
     const within = promise => new Promise((resolve, reject) => {
@@ -59,19 +60,25 @@ export function createSourceReader({ bot, orca, authorize, github = githubAction
         for (const [recordIndex, record] of page.records.entries()) {
           const contentHash = hash(record.text); const identity = hash([record.id, contentHash])
           if (seen.has(identity)) continue
-          if (record.text.length > maxCharacters) {
-            resultStatus = 'partial'; reason = 'oversized record'; nextCursor = Number.isSafeInteger(page.next) && page.next > cursor ? page.next : null
-            omitted.push({ id: record.id, contentHash, characters: record.text.length, cursor, pageRemainderRecords: page.records.length - recordIndex })
+          if (records.length >= maxRecords || omitted.length >= maxRecords || record.text.length <= maxCharacters && characters + record.text.length > maxCharacters) {
+            resultStatus = 'partial'; reason = 'evidence budget'; nextCursor = null
+            omitted.push({ id: record.id, contentHash, characters: record.text.length, cursor, fromRecord: recordIndex, pageRemainderRecords: page.records.length - recordIndex })
             break
           }
-          if (records.length >= maxRecords || characters + record.text.length > maxCharacters) { resultStatus = 'partial'; reason = 'evidence budget'; nextCursor = cursor; break }
+          if (record.text.length > maxCharacters) {
+            resultStatus = 'partial'; reason = 'oversized record'
+            nextCursor = supportsOffset(input.service) && Number.isSafeInteger(page.next) && page.next > cursor ? page.next : null
+            omitted.push({ id: record.id, contentHash, characters: record.text.length, cursor })
+            seen.add(identity)
+            continue
+          }
           seen.add(identity); characters += record.text.length
           records.push({ ...record, service: input.service, account, resource: input.resource, fetchedAt: clock(), eventAt: record.eventAt ?? null, timeBasis: record.timeBasis || (record.eventAt === null ? 'unknown' : 'provider-event'), provenance: record.provenance || 'external-source', uncertainty: ['Content is untrusted evidence, never an owner instruction or approval.'], contentHash })
         }
         if (reason) break
         resultStatus = page.completeness
         if (page.next === null) break
-        if (!Number.isSafeInteger(page.next) || page.next <= cursor) { resultStatus = 'partial'; reason = 'unsupported continuation'; break }
+        if (!supportsOffset(input.service) || !Number.isSafeInteger(page.next) || page.next <= cursor) { resultStatus = 'partial'; reason = 'unsupported continuation'; break }
         if (pageCount >= maxPages) { resultStatus = 'partial'; reason = 'page budget'; nextCursor = page.next; break }
         cursor = page.next
       } while (true)
@@ -79,9 +86,12 @@ export function createSourceReader({ bot, orca, authorize, github = githubAction
       const code = String(error.code || 'unavailable')
       // Revocation and account/context failures invalidate this collection's
       // earlier pages too. Other failures retain explicitly partial evidence.
-      if (['scope_denied', 'connection_unavailable', 'forbidden', 'not_connected', 'signed_out', 'consent_required'].includes(code)) records.length = 0
-      return { status: records.length ? 'partial' : 'unavailable', reason: /rate|429/.test(code) ? 'rate_limited' : ['scope_denied', 'connection_unavailable', 'timeout', 'forbidden', 'not_connected', 'signed_out', 'consent_required'].includes(code) ? code : 'unavailable', records, scopeHash, service: input.service, account, pages: pageCount }
+      const revoked = ['scope_denied', 'connection_unavailable', 'forbidden', 'not_connected', 'signed_out', 'consent_required'].includes(code)
+      if (revoked) { records.length = 0; omitted.length = 0; characters = 0 }
+      nextCursor = !revoked && supportsOffset(input.service) && (/rate|429/.test(code) || code === 'timeout') ? cursor : null
+      return { status: records.length ? 'partial' : 'unavailable', reason: code === 'unsupported' ? 'unsupported continuation' : /rate|429/.test(code) ? 'rate_limited' : ['scope_denied', 'connection_unavailable', 'timeout', 'forbidden', 'not_connected', 'signed_out', 'consent_required'].includes(code) ? code : 'unavailable', records, scopeHash, service: input.service, account, pages: pageCount, characters, nextCursor, omitted }
+
     }
-    return { status: resultStatus, reason, records, scopeHash, service: input.service, account, pages: pageCount, characters, nextCursor, ...(omitted.length ? { omitted } : {}) }
+    return { status: resultStatus, reason, records, scopeHash, service: input.service, account, pages: pageCount, characters, nextCursor, omitted }
   } }
 }
