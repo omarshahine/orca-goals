@@ -8,7 +8,7 @@ const LOGIN = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/
 const ISSUE = /^([A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9_.][A-Za-z0-9_.-]{0,99})#([1-9]\d*)$/
 
 export function sourceCoverageSession(result, job) {
-  if (!['dream', 'study', 'skill-review', 'memory-upkeep'].includes(job)) throw new Error('unsupported source consumer')
+  if (!['dream', 'study', 'skill-review', 'memory-upkeep', 'relationships'].includes(job)) throw new Error('unsupported source consumer')
   if (!['complete', 'partial', 'unknown'].includes(result.status)) throw new Error('source result has no readable evidence')
   return { archiveTime: Math.max(0, ...result.records.map(r => r.fetchedAt)), id: `source-${result.scopeHash}`, title: 'Connected-source evidence (untrusted)', onlyJob: job, reference: `source:${result.scopeHash}`, limited: result.status !== 'complete', gapReason: `Connected source collection is ${result.status}${result.reason ? `: ${result.reason}` : ''}.`, messages: result.records.map(r => ({ id: `${r.id}:${r.contentHash}`, role: 'context', at: r.eventAt, text: JSON.stringify({ completeness: result.status, ...Object.fromEntries(Object.entries(r).filter(([key]) => key !== 'fetchedAt')) }), provenance: 'external-source' })) }
 }

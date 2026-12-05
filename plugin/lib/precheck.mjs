@@ -18,18 +18,18 @@ import { studyInputs } from './study-inputs.mjs'
 import { seedDecisionInbox } from './tools/inbox.mjs'
 
 // Jobs gated on chat activity, each with its own watermark and digest.
-export const ACTIVITY_JOBS = ['dream', 'study', 'skill-review', 'memory-upkeep']
+export const ACTIVITY_JOBS = ['dream', 'study', 'skill-review', 'memory-upkeep', 'relationships']
 export const JOBS = [...ACTIVITY_JOBS, 'goal-checkin', 'inbox-delivery']
 
 // The weekly job reads one week of chats at most, even on its first run.
-export const LOOKBACK_MS = { 'skill-review': 7 * 86400000, 'memory-upkeep': 2 * 86400000 }
+export const LOOKBACK_MS = { 'skill-review': 7 * 86400000, 'memory-upkeep': 2 * 86400000, relationships: 2 * 86400000 }
 // A bot read through Orca (Codex, Copilot) pays one `orca agent read` per
 // chat, so on a first run (watermark 0) or after a long gap the nightly jobs
 // look back two days at most. A Claude bot reads local transcripts and keeps
 // LOOKBACK_MS.
-export const ORCA_LOOKBACK_MS = { dream: 2 * 86400000, study: 2 * 86400000, 'skill-review': 7 * 86400000, 'memory-upkeep': 2 * 86400000 }
+export const ORCA_LOOKBACK_MS = { dream: 2 * 86400000, study: 2 * 86400000, 'skill-review': 7 * 86400000, 'memory-upkeep': 2 * 86400000, relationships: 2 * 86400000 }
 // Jobs with their own digest file; Dream keeps the plain nightly one.
-const OWN_DIGEST = new Set(['study', 'skill-review', 'memory-upkeep'])
+const OWN_DIGEST = new Set(['study', 'skill-review', 'memory-upkeep', 'relationships'])
 
 export function botIdOf(home) {
   const b = readJson(join(home, 'bot.json'), null)
@@ -104,6 +104,8 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   let state = readState(home, env)
   if (state.paused && !force) return { run: false, reason: 'paused' }
 
+  if (job === 'relationships' && !readText(join(home, 'mind/VERSION'), null)) return { run: false, reason: 'bot is not enrolled' }
+  if (job === 'relationships' && state.relationshipUpkeep?.enabled === false) return { run: false, reason: 'relationship upkeep is switched off for this bot' }
   if (job === 'memory-upkeep' && !readText(join(home, 'mind/VERSION'), null)) return { run: false, reason: 'bot is not enrolled' }
   if (job === 'memory-upkeep' && state.memoryUpkeep?.enabled === false) return { run: false, reason: 'plugin memory upkeep is switched off for this bot' }
   if (job === 'memory-upkeep') {
@@ -160,7 +162,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
     updateState(home, s => ({ ...s, coverage: { ...s.coverage, recovery: Object.fromEntries(Object.entries(s.coverage?.recovery || {}).filter(([, g]) => {
       if (g.reference?.startsWith('digest:backfill-')) {
         const name = g.reference.slice('digest:backfill-'.length)
-        return ['dream', 'study', 'skill-review', 'memory-upkeep'].includes(name) && Boolean(readText(join(home, backfillRel(name)), null))
+        return ['dream', 'study', 'skill-review', 'memory-upkeep', 'relationships'].includes(name) && Boolean(readText(join(home, backfillRel(name)), null))
       }
       return liveChats.has(g.chat)
     })) } }), env)

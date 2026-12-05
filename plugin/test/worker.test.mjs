@@ -27,9 +27,9 @@ test('concurrent panel requests cap history reads across all job rows', async ()
   activate(host, { cli, env: w.env })
   deactivate()
   const views = await Promise.all([requests['mind.overview']({}), requests['mind.overview']({})])
-  assert.equal(count, 26)
+  assert.equal(count, 28)
   assert.ok(peak <= 3, `history concurrency reached ${peak}`)
-  assert.ok(views.every(view => view.bots[0].jobs.length === 13))
+  assert.ok(views.every(view => view.bots[0].jobs.length === 14))
   assert.ok(views.every(view => view.bots[0].jobs.find(job => job.id === 'test-0').historyError === 'history read failed'))
 })
 
@@ -67,7 +67,7 @@ test('the worker registers its commands and panel requests and reconciles each b
   const out = await handlers.reconcile()
   assert.match(out, /Testbot: \d+ steps/)
   assert.match(out, /Ghost: failed/)
-  assert.deepEqual(cli.state.automations.map((a) => a.name), ['orca-goals: dream', 'orca-goals: study', 'orca-goals: skill-review', 'orca-goals: inbox-delivery', 'orca-goals: memory-upkeep'])
+  assert.deepEqual(cli.state.automations.map((a) => a.name), ['orca-goals: dream', 'orca-goals: study', 'orca-goals: skill-review', 'orca-goals: inbox-delivery', 'orca-goals: memory-upkeep', 'orca-goals: relationships'])
 })
 
 test('upgrade defaults restore panel and command controls for enrolled bots only', async () => {
@@ -89,9 +89,9 @@ test('upgrade defaults restore panel and command controls for enrolled bots only
     deactivate()
     const view = await upgraded.requests['mind.overview']({ refreshMirrors: false })
     assert.deepEqual(view.bots.map((b) => b.bot), [w.bot])
-    assert.match(await upgraded.handlers.pause(), /LegacyBot: paused 5 automations/)
+    assert.match(await upgraded.handlers.pause(), /LegacyBot: paused 6 automations/)
     assert.ok(cli.state.automations.every((a) => !a.enabled))
-    assert.match(await upgraded.handlers.resume(), /LegacyBot: resumed 5 automations/)
+    assert.match(await upgraded.handlers.resume(), /LegacyBot: resumed 6 automations/)
     assert.ok(cli.state.automations.every((a) => a.enabled))
     assert.match(await upgraded.handlers['dream-now'](), /LegacyBot: started/)
   }
@@ -124,6 +124,25 @@ test('an activation upkeep CLI failure warns without blocking panel controls', a
  assert.equal(readState(w.home, w.env).memoryUpkeepError.includes('startup CLI'), true)
  updateState(w.home, s => ({ ...s, health: { ...s.health, 'memory-upkeep': { status: 'failed', reason: 'A real failed run' } } }), w.env)
  assert.equal(jobHealth(w.home, 'memory-upkeep', null, w.env).status, 'failed')
+ assert.equal((await requests['mind.pause']({ bot: w.bot, paused: true })).paused, true)
+ assert.equal((await requests['mind.pause']({ bot: w.bot, paused: false })).paused, false)
+ assert.equal((await requests['mind.run']({ bot: w.bot, job: 'dream' })).started, 'existing-dream')
+})
+
+test('a relationship setup failure warns independently and leaves panel controls usable', async () => {
+ const { jobHealth } = await import('../lib/health.mjs'); const { updateState } = await import('../lib/state.mjs')
+ const w = fakeWorld(); mkdirSync(join(w.home, 'mind'), { recursive: true }); writeFileSync(join(w.home, 'mind/VERSION'), 'legacy-runtime')
+ const cli = fakeOrca({ automations: [{ id: 'existing-dream', name: 'orca-goals: dream', bot: { botId: BOT_ID }, enabled: true }] })
+ const call = cli.call
+ cli.call = async args => { if (args[1] === 'create' && args.includes('orca-goals: relationships')) throw new Error('Synthetic relationship startup failure'); return call(args) }
+ const { host, requests } = fakeHost({ bots: w.bot }); const logs = []; host.log = text => logs.push(text)
+ activate(host, { cli, env: w.env }); deactivate()
+ const view = (await requests['mind.overview']({ refreshMirrors: false })).bots[0]
+ assert.ok(logs.some(text => text.includes('Synthetic relationship startup failure')))
+ assert.equal(view.runtimeCompatible, true); assert.match(view.relationshipUpkeepWarning, /Synthetic relationship/)
+ assert.equal(jobHealth(w.home, 'relationships', null, w.env).status, 'source_failure')
+ updateState(w.home, s => ({ ...s, health: { ...s.health, relationships: { status: 'unverified', reason: 'No verified output' } } }), w.env)
+ assert.equal(jobHealth(w.home, 'relationships', null, w.env).status, 'unverified')
  assert.equal((await requests['mind.pause']({ bot: w.bot, paused: true })).paused, true)
  assert.equal((await requests['mind.pause']({ bot: w.bot, paused: false })).paused, false)
  assert.equal((await requests['mind.run']({ bot: w.bot, job: 'dream' })).started, 'existing-dream')

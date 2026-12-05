@@ -18,6 +18,10 @@ export function pruneClosedGoalHealth(state) {
 }
 
 export function artifactSnapshot(home, job, env = process.env) {
+  if (job === 'relationships') {
+    const bank = readState(home, env).relationships
+    return { 'mind/relationships/ledger': bank ? createHash('sha256').update(JSON.stringify(bank)).digest('hex') : null }
+  }
   if (job === 'memory-upkeep') {
     const bank = readState(home, env).memoryBank
     return { 'mind/memory/ledger': bank ? createHash('sha256').update(JSON.stringify(bank)).digest('hex') : null }
@@ -64,6 +68,8 @@ export function jobHealth(home, key, run = null, env = process.env, now = Date.n
   const state = readState(home, env)
   const facts = state.health?.[key] || null
   if (key === 'memory-upkeep' && state.memoryUpkeepError && (!facts || ['ok', 'no_change', 'quiet_skip'].includes(facts.status))) return { ...facts, status: 'source_failure', reason: state.memoryUpkeepError }
+  if (key === 'relationships' && (state.relationshipUpkeepError || state.relationshipPublicationError || state.relationshipConflicts?.length) && (!facts || ['ok', 'no_change', 'quiet_skip'].includes(facts.status))) return { ...facts, status: 'source_failure', reason: state.relationshipUpkeepError || state.relationshipPublicationError || 'Relationship pages have local edits; see mind/relationships/proposed/.' }
+  if (['memory-upkeep', 'relationships'].includes(key) && Object.keys(state.relationshipArchiveErrors || {}).length && (!facts || ['ok', 'no_change', 'quiet_skip'].includes(facts.status))) return { ...facts, status: 'source_failure', reason: `${state.relationshipArchiveErrorCount || Object.keys(state.relationshipArchiveErrors).length} archived relationship citation(s) are unavailable; other claims remain usable. Repair the archive and retry publication to clear this warning.` }
   // Legacy runtimes wrote reports without structured health records.
   if (!facts) return null
   const time = run?.precheckResult?.startedAt ?? run?.startedAt ?? run?.createdAt
@@ -84,7 +90,7 @@ export function jobHealth(home, key, run = null, env = process.env, now = Date.n
   if (facts?.status === 'awaiting_report' && now - facts.started > 3600000) return { ...facts, status: 'missing_report', reason: 'No final report after one hour; inspect Orca run history' }
   if (facts?.status === 'prechecking' && now - facts.started > 60000) return { ...facts, status: 'timeout', reason: 'Precheck did not finish within one minute' }
   if (['ok', 'no_change', 'quiet_skip'].includes(facts?.status)) {
-    if (key === 'memory-upkeep' && readState(home, env).memoryBank?.capacityWarning) return { ...facts, status: 'blocked', reason: 'Owner corrections, exclusions or pending decisions exceed the normal memory budget; retained in full. Inferred claims compact to immutable archives.' }
+    if (key === 'memory-upkeep' && readState(home, env).memoryBank?.capacityWarning) return { ...facts, status: 'blocked', reason: 'Owner corrections, exclusions, live relationship citations or pending decisions exceed the normal memory budget; retained in full. Inferred claims compact to immutable archives.' }
     if (key === 'memory-upkeep' && readState(home, env).memoryPublicationError) return { ...facts, status: 'source_failure', reason: readState(home, env).memoryPublicationError }
     if (key === 'memory-upkeep' && readState(home, env).memoryConflicts?.length) return { ...facts, status: 'source_failure', reason: 'Plugin memory projections have local edits; proposed views are in mind/memory/proposed/. Retrieval uses the authoritative claim ledger.' }
     if (key === 'dream' && Object.values(readState(home, env).reflection || {}).some(r => r.capacityWarning)) return { ...facts, status: 'blocked', reason: 'Owner corrections exceed the reflection claim budget; retained in full. Review with the owner.' }

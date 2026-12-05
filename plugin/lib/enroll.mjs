@@ -87,7 +87,7 @@ export function jobSpecs(opts) {
 }
 
 // Templates the bot reads at run time: one per job.
-export const JOB_TEMPLATES = [...SYSTEM_JOBS, CHECKIN_JOB, 'memory-upkeep']
+export const JOB_TEMPLATES = [...SYSTEM_JOBS, CHECKIN_JOB, 'memory-upkeep', 'relationships']
 const CHECKIN_PREFIX = `${JOB_PREFIX} ${CHECKIN_JOB} `
 
 // The MCP server's argv and its command line for `orca bot tools add`. Orca
@@ -169,17 +169,20 @@ export async function plan({ bot, orca, pluginRoot, nodePath = null, settings = 
   if (state.nodePath !== node) steps.push({ kind: 'record-node', nodePath: node })
   const upkeepSettings = Object.fromEntries(['model', 'effort', 'agentModels', 'nodePath'].map(key => [key, settings[key] ?? DEFAULTS[key]]))
   if (JSON.stringify(state.upkeepSettings) !== JSON.stringify(upkeepSettings)) steps.push({ kind: 'record-upkeep-settings', settings: upkeepSettings })
-  const memoryJobs = findJob(automations, botId, jobName('memory-upkeep'))
-  const deletedMemory = state.memoryUpkeep?.automationSeen && !state.memoryUpkeep?.creating && !memoryJobs.length
-  if (deletedMemory && state.memoryUpkeep?.enabled !== false) steps.push({ kind: 'record-memory-deleted' })
-  if (memoryJobs.length && !state.memoryUpkeep?.automationSeen) steps.push({ kind: 'record-memory-seen' })
-  for (const job of [...SYSTEM_JOBS, ...(state.memoryUpkeep?.enabled !== false && !deletedMemory ? ['memory-upkeep'] : [])]) {
+  const upkeepJobs = [['memory-upkeep', 'memoryUpkeep', 'memory'], ['relationships', 'relationshipUpkeep', 'relationships']]
+  for (const [job, key, marker] of upkeepJobs) {
+    const found = findJob(automations, botId, jobName(job))
+    const deleted = state[key]?.automationSeen && !state[key]?.creating && !found.length
+    if (deleted && state[key]?.enabled !== false) steps.push({ kind: `record-${marker}-deleted` })
+    if (found.length && !state[key]?.automationSeen) steps.push({ kind: `record-${marker}-seen` })
+  }
+  for (const job of [...SYSTEM_JOBS, ...upkeepJobs.filter(([job, key]) => state[key]?.enabled !== false && !(state[key]?.automationSeen && !state[key]?.creating && !findJob(automations, botId, jobName(job)).length)).map(([job]) => job)]) {
     const spec = jobSpec(job, { bot, home, nodePath: node, settings, agent, platform })
-    const existing = job === 'memory-upkeep' && findJob(automations, botId, spec.name)[0]
+    const existing = upkeepJobs.some(([name]) => name === job) && findJob(automations, botId, spec.name)[0]
     if (typeof existing?.rrule === 'string') spec.rrule = existing.rrule
     steps.push(...reconcileJob({ bot, botId, automations, job, spec, applied: applied[job], paused }))
   }
-  if (state.memoryUpkeep?.enabled === false) for (const a of findJob(automations, botId, jobName('memory-upkeep'))) steps.push({ kind: 'remove-automation', id: a.id, args: ['automations', 'remove', a.id] })
+  for (const [job, key] of upkeepJobs) if (state[key]?.enabled === false) for (const a of findJob(automations, botId, jobName(job))) steps.push({ kind: 'remove-automation', id: a.id, args: ['automations', 'remove', a.id] })
   steps.push(...reconcileCheckins({ bot, botId, home, automations, nodePath: node, settings, applied: applied[CHECKIN_JOB], paused, env, agent, platform }))
 
   // The MCP registration: added once, and replaced when its command moved
@@ -239,18 +242,19 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
       case 'create-automation': {
         const name = s.args[s.args.indexOf('--name') + 1]
         const found = findJob(await orca.listAutomations(), p.botId, name)
-        const upkeep = readState(home, env).memoryUpkeep
-        if (s.job === 'memory-upkeep' && !found.length && (upkeep?.enabled === false || upkeep?.automationSeen && !upkeep?.creating)) {
-          if (upkeep?.enabled !== false) updateState(home, st => ({ ...st, memoryUpkeep: { ...st.memoryUpkeep, enabled: false, reason: 'automation was deleted' } }), env)
+        const key = { 'memory-upkeep': 'memoryUpkeep', relationships: 'relationshipUpkeep' }[s.job]
+        const upkeep = key && readState(home, env)[key]
+        if (key && !found.length && (upkeep?.enabled === false || upkeep?.automationSeen && !upkeep?.creating)) {
+          if (upkeep?.enabled !== false) updateState(home, st => ({ ...st, [key]: { ...st[key], enabled: false, reason: 'automation was deleted' } }), env)
           break
         }
         if (found.length) {
-          if (s.job === 'memory-upkeep') updateState(home, st => ({ ...st, memoryUpkeep: { ...st.memoryUpkeep, automationSeen: true, creating: false } }), env)
+          if (key) updateState(home, st => ({ ...st, [key]: { ...st[key], automationSeen: true, creating: false } }), env)
           break
         }
-        if (s.job === 'memory-upkeep') updateState(home, st => ({ ...st, memoryUpkeep: { ...st.memoryUpkeep, creating: true } }), env)
+        if (key) updateState(home, st => ({ ...st, [key]: { ...st[key], creating: true } }), env)
         await orca.call(s.args)
-        if (s.job === 'memory-upkeep') updateState(home, st => ({ ...st, memoryUpkeep: { ...st.memoryUpkeep, automationSeen: true, creating: false } }), env)
+        if (key) updateState(home, st => ({ ...st, [key]: { ...st[key], automationSeen: true, creating: false } }), env)
         updateState(home, (st) => ({ ...st, jobSettings: { ...(st.jobSettings || {}), [s.job]: s.spec } }), env)
         break
       }
@@ -264,11 +268,17 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
         await orca.call(s.args)
         break
       case 'record-memory-seen':
-        updateState(home, st => ({ ...st, memoryUpkeep: { ...st.memoryUpkeep, automationSeen: true, creating: false } }), env)
+      case 'record-relationships-seen': {
+        const key = s.kind === 'record-memory-seen' ? 'memoryUpkeep' : 'relationshipUpkeep'
+        updateState(home, st => ({ ...st, [key]: { ...st[key], automationSeen: true, creating: false } }), env)
         break
+      }
       case 'record-memory-deleted':
-        updateState(home, st => ({ ...st, memoryUpkeep: { ...st.memoryUpkeep, enabled: false, reason: 'automation was deleted' } }), env)
+      case 'record-relationships-deleted': {
+        const key = s.kind === 'record-memory-deleted' ? 'memoryUpkeep' : 'relationshipUpkeep'
+        updateState(home, st => ({ ...st, [key]: { ...st[key], enabled: false, reason: 'automation was deleted' } }), env)
         break
+      }
       case 'record-upkeep-settings':
         updateState(home, st => ({ ...st, upkeepSettings: s.settings }), env)
         break
@@ -346,36 +356,44 @@ export async function applyUnenroll(p, { orca, env = process.env }) {
     done.push(s.kind)
   }
   updateState(p.home, state => {
-    const upkeep = { ...state.memoryUpkeep }
-    delete upkeep.automationSeen
-    delete upkeep.creating
-    if (upkeep.reason === 'automation was deleted') {
-      if (upkeep.ownerEnabled !== false) delete upkeep.enabled
-      delete upkeep.reason
+    const clearSeen = entry => {
+      const upkeep = { ...entry }
+      delete upkeep.automationSeen; delete upkeep.creating
+      if (upkeep.reason === 'automation was deleted') {
+        if (upkeep.ownerEnabled !== false) delete upkeep.enabled
+        delete upkeep.reason
+      }
+      return upkeep
     }
-    return { ...state, memoryUpkeep: upkeep, memoryUpkeepError: null }
+    return { ...state, memoryUpkeep: clearSeen(state.memoryUpkeep), memoryUpkeepError: null, relationshipUpkeep: clearSeen(state.relationshipUpkeep), relationshipUpkeepError: null }
   }, env)
   return done
 }
 
 // Default-on additive job upgrade: existing schedules stay owner-controlled.
-export async function reconcileMemoryUpkeep({ bot, orca, pluginRoot, settings = {}, env = process.env, platform = HOST.platform }) {
+export function reconcileMemoryUpkeep(opts) {
+  return reconcileUpkeep('memory-upkeep', 'memoryUpkeep', opts)
+}
+export function reconcileRelationshipUpkeep(opts) {
+  return reconcileUpkeep('relationships', 'relationshipUpkeep', opts)
+}
+async function reconcileUpkeep(job, key, { bot, orca, settings = {}, env = process.env, platform = HOST.platform }) {
   const home = botHome(bot, env)
   if (!existsSync(join(home, 'mind/VERSION'))) return false
   const state = readState(home, env); const botId = botIdOf(home)
   if (!botId) throw new Error('bot.json has no id')
   const upkeepSettings = Object.fromEntries(['model', 'effort', 'agentModels', 'nodePath'].map(key => [key, settings[key] ?? DEFAULTS[key]]))
   updateState(home, s => ({ ...s, upkeepSettings }), env)
-  const found = findJob(await orca.listAutomations(), botId, jobName('memory-upkeep'))
-  if (state.memoryUpkeep?.enabled === false) {
+  const found = findJob(await orca.listAutomations(), botId, jobName(job))
+  if (state[key]?.enabled === false) {
     for (const a of found) await orca.call(['automations', 'remove', a.id])
     return found.length > 0
   }
-  if (found.length) { updateState(home, s => ({ ...s, memoryUpkeep: { ...s.memoryUpkeep, automationSeen: true, creating: false } }), env); return false }
-  if (state.memoryUpkeep?.automationSeen && !state.memoryUpkeep?.creating) { updateState(home, s => ({ ...s, memoryUpkeep: { ...s.memoryUpkeep, enabled: false, reason: 'automation was deleted' } }), env); return false }
-  const spec = jobSpec('memory-upkeep', { bot, home, nodePath: state.nodePath || stableNode(settings.nodePath || '', { platform, env }), settings, agent: botAgentOf(home) || 'claude', platform })
-  updateState(home, s => ({ ...s, memoryUpkeep: { ...s.memoryUpkeep, creating: true } }), env)
+  if (found.length) { updateState(home, s => ({ ...s, [key]: { ...s[key], automationSeen: true, creating: false } }), env); return false }
+  if (state[key]?.automationSeen && !state[key]?.creating) { updateState(home, s => ({ ...s, [key]: { ...s[key], enabled: false, reason: 'automation was deleted' } }), env); return false }
+  const spec = jobSpec(job, { bot, home, nodePath: state.nodePath || stableNode(settings.nodePath || '', { platform, env }), settings, agent: botAgentOf(home) || 'claude', platform })
+  updateState(home, s => ({ ...s, [key]: { ...s[key], creating: true } }), env)
   await orca.call(createArgs(bot, spec, { disabled: state.paused === true }))
-  updateState(home, s => ({ ...s, memoryUpkeep: { ...s.memoryUpkeep, automationSeen: true, creating: false } }), env)
+  updateState(home, s => ({ ...s, [key]: { ...s[key], automationSeen: true, creating: false } }), env)
   return true
 }

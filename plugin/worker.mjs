@@ -4,7 +4,7 @@
 import { existsSync, readdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { DEFAULTS, apply, applyUnenroll, plan, planUnenroll, reconcileMemoryUpkeep, reconcileRuntime, runtimeStamp, runNow, setPaused } from './lib/enroll.mjs'
+import { DEFAULTS, apply, applyUnenroll, plan, planUnenroll, reconcileMemoryUpkeep, reconcileRelationshipUpkeep, reconcileRuntime, runtimeStamp, runNow, setPaused } from './lib/enroll.mjs'
 import { writeMirrors } from './lib/mirror.mjs'
 import { createOrca } from './lib/orca.mjs'
 import { overview, statusFor } from './lib/overview.mjs'
@@ -119,6 +119,12 @@ export default function activate(orca, deps = {}) {
       catch (err) { upkeepError = `Memory upkeep setup failed: ${err.message}`; orca.log(upkeepError) }
       try { updateState(botHome(bot, env), s => ({ ...s, memoryUpkeepError: upkeepError }), env) }
       catch (err) { orca.log(`Could not record upkeep health: ${err.message}`) }
+      let relationshipError = null
+      try { await reconcileRelationshipUpkeep({ bot, orca: cli, pluginRoot, settings, env }) }
+      catch (error) { relationshipError = `Relationship automation setup failed: ${error.message}`; orca.log(relationshipError) }
+      try { updateState(botHome(bot, env), s => ({ ...s, relationshipUpkeepError: relationshipError }), env) }
+      catch (error) { orca.log(`Relationship warning could not be recorded: ${error.message}`) }
+
     }
   })()
   function requireRuntime(bot) {
@@ -146,7 +152,7 @@ export default function activate(orca, deps = {}) {
       const p = await plan({ bot, orca: cli, pluginRoot, env, settings: settingsOf(s) })
       const done = await apply(p, { orca: cli, pluginRoot, env })
       delete runtimeErrors[bot]
-      updateState(botHome(bot, env), s => ({ ...s, memoryUpkeepError: null }), env)
+      updateState(botHome(bot, env), s => ({ ...s, memoryUpkeepError: null, relationshipUpkeepError: null }), env)
       const notes = p.steps.filter((x) => x.note).map((x) => x.note)
       return `${done.length} steps (${[...new Set(done)].join(', ')})${notes.length ? `; ${notes.join('; ')}` : ''}`
     }, env),
