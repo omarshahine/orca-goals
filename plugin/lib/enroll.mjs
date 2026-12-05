@@ -49,7 +49,29 @@ export function runtimeFiles(pluginRoot) {
 export function runtimeStamp(pluginRoot) {
   const h = createHash('sha256')
   for (const [rel, src] of runtimeFiles(pluginRoot)) h.update(rel).update('\0').update(readFileSync(src)).update('\0')
+  for (const job of JOB_TEMPLATES) h.update(job).update(readFileSync(join(pluginRoot, `templates/jobs/${job}.md`)))
   return `${pluginVersion(pluginRoot)}+${h.digest('hex')}`
+}
+
+// Upgrade only an existing enrollment. No automation, MCP, owner-file or
+// state changes. Publish the compatibility marker after all templates/code.
+export function reconcileRuntime({ bot, pluginRoot, env = process.env }) {
+  const home = botHome(bot, env)
+  const marker = join(home, 'mind/VERSION')
+  if (!existsSync(marker)) return false
+  const stamp = runtimeStamp(pluginRoot)
+  if (readText(marker, '').trim() === stamp) return false
+  installRuntime(home, bot, pluginRoot, env, stamp)
+  return true
+}
+
+function installRuntime(home, bot, pluginRoot, env, stamp) {
+  for (const [rel, src] of runtimeFiles(pluginRoot)) writeInHome(home, rel, readFileSync(src, 'utf8'), env)
+  for (const job of JOB_TEMPLATES) {
+    const template = readFileSync(join(pluginRoot, `templates/jobs/${job}.md`), 'utf8')
+    writeInHome(home, `mind/jobs/${job}.md`, render(template, { BOT: bot, VERSION: pluginVersion(pluginRoot) }), env)
+  }
+  writeInHome(home, 'mind/VERSION', stamp + '\n', env)
 }
 
 export function dreamSpec(opts) {
@@ -181,13 +203,7 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
         }
         break
       case 'runtime': {
-        for (const [rel, src] of runtimeFiles(pluginRoot)) {
-          // Temp file plus rename through the guard, never a copy into an
-          // existing inode (a hard link or symlink there is refused).
-          writeInHome(home, rel, readFileSync(src, 'utf8'), env)
-        }
-        // Stamp last, so an interrupted copy is redone on the next reconcile.
-        writeInHome(home, 'mind/VERSION', (s.stamp || runtimeStamp(pluginRoot)) + '\n', env)
+        installRuntime(home, bot, pluginRoot, env, s.stamp || runtimeStamp(pluginRoot))
         break
       }
       case 'job-template': {

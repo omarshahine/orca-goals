@@ -6,6 +6,8 @@ Work quietly, write files only through the orca-goals tools, and finish with `ru
 
 ## Read
 
+Before your first tool call, discover the orca-goals tools and load each tool's input schema. Never guess arguments from a tool name. Both `dream_write` and `user_update` require a `markdown` string, for example ``user_update({"markdown":"# Owner\n\nShared core: `~/.orca-goals/USER-CORE.md`. Only the owner edits it. This file never contradicts it.\n\n- None.\n"})``. Supply the complete validated document, not a path or a summary.
+
 1. `mind/digest/YYYY-MM-DD.md` for today's date. The precheck wrote it: your chats since the last Dream, text only.
 2. `MEMORY.md` and the files under `memory/` that the digest touches.
 3. Your items, with the item tools you already have. Read only.
@@ -23,6 +25,7 @@ Work quietly, write files only through the orca-goals tools, and finish with `ru
 2. `user_update`: refresh `USER.md`, your portrait of the owner. Keep claims that still hold. Every line of content has a date and a citation; only headings and the two framing lines of the starter file go without. Link to `~/.orca-goals/USER-CORE.md` and never contradict it. If something belongs in the shared core, use `proposal_write` with kind `user-core` instead.
 3. Only when you have a concrete suggestion: `proposal_write` with kind `soul` for a SOUL.md change. Never edit SOUL.md yourself.
 4. Last, `run_report` with job `dream`, your status and a short summary.
+   Use `no_change: true` only after reviewing the evidence and deciding the required artifacts need no changes. An `ok` report otherwise requires fresh dream and USER writes. Minimal no-change call: `run_report({"job":"dream","status":"ok","summary":"No new evidence requiring an update.","no_change":true})`.
    - A MEMORY.md line that looks stale or wrong goes in `forget` as its exact text. Never edit or remove MEMORY.md lines yourself.
    - Add `message` only for a lead to confirm, a proposal to approve or an interaction to repair, and only if it is new and worth the owner's attention today. If the answer is `send`, run the returned `command` once in the shell the answer names (`shell`: bash, or PowerShell on Windows). If it is `hold`, send nothing.
 

@@ -1,0 +1,243 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { readFileSync, mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { reconcileRuntime, runtimeStamp } from '../lib/enroll.mjs'
+import { runPrecheck } from '../lib/precheck.mjs'
+import { readState, updateState } from '../lib/state.mjs'
+import { jobHealth, recordPrecheck, trackedPrecheck } from '../lib/health.mjs'
+import { dreamTools } from '../lib/tools/dream.mjs'
+import { BOT_ID, fakeWorld, fakeOrca } from './helpers.mjs'
+import { HOST, fsOps } from '../lib/platform.mjs'
+import { createOrca } from '../lib/orca.mjs'
+import activate, { deactivate } from '../worker.mjs'
+import { fakeHost } from './helpers.mjs'
+import { allTools } from '../lib/tools/index.mjs'
+const pluginRoot = fileURLToPath(new URL('..', import.meta.url))
+
+test('upgraded bots retain report-only evidence until local job health exists', async () => {
+  const w = fakeWorld()
+  mkdirSync(join(w.home, 'mind/reports'), { recursive: true })
+  writeFileSync(join(w.home, 'mind/VERSION'), '0.4.1')
+  writeFileSync(join(w.home, 'mind/reports/2026-12-04-dream.md'), '# Dream\n\n- status: ok\n')
+  const cli = fakeOrca({ automations: [{ id: 'legacy-dream', name: 'orca-goals: dream', bot: { botId: BOT_ID }, enabled: true }] })
+  let status = 'completed'
+  cli.automationRuns = async () => [{ status, startedAt: new Date('2026-12-04T04:00:00').getTime() }]
+  const { host, requests } = fakeHost({ bots: w.bot })
+  activate(host, { cli, env: w.env })
+  deactivate()
+  for (status of ['completed', 'skipped_precheck']) {
+    const job = (await requests['mind.overview']({})).bots[0].jobs[0]
+    assert.equal(job.health, null)
+    assert.equal(job.lastRun.status, 'ok')
+    assert.equal(job.lastRun.date, '2026-12-04')
+  }
+})
+
+test('failed, blocked and unverified report outcomes outrank partial-input metrics', () => {
+  for (const status of ['failed', 'blocked', 'unverified']) {
+    for (const metrics of [{ skipped: 1 }, { deferred: 2 }, { omittedFrom: Date.now() }]) {
+      const w = fakeWorld()
+      recordPrecheck(w.home, 'dream', null, { started: Date.now(), status: 'quiet_skip', reason: 'Partial input', metrics }, w.env)
+      dreamTools(w).find(t => t.name === 'run_report').handler({ job: 'dream', status: status === 'unverified' ? 'ok' : status, summary: 'Report outcome' })
+      const health = jobHealth(w.home, 'dream', null, w.env)
+      assert.equal(health.status, status)
+      assert.deepEqual(health.metrics, metrics)
+    }
+  }
+})
+
+test('backlog classification uses structured counts, independent of reason wording', async () => {
+  const w = fakeWorld()
+  const result = await trackedPrecheck({ ...w, job: 'study' }, async () => ({ run: false, reason: 'Sources remain unread', sessions: { read: 0, deferred: 3 } }))
+  assert.equal(result.precheck.status, 'unread_backlog')
+  const quiet = await trackedPrecheck({ ...w, job: 'study' }, async () => ({ run: false, reason: 'No budget needed today', sessions: { read: 0, deferred: 0 } }))
+  assert.equal(quiet.precheck.status, 'quiet_skip')
+})
+
+for (const supported of [true, false]) test(`concurrent history calls share one initial probe (supported: ${supported})`, async () => {
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const calls = []
+  const cli = createOrca(async args => {
+    calls.push(args)
+    if (calls.length === 1) await gate
+    return { code: supported ? 0 : 1, stdout: JSON.stringify(supported ? { ok: true, result: { runs: [{ id: args[3] }] } } : { ok: false, error: { code: 'unknown_command', message: 'unsupported' } }) }
+  })
+  const ids = ['one', 'two', 'three', 'four']
+  const pending = Promise.all(ids.map(id => cli.automationRuns(id)))
+  assert.equal(calls.length, 1)
+  release()
+  const results = await pending
+  assert.equal(calls.length, supported ? ids.length : 1)
+  assert.deepEqual(results, supported ? ids.map(id => [{ id }]) : ids.map(() => null))
+})
+
+test('a shared history probe failure remains visible and can be retried', async () => {
+  let calls = 0
+  const cli = createOrca(async () => ({ code: ++calls === 1 ? 1 : 0, stdout: JSON.stringify(calls === 1 ? { ok: false, error: { code: 'consent_required', message: 'consent required' } } : { ok: true, result: { runs: [] } }) }))
+  const attempts = await Promise.allSettled([cli.automationRuns('one'), cli.automationRuns('two')])
+  assert.equal(calls, 1)
+  assert.ok(attempts.every(attempt => attempt.status === 'rejected' && attempt.reason.code === 'consent_required'))
+  assert.deepEqual(await cli.automationRuns('one'), [])
+  assert.equal(calls, 2)
+})
+
+test('manual backfill preserves scheduled-run health and cannot create a missing report', async () => {
+  const w = fakeWorld()
+  writeFileSync(join(w.home, 'bot.json'), JSON.stringify({ id: BOT_ID, name: w.bot, agent: 'copilot' }))
+  const previous = { started: Date.now() - 10000, finished: Date.now() - 5000, status: 'ok', reason: 'Scheduled run completed' }
+  recordPrecheck(w.home, 'dream', null, previous, w.env)
+  await runPrecheck({ ...w, job: 'dream', orca: fakeOrca(), backfill: { sinceMs: Date.now() - 86400000 } })
+  assert.deepEqual(readState(w.home, w.env).health.dream, previous)
+  assert.equal(jobHealth(w.home, 'dream', null, w.env, Date.now() + 7200000).status, 'ok')
+  await runPrecheck({ ...w, job: 'study', orca: fakeOrca(), backfill: { sinceMs: Date.now() - 86400000 } })
+  assert.equal(jobHealth(w.home, 'study', null, w.env, Date.now() + 7200000), null)
+})
+
+test('an unknown job is rejected without leaving a stray health record', async () => {
+  const w = fakeWorld()
+  await assert.rejects(runPrecheck({ ...w, job: 'unknown', orca: fakeOrca() }), /unknown job/)
+  assert.equal(readState(w.home, w.env).health, undefined)
+})
+
+test('a partial Dream update is ok with explicitly unchanged remaining artifacts', async () => {
+  const w = fakeWorld()
+  await runPrecheck({ ...w, job: 'dream', orca: fakeOrca(), force: true })
+  mkdirSync(join(w.home, 'dreams/alignment'), { recursive: true })
+  writeFileSync(join(w.home, 'dreams/alignment/latest.md'), '# Updated dream\n')
+  const report = dreamTools(w).find(t => t.name === 'run_report')
+  report.handler({ job: 'dream', status: 'ok', summary: 'Updated dream; USER has no changes', no_change: true })
+  assert.equal(jobHealth(w.home, 'dream', null, w.env).status, 'ok')
+})
+
+test('old runtime refresh preserves owner files, pause, approvals and custom schedules', () => {
+  const w = fakeWorld()
+  mkdirSync(join(w.home, 'mind'), { recursive: true })
+  writeFileSync(join(w.home, 'mind/VERSION'), '0.4.1')
+  updateState(w.home, s => ({ ...s, paused: true, approvals: { kept: true }, jobSettings: { dream: { schedule: 'custom' } } }), w.env)
+  const before = readState(w.home, w.env)
+  const soul = readFileSync(join(w.home, 'SOUL.md'), 'utf8')
+  assert.equal(reconcileRuntime({ ...w, pluginRoot }), true)
+  assert.equal(readFileSync(join(w.home, 'mind/VERSION'), 'utf8').trim(), runtimeStamp(pluginRoot))
+  assert.deepEqual(readState(w.home, w.env), before)
+  assert.equal(readFileSync(join(w.home, 'SOUL.md'), 'utf8'), soul)
+  assert.equal(reconcileRuntime({ ...w, pluginRoot }), false)
+})
+
+for (const platform of ['darwin', 'win32']) test(`${platform}: interrupted template copy keeps old stamp and retries safely`, () => {
+  const w = fakeWorld()
+  mkdirSync(join(w.home, 'mind'), { recursive: true })
+  writeFileSync(join(w.home, 'mind/VERSION'), '0.4.1')
+  const original = { platform: HOST.platform, rename: fsOps.rename }
+  HOST.platform = platform
+  fsOps.rename = (from, to) => {
+    if (String(to).endsWith('jobs/study.md')) throw Object.assign(new Error('interrupted copy'), { code: 'EIO' })
+    return original.rename(from, to)
+  }
+  try {
+    assert.throws(() => reconcileRuntime({ ...w, pluginRoot }), /interrupted/)
+    assert.equal(readFileSync(join(w.home, 'mind/VERSION'), 'utf8'), '0.4.1')
+  } finally { fsOps.rename = original.rename; HOST.platform = original.platform }
+  assert.equal(reconcileRuntime({ ...w, pluginRoot }), true)
+  assert.equal(readFileSync(join(w.home, 'mind/VERSION'), 'utf8').trim(), runtimeStamp(pluginRoot))
+})
+
+test('activation upgrades enrolled runtime without changing enrollment or automations', async () => {
+  const w = fakeWorld()
+  mkdirSync(join(w.home, 'mind'), { recursive: true })
+  writeFileSync(join(w.home, 'mind/VERSION'), '0.4.1')
+  const { host, requests } = fakeHost({})
+  const cli = fakeOrca()
+  activate(host, { cli, env: w.env })
+  deactivate()
+  const b = (await requests['mind.overview']({ refreshMirrors: false })).bots[0]
+  assert.equal(b.runtimeCompatible, true)
+  assert.equal(b.version, b.expectedRuntime)
+  assert.equal(cli.calls.length, 0)
+})
+
+test('an explicit empty bot selection prevents automatic runtime writes', async () => {
+  const w = fakeWorld()
+  mkdirSync(join(w.home, 'mind'), { recursive: true })
+  writeFileSync(join(w.home, 'mind/VERSION'), '0.4.1')
+  const { host, requests } = fakeHost({ bots: '' })
+  activate(host, { cli: fakeOrca(), env: w.env })
+  deactivate()
+  await requests['mind.overview']({ refreshMirrors: false })
+  assert.equal(readFileSync(join(w.home, 'mind/VERSION'), 'utf8'), '0.4.1')
+})
+
+test('quiet skip and failed precheck replace old success health', async () => {
+  const w = fakeWorld()
+  await runPrecheck({ ...w, job: 'study', orca: fakeOrca() })
+  assert.equal(jobHealth(w.home, 'study', null, w.env).status, 'quiet_skip')
+  const bad = fakeOrca()
+  bad.listAutomations = async () => { throw new Error('consent required') }
+  await assert.rejects(runPrecheck({ ...w, job: 'study', orca: bad }), /consent/)
+  assert.equal(jobHealth(w.home, 'study', null, w.env).status, 'consent_failure')
+})
+
+test('successful automation without final report is incomplete', () => {
+  const w = fakeWorld()
+  const precheck = { id: 'synthetic-run', started: Date.now(), status: 'awaiting_report' }
+  recordPrecheck(w.home, 'dream', null, precheck, w.env)
+  assert.equal(jobHealth(w.home, 'dream', { status: 'completed', startedAt: precheck.started - 100, precheckResult: { stdout: JSON.stringify({ precheck }) } }, w.env).status, 'missing_report')
+})
+
+test('actual history preserves quiet skips, failures and timeouts instead of old success', () => {
+  const w = fakeWorld()
+  const at = Date.now()
+  recordPrecheck(w.home, 'dream', null, { started: at - 10000, finished: at - 5000, status: 'ok' }, w.env)
+  const precheck = { started: at, status: 'quiet_skip', reason: 'no new activity' }
+  assert.equal(jobHealth(w.home, 'dream', { startedAt: at, status: 'skipped_precheck', precheckResult: { stdout: JSON.stringify({ precheck }) } }, w.env).status, 'quiet_skip')
+  assert.equal(jobHealth(w.home, 'dream', { startedAt: at, status: 'failed' }, w.env).status, 'failed_run')
+  assert.equal(jobHealth(w.home, 'dream', { startedAt: at, status: 'skipped_precheck', precheckResult: { timedOut: true } }, w.env).status, 'timeout')
+  assert.equal(jobHealth(w.home, 'dream', { startedAt: at, status: 'completed' }, w.env).status, 'missing_report')
+})
+
+test('fresh artifact writes finish the contract and recovered tool errors are counted', async () => {
+  const w = fakeWorld()
+  await runPrecheck({ ...w, job: 'study', orca: fakeOrca(), force: true })
+  const tools = Object.fromEntries(allTools(w).map(t => [t.name, t.handler]))
+  assert.throws(() => tools.study_write({}), /goals/)
+  tools.study_write({ goals: [] })
+  tools.run_report({ job: 'study', status: 'ok', summary: 'Updated learning state' })
+  const facts = jobHealth(w.home, 'study', null, w.env)
+  assert.equal(facts.status, 'ok')
+  assert.equal(facts.retries, 1)
+  assert.ok(facts.report)
+})
+
+test('failed reads and unread backlog remain visible after a completion', () => {
+  const w = fakeWorld()
+  recordPrecheck(w.home, 'study', null, { started: Date.now(), status: 'ok', reason: 'partial', metrics: { skipped: 1 } }, w.env)
+  assert.equal(jobHealth(w.home, 'study', null, w.env).status, 'source_failure')
+  recordPrecheck(w.home, 'study', null, { started: Date.now(), status: 'ok', reason: 'partial', metrics: { deferred: 2 } }, w.env)
+  assert.equal(jobHealth(w.home, 'study', null, w.env).status, 'unread_backlog')
+})
+
+test('history probes flag syntax and falls back only on unsupported capability', async () => {
+  const calls = []
+  const cli = createOrca(async args => {
+    calls.push(args)
+    return { stdout: JSON.stringify({ ok: false, error: { code: 'unknown_command', message: 'unsupported' } }), code: 1 }
+  })
+  assert.equal(await cli.automationRuns('example'), null)
+  assert.equal(await cli.automationRuns('example'), null)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0], ['automations', 'runs', '--id', 'example', '--limit', '20', '--json'])
+  const denied = createOrca(async () => ({ stdout: JSON.stringify({ ok: false, error: { code: 'consent_required', message: 'consent required' } }), code: 1 }))
+  await assert.rejects(denied.automationRuns('example'), /consent/)
+})
+
+test('ok report cannot hide omitted required writes; explicit no-change can finish', async () => {
+  const w = fakeWorld()
+  await runPrecheck({ ...w, job: 'dream', orca: fakeOrca(), force: true })
+  const report = dreamTools({ ...w }).find(t => t.name === 'run_report')
+  assert.throws(() => report.handler({ job: 'dream', status: 'ok', summary: 'done' }), /required writes/)
+  const result = report.handler({ job: 'dream', status: 'ok', summary: 'No new evidence', no_change: true })
+  assert.ok(result.report)
+  assert.equal(jobHealth(w.home, 'dream', null, w.env).status, 'no_change')
+})

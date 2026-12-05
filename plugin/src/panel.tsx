@@ -25,7 +25,7 @@ import {
   Text,
   type PanelContext
 } from 'orca'
-import type { BotView, Overview } from './protocol'
+import type { BotView, Job, LastRunRef, Overview } from './protocol'
 
 const view = atom<Overview | null>(null)
 const failure = atom<string | null>(null)
@@ -113,6 +113,22 @@ function Goals({ b }: { b: BotView }) {
   )
 }
 
+function lastRunText(job: Job, run?: LastRunRef | null): string {
+  const short = (text?: string) => String(text ?? '').trim().split(/\r?\n/, 1)[0].slice(0, 96)
+  const history = job.historyError ? `; history unavailable: ${short(job.historyError)}` : ''
+  if (job.health) {
+    const retries = job.health.retries ? ` (${job.health.retries} tool retries)` : ''
+    const at = job.health.finished ?? job.health.started
+    const time = at === undefined ? null : new Date(at)
+    const date = time ? [time.getFullYear(), time.getMonth() + 1, time.getDate()].map(n => String(n).padStart(2, '0')).join('-') : run?.date
+    const reason = short(job.health.reason)
+    return `${job.health.status}${date ? ` ${date}` : ''}${reason ? `: ${reason}` : ''}${retries}${history}`
+  }
+  if (run) return `${run.status} ${run.date} (report only)${history}`
+  if (job.historyError) return `History unavailable: ${short(job.historyError)}`
+  return job.ours ? 'none yet' : ''
+}
+
 function Jobs({ b }: { b: BotView }) {
   const jobs = b.jobs ?? []
   const runs = b.lastRuns ?? {}
@@ -131,7 +147,7 @@ function Jobs({ b }: { b: BotView }) {
         const run = j.lastRun ?? (j.key ? runs[j.key] : undefined)
         return {
           key: j.id,
-          cells: { name: j.name, state: j.enabled ? 'on' : 'off', last: run ? `${run.status} ${run.date}` : j.ours ? 'none yet' : '' }
+          cells: { name: j.name, state: j.enabled ? 'on' : 'off', last: lastRunText(j, run) }
         }
       })}
     />
@@ -161,6 +177,11 @@ function BotSection({ b, open }: { b: BotView; open: boolean }) {
         {b.mirrorError ? (
           <Callout tone="warning" title="Mirrors not refreshed">
             {b.mirrorError}
+          </Callout>
+        ) : null}
+        {b.enrolled && (b.runtimeCompatible === false || b.runtimeError) ? (
+          <Callout tone="warning" title="Runtime upgrade needed">
+            {`Installed: ${b.version ?? 'missing'}. Plugin expects: ${b.expectedRuntime ?? 'unknown'}. ${b.runtimeError ?? ''} Run Enroll or reconcile bots before starting a job.`}
           </Callout>
         ) : null}
         <Row gap="xs" wrap>

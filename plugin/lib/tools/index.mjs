@@ -11,5 +11,14 @@ import { studyTools } from './study.mjs'
 export function allTools(opts) {
   const session = opts.session || {}
   const o = { ...opts, session }
-  return [...dreamTools(o), ...goalTools(o), ...studyTools(o), ...proposalTools(o)]
+  return [...dreamTools(o), ...goalTools(o), ...studyTools(o), ...proposalTools(o)].map(tool => ({
+    ...tool,
+    handler(args) {
+      const failed = err => { session.toolErrors = (session.toolErrors || 0) + 1; throw err }
+      try {
+        const result = tool.handler(args)
+        return result && typeof result.then === 'function' ? result.catch(failed) : result
+      } catch (err) { return failed(err) }
+    },
+  }))
 }

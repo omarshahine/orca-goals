@@ -28,7 +28,7 @@ function copilotWorld() {
 }
 
 const report = (w, iso, job = 'dream') =>
-  Object.fromEntries(allTools({ bot: w.bot, home: w.home, env: w.env, clock: () => new Date(iso) }).map((x) => [x.name, x.handler])).run_report({ job, status: 'ok', summary: 'Done.' })
+  Object.fromEntries(allTools({ bot: w.bot, home: w.home, env: w.env, clock: () => new Date(iso) }).map((x) => [x.name, x.handler])).run_report({ job, status: 'ok', no_change: true, summary: 'Done.' })
 
 // A fake Orca whose reads take `delay` ms, counting reads and the most in flight.
 function slowOrca(opts, delay) {
@@ -129,6 +129,9 @@ test('budget spent before any chat was read: skip, the watermark stays', async (
   assert.ok(Date.now() - t0 < 1000)
   assert.equal(r.run, false)
   assert.match(r.reason, /read budget spent, 10 chat\(s\) unread/)
+  assert.equal(r.precheck.status, 'unread_backlog')
+  assert.equal(r.sessions.deferred, 10)
+  assert.equal(r.sessions.read, 0)
   assert.equal(readState(w.home, w.env).pendingActivity.dream, undefined)
 })
 

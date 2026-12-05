@@ -13,6 +13,8 @@ test('repository install manifest matches the development plugin', () => {
   root.main = plugin.main
   root.contributes.panels[0].entry = plugin.contributes.panels[0].entry
   assert.deepEqual(root, plugin)
+  assert.equal(plugin.id, 'goals')
+  assert.equal(plugin.name, 'orca-goals')
   assert.equal(plugin.contributes.settings.find((s) => s.key === 'bots').default, '@enrolled')
 })
 

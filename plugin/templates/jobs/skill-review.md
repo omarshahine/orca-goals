@@ -6,6 +6,8 @@ Its one purpose: notice work you did more than once this week that would go fast
 
 ## Read
 
+Before your first tool call, discover the orca-goals tools and load each tool's input schema, including `proposal_write` and `run_report`. Never guess their arguments. A no-proposal completion is `run_report({"job":"skill-review","status":"ok","summary":"No repeated work warranted a skill.","no_change":true})`.
+
 1. `mind/digest/YYYY-MM-DD-skill-review.md` for today's date. The precheck wrote it: your chats and runs from the last week, text only.
 2. Your run reports in `mind/reports/` from the last week.
 3. Your live skills under `skills/` (read only), so you do not propose one you already have.

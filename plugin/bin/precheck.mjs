@@ -11,20 +11,27 @@ import { parseArgs } from 'node:util'
 import { createOrca, execRunner } from '../lib/orca.mjs'
 import { botHome } from '../lib/paths.mjs'
 import { log, parseSince, runPrecheck } from '../lib/precheck.mjs'
+import { recordPrecheck } from '../lib/health.mjs'
 
 let home = null
 let watchdog = null
+let job = null
+let goal = null
 try {
   const { values } = parseArgs({ options: { bot: { type: 'string' }, job: { type: 'string' }, goal: { type: 'string' }, backfill: { type: 'boolean' }, since: { type: 'string' } } })
   if (!values.bot || !values.job) throw new Error('usage: precheck.mjs --bot <Name> --job <job> [--backfill [--since 30d]]')
   if (values.since && !values.backfill) throw new Error('--since goes with --backfill')
   home = botHome(values.bot)
+  job = values.job
+  goal = values.goal
   if (!values.backfill) {
     // Orca stops a precheck at 60 s. The chat reads stop at their own budget
     // (40 s); this is the last guard, so a hung Orca call still ends in a
     // logged skip rather than Orca's timeout.
     watchdog = setTimeout(() => {
       log(home, 'error: precheck ran past 55 s, skipped')
+      const precheck = recordPrecheck(home, job, goal, { started: Date.now() - 55000, status: 'timeout', reason: 'precheck exceeded 55 seconds' })
+      process.stdout.write(JSON.stringify({ run: false, reason: 'timeout', precheck }) + '\n')
       process.exit(1)
     }, 55000)
     watchdog.unref()
@@ -38,12 +45,15 @@ try {
     : null
   const r = await runPrecheck({ bot: values.bot, job: values.job, goal: values.goal ?? null, home, orca, backfill, onProgress })
   log(home, `${values.job}${values.goal ? ` ${values.goal}` : ''}${backfill ? ' backfill' : ''} ${r.run ? 'run' : 'skip'}: ${r.reason}`)
+  if (!backfill) process.stdout.write(JSON.stringify({ run: r.run, reason: r.reason, precheck: r.precheck }) + '\n')
   if (backfill) {
     process.stdout.write(JSON.stringify({ run: r.run, reason: r.reason, since: new Date(backfill.sinceMs).toISOString(), digest: r.digest ? r.digest.path : null, chats: r.sessions, pending: r.pending ?? null }, null, 2) + '\n')
   }
   process.exit(r.run ? 0 : 1)
 } catch (err) {
+  if (err.precheck) process.stdout.write(JSON.stringify({ run: false, reason: err.message, precheck: err.precheck }) + '\n')
   if (home) log(home, `error: ${err && err.message}`)
   if (process.argv.includes('--backfill')) process.stderr.write(`orca-goals backfill: ${err && err.message}\n`)
+  else process.stderr.write(`orca-goals precheck: ${err && err.message}\n`)
   process.exit(1)
 }

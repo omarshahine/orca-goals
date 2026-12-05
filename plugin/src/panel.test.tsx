@@ -1,10 +1,60 @@
 // `orca plugin test` runs this with Orca's test kit; the worker is faked.
 import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
-import { emptyBot, pausedBot, pendingBot } from './fixtures'
+import { emptyBot, pausedBot, pendingBot, unhealthyBot } from './fixtures'
 import * as panelModule from './panel'
 
 let panel: TestPanel | undefined
 afterEach(() => panel?.unmount())
+
+test('unenrolled bots show enrollment guidance without an upgrade warning', async () => {
+  const view = structuredClone(emptyBot)
+  view.bots[0].runtimeCompatible = false
+  const host = mockHost({ requests: { 'mind.overview': () => view } })
+  panel = await mount(panelModule, { host })
+  assert.ok(panel.find({ type: 'Callout', label: 'Not enrolled' }))
+  assert.ok(!panel.find({ type: 'Callout', label: 'Runtime upgrade needed' }))
+})
+
+test('health without a reason does not display undefined', async () => {
+  const view = structuredClone(pendingBot)
+  view.bots[0].jobs![0].health = { status: 'ok' }
+  const host = mockHost({ requests: { 'mind.overview': () => view } })
+  panel = await mount(panelModule, { host })
+  assert.ok(panel.find({ text: /ok 2026-11-29/ }))
+  assert.ok(!panel.find({ text: /undefined/ }))
+  assert.deepEqual(panel.errors, [])
+})
+
+test('job health retains the run date and bounds multiline report summaries', async () => {
+  const view = structuredClone(pendingBot)
+  view.bots[0].jobs![0].health = { status: 'ok', reason: 'Short outcome. ' + 'A'.repeat(200) + '\n' + 'Long detail. '.repeat(2000) + 'Hidden final detail.' }
+  const host = mockHost({ requests: { 'mind.overview': () => view } })
+  panel = await mount(panelModule, { host })
+  assert.ok(panel.find({ text: /ok 2026-11-29: Short outcome\./ }))
+  assert.ok(!panel.find({ text: /A{97}/ }))
+  assert.ok(!panel.find({ text: /Hidden final detail\./ }))
+  assert.ok(!panel.find({ text: /Long detail\. Long detail\. Long detail\./ }))
+  assert.deepEqual(panel.errors, [])
+})
+
+test('job health uses its own completion date instead of an older report date', async () => {
+  const view = structuredClone(pendingBot)
+  view.bots[0].jobs![0].health = { status: 'ok', reason: 'Updated.', finished: new Date('2026-12-04T10:00:00').getTime() }
+  const host = mockHost({ requests: { 'mind.overview': () => view } })
+  panel = await mount(panelModule, { host })
+  assert.ok(panel.find({ text: /ok 2026-12-04: Updated\./ }))
+  assert.ok(!panel.find({ text: /ok 2026-11-29/ }))
+  assert.deepEqual(panel.errors, [])
+})
+
+test('shows actual runtime mismatch and incomplete run instead of an old success', async () => {
+  const host = mockHost({ requests: { 'mind.overview': () => unhealthyBot } })
+  panel = await mount(panelModule, { host })
+  assert.ok(panel.find({ type: 'Callout', label: 'Runtime upgrade needed' }))
+  assert.ok(panel.find({ text: /Installed: 0.4.1. Plugin expects: 1.0.0\+example/ }))
+  assert.ok(panel.find({ text: /missing_report: Automation finished without run_report/ }))
+  assert.deepEqual(panel.errors, [])
+})
 
 test('shows what awaits the owner for a bot with a lead, a proposal and a goal without an item', async () => {
   const host = mockHost({ requests: { 'mind.overview': () => pendingBot } })

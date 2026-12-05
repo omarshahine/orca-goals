@@ -22,7 +22,7 @@ function copilotWorld() {
 }
 
 const report = (w, iso) =>
-  Object.fromEntries(allTools({ bot: w.bot, home: w.home, env: w.env, clock: () => new Date(iso) }).map((x) => [x.name, x.handler])).run_report({ job: 'dream', status: 'ok', summary: 'Done.' })
+  Object.fromEntries(allTools({ bot: w.bot, home: w.home, env: w.env, clock: () => new Date(iso) }).map((x) => [x.name, x.handler])).run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Done.' })
 
 // About 240 KB of chat text: more than the digest's 200 KiB cap on its own.
 const big = (role) => Array.from({ length: 120 }, (_, i) => ({ kind: 'message', role, text: `${i} ${'x'.repeat(1990)}` }))

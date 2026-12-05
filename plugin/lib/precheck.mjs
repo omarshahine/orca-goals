@@ -8,6 +8,7 @@ import { JOB_PREFIX } from './paths.mjs'
 import { readState, updateState } from './state.mjs'
 import { goalItems, publishAllGoalStatus, readGoal } from './tools/goals.mjs'
 import { leadRecords, publishLeads } from './tools/study.mjs'
+import { trackedPrecheck } from './health.mjs'
 
 // Jobs gated on chat activity, each with its own watermark and digest.
 export const ACTIVITY_JOBS = ['dream', 'study', 'skill-review']
@@ -68,9 +69,15 @@ function pendingBackfill(state, job, watermark, home) {
 // with no time budget (run by hand, outside Orca's 60 s precheck limit). It
 // writes the digest and records it, so the next precheck reads only the chats
 // after it. onProgress(done, total) reports each chat read.
-export async function runPrecheck({ bot, job, goal = null, home, orca, now = new Date(), env = process.env, force = false, clock = Date.now, backfill = null, onProgress = null }) {
+export async function runPrecheck(opts) {
+  if (!JOBS.includes(opts.job)) throw new Error(`unknown job: ${opts.job}`)
+  // Backfill prepares input for a later run; it does not start a report contract.
+  if (opts.backfill) return collectPrecheck(opts)
+  return trackedPrecheck(opts, () => collectPrecheck(opts))
+}
+
+async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Date(), env = process.env, force = false, clock = Date.now, backfill = null, onProgress = null }) {
   const started = clock()
-  if (!JOBS.includes(job)) throw new Error(`unknown job: ${job}`)
   const botId = botIdOf(home)
   if (!botId) throw new Error('bot.json has no id')
   const state = readState(home, env)
@@ -135,9 +142,10 @@ export async function runPrecheck({ bot, job, goal = null, home, orca, now = new
           clock,
           onProgress,
         })
+  const sessionMetrics = sessions ? { read: sessions.readCount, skipped: sessions.skipped, deferred: sessions.deferred, automationRuns: sessions.automationRuns } : null
   // The budget ran out before any chat was read: there is nothing to digest,
   // so skip and try again next time (the watermark stays).
-  if (sessions && sessions.deferred && sessions.readCount === 0 && !bf) return { run: false, reason: `read budget spent, ${sessions.deferred} chat(s) unread`, mirrors }
+  if (sessions && sessions.deferred && sessions.readCount === 0 && !bf) return { run: false, reason: `read budget spent, ${sessions.deferred} chat(s) unread`, mirrors, sessions: sessionMetrics }
   const digest = writeDigest(home, since, { now, env, name: OWN_DIGEST.has(job) ? job : null, sessions, base: bf ? bf.text : null })
   // The watermark moves only when the run reports success (run_report), so a
   // failed run's day is picked up by the next digest. What is not in this
@@ -168,7 +176,7 @@ export async function runPrecheck({ bot, job, goal = null, home, orca, now = new
     env,
   )
   const reason = backfill ? 'backfill' : bf ? 'after backfill' : activity <= watermark ? 'forced' : 'new activity'
-  return { run: true, reason, mirrors, digest, activity, pending, pendingRead, sessions: sessions ? { read: sessions.readCount, skipped: sessions.skipped, deferred: sessions.deferred, automationRuns: sessions.automationRuns } : null }
+  return { run: true, reason, mirrors, digest, activity, pending, pendingRead, sessions: sessionMetrics }
 }
 
 // A backfill window: "30d", "48h" or an ISO date. Returns the start in ms.

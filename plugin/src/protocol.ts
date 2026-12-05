@@ -5,7 +5,7 @@ export type Lead = { id: string; title: string; status: string; confidence: stri
 export type Goal = { slug: string; title: string; status: string; kind: string | null; item: string | null; itemStatus: string | null; checkpoint: string | null; checkin?: string | null; blocked?: string | null; noItem: boolean }
 export type Proposal = { path: string; kind: 'soul' | 'user-core' | 'skill'; title: string; date: string | null }
 export type LastRunRef = { date: string; status: string; file: string }
-export type Job = { id: string; name: string; key?: string | null; enabled: boolean; schedule: string | null; nextRun: string | null; ours: boolean; lastRun?: LastRunRef | null }
+export type Job = { id: string; name: string; key?: string | null; enabled: boolean; schedule: string | null; nextRun: string | null; ours: boolean; lastRun?: LastRunRef | null; health?: { status: string; reason?: string; started?: number; finished?: number; retries?: number } | null; historyError?: string }
 export type LastRun = { date: string; status: string; file: string }
 export type BotView = {
   bot: string
@@ -15,6 +15,9 @@ export type BotView = {
   enrolled?: boolean
   paused?: boolean
   version?: string | null
+  expectedRuntime?: string | null
+  runtimeCompatible?: boolean | null
+  runtimeError?: string
   dream?: { date: string | null; markdown: string | null } | null
   studying?: string | null
   leads?: Lead[]

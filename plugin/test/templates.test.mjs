@@ -1,12 +1,24 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { DREAM_SECTIONS, dreamTools } from '../lib/tools/dream.mjs'
+import { DREAM_SECTIONS, dreamTools, validateUser } from '../lib/tools/dream.mjs'
 import { allTools } from '../lib/tools/index.mjs'
 
 const read = (p) => readFileSync(new URL(`../templates/${p}`, import.meta.url), 'utf8')
 const dreamNames = dreamTools({ bot: 'X', home: '/nonexistent' }).map((t) => t.name)
 const serverNames = allTools({ bot: 'X', home: '/nonexistent' }).map((t) => t.name)
+
+test('every job requires schema discovery and provides a minimal argument example', () => {
+  for (const job of ['dream', 'study', 'goal-checkin', 'skill-review']) {
+    const text = read(`jobs/${job}.md`)
+    assert.match(text, /Before your first tool call, discover/)
+    assert.match(text, /input schema/)
+    assert.match(text, /run_report\(\{"job":/)
+  }
+  assert.match(read('jobs/dream.md'), /user_update\(\{"markdown":/)
+  const example = /user_update\((\{.*?\})\)/.exec(read('jobs/dream.md'))
+  assert.doesNotThrow(() => validateUser(JSON.parse(example[1]).markdown))
+})
 const named = (t) => [...t.matchAll(/`(\w+_\w+)`/g)].map((m) => m[1]).filter((n) => /_(write|update|report|decide|search|create|upsert|save_pending|advance|close|link_item)$/.test(n))
 
 test('the dream template names only tools the server has, and all dream tools', () => {

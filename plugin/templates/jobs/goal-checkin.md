@@ -6,6 +6,8 @@ Work quietly, write files only through the orca-goals tools, and finish with `ru
 
 ## Read
 
+Before your first tool call, discover the orca-goals tools and load their input schemas. Never guess required fields. Finish with `run_report({"job":"goal-checkin","goal":"<slug>","status":"ok","summary":"Checked the approved goal inputs."})`, replacing the slug and summary with this run's facts.
+
 1. `goals/<slug>/STATUS.md`: the goal's live record, kept by the orca-goals tools. It holds the status (run only if it says `active`), the item, the check-in schedule, the current state and the checkpoint. The checkpoint says what the last run already handled.
 2. `goals/<slug>/GOAL.md`: the owner's own file, with the title, the outcome and their working notes. It does not hold the status or the checkpoint.
 3. `goals/<slug>/notes.md` and anything already in `goals/<slug>/hidden_files/pending/`: inputs a crashed run saved but did not finish.
