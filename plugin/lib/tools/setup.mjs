@@ -247,7 +247,7 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
     },
     {
       name: 'goal_control',
-      description: 'Pause, resume, mute or unmute a standing goal in an owner chat using a bound Approve / Not now item ask. Pause removes its check-in jobs and keeps the saved cadence. Resume reconciles that cadence. Mute suppresses ordinary goal notifications while work continues; unmute resumes held global leads but does not replay retired goal-only cards. Children stay unchanged. Use goal_complete for successful completion or goal_close to stop permanently.',
+      description: 'Pause, resume, mute or unmute a standing goal in an owner chat using a bound Approve / Not now item ask. Pause removes its check-in jobs and keeps the saved cadence. Resume reconciles that cadence. Mute suppresses ordinary goal notifications while work continues; unmute permits pending cards with current sources; card statuses and owner decisions never change. Children stay unchanged. Use goal_complete for successful completion or goal_close to stop permanently.',
       inputSchema: { type: 'object', properties: { slug: { type: 'string' }, action: { type: 'string', enum: ['pause', 'resume', 'mute', 'unmute'] } }, required: ['slug', 'action'] },
       handler: async ({ slug, action }) => {
         await checkChat()
@@ -257,7 +257,7 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
         if (['mute', 'unmute'].includes(action)) {
           const muted = action === 'mute'
           if (g.muted !== muted) {
-            const result = await gate({ home, env, clock, orca: cli(), item: g.item, verb: action, target: slug, params: { slug, muted }, describe: `${action} ordinary notifications for ${g.title}; work, saved cadence and action grants stay unchanged. Unmute resumes held global leads; retired goal-only cards stay retired. Posted asks remain answerable. Explicit approval questions remain available. Children stay unchanged.`, commit: (s, evidence) => muteGoalState(s, slug, muted, evidence, clock()) })
+            const result = await gate({ home, env, clock, orca: cli(), item: g.item, verb: action, target: slug, params: { slug, muted }, describe: `${action} ordinary notifications for ${g.title}; work, saved cadence and action grants stay unchanged. Mute only filters delivery; unmute permits pending cards with current sources. Card statuses and owner decisions stay unchanged. Posted asks remain answerable. Explicit approval questions remain available. Children stay unchanged.`, commit: (s, evidence) => muteGoalState(s, slug, muted, evidence) })
             if (!result.approved) return approvalRequest(result)
           }
           publishGoalStatus(home, slug, env)

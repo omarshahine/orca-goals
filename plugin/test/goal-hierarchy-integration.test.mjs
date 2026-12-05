@@ -10,7 +10,7 @@ import { pendingDecisions, prepareDelivery, enqueueDecision, deliverInbox } from
 import { fakeWorld, fakeOrca, fakeSession, withApproval, BOT_ID } from './helpers.mjs'
 const now = new Date('2026-12-05T10:00:00')
 function world() {
- const w = fakeWorld(); const orca = fakeOrca(); const chat = fakeSession(w)
+ const w = fakeWorld(); const orca = fakeOrca(); orca.state.now = now.getTime(); const chat = fakeSession(w)
  const tools = (session = chat) => Object.fromEntries(allTools({ ...w, env: session.env, orca, clock: () => now }).map(t => [t.name, t.handler]))
  return { ...w, orca, tools, t: tools() }
 }
@@ -62,7 +62,7 @@ test('legacy close retains its typed approval and reports children without casca
  assert.equal(readState(w.home, w.env).goals.child.status, 'active')
  assert.equal(readState(w.home, w.env).goals.parent.completion, undefined)
 })
-test('mute suppresses ordinary goal delivery, continues work, and unmute does not replay cards', async () => {
+test('mute suppresses ordinary goal delivery, continues work, and unmute resumes pending cards without duplicates', async () => {
  const w = world(); await create(w, 'example', 1)
  await withApproval(() => w.t.goal_checkin_schedule({ slug: 'example', schedule: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0' }), w.orca, 1, '2026-12-05T10:01:00')
  const pending = enqueueDecision(w.home, { goal: 'example', kind: 'repair', subject: 'Existing card', body: 'Cited next step.' }, w.env, now)
@@ -74,15 +74,15 @@ test('mute suppresses ordinary goal delivery, continues work, and unmute does no
  w.t.goal_checkin_advance({ slug: 'example', run_id: begin.run_id, expected_revision: begin.revision, status: 'advanced', checkpoint: 'Read-only result while muted.', inputs: [] })
  const report = w.t.run_report({ job: 'goal-checkin', goal: 'example', status: 'ok', summary: 'Checked.', message: { kind: 'repair', subject: 'Muted result', body: 'Result retained locally.' } })
  assert.equal(report.delivery_muted, true)
- assert.match(readFileSync(join(w.home, report.report), 'utf8'), /Muted message.*not queued for replay/)
+ assert.match(readFileSync(join(w.home, report.report), 'utf8'), /Muted message.*delivery resumes on unmute/)
  assert.notEqual(report.message, 'send'); assert.equal(prepareDelivery(w.home, w.env, now), null)
- assert.equal(readState(w.home, w.env).inbox[pending.id].status, 'muted')
+ assert.equal(readState(w.home, w.env).inbox[pending.id].status, 'pending')
  await withApproval(() => w.t.goal_control({ slug: 'example', action: 'unmute' }), w.orca, 1, '2026-12-05T10:01:00')
- assert.equal(pendingDecisions(w.home, w.env, now).length, 0)
+ assert.equal(pendingDecisions(w.home, w.env, now).length, 2)
  w.t.run_report({ job: 'goal-checkin', goal: 'example', status: 'ok', summary: 'Same suggestion after unmute.', message: { kind: 'repair', subject: 'Muted result', body: 'Result retained locally.' } })
- assert.equal(pendingDecisions(w.home, w.env, now).length, 0)
+ assert.equal(pendingDecisions(w.home, w.env, now).length, 2)
  w.t.run_report({ job: 'goal-checkin', goal: 'example', status: 'ok', summary: 'Fresh check.', message: { kind: 'repair', subject: 'New result', body: 'New evidence after unmute.' } })
- assert.equal(pendingDecisions(w.home, w.env, now).length, 1)
+ assert.equal(pendingDecisions(w.home, w.env, now).length, 3)
  await withApproval(() => w.t.goal_control({ slug: 'example', action: 'pause' }), w.orca, 1, '2026-12-05T10:01:00')
  assert.ok(!w.orca.state.automations.some(a => a.name.endsWith(' example')))
  assert.throws(() => w.t.goal_checkin_begin({ slug: 'example' }), /paused/)
@@ -138,11 +138,12 @@ test('completion fences in-flight checkpoints and reads never migrate owner Mark
  assert.throws(() => w.t.goal_checkin_advance({ slug: 'example', run_id: run.run_id, expected_revision: run.revision, status: 'advanced', checkpoint: 'Late input.', inputs: [] }), /closed/)
  assert.equal(readFileSync(path, 'utf8'), original); assert.equal(readFileSync(notes, 'utf8'), originalNotes)
 })
-test('goal-linked leads stay muted when the inbox reseeds them', async () => {
+test('a muted goal cannot take over a global lead when the inbox reseeds it', async () => {
  const w = world(); await create(w, 'example', 1)
  await withApproval(() => w.t.goal_control({ slug: 'example', action: 'mute' }), w.orca, 1, '2026-12-05T10:01:00')
  updateState(w.home, s => ({ ...s, leads: { lead: { id: 'lead', statement: 'A related suggestion.', status: 'open', confidence: 'high', evidence: ['[chat:example 2026-12-05] Evidence.'] } } }), w.env)
- w.t.run_report({ job: 'goal-checkin', goal: 'example', status: 'blocked', summary: 'Needs evidence.', message: { kind: 'lead', lead_id: 'lead', subject: 'Related idea', body: 'Consider it.' } })
- const result = await deliverInbox({ ...w, orca: w.orca, now })
- assert.equal(result.status, 'hold'); assert.equal(pendingDecisions(w.home, w.env, now).length, 0)
+ const report = w.t.run_report({ job: 'goal-checkin', goal: 'example', status: 'blocked', summary: 'Needs evidence.', message: { kind: 'lead', lead_id: 'lead', subject: 'Related idea', body: 'Consider it.' } })
+ assert.equal(report.message, 'send')
+ const result = await deliverInbox({ ...w, orca: w.orca, now, token: report.deliveryToken })
+ assert.equal(result.status, 'delivered'); assert.equal(pendingDecisions(w.home, w.env, now).length, 0)
 })

@@ -26,10 +26,12 @@ function sent(home, state, day) {
   return Boolean(state.deliveryReceipts?.[day] || state.lastMessageDate === day || existsSync(join(home, `mind/messages/${day}.sent`)))
 }
 
+const mutedForDelivery = (state, entry) => entry.kind !== 'retirement' && entry.goal && state.goals?.[entry.goal]?.muted === true
+
 export function sourceCurrent(home, state, entry, env, now, forAnswer = false) {
   if (!forAnswer && entry.goal && entry.kind !== 'retirement') {
     const goal = state.goals?.[entry.goal]
-    if (!goal || goal.muted || !['active', 'paused'].includes(goal.status) || (entry.deliveryEpoch || 0) !== (goal.deliveryEpoch || 0)) return false
+    if (!goal || !['active', 'paused'].includes(goal.status)) return false
   }
   const source = entry.source
   if (!source) return true
@@ -67,20 +69,16 @@ export function enqueueDecision(home, input, env = process.env, now = new Date()
   const state = readState(home, env)
   if (input.goal !== undefined && (typeof input.goal !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(input.goal) || !Object.hasOwn(state.goals || {}, input.goal))) throw new Error('inbox goal must name an existing goal')
   const goal = input.goal || null
-  const deliveryEpoch = goal ? state.goals[goal].deliveryEpoch || 0 : 0
   const identity = input.identity || JSON.stringify([input.kind, input.source || null, input.subject.trim(), input.body.trim()])
   const id = hash(identity).slice(0, 32)
-  // Recognize scoped IDs from the first hierarchy runtime without duplicating its cards.
-  const existing = state.inbox?.[id] || Object.values(state.inbox || {}).find(e => e.goal && e.id === hash(JSON.stringify([identity, e.goal])).slice(0, 32))
+  const existing = state.inbox?.[id]
   if (existing) return { ...(goal ? linkDecisionGoal(home, existing.id, goal, env) : existing), enqueued: false }
-  const entry = { id, kind: input.kind, source: input.source || null, subject: input.subject.trim(), body: input.body.trim(), status: 'pending', createdAt: now.getTime(), priority: PRIORITY[input.kind], ...(goal ? { goal, deliveryEpoch } : {}) }
+  const entry = { id, kind: input.kind, source: input.source || null, subject: input.subject.trim(), body: input.body.trim(), status: 'pending', createdAt: now.getTime(), priority: PRIORITY[input.kind], ...(goal ? { goal } : {}) }
   let enqueued = false
   updateState(home, s => {
     enqueued = !s.inbox?.[id]
     if (!enqueued) return s
-    const current = s.goals?.[goal]
-    const suppressed = goal && input.kind !== 'retirement' && (current?.muted || (current?.deliveryEpoch || 0) !== deliveryEpoch || !['active', 'paused'].includes(current?.status))
-    return { ...s, inbox: { ...(s.inbox || {}), [id]: { ...entry, ...(suppressed ? { status: 'muted' } : {}) } } }
+    return { ...s, inbox: { ...(s.inbox || {}), [id]: entry } }
   }, env)
   writeInHome(home, bodyPath(id), contextFor(entry) + '\n', env)
   const saved = readState(home, env).inbox[id]
@@ -96,17 +94,17 @@ export function linkDecisionGoal(home, id, goal, env = process.env) {
     if (entry.source?.kind === 'lead' && current.status === 'closed') return releaseGoalLeads(s, goal)
     if (entry.goal && entry.goal !== goal) return s
     if (entry.goal) return s
-    const suppressed = current.muted || !['active', 'paused'].includes(current.status)
-    const running = s.deliveryReservation?.id === id && s.deliveryReservation.running
-    const next = { ...s, inbox: { ...s.inbox, [id]: { ...entry, goal, releasedFromGoal: null, deliveryEpoch: current.deliveryEpoch || 0, ...(suppressed && !running && entry.status === 'pending' ? { status: entry.source?.kind === 'lead' ? 'held' : 'muted' } : {}) } } }
+    // A muted goal may cite a global card, but does not take over its delivery.
+    if (current.muted) return s
+    const next = { ...s, inbox: { ...s.inbox, [id]: { ...entry, goal, releasedFromGoal: null } } }
     if (entry.source?.kind === 'lead' && s.leads?.[entry.source.id]) next.leads = { ...s.leads, [entry.source.id]: { ...s.leads[entry.source.id], goal, releasedFromGoal: null } }
-    if (suppressed && !running && s.deliveryReservation?.id === id) next.deliveryReservation = null
     return next
   }, env)
   const state = readState(home, env)
   const entry = state.inbox?.[id]
   if (!entry) return { id, linkWarning: `Suggestion ${id} is unavailable; reference from goal ${goal} was skipped.` }
   if (entry.source?.kind === 'lead' && state.goals?.[goal]?.status === 'closed') return { ...entry, linkWarning: `Goal ${goal} is closed; shared lead ${id} stays in the global inbox.` }
+  if (!entry.goal && state.goals?.[goal]?.muted) return { ...entry, linkWarning: `Global suggestion ${id} is a reference for muted goal ${goal}; it stays in the global inbox (${entry.status}).` }
   if (entry.goal !== goal) return { ...entry, linkWarning: entry.goal ? `Suggestion ${id} belongs to goal ${entry.goal}; goal ${goal} keeps it as a reference without moving its ask.` : `Suggestion ${id}: unknown goal ${goal}; association skipped.` }
   return entry
 }
@@ -152,7 +150,7 @@ export function seedRetirementInbox(home, env = process.env, now = new Date()) {
 export function pendingDecisions(home, env = process.env, now = new Date()) {
   const state = readState(home, env)
   return Object.values(state.inbox || {}).filter(entry => entry.status === 'pending' &&
-    (!entry.snoozeUntil || entry.snoozeUntil <= now.getTime()) && sourceCurrent(home, state, entry, env, now))
+    (!entry.snoozeUntil || entry.snoozeUntil <= now.getTime()) && sourceCurrent(home, state, entry, env, now) && !mutedForDelivery(state, entry))
     .sort(byPriority)
 }
 
@@ -179,7 +177,7 @@ export function prepareDelivery(home, env = process.env, now = new Date()) {
     for (const [id, entry] of Object.entries(inbox)) {
       if (entry.status === 'pending' && (!entry.snoozeUntil || entry.snoozeUntil <= now.getTime()) && !sourceCurrent(home, s, entry, env, now)) inbox[id] = { ...entry, status: 'stale' }
     }
-    const entry = Object.values(inbox).filter(e => e.status === 'pending' && (!e.snoozeUntil || e.snoozeUntil <= now.getTime()) && sourceCurrent(home, s, e, env, now))
+    const entry = Object.values(inbox).filter(e => e.status === 'pending' && (!e.snoozeUntil || e.snoozeUntil <= now.getTime()) && sourceCurrent(home, s, e, env, now) && !mutedForDelivery(s, e))
       .sort(byPriority)[0]
     if (!entry) return { ...s, inbox }
     reserved = { id: entry.id, token: randomUUID(), day, until: now.getTime() + LEASE_MS, running: false }
@@ -221,7 +219,7 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
   try {
     let state = readState(home, env)
     let entry = state.inbox[reservation.id]
-    if (!sourceCurrent(home, state, entry, env, now)) return { status: 'hold' }
+    if (!sourceCurrent(home, state, entry, env, now) || mutedForDelivery(state, entry)) return { status: 'hold' }
     const botId = readJson(join(home, 'bot.json'), {}).id
     if (typeof botId !== 'string' || !botId) throw new Error('bot identity unavailable')
     const spec = askFor(entry, botId)
@@ -255,7 +253,7 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
       if (!Number.isInteger(shown.item?.version)) throw new Error('item version unavailable; refusing an unguarded ask')
       state = readState(home, env)
       entry = state.inbox[entry.id]
-      if (!sourceCurrent(home, state, entry, env, now) || state.deliveryReservation?.token !== token || state.paused || sent(home, state, localDate(now))) throw new Error('decision changed before delivery')
+      if (!sourceCurrent(home, state, entry, env, now) || mutedForDelivery(state, entry) || state.deliveryReservation?.token !== token || state.paused || sent(home, state, localDate(now))) throw new Error('decision changed before delivery')
       updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], posting: { version: shown.item.version, at: now.getTime() } } } }), env)
       await orca.call(['bot', 'item', 'set', String(item), '--expected-version', String(shown.item.version), '--status', 'needs-you', '--comment-file', file, '--ask', spec.question, ...spec.options.flatMap(option => ['--option', option])])
       events = await itemEvents(orca, item)
