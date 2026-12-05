@@ -9,6 +9,9 @@ export const REFLECTION_FRAMING = [
   'Shared core: `~/.orca-goals/USER-CORE.md`. Only the owner edits it. This file never contradicts it.',
   'The nightly Dream refreshes this file. Every claim has a date and a source.',
 ]
+// Accept the fixed historical starter sentence without storing a person's
+// name in the program or exempting any surrounding claims.
+export const normalizeUserFraming = text => text.replace(/^Shared core: `~\/\.orca-goals\/USER-CORE\.md`\. Only [\p{L}\p{N}_ -]{1,80} edits it\. This file never contradicts it\.$/gmu, REFLECTION_FRAMING[0])
 export const reflectionHash = text => createHash('sha256').update(text ?? '').digest('hex')
 export const reflectionPath = target => target === 'user' ? 'USER.md' : 'dreams/alignment/latest.md'
 const claimLine = line => line.trim() && !line.trim().startsWith('#') && !line.trim().startsWith('<!--') && !REFLECTION_FRAMING.includes(line.trim()) && !/^[-*] (?:None|None yet)\.?$/i.test(line.trim())
@@ -54,6 +57,7 @@ export function writeReflection(home, target, body, env = process.env, revision 
   }
   // Owner-added lines win, including uncited corrections. Owner-deleted lines
   // cannot be restored by the next complete Markdown or structured payload.
+  if (target === 'user') corrections = [...new Set(corrections.map(normalizeUserFraming))]
   const generated = body.split('\n').filter(line => !exclusions.includes(line))
   const missing = corrections.filter(line => !generated.includes(line))
   body = generated.join('\n').replace(/\n*$/, '\n') + (missing.length ? '\n' + missing.join('\n') + '\n' : '')

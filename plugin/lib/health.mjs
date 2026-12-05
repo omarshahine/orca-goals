@@ -78,6 +78,7 @@ export function jobHealth(home, key, run = null, env = process.env, now = Date.n
   if (facts?.status === 'awaiting_report' && now - facts.started > 3600000) return { ...facts, status: 'missing_report', reason: 'No final report after one hour; inspect Orca run history' }
   if (facts?.status === 'prechecking' && now - facts.started > 60000) return { ...facts, status: 'timeout', reason: 'Precheck did not finish within one minute' }
   if (['ok', 'no_change', 'quiet_skip'].includes(facts?.status)) {
+    if (key === 'dream' && Object.values(readState(home, env).reflection || {}).some(r => r.capacityWarning)) return { ...facts, status: 'blocked', reason: 'Owner corrections exceed the reflection claim budget; retained in full. Review with the owner.' }
     const warnings = key.startsWith('goal-checkin ') && readState(home, env).goals?.[key.slice(13)]?.checkinRecoveryWarnings
     if (warnings?.length) return { ...facts, status: 'source_failure', reason: warnings.join('; ') }
     if (facts.metrics?.skipped) return { ...facts, status: 'source_failure', reason: `${facts.metrics.skipped} chat(s) could not be read; ${facts.reason || ''}` }

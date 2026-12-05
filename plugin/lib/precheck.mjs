@@ -189,6 +189,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
           fullText: true,
           fair: true,
           includeWorkOutcomes: ['study', 'skill-review'].includes(job),
+          includeOwnRuns: job === 'skill-review',
           cachedSession: backfill ? null : (id, version, since) => cachedSession(home, id, version, since, env, job),
         })
   let sessionMetrics = sessions ? { read: sessions.readCount, skipped: sessions.skipped, deferred: sessions.deferred, automationRuns: sessions.automationRuns, cacheHits: sessions.cacheHits } : null

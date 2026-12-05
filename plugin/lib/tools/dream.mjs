@@ -8,7 +8,7 @@ import { readText, writeInHome } from '../files.mjs'
 import { resolveWritable } from '../guard.mjs'
 import { displayCommand } from '../platform.mjs'
 import { localDate } from '../paths.mjs'
-import { REFLECTION_FRAMING, ownerReflectionLines, writeReflection } from '../reflection.mjs'
+import { REFLECTION_FRAMING, normalizeUserFraming, ownerReflectionLines, writeReflection } from '../reflection.mjs'
 import { parseReportName, reportBase } from '../reports.mjs'
 import { readState, updateState } from '../state.mjs'
 import { finishCoverageState, acknowledgeStudyReads } from '../coverage.mjs'
@@ -62,7 +62,6 @@ export function sections(md) {
 // starter's own words, so a bot cannot slip a claim in as "framing".
 export const USER_FRAMING = [
   ...REFLECTION_FRAMING,
-
 ]
 
 // Every line with content is a claim and must cite its evidence: bullets,
@@ -86,6 +85,7 @@ export function validateDream(md, ownerLines = []) {
 }
 
 export function validateUser(md, ownerLines = []) {
+  md = normalizeUserFraming(md)
   if (!/^#\s+\S/m.test(md)) throw new Error('USER.md needs a top heading')
   if (!md.includes('USER-CORE.md')) throw new Error('USER.md must link to ~/.orca-goals/USER-CORE.md (R29)')
   const bad = uncitedClaims(md.split('\n'), { needDate: true, allowed: [...USER_FRAMING, ...ownerLines] })
@@ -98,10 +98,9 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
     description: 'Replace USER.md, your portrait of the owner. Every claim line needs a date and a source citation. It must link to ~/.orca-goals/USER-CORE.md and never contradict it.',
     inputSchema: { type: 'object', properties: { markdown: { type: 'string' } }, required: ['markdown'] },
     handler: ({ markdown }) => {
-      const md = str(markdown, 'markdown')
+      const md = normalizeUserFraming(str(markdown, 'markdown'))
       validateUser(md, ownerReflectionLines(home, 'user', env))
       const result = writeReflection(home, 'user', md.endsWith('\n') ? md : md + '\n', env)
-      session.reflectionConflicts ||= new Set(); if (result.conflict) session.reflectionConflicts.add('user'); else session.reflectionConflicts.delete('user')
       return result
     },
   }
@@ -118,7 +117,6 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       const previous = readText(resolveWritable(home, 'dreams/alignment/latest.md', env), '') || ''
       const unchanged = previous.replace(/^<!-- orca-goals: copy of [^\n]+ -->\n/, '') === body
       const result = writeReflection(home, 'dream', unchanged ? previous : `<!-- orca-goals: copy of ${d}.md -->\n${body}`, env)
-      session.reflectionConflicts ||= new Set(); if (result.conflict) { session.reflectionConflicts.add('dream'); return result }; session.reflectionConflicts.delete('dream')
       if (result.unchanged || result.superseded) return { ...result, written: [] }
       writeInHome(home, `dreams/alignment/${d}.md`, readText(resolveWritable(home, 'dreams/alignment/latest.md', env), '').replace(/^<!-- orca-goals: copy of [^\n]+ -->\n/, ''), env)
       return { ...result, written: [`dreams/alignment/${d}.md`, 'dreams/alignment/latest.md'] }
@@ -143,7 +141,6 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       required: ['job', 'status', 'summary'],
     },
     handler: ({ job, goal, status, summary, forget, message, coverage_batch, no_change = false }) => {
-      if (status === 'ok' && session.reflectionConflicts?.size) throw new Error('owner reflection file conflict: report blocked and request review, not no_change')
       if (!JOB_NAMES.includes(job)) throw new Error(`unknown job: ${job}`)
       if (job === 'goal-checkin' && (typeof goal !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(goal))) throw new Error('goal-checkin reports need the goal slug')
       if (!['ok', 'blocked', 'failed'].includes(status)) throw new Error('status must be ok, blocked or failed')

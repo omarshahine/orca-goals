@@ -11,7 +11,7 @@ const summary = text => text.trim().replace(/\s+/g, ' ').slice(0, 1200)
 
 export function collectWork(home, sessions = [], env = process.env, now = new Date()) {
   const entries = []
-  for (const s of sessions) for (const m of s.messages || []) {
+  for (const s of sessions.filter(s => !/^orca-goals: (?:dream|study|skill-review|inbox-delivery)\b/.test(s.title || ''))) for (const m of s.messages || []) {
     if (m.role !== 'assistant' || !m.text?.trim()) continue
     if (m.provenance !== 'tool-outcome' && !/\b(completed|fixed|implemented|verified|tested|failed|blocked|result|built|merged|passed)\b/i.test(m.text)) continue
     const at = typeof m.at === 'number' && Number.isFinite(m.at) ? m.at : null
@@ -37,7 +37,7 @@ export function collectWork(home, sessions = [], env = process.env, now = new Da
     for (const e of entries) merged[e.id] ||= e
     const groups = new Map()
     for (const e of Object.values(merged).filter(e => now.getTime() - e.observedAt <= 30 * 86400000)) {
-      const key = e.date || 'unknown'
+      const key = e.date || '0000'
       if (!groups.has(key)) groups.set(key, [])
       groups.get(key).push(e)
     }

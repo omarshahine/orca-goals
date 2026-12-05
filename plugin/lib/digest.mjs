@@ -68,6 +68,8 @@ export function readSession(path, sinceMs, { fullText = false, includeToolOutcom
   return { id, title, messages }
 }
 
+export const isMaintenanceRun = title => typeof title === 'string' && /^orca-goals: (?:dream|study|skill-review|inbox-delivery)\b/.test(title)
+
 export function isOwnRun(title) {
   return typeof title === 'string' && title.startsWith(JOB_PREFIX)
 }
@@ -99,6 +101,7 @@ export function collect(home, sinceMs, env = process.env, options = {}) {
     s.collectionSince = sinceMs
     s.automationPrompt = automationOf(s.title, options.automations || [])?.prompt || null
     if (isOwnRun(s.title) && !options.includeWorkOutcomes && !(options.includeHumanFollowups && s.messages.some((m, i) => (m.order ?? i) > 0 && m.role === 'user' && provenance(m, s) === 'human-request'))) continue
+    if (options.includeToolOutcomes && isMaintenanceRun(s.title) && !(options.includeHumanFollowups && s.messages.some((m, i) => (m.order ?? i) > 0 && m.role === 'user' && provenance(m, s) === 'human-request'))) continue
     if (s.messages.length === 0) continue
     sessions.push(s)
   }
@@ -169,7 +172,7 @@ export async function collectFromOrca(
   orca,
   bot,
   sinceMs,
-  { limit = ORCA_READ_LIMIT, skip = null, chats = null, automations = [], deadline = Infinity, concurrency = ORCA_READ_CONCURRENCY, clock = Date.now, onProgress = null, fullText = false, fair = false, includeWorkOutcomes = false, cachedSession = null } = {},
+  { limit = ORCA_READ_LIMIT, skip = null, chats = null, automations = [], deadline = Infinity, concurrency = ORCA_READ_CONCURRENCY, clock = Date.now, onProgress = null, fullText = false, fair = false, includeWorkOutcomes = false, includeOwnRuns = false, cachedSession = null } = {},
 ) {
   let skipped = 0
   let deferred = 0
@@ -187,7 +190,8 @@ export async function collectFromOrca(
   for (const c of list) {
     if (!c || typeof c.id !== 'string' || !CHAT_ID.test(c.id)) continue
     const ownAutomation = automationOf(c.title, automations)
-    if (isOwnRun(c.title) && !includeWorkOutcomes && !(ownAutomation && humanInRun(c, ownAutomation))) continue
+    if (includeOwnRuns && isMaintenanceRun(c.title) && !(ownAutomation && humanInRun(c, ownAutomation))) continue
+    if (isOwnRun(c.title) && !includeOwnRuns && !(ownAutomation && humanInRun(c, ownAutomation))) continue
     if (!(typeof c.lastActivityAt === 'number' && c.lastActivityAt > sinceMs)) continue
     if (skip && c.lastActivityAt === skip.at && Array.isArray(skip.ids) && skip.ids.includes(c.id)) continue
     const a = automationOf(c.title, automations)

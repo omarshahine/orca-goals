@@ -99,7 +99,7 @@ export function reflectionTools({ home, env = process.env, clock = () => new Dat
           }
         }
         for (const c of Object.values(entries)) if (c.valid_until && c.valid_until < today && !c.expiredAt) { c.expiredAt = c.valid_until; delta.expired.push(c.id) }
-        const candidates = Object.values(entries).sort((a, b) => Number(Boolean(b.expiredAt)) - Number(Boolean(a.expiredAt)) || a.date.localeCompare(b.date) || a.id.localeCompare(b.id))
+        const candidates = Object.values(entries).filter(c => c.kind !== 'correction' || c.expiredAt).sort((a, b) => Number(Boolean(b.expiredAt)) - Number(Boolean(a.expiredAt)) || a.date.localeCompare(b.date) || a.id.localeCompare(b.id))
         for (const c of candidates) {
           if (!c.expiredAt && Object.keys(entries).length <= 1000) break
           const path = `mind/reflection/archive/${target}/${c.id}-${reflectionHash(JSON.stringify(c))}.json`
@@ -110,7 +110,7 @@ export function reflectionTools({ home, env = process.env, clock = () => new Dat
           delta.archived.push(c.id)
           delete entries[c.id]
         }
-        ledger = { ...old, claims: entries, recentArchived: recentArchived.slice(-20), max_chars: max_chars ?? old.max_chars }
+        ledger = { ...old, capacityWarning: Object.keys(entries).length > 1000, claims: entries, recentArchived: recentArchived.slice(-20), max_chars: max_chars ?? old.max_chars }
         if (JSON.stringify(ledger) === JSON.stringify(old)) return s
         ledger.rev++
         return { ...s, reflection: { ...s.reflection, [target]: ledger } }
@@ -121,8 +121,7 @@ export function reflectionTools({ home, env = process.env, clock = () => new Dat
       if (target === 'user') validateUser(rendered.body); else validateDream(rendered.body)
       const result = writeReflection(home, target, rendered.body, env, ledger.rev)
       if (target === 'dream' && !result.conflict && !result.superseded && !result.unchanged) writeInHome(home, `dreams/alignment/${today}.md`, readText(join(home, 'dreams/alignment/latest.md'), ''), env)
-      session.reflectionConflicts ||= new Set(); if (result.conflict) session.reflectionConflicts.add(target); else session.reflectionConflicts.delete(target)
-      return { ...result, revision: ledger.rev, delta, omitted: rendered.omitted, detail: `mind/reflection/${target}.md` }
+      return { ...result, ...(ledger.capacityWarning ? { warning: 'Owner corrections exceed the claim budget; retained in full. Review them with the owner.' } : {}), revision: ledger.rev, delta, omitted: rendered.omitted, detail: `mind/reflection/${target}.md` }
     },
   }]
 }
