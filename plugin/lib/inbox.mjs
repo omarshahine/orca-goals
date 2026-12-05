@@ -14,6 +14,7 @@ import { pruneClosedGoalHealth } from './health.mjs'
 import { botShell, psq, shq } from './platform.mjs'
 
 const LEASE_MS = 5 * 60000
+const RECOVERY_ATTEMPTS = 3
 const WEEK_MS = 7 * 86400000
 const PRIORITY = { repair: 4, lead: 3, proposal: 2, retirement: 5, idea: 0, forget: 1 }
 const approvalDecision = entry => entry?.kind === 'retirement' && entry.source?.kind === 'retirement'
@@ -147,7 +148,7 @@ function recordDelivery(home, state, entry, receipt, now) {
 export function deliveryDue(home, env = process.env, now = new Date()) {
   const state = readState(home, env)
   return deliveryAwake(state, now) && !state.paused &&
-    !(state.deliveryReservation?.until > now.getTime()) && (pendingDecisions(home, env, now).some(e => canDeliver(home, state, e, now)) || Object.values(state.inbox || {}).some(e => e.posting && e.status !== 'delivered'))
+    !(state.deliveryReservation?.until > now.getTime()) && (pendingDecisions(home, env, now).some(e => canDeliver(home, state, e, now)) || Object.values(state.inbox || {}).some(e => e.posting && ['pending', 'stale'].includes(e.status) && !e.recoveryError))
 }
 
 export function deliveryCommand(home, bot, reservation, env = process.env) {
@@ -211,6 +212,19 @@ function batchEvents(events, spec) {
   })
 }
 
+// A closed/unknown post must never be silently re-created. Preserve its
+// original item, context and error, and close every sibling in that post.
+function closePost(state, ids, item, fields) {
+  const inbox = { ...state.inbox }; const ideas = { ...state.ideas }
+  for (const id of ids) {
+    const entry = inbox[id]
+    if (!entry || entry.item !== item || !['pending', 'stale'].includes(entry.status)) continue
+    inbox[id] = { ...entry, ...fields, posting: null }
+    if (entry.source?.kind === 'idea' && ideas[entry.source.id]) ideas[entry.source.id] = { ...ideas[entry.source.id], status: fields.status }
+  }
+  return { ...state, inbox, ...(state.ideas ? { ideas } : {}) }
+}
+
 // Resolve uncertain posts before spending another slot, including across midnight
 // or when the original source changed. An unreadable uncertain post fails closed.
 async function recoverPosts(home, orca, env, now) {
@@ -225,10 +239,21 @@ async function recoverPosts(home, orca, env, now) {
       const e = initial.inbox[id]
       return e?.status !== 'pending' || e.snoozeUntil > now.getTime() || !sourceCurrent(home, initial, e, env, now) || mutedForDelivery(initial, e)
     })
-    if ((!entry.posting && !invalidBatch) || entry.status === 'delivered' || scanned.has(ids[0])) continue
+    if ((!entry.posting && !invalidBatch) || !['pending', 'stale'].includes(entry.status) || scanned.has(ids[0])) continue
     scanned.add(ids[0])
     const spec = deliverySpec(initial, entry, botId)
-    const ask = entry.item ? itemAsk(batchEvents(await itemEvents(orca, entry.item), spec), spec) : null
+    let events = []; let readError = null
+    if (entry.item) {
+      for (let attempt = 0; attempt < RECOVERY_ATTEMPTS; attempt++) {
+        try { events = await itemEvents(orca, entry.item); readError = null; break }
+        catch (error) { readError = error }
+      }
+    }
+    if (readError) {
+      updateState(home, s => closePost({ ...s, ...(s.deliveryReservation?.token === initial.deliveryReservation?.token && ids.includes(s.deliveryReservation?.id) ? { deliveryReservation: null } : {}) }, ids, entry.item, { status: 'unrecoverable', recoveryError: { attempts: RECOVERY_ATTEMPTS, at: now.getTime(), message: String(readError.message).slice(0, 1000) } }), env)
+      continue
+    }
+    const ask = entry.item ? itemAsk(batchEvents(events, spec), spec) : null
     if (ask && ask.id !== entry.askEvent) {
       const ids = entry.batch?.ids || [entry.id]
       const receipt = { id: entry.id, ids, item: entry.item, askEvent: ask.id, at: new Date(Number(ask.at)).toISOString() }
@@ -262,7 +287,12 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
   }
   seedLeadInbox(home, env, now)
   seedRetirementInbox(home, env, now)
-  if (recovered.length) return { status: 'delivered', recovered: true, ...recovered[0] }
+  if (recovered.length) {
+    // The caller may have reserved a different card before this older post
+    // was recovered. Release only that caller's unused token, never a sender.
+    if (token) updateState(home, s => s.deliveryReservation?.token === token && !s.deliveryReservation.running ? { ...s, deliveryReservation: null } : s, env)
+    return { status: 'delivered', recovered: true, ...recovered[0] }
+  }
   const reservation = token ? readState(home, env).deliveryReservation : prepareDelivery(home, env, now)
   if (!reservation || (token && reservation.token !== token) || !deliveryAwake(readState(home, env), now)) return { status: 'hold' }
   token = reservation.token
@@ -304,7 +334,7 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
     if (!ask || ask.id === entry.askEvent) {
       const shown = await orca.itemShow(item)
       if (['done', 'canceled'].includes(shown.item?.status)) {
-        updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], status: 'closed' } } }), env)
+        updateState(home, s => closePost(s, entry.batch?.ids || [entry.id], item, { status: 'closed' }), env)
         return { status: 'closed', id: entry.id, item }
       }
       // The complete event scan found no recoverable ask. Reconcile any prior

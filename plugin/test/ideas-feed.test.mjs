@@ -438,3 +438,131 @@ test('relevance errors identify the actual coverage job', async () => {
   const w = world()
   assert.throws(() => acknowledgeStudyContext(w.home, 'missing', w.env, 'ideas'), /ideas coverage changed/)
 })
+
+for (const mode of ['unreadable', 'deleted']) test(`${mode} uncertain post is quarantined after bounded reads; unrelated approvals and ordinary cards still deliver`, async () => {
+  const w = world(); const cards = write(w, idea('Lost first'), idea('Lost second')).ideas
+  const call = w.orca.call; let fail = true
+  w.orca.call = async args => { if (fail && args[2] === 'set') { fail = false; throw new Error('failed before posting') }; return call(args) }
+  await assert.rejects(deliverInbox({ ...w, now }), /failed before posting/)
+  const item = readState(w.home, w.env).inbox[cards[0].decision].item
+  const show = w.orca.itemShow; let reads = 0
+  if (mode === 'deleted') {
+    // Real Orca never reuses a deleted item number; keep the fake allocator past it.
+    w.orca.addItem(item + 1)
+    delete w.orca.state.items[item]; w.orca.state.missingItems.add(String(item))
+  }
+  w.orca.itemShow = async (...args) => {
+    if (Number(args[0]) === item) { reads++; if (mode === 'unreadable') throw new Error('access unavailable') }
+    return show(...args)
+  }
+  seedRetirement(w)
+  const approval = await deliverInbox({ ...w, now })
+  assert.equal(readState(w.home, w.env).inbox[approval.id].kind, 'retirement')
+  assert.equal(reads, 3)
+  for (const card of cards) {
+    const entry = readState(w.home, w.env).inbox[card.decision]
+    assert.equal(entry.status, 'unrecoverable')
+    assert.equal(entry.posting, null)
+    assert.equal(entry.recoveryError.attempts, 3)
+    assert.ok(existsSync(join(w.home, `mind/inbox/${card.decision}.md`)))
+  }
+  assert.equal(deliveryCount(w.home, readState(w.home, w.env), now), 0)
+  const ordinary = enqueueDecision(w.home, { kind: 'repair', subject: 'Unrelated repair', body: 'Review independently.' }, w.env, now)
+  const delivered = await deliverInbox({ ...w, now })
+  assert.equal(delivered.id, ordinary.id)
+  assert.equal(reads, 3)
+  const health = jobHealth(w.home, 'inbox-delivery', null, w.env)
+  assert.equal(health.status, 'source_failure')
+  assert.match(health.reason, new RegExp(`Item #${item} recovery failed after 3 attempts`))
+  assert.match(health.reason, /Other deliveries continue/)
+  assert.equal((await runPrecheck({ ...w, job: 'inbox-delivery', now: later })).run, false)
+  assert.equal((await deliverInbox({ ...w, now: later })).status, 'hold')
+  assert.equal(reads, 3, 'quarantined posts never trigger more reads or re-posts')
+})
+
+test('an unreadable uncertain post alone stops starting model sessions after quarantine', async () => {
+  const w = world(); write(w, idea())
+  const call = w.orca.call; let fail = true
+  w.orca.call = async args => { if (fail && args[2] === 'set') { fail = false; throw new Error('failed before posting') }; return call(args) }
+  await assert.rejects(deliverInbox({ ...w, now }), /failed before posting/)
+  let reads = 0
+  w.orca.itemShow = async () => { reads++; throw new Error('item unreadable') }
+  assert.equal((await runPrecheck({ ...w, job: 'inbox-delivery', now })).run, true)
+  assert.equal((await deliverInbox({ ...w, now })).status, 'hold')
+  for (let day = 1; day <= 4; day++) assert.equal((await runPrecheck({ ...w, job: 'inbox-delivery', now: new Date(now.getTime() + day * 86400000) })).run, false)
+  assert.equal(reads, 3)
+  assert.equal(jobHealth(w.home, 'inbox-delivery', null, w.env).status, 'source_failure')
+})
+
+test('transient item read failures recover within the bound without a duplicate ask', async () => {
+  const w = world(); write(w, idea())
+  const call = w.orca.call; let lose = true
+  w.orca.call = async args => { const result = await call(args); if (lose && args[2] === 'set') { lose = false; throw new Error('lost reply') }; return result }
+  await assert.rejects(deliverInbox({ ...w, now }), /lost reply/)
+  const show = w.orca.itemShow; let reads = 0
+  w.orca.itemShow = async (...args) => { if (++reads <= 2) throw new Error('temporary read failure'); return show(...args) }
+  assert.equal((await deliverInbox({ ...w, now })).recovered, true)
+  assert.equal(Object.values(w.orca.state.items).flat().filter(e => e.data.ask).length, 1)
+  assert.ok(Object.values(readState(w.home, w.env).inbox).every(e => e.status === 'delivered' && !e.recoveryError))
+})
+
+for (const status of ['done', 'canceled']) test(`a ${status} shared batch item closes every sibling without re-posting`, async () => {
+  const w = world(); const cards = write(w, idea('Closed first'), idea('Closed second')).ideas
+  const call = w.orca.call; let fail = true
+  w.orca.call = async args => { if (fail && args[2] === 'set') { fail = false; throw new Error('failed before posting') }; return call(args) }
+  await assert.rejects(deliverInbox({ ...w, now }), /failed before posting/)
+  const show = w.orca.itemShow
+  w.orca.itemShow = async (...args) => { const result = await show(...args); result.item.status = status; return result }
+  assert.equal((await deliverInbox({ ...w, now })).status, 'closed')
+  assert.ok(cards.every(c => readState(w.home, w.env).inbox[c.decision].status === 'closed'))
+  assert.equal((await deliverInbox({ ...w, now: later })).status, 'hold')
+  assert.equal(Object.values(w.orca.state.items).flat().filter(e => e.data.ask).length, 0)
+})
+
+test('a recovered post releases the callers unused token for another card, but not a foreign reservation', async () => {
+  const { prepareDelivery } = await import('../lib/inbox.mjs')
+  for (const callerOwnsToken of [true, false]) {
+    const w = world(); write(w, idea())
+    const call = w.orca.call; let lose = true
+    w.orca.call = async args => { const result = await call(args); if (lose && args[2] === 'set') { lose = false; throw new Error('lost reply') }; return result }
+    await assert.rejects(deliverInbox({ ...w, now }), /lost reply/)
+    const repair = enqueueDecision(w.home, { kind: 'repair', subject: 'Higher priority repair', body: 'Independent suggestion.' }, w.env, now)
+    const reservation = prepareDelivery(w.home, w.env, now)
+    assert.equal(reservation.id, repair.id)
+    const recovered = await deliverInbox({ ...w, now, ...(callerOwnsToken ? { token: reservation.token } : {}) })
+    assert.equal(recovered.recovered, true)
+    assert.equal(readState(w.home, w.env).deliveryReservation?.token || null, callerOwnsToken ? null : reservation.token)
+  }
+})
+
+test('empty Ideas control is read-only and zero-limit approval names every proactive card category', async () => {
+  const w = world(); const session = fakeSession(w)
+  mkdirSync(join(w.home, 'mind'), { recursive: true }); writeFileSync(join(w.home, 'mind/VERSION'), 'fixture')
+  w.orca.addItem(7)
+  const t = Object.fromEntries(allTools({ ...w, env: session.env, clock: () => now }).map(t => [t.name, t.handler]))
+  assert.equal((await t.ideas_control({ item: 7 })).no_change, true)
+  assert.equal(readState(w.home, w.env).approvals, undefined)
+  const request = await t.ideas_control({ item: 7, limit: 0 })
+  assert.match(request.context, /lead, proposal, repair and memory-removal cards/)
+  assert.match(request.context, /Owner action approvals and tools on request remain available/)
+})
+
+test('an idea created for a goal is already fenced when that goal closes before delivery', async () => {
+  const w = world()
+  updateState(w.home, s => ({ ...s, goals: { example: { status: 'active' } } }), w.env)
+  const c = write(w, { ...idea(), goal: 'example' }).ideas[0]
+  updateState(w.home, s => ({ ...s, goals: { example: { status: 'closed' } } }), w.env)
+  assert.equal((await deliverInbox({ ...w, now })).status, 'hold')
+  assert.equal(readState(w.home, w.env).inbox[c.decision].status, 'stale')
+  assert.equal(w.orca.calls.length, 0)
+})
+
+test('an unrecoverable post warning cannot hide a newer failed automation or missing report', () => {
+  const w = world()
+  updateState(w.home, s => ({ ...s, inbox: { lost: { id: 'lost', status: 'unrecoverable', item: 1, recoveryError: { attempts: 3 } } }, health: { 'inbox-delivery': { status: 'no_change', started: now.getTime(), finished: now.getTime() } } }), w.env)
+  for (const status of ['failed', 'completed']) {
+    const health = jobHealth(w.home, 'inbox-delivery', { status, startedAt: now.getTime() + 1000, error: 'Provider failure' }, w.env)
+    assert.equal(health.status, status === 'failed' ? 'failed_run' : 'missing_report')
+    assert.match(health.reason, /recovery failed after 3 attempts/)
+  }
+})
