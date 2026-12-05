@@ -29,7 +29,7 @@ function world(count = 1) {
  return { ...w,orca,reads,enable,change: value => { body=value },deny: code => { unavailable=code },count: value => { total=value } }
 }
 function bindRun(w,job,{manual=false}={}) {
- const id='fixture-job-session', automationId=`fixture-${job}`, facts=readState(w.home,w.env).health[job]
+ const id='fixture-job-session', automationId=`fixture-${job}`, facts=readState(w.home,w.env).health?.[job]
  w.orca.state.automations=w.orca.state.automations.filter(a=>a.id!==automationId)
  w.orca.state.automations.push({id:automationId,name:`orca-goals: ${job}`,bot:{botId:BOT_ID}})
  w.orca.automationRuns=async key=>key===automationId?[{id:'fixture-run',automationId,chatSessionId:id,status:'running',trigger:manual?'manual':'scheduled',...(!manual?{precheckResult:{stdout:JSON.stringify({precheck:{id:facts.id}})}}:{})}]:[]
@@ -406,9 +406,31 @@ test('manual source collection rejects another automation and scheduled rows wit
  }
  w.orca.automationRuns=original
  updateState(w.home,s=>({...s,health:{...s.health,'memory-upkeep':{...s.health['memory-upkeep'],metrics:{...s.health['memory-upkeep'].metrics,force:false}}}}),w.env)
+ const scheduledId=readState(w.home,w.env).health['memory-upkeep'].id
  const tools=Object.fromEntries(allTools({...bound,clock:()=>now}).map(t=>[t.name,t.handler]))
  await tools.source_signal_collect({job:'memory-upkeep'})
- assert.equal(readState(w.home,w.env).sourceSignals.checked,undefined,'a manual invocation cannot acknowledge a scheduled precheck')
- const {completionCheck}=await import('../lib/health.mjs')
- assert.throws(()=>completionCheck(w.home,'memory-upkeep',null,true,w.env),/source_signal_collect/)
+ const fresh=readState(w.home,w.env).health['memory-upkeep']
+ assert.notEqual(fresh.id,scheduledId,'a manual invocation must create its own forced precheck')
+ assert.equal(fresh.metrics.force,true)
+ assert.equal(readState(w.home,w.env).sourceSignals.checked['memory-upkeep'].precheckId,fresh.id)
+})
+
+test('Orca UI manual runs create their own forced precheck with no stored forced precheck',async()=>{
+ for(const job of SIGNAL_JOBS) for(const stored of ['none','scheduled']){
+  const w=world();w.enable()
+  if(stored==='scheduled') await runPrecheck({...w,job,now})
+  const previous=readState(w.home,w.env).health?.[job]?.id
+  const bound=bindRun(w,job,{manual:true})
+  const tools=Object.fromEntries(allTools({...bound,clock:()=>now}).map(t=>[t.name,t.handler]))
+  const result=await tools.source_signal_collect({job})
+  const fresh=readState(w.home,w.env).health[job]
+  assert.notEqual(fresh.id,previous);assert.equal(fresh.metrics.force,true)
+  assert.equal(readState(w.home,w.env).sourceSignals.checked[job].precheckId,fresh.id)
+  assert.equal((await tools.source_signal_collect({job})).batch,result.batch)
+  assert.equal(readState(w.home,w.env).health[job].id,fresh.id,'retry does not create another precheck')
+  const batch=tools.digest_read({job})
+  for(const chunk of batch.chunks){tools.digest_read({job,batch:batch.id,chunk:chunk.id});tools.digest_consume({job,batch:batch.id,chunk:chunk.id})}
+  await tools.run_report({job,status:'ok',no_change:true,summary:'Reviewed synthetic source input.',coverage_batch:batch.id})
+  assert.notEqual(readState(w.home,w.env).health[job].status,'blocked')
+ }
 })
