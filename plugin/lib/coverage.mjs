@@ -100,7 +100,7 @@ export function maintainCoverage(home, env = process.env, { now = Date.now(), li
   collectGarbage(home, env, previouslyReferenced)
 }
 
-export function archiveSources(home, sessions, env = process.env, job = null, { now = Date.now(), limits = COVERAGE_LIMITS } = {}) {
+export function archiveSources(home, sessions, env = process.env, job = null, { now = Date.now(), limits = COVERAGE_LIMITS, admit = null } = {}) {
   if (job !== null) jobName(job)
   collectGarbage(home, env)
   const previous = readState(home, env).coverage || {}
@@ -129,7 +129,7 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
       const body = JSON.stringify({ text: message.text }) + '\n'
       const archive = digest(JSON.stringify(message.text))
       bodies.set(archive, body)
-      entries[id] = { id, title: typeof session.title === 'string' ? session.title.slice(0, 240) : null, role: message.role, chat: session.kind === 'legacy-digest' ? null : session.id, reference: session.reference || `chat:${session.id}`, onlyJob, capturedFor: job, at: eventAt ?? activityAt ?? archiveAt ?? 0, eventAt, activityAt, archiveAt, timeBasis, order, length: message.text.length, provenance: provenance(message, session), hash: archive, hashEncoding: 'json-string', archive, bytes: Buffer.byteLength(body), retainedAt: now }
+      entries[id] = { id, title: typeof session.title === 'string' ? session.title.slice(0, 240) : null, role: message.role, chat: session.kind === 'legacy-digest' ? null : session.id, reference: session.reference || `chat:${session.id}`, onlyJob, ...(session.sourceSignal ? { sourceSignal: true, signalBotId: session.signalBotId } : {}), capturedFor: job, at: eventAt ?? activityAt ?? archiveAt ?? 0, eventAt, activityAt, archiveAt, timeBasis, order, length: message.text.length, provenance: provenance(message, session), hash: archive, hashEncoding: 'json-string', archive, bytes: Buffer.byteLength(body), retainedAt: now }
     }
   }
   const collected = sessions.collected || sessions.map(s => ({ chat: s.id, activity: s.lastActivityAt || s.messages.reduce((at, m) => Math.max(at, m.at || 0), 0), limited: s.limited === true, gapReason: s.gapReason }))
@@ -137,9 +137,11 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
     if (c.limited) gaps[c.chat] = { ...gaps[c.chat], chat: c.chat, at: c.activity, observedAt: now, reason: c.gapReason || gaps[c.chat]?.reason || 'Orca reported that this history read was truncated.' }
     else completed.add(c.chat)
   }
+  if (admit && !admit(readState(home, env), entries)) throw new Error('source signal publication fenced or cache capacity reached')
   const accepted = boundedCoverage({ ...previous, sources: { ...(previous.sources || {}), ...entries } }, now, limits)
   for (const source of Object.values(accepted.sources)) if (bodies.has(source.archive)) writeInHome(home, sourcePath(source.archive), bodies.get(source.archive), env)
   updateState(home, s => {
+    if (admit && !admit(s, entries)) throw new Error('source signal publication fenced or cache capacity reached')
     const coverage = s.coverage || {}
     const collections = { ...(coverage.collections || {}) }
     if (job) collections[job] = { ...(collections[job] || {}), ...Object.fromEntries(collected.map(c => [c.chat, c.activity])) }
@@ -163,6 +165,7 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
 }
 
 function sourceText(home, metadata) {
+  if (metadata?.sourceSignal && metadata.signalBotId !== readJson(join(home,'bot.json'),{})?.id) throw new Error('connected source belongs to another bot identity')
   if (!metadata || !/^[a-f0-9]{64}$/.test(metadata.archive)) throw new Error('coverage source is missing or changed')
   const blob = readJson(join(home, sourcePath(metadata.archive)), null)
   const source = typeof blob?.text === 'string' ? { ...metadata, text: blob.text } : blob?.messages?.[metadata.index]
@@ -392,7 +395,7 @@ export function hasPendingCoverage(home, job, env = process.env) {
 export function pendingCoverageState(state, job) {
   const coverage = state.coverage
   const progress = coverage?.jobs?.[job]
-  if (!progress) return false
+  if (!progress) return Object.values(coverage?.sources || {}).some(source => source.sourceSignal && source.onlyJob === job)
   if (Object.values(coverage.recovery || {}).some(g => !g.onlyJob || g.onlyJob === job)) return true
   return Object.values(coverage.sources || {}).some(source => (source.onlyJob ? source.onlyJob === job : source.at > progress.since) && (progress.offsets[source.id] || 0) < source.length)
 }

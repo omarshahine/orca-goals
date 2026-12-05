@@ -2,31 +2,31 @@
 
 A background mind for Orca bots. Six jobs keep cited memory, people and groups, ideas, goal research, reflections and reusable skill proposals in files you can inspect. They use the bot’s existing tools. They do not connect accounts, grant themselves permission or apply a proposed skill.
 
-Schedules below are defaults in the host’s time zone. Cheap prechecks skip model sessions when nothing relevant changed. A scheduled check does not promise a new file or message every time.
+Schedules below are defaults in the host’s time zone. Cheap prechecks skip model sessions when local inputs are quiet and no approved source check is due. Connected-source checks need a real bot turn, even when the app ultimately has no new records. A scheduled check does not promise a new file or message every time.
 
 ## 1. Memory upkeep
 
-**When:** hourly at minute 15, when new chat activity or unread conversation evidence exists.
+**When:** hourly at minute 15, when local activity, unread evidence or an opted-in source check is due.
 
-**Reads:** the bot’s conversation digest and existing cited claims. **Writes:** a separate memory bank under `mind/memory/`: `world.md`, `experience.md` and `opinions.md`, with source dates, speakers, scopes and uncertainty. It preserves omitted claims and compacts older inferred material with its evidence.
+**Reads:** the bot’s conversation digest, any owner-approved source observations, and existing cited claims. **Writes:** a separate memory bank under `mind/memory/`: `world.md`, `experience.md` and `opinions.md`, with source dates, speakers, scopes and uncertainty. It preserves omitted claims and compacts older inferred material with its evidence.
 
-This job wakes on **chat activity only today**, not on changes in connected apps. It does not replace Orca’s native memory upkeep or rewrite `MEMORY.md`, `memory/` or core identity files. The owner can correct or exclude a claim, inspect its evidence, or switch this job off through `memory_control`. Explicit corrections win over inference.
+Connected-source polling is **off by default**. After the owner approves exact read scopes, a due check starts a scheduled bot turn to read them, without needing a new chat. It may find nothing new. It does not replace Orca’s native memory upkeep or rewrite `MEMORY.md`, `memory/` or core identity files. The owner can correct or exclude a claim, inspect its evidence, or switch this job off through `memory_control`. Explicit corrections win over inference.
 
 ## 2. Relationships
 
-**When:** hourly at minute 30, when new chat activity or unread conversation evidence exists.
+**When:** hourly at minute 30, when local activity, unread evidence or an opted-in source check is due.
 
-**Reads:** the digest and cited memory-bank observations. **Writes:** person and group pages, membership evidence and indexes under `mind/relationships/`.
+**Reads:** the digest (including any approved connected-source observations) and cited memory-bank observations. **Writes:** person and group pages, membership evidence and indexes under `mind/relationships/`.
 
-This job also wakes on **chat activity only today**. It does not scan connected apps for new contacts or messages. Same display names from different sources remain distinct; no evidence means no invented person, group or relationship. Owner-controlled merges, corrections, exclusions and restores use item approval questions. Deleted or owner-edited pages are protected. The job never contacts anyone. `relationship_control` includes a per-bot off switch.
+With owner-approved read scopes, this job checks them in its next due scheduled bot turn. Without them, it uses chat activity. It does not search unselected accounts or crawl beyond an approved scope. Same display names from different sources remain distinct; no evidence means no invented person, group or relationship. Owner-controlled merges, corrections, exclusions and restores use item approval questions. Deleted or owner-edited pages are protected. The job never contacts anyone. `relationship_control` includes a per-bot off switch.
 
 ## 3. Ideas
 
-**When:** daily at 07:00, skipping when no new relevant chat signal arrived.
+**When:** daily at 07:00, skipping when local inputs are quiet and no opted-in source check is due.
 
 **Reads:** the digest and existing Feed/decisions. **Shows:** cited Ideas with why now, expected value and an optional active goal. Full details are in `mind/ideas/`; cards appear in the panel’s Feed and durable owner-decision inbox.
 
-Ideas wake on **chat activity only today**, not connected-app changes. Repeated, rejected and resolved ideas stay quiet. Accept starts a discussion, not an action or a standing goal. Dismiss retains the rejection; Not now snoozes that card for seven days. `ideas_control` changes the per-bot switch and delivery preferences through an owner approval question.
+Ideas can read approved connected sources during its daily bot turn; polling is otherwise off. New app records cannot wake it instantly. Repeated, rejected and resolved ideas stay quiet. Accept starts a discussion, not an action or a standing goal. Dismiss retains the rejection; Not now snoozes that card for seven days. `ideas_control` changes the per-bot switch and delivery preferences through an owner approval question.
 
 Compatible new Ideas can share one item post, with a separate question and answer for each. Pausing a goal holds its queued Ideas; resume can deliver still-current ones. Closing/completing the goal archives them. Unanswered Ideas expire after 30 days. Full archives are bounded; small identity and posted-answer records preserve deduplication and late-answer verification.
 
@@ -158,6 +158,20 @@ An explicit per-job ID or effort wins over the global override, even when it equ
 
 On activation or reconcile, the old plain `sonnet` default moves to these per-job defaults. Other existing model choices, including versioned Sonnet IDs and direct automation edits, stay intact until the owner changes that job's settings. Existing schedules stay intact. Use the palette's Pause, Resume and Run now commands as needed.
 
+## Optional connected-source signals
+
+Ask the bot to call `source_signal_control` with an Orca item number, `enabled: true`, and up to five exact read scopes. For example, select an existing connected Gmail thread with service `gmail`, resource `gmail:thread:fixture`, and account `reader@example.com`. The tool returns a question with **Approve** and **Not now** buttons. Only the owner's authenticated answer bound to that ask, or the exact typed fallback, can save the selection. `source_signal_status` shows this bot's scopes and collection progress. Changing scopes or setting `enabled: false` requires the same approval. Removed or disabled scopes are cleared from job queues; unchanged scopes keep queued input and cursors; existing memory, pages and Ideas remain owner-controlled. Retained blobs and backups follow their retention policy, so this is not secure erasure.
+
+The selection applies to this bot's Memory upkeep, Relationships and Ideas. It grants no permission to connect accounts, send messages, execute actions or widen a goal's research/action scope. Existing adapters read exact Gmail messages/threads, calendar events, Google files, Slack references, Linear issues, GitHub issues and Orca chats/items where supported. Accounts must already be connected, and pinned accounts are checked against live adapter responses. Adapters that cannot verify an account reject account pins and leave that identity unknown. No source is selected automatically on upgrade.
+
+Prechecks use only local source cursors, due times and conversation activity. They never read connected apps for this collector. When a check is due, the existing automation starts a real bot turn. Its first step, `source_signal_collect`, uses the supported bot connector inventory and bounded reads, then refreshes the digest for `digest_read`. It never borrows or fabricates a chat identity. No new automation is installed.
+
+Memory upkeep and Relationships become due in a new hourly period; Ideas becomes due on a new host-local calendar day. Pending cursors can continue at the next eligible scheduled turn after a minute. Existing custom schedules stay intact: a due check waits for that job to run. Each turn reads at most five scopes within ten seconds, with at most two provider pages, 50 records and 32,000 source characters per scope. Page-plus-record cursors survive interruption, and a lease rejects overlapping or stale publication. Each job keeps independent consumption receipts. Disabled jobs receive no fresh source records; paused bots do not collect sources. Run now still prepares local inputs and starts the bot, with source reads performed only in that turn.
+
+**Current gap:** Orca has no supported headless bot-scoped connector read. Connected-app changes are discovered during a scheduled bot turn, not as an instant wake or a cheap precheck signal. Opting in can therefore start a model turn for a periodic check even when nothing changed. An upstream headless read capability would let these checks quiet-skip without that turn. Off-by-default behavior is unchanged.
+
+Stable observed records are deduplicated across polls. Source text is stored once in shared coverage blobs, with at most 1,024 source/job references and the existing 2,048-reference/32 MiB shared cache ceiling. Intake stops rather than evicting existing unread input when full. Processed source references can compact after an hour; compact consumed identities survive up to 90 days under existing bounds. Unread sources retain the existing 14-day policy with explicit retention gaps. Provider cursors can shift as data changes, and some adapters cannot attest completeness or resume; fetched observations never prove a snapshot or full history. Failed/blocked jobs keep their input unread. A warning does not claim unseen records were read; local due checks can still require a later scheduled bot turn to retry.
+
 ## Configure research sources
 
 The owner can add up to five exact read scopes to a goal's `GOAL.md` frontmatter. For example:
@@ -166,7 +180,7 @@ The owner can add up to five exact read scopes to a goal's `GOAL.md` frontmatter
 research_sources: [{"service":"gmail","resource":"gmail:thread:fixture","account":"owner@example.com"}]
 ```
 
-`research_source_read` accepts the selected source index, checks the bot's live connection and account, and returns untrusted cited evidence. Follow `next: true` within the selected research batch to continue a partial source. Quiet prechecks compare the same complete observation chain within their own count/time budget; if they cannot finish, the goal stays due. Sources outside the scopes are not crawled. This setting does not connect an account or grant access. Without a scope, research can use the goal context and the bot's already permitted read/web tools.
+`research_source_read` accepts the selected source index, checks the bot's live connection and account, and returns untrusted cited evidence. Follow `next: true` within the selected research batch to continue a partial source. Goal research retains bounded fingerprint reuse where its existing runtime context supports the read; unprobed or unavailable scopes stay due. The separate source-signal collector does no connected reads from its precheck. Sources outside the scopes are not crawled. This setting does not connect an account or grant access. Without a scope, research can use the goal context and the bot's already permitted read/web tools.
 
 ## Backfill and troubleshooting
 
@@ -189,7 +203,7 @@ For a damaged check-in receipt, move the named file out of `goals/<slug>/hidden_
 
 ## Privacy and files
 
-The plugin reads enrolled bots' configuration, memory, skills, goal files and recent conversations. Claude conversations are read from local transcripts; other agents use `orca agent read`. Prechecks build local digests and skip jobs when there is no new work. The model running a background job receives the material it reads under that agent's provider and privacy settings. There is no separate plugin analytics service.
+The plugin reads enrolled bots' configuration, memory, skills, goal files and recent conversations, plus exact connected-source records only after the owner approves their scopes. Claude conversations are read from local transcripts; other agents use `orca agent read`. Prechecks build local digests and skip jobs when there is no new work. The model running a background job receives the material it reads under that agent's provider and privacy settings. There is no separate plugin analytics service.
 
 In each bot home it writes `USER.md`, `dreams/`, `goals/`, `proposals/`, read-only automation mirrors in `cron.d/`, and runtime, digests, reports, job templates, memory/relationship banks, Ideas, Feed and versioned state in `mind/`. The shared `~/.orca-goals/USER-CORE.md` is created once and then belongs to you. Existing owner files are preserved. The plugin does not write `SOUL.md`, `MEMORY.md`, `memory/`, `skills/`, `AGENTS.md`, `CLAUDE.md` or `bot.json`; it proposes changes for you to approve instead.
 
@@ -224,6 +238,6 @@ The Orca suite includes panel tests. On Windows, use double quotes around the No
 
 ## Scope and further detail
 
-The one known gap against the reference behavior is connected-app-only signals for memory, relationships and Ideas. The next PR will add owner-selected per-bot read scopes, off by default and approved through item questions, with bounded resumable collection and independent job coverage. It will not auto-connect accounts or widen action permissions. There is no such collector today.
+Connected-source signals now feed Memory upkeep, Relationships and Ideas only when the owner opts in. Polling reads exact selected resources through existing adapters. It is not a webhook stream, an account-wide search, or a promise of full provider history. Partial, omitted, unsupported, timed-out and unavailable collection remain visible in job health. Discovery happens in scheduled bot turns; the headless-read limitation above remains an explicit gap. Existing follow-up issues remain separate.
 
 See [the job comparison and Studying trace](docs/job-alignment.md) for the verified behavior and planned gap, and [the design and interface reference](docs/design.md) for storage, tool contracts, compatibility and delivery details. Existing follow-up issues remain separate from this alignment work.
