@@ -81,3 +81,12 @@ export const pausedBot: Overview = {
   awaiting: 0,
   at: 0
 }
+
+export const inboxBot: Overview = {
+  ...pendingBot,
+  bots: pendingBot.bots.map(b => ({
+    ...b,
+    leads: (b.leads || []).map(l => ({ ...l, snoozed: true, snoozeUntil: new Date('2026-12-11T08:00:00').getTime() })),
+    decisions: [{ id: 'synthetic-decision', kind: 'repair', title: 'Review an example interaction', status: 'delivered', item: 42, snoozeUntil: null }]
+  }))
+}

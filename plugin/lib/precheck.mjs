@@ -9,10 +9,12 @@ import { readState, updateState } from './state.mjs'
 import { goalItems, publishAllGoalStatus, readGoal } from './tools/goals.mjs'
 import { leadRecords, publishLeads } from './tools/study.mjs'
 import { trackedPrecheck } from './health.mjs'
+import { deliveryDue } from './inbox.mjs'
+import { seedDecisionInbox } from './tools/inbox.mjs'
 
 // Jobs gated on chat activity, each with its own watermark and digest.
 export const ACTIVITY_JOBS = ['dream', 'study', 'skill-review']
-export const JOBS = [...ACTIVITY_JOBS, 'goal-checkin']
+export const JOBS = [...ACTIVITY_JOBS, 'goal-checkin', 'inbox-delivery']
 
 // The weekly job reads one week of chats at most, even on its first run.
 export const LOOKBACK_MS = { 'skill-review': 7 * 86400000 }
@@ -85,6 +87,11 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
 
   const automations = await orca.listAutomations()
   const mirrors = writeMirrors(home, botId, automations, { goalItems: goalItems(home, env), env })
+  if (job === 'inbox-delivery') {
+    seedDecisionInbox(home, env, now)
+    const run = deliveryDue(home, env, now)
+    return { run, reason: run ? 'owner decisions ready for delivery' : 'no deliverable owner decisions in this window', mirrors }
+  }
   // Re-render the projections from the newest state, so a copy left stale by
   // a crashed writer is repaired at the next run.
   try {

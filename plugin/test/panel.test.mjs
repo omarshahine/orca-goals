@@ -9,6 +9,7 @@ import { apply, plan } from '../lib/enroll.mjs'
 import { writeInHome } from '../lib/files.mjs'
 import { botOverview, overview, readPanelLeads, statusFor } from '../lib/overview.mjs'
 import { updateState } from '../lib/state.mjs'
+import { enqueueDecision } from '../lib/inbox.mjs'
 import { allTools } from '../lib/tools/index.mjs'
 import activate, { deactivate } from '../worker.mjs'
 import { fakeHost, fakeOrca, fakeSession, fakeWorld, withApproval } from './helpers.mjs'
@@ -16,6 +17,18 @@ import { fakeHost, fakeOrca, fakeSession, fakeWorld, withApproval } from './help
 const pluginRoot = fileURLToPath(new URL('..', import.meta.url))
 const R2 = ['AGENTS.md', 'CLAUDE.md', 'bot.json', 'SOUL.md', 'MEMORY.md', 'skills/example/SKILL.md']
 const fingerprint = (home) => Object.fromEntries(R2.map((f) => [f, createHash('sha256').update(readFileSync(join(home, f))).digest('hex') + statSync(join(home, f)).mtimeMs]))
+
+test('snoozed leads stay visible without counting as fresh requests, alongside queued decisions', () => {
+  const w = fakeWorld()
+  const now = new Date('2026-12-04T10:00:00')
+  updateState(w.home, s => ({ ...s, leads: { example: { id: 'example', statement: 'Example lead', kind: 'project', confidence: 'high', evidence: ['[chat:example 2026-12-04]'], confirmIf: 'Repeated', rejectIf: 'One-off', status: 'open', snoozeUntil: now.getTime() + 86400000 } } }), w.env)
+  enqueueDecision(w.home, { kind: 'repair', subject: 'Review an interaction', body: 'An example to review.' }, w.env, now)
+  const view = botOverview(w.bot, { env: w.env, now })
+  assert.equal(view.leads.length, 1)
+  assert.equal(view.leads[0].snoozed, true)
+  assert.equal(view.decisions[0].title, 'Review an interaction')
+  assert.equal(view.awaiting, 1)
+})
 
 async function enrolled() {
   const w = fakeWorld()
@@ -65,7 +78,7 @@ test('a bot with a pending lead, a proposal and a goal without an item (real goa
   assert.equal(o.dream.date, '2026-11-30')
   assert.doesNotMatch(o.dream.markdown, /orca-goals: copy of/)
   assert.equal(o.studying, '# Studying\n')
-  assert.deepEqual(o.jobs.map((j) => [j.name, j.enabled]), [['orca-goals: dream', true], ['orca-goals: study', true], ['orca-goals: skill-review', true]])
+  assert.deepEqual(o.jobs.map((j) => [j.name, j.enabled]), [['orca-goals: dream', true], ['orca-goals: study', true], ['orca-goals: skill-review', true], ['orca-goals: inbox-delivery', true]])
   assert.equal(o.lastRuns.dream.status, 'ok')
   const s = statusFor(overview([bot, 'Nobody']))
   assert.deepEqual([s.text, s.tone], ['Mind 4', 'accent'])
@@ -91,17 +104,17 @@ test('panel requests: overview refreshes mirrors and the status bar, pause and r
   const o = await requests['mind.overview']({})
   assert.deepEqual(o.bots.map((b) => [b.bot, b.ok]), [['Testbot', true], ['Ghost', false]])
   assert.ok(existsSync(join(home, 'cron.d/other-1.yaml')), 'panel open refreshes cron.d (KTD8)')
-  assert.equal(o.bots[0].jobs.length, 4)
+  assert.equal(o.bots[0].jobs.length, 5)
   assert.equal(status.at(-1).id, 'awaiting')
   assert.equal(status.at(-1).text, 'Mind 1')
 
   const r = await requests['mind.pause']({ bot, paused: true })
-  assert.deepEqual(r, { paused: true, automations: 3 })
-  assert.deepEqual(orca.state.automations.map((a) => [a.id, a.enabled]), [['auto-1', false], ['auto-2', false], ['auto-3', false], ['other-1', true]])
+  assert.deepEqual(r, { paused: true, automations: 4 })
+  assert.deepEqual(orca.state.automations.map((a) => [a.id, a.enabled]), [['auto-1', false], ['auto-2', false], ['auto-3', false], ['auto-4', false], ['other-1', true]])
   assert.equal(botOverview(bot).paused, true)
   assert.deepEqual(posts, [{ event: 'mind.changed', payload: { bot } }])
   await requests['mind.pause']({ bot, paused: false })
-  assert.deepEqual(orca.state.automations.map((a) => a.enabled), [true, true, true, true])
+  assert.deepEqual(orca.state.automations.map((a) => a.enabled), [true, true, true, true, true])
 
   await requests['mind.run']({ bot, job: 'skill-review' })
   assert.deepEqual(orca.calls.at(-1), ['automations', 'run', 'auto-3'])
@@ -126,6 +139,6 @@ test('a paused bot: reconcile creates a missing job disabled, and the panel show
   assert.equal(created.enabled, false)
   const o = await requests['mind.overview']({})
   assert.equal(o.bots[0].paused, true)
-  assert.deepEqual(o.bots[0].jobs.map((j) => j.enabled), [false, false, false])
+  assert.deepEqual(o.bots[0].jobs.map((j) => j.enabled), [false, false, false, false])
   assert.ok(existsSync(join(home, 'mind/state')))
 })

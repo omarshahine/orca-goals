@@ -29,8 +29,8 @@ function cap(text) {
 
 // Leads come from the bot's versioned state (U9, lib/tools/study.mjs), the
 // record LEADS.md is projected from. An open lead still waits for the owner.
-export function readPanelLeads(home, env = process.env) {
-  return readLeads(home, env).map((l) => ({ id: l.id, title: l.statement, status: l.status, confidence: l.confidence, open: l.status === 'open' }))
+export function readPanelLeads(home, env = process.env, now = new Date()) {
+  return readLeads(home, env).map((l) => ({ id: l.id, title: l.statement, status: l.status, confidence: l.confidence, open: l.status === 'open', snoozeUntil: l.snoozeUntil || null, snoozed: l.snoozeUntil > now.getTime() }))
 }
 
 // Goals: the state record joined with the owner's GOAL.md (U8, lib/tools/goals.mjs).
@@ -116,12 +116,14 @@ export function botOverview(bot, { env = process.env, now = new Date(), expected
   let leads = []
   let goals = []
   try {
-    leads = readPanelLeads(home, env).filter((l) => l.open)
+    leads = readPanelLeads(home, env, now).filter((l) => l.open)
     goals = readGoals(home, env).filter((g) => g.status === 'active')
   } catch {}
   const proposals = pendingProposals(home)
   const today = localDate(now)
-  const awaiting = leads.length + proposals.length + goals.filter((g) => g.noItem).length
+  const decisions = Object.values(state.inbox || {}).filter(e => ['pending', 'delivered'].includes(e.status) && !['lead', 'proposal'].includes(e.source?.kind))
+    .map(e => ({ id: e.id, kind: e.kind, title: e.subject, status: e.status, item: e.item || null, snoozeUntil: e.snoozeUntil || null }))
+  const awaiting = leads.filter(l => !l.snoozed).length + proposals.length + goals.filter((g) => g.noItem).length + decisions.filter(e => !e.snoozeUntil || e.snoozeUntil <= now.getTime()).length
   return {
     bot,
     ok: true,
@@ -135,9 +137,10 @@ export function botOverview(bot, { env = process.env, now = new Date(), expected
     leads,
     goals,
     proposals,
+    decisions,
     jobs: jobsWithRuns(home, env),
     lastRuns: lastRuns(home),
-    messagedToday: existsSync(join(home, 'mind', 'messages', `${today}.sent`)),
+    messagedToday: Boolean(state.deliveryReceipts?.[today] || existsSync(join(home, 'mind', 'messages', `${today}.sent`))),
     awaiting,
   }
 }

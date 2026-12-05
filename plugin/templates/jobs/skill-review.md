@@ -33,7 +33,7 @@ Most weeks there is nothing to propose. That is a good outcome; do not invent on
    To improve a live skill, propose it under the same name; the proposal notes it would replace the live one.
 2. When the owner has already said yes or no in a chat to an earlier proposal and it is not yet recorded, record it with `proposal_decide`, quoting their words. Record `applied` only if the skill is already in `skills/<name>/SKILL.md`. Never copy a proposal into `skills/` yourself during this run.
 3. Last, `run_report` with job `skill-review`, your status and a short summary that names each proposal.
-   - Add `message` (kind `proposal`) only when you wrote a new proposal this run. If the answer is `send`, run the returned `command` once in the shell the answer names (`shell`: bash, or PowerShell on Windows). If it is `hold`, send nothing; the proposal waits in the panel.
+   - Proposals enter the durable owner-decision inbox automatically. Add `message` (kind `proposal`) only when you wrote a new proposal this run. If the answer is `send`, run the returned `command` once in the shell the answer names (`shell`: bash, or PowerShell on Windows). If it is `hold`, send nothing; the proposal waits in the panel and inbox for daytime delivery. Never apply it automatically.
 
 ## Never
 

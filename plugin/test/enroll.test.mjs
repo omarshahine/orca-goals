@@ -29,13 +29,14 @@ test('a dry plan changes nothing and lists the outside commands', async () => {
   assert.deepEqual(readdirSync(home).sort(), before)
   assert.equal(orca.calls.length, 0)
   const cmds = outsideCommands(p, 'darwin')
-  assert.equal(cmds.length, 4)
+  assert.equal(cmds.length, 5)
   assert.match(cmds[0], /^orca automations create --name 'orca-goals: dream' --bot Testbot --trigger 'FREQ=DAILY;BYHOUR=4;BYMINUTE=0' .*--runs-in new --results-to none --model sonnet --effort medium$/)
   assert.match(cmds[1], /^orca automations create --name 'orca-goals: study' --bot Testbot --trigger 'FREQ=DAILY;BYHOUR=4;BYMINUTE=30' .*--job study' --runs-in new --results-to none --model sonnet --effort medium$/)
   assert.match(cmds[2], /^orca automations create --name 'orca-goals: skill-review' --bot Testbot --trigger 'FREQ=WEEKLY;BYDAY=SU;BYHOUR=5;BYMINUTE=0' .*--precheck '.*--job skill-review' --runs-in new --results-to none --model sonnet --effort medium$/)
+  assert.match(cmds[3], /--name 'orca-goals: inbox-delivery'.*--trigger 'FREQ=DAILY;BYHOUR=8;BYMINUTE=5'/)
   // POSIX quoting of a Windows home path (a test on a Windows host) nests quotes.
-  if (process.platform !== 'win32') assert.match(cmds[3], /^orca bot tools add '\/usr\/local\/bin\/node .*mind\/bin\/mcp\.mjs --bot Testbot' --name orca-goals --bot Testbot$/)
-  else assert.match(cmds[3], /^orca bot tools add .*mcp\.mjs.* --bot Testbot' --name orca-goals --bot Testbot$/)
+  if (process.platform !== 'win32') assert.match(cmds[4], /^orca bot tools add '\/usr\/local\/bin\/node .*mind\/bin\/mcp\.mjs --bot Testbot' --name orca-goals --bot Testbot$/)
+  else assert.match(cmds[4], /^orca bot tools add .*mcp\.mjs.* --bot Testbot' --name orca-goals --bot Testbot$/)
 })
 
 test('enroll builds the layout, runtime, templates and proposals without touching R2 files (F1)', async () => {
@@ -53,7 +54,7 @@ test('enroll builds the layout, runtime, templates and proposals without touchin
   assert.match(readFileSync(join(home, 'proposals/soul/2026-11-30-enroll-soul-line.md'), 'utf8'), new RegExp(SOUL_LINE.slice(0, 40).replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')))
   assert.ok(existsSync(userCorePath()))
   assert.deepEqual(fingerprint(home), before)
-  assert.equal(readdirSync(join(home, 'cron.d')).length, 3)
+  assert.equal(readdirSync(join(home, 'cron.d')).length, 4)
   assert.match(readFileSync(join(home, 'mind/jobs/skill-review.md'), 'utf8'), /You are Testbot/)
   const [a, b] = orca.state.automations
   assert.equal(a.precheck, `/usr/local/bin/node ${join(home, 'mind/bin/precheck.mjs')} --bot Testbot --job dream`)
@@ -66,7 +67,7 @@ test('enroll twice creates one automation per job and one MCP entry', async () =
   const orca = fakeOrca()
   await enroll(bot, orca)
   const p2 = await enroll(bot, orca)
-  assert.deepEqual(orca.state.automations.map((a) => a.name), ['orca-goals: dream', 'orca-goals: study', 'orca-goals: skill-review'])
+  assert.deepEqual(orca.state.automations.map((a) => a.name), ['orca-goals: dream', 'orca-goals: study', 'orca-goals: skill-review', 'orca-goals: inbox-delivery'])
   assert.equal(orca.state.tools.own.length, 1)
   assert.deepEqual(outsideCommands(p2), [])
 })
@@ -80,8 +81,8 @@ test('reconcile recreates a deleted automation and repairs a drifted precheck', 
   assert.equal(p.steps.find((s) => s.kind === 'edit-automation').args[3], '--precheck')
   orca.state.automations.length = 0
   p = await enroll(bot, orca)
-  assert.equal(p.steps.filter((s) => s.kind === 'create-automation').length, 3)
-  assert.equal(orca.state.automations.length, 3)
+  assert.equal(p.steps.filter((s) => s.kind === 'create-automation').length, 4)
+  assert.equal(orca.state.automations.length, 4)
 })
 
 test('existing USER.md, USER-CORE.md and an applied SOUL line are kept', async () => {
@@ -134,12 +135,12 @@ test('pause disables and resume enables, never deletes (KTD11)', async () => {
   const { home, bot } = fakeWorld()
   const orca = fakeOrca()
   await enroll(bot, orca)
-  assert.deepEqual(await setPaused({ bot, orca, paused: true }), ['auto-1', 'auto-2', 'auto-3'])
-  assert.deepEqual(orca.state.automations.map((a) => a.enabled), [false, false, false])
+  assert.deepEqual(await setPaused({ bot, orca, paused: true }), ['auto-1', 'auto-2', 'auto-3', 'auto-4'])
+  assert.deepEqual(orca.state.automations.map((a) => a.enabled), [false, false, false, false])
   assert.equal(readState(home).paused, true)
   await setPaused({ bot, orca, paused: false })
-  assert.deepEqual(orca.state.automations.map((a) => a.enabled), [true, true, true])
-  assert.equal(orca.state.automations.length, 3)
+  assert.deepEqual(orca.state.automations.map((a) => a.enabled), [true, true, true, true])
+  assert.equal(orca.state.automations.length, 4)
 })
 
 test('run now writes the digest first, then runs the automation', async () => {

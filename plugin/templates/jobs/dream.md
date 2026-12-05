@@ -27,6 +27,7 @@ Before your first tool call, discover the orca-goals tools and load each tool's 
 4. Last, `run_report` with job `dream`, your status and a short summary.
    Use `no_change: true` only after reviewing the evidence and deciding the required artifacts need no changes. An `ok` report otherwise requires fresh dream and USER writes. Minimal no-change call: `run_report({"job":"dream","status":"ok","summary":"No new evidence requiring an update.","no_change":true})`.
    - A MEMORY.md line that looks stale or wrong goes in `forget` as its exact text. Never edit or remove MEMORY.md lines yourself.
+   - Memory-removal suggestions and proposals enter a durable decision inbox. An overnight hold is delivered later by the daytime inbox job; do not post a separate message or apply the suggestion. The delivery command records the receipt and shares the one-per-day allowance with all jobs and chat nudges.
    - Add `message` only for a lead to confirm, a proposal to approve or an interaction to repair, and only if it is new and worth the owner's attention today. If the answer is `send`, run the returned `command` once in the shell the answer names (`shell`: bash, or PowerShell on Windows). If it is `hold`, send nothing.
 
 ## Never

@@ -40,7 +40,7 @@ function walk(dir) {
 // The runtime copied into mind/: every .mjs under bin/ and lib/ plus the GOAL
 // template, as [path in the home, source] pairs in a stable order.
 export function runtimeFiles(pluginRoot) {
-  const code = [...walk(join(pluginRoot, 'bin')), ...walk(join(pluginRoot, 'lib'))].map((src) => [join('mind', relative(pluginRoot, src)), src])
+  const code = [...walk(join(pluginRoot, 'bin')), ...walk(join(pluginRoot, 'lib'))].map((src) => [join('mind', relative(pluginRoot, src)).replaceAll('\\', '/'), src])
   return [...code, ['mind/templates/GOAL.md', join(pluginRoot, 'templates/GOAL.md')]]
 }
 

@@ -13,7 +13,7 @@ export const WEEKDAYS = ['MO', 'TU', 'WE', 'TH', 'FR', 'SA', 'SU']
 
 // System jobs, one automation per bot each (R19): nightly Dream and Study,
 // weekly skill review (KD6). Goal check-ins are per goal.
-export const SYSTEM_JOBS = ['dream', 'study', 'skill-review']
+export const SYSTEM_JOBS = ['dream', 'study', 'skill-review', 'inbox-delivery']
 export const CHECKIN_JOB = 'goal-checkin'
 export const SLUG = /^[a-z0-9][a-z0-9-]{0,63}$/
 
@@ -97,6 +97,7 @@ const TRIGGERS = {
   study: (s) => rrule(s.studyTime),
   // Weekly (KD6): Sunday 05:00 by default, after the night's Dream and Study.
   'skill-review': (s) => rrule(s.skillReviewTime, s.skillReviewDay),
+  'inbox-delivery': () => rrule('08:05'),
 }
 
 // agent is the bot's agent (claude, codex, copilot...). launch, when given,

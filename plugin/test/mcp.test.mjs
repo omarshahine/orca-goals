@@ -102,7 +102,8 @@ test('AE5: one message per day; the second one holds (R22)', () => {
   const message = { kind: 'lead', subject: 'A lead to confirm', body: 'Are you learning Swift concurrency?' }
   const first = onMac(() => t.run_report({ job: 'dream', status: 'ok', summary: 's', message }))
   assert.equal(first.message, 'send')
-  assert.match(first.command, /^"\$\{ORCA_CLI_COMMAND:-orca\}" orchestration send --to bot:Testbot --type status/)
+  assert.ok(first.command.includes('deliver.mjs'))
+  assert.match(first.command, /--bot Testbot --token /)
   const second = t.run_report({ job: 'dream', status: 'ok', summary: 's', message })
   assert.equal(second.message, 'hold')
   assert.equal(second.command, undefined)
@@ -149,6 +150,9 @@ test('bin/mcp.mjs answers tools/list over stdio for an enrolled bot', async () =
   child.kill()
   const list = JSON.parse(out.split('\n')[1])
   assert.deepEqual(list.result.tools.map((t) => t.name).sort(), [
+    'decision_deliver',
+    'decision_list',
+    'decision_resolve',
     'dream_write',
     'goal_checkin_advance',
     'goal_checkin_save_pending',

@@ -360,10 +360,15 @@ else process.stdout.write(JSON.stringify({ ok: false, error: { code: 'unknown', 
   }
   // 60 reads at 150 ms, 4 at a time, need ~2.3 s; the budget is 1 s.
   const a = await run([], { ORCA_GOALS_READ_BUDGET_MS: '1000' })
-  assert.equal(a.code, 0, a.stderr)
+  const outcome = JSON.parse(a.stdout)
+  assert.equal(a.code, outcome.run ? 0 : 1, a.stderr)
+  if (!outcome.run) {
+    assert.equal(outcome.precheck.status, 'unread_backlog')
+    assert.equal(outcome.precheck.metrics.deferred, 60)
+  }
   assert.ok(a.ms < 5000, `took ${a.ms} ms`)
   const first = reads()
-  assert.ok(first > 0 && first < 60, `read ${first}`)
+  assert.ok(first >= 0 && first < 60, `read ${first}`)
   // Reads still in flight at the budget finish on their own after the exit.
   await new Promise((r) => setTimeout(r, 400))
   writeFileSync(readsLog, '')

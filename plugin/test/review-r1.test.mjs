@@ -186,7 +186,7 @@ test('P3: unenroll removes automations, the MCP entry and the runtime, and keeps
   writeInHome(home, 'dreams/alignment/latest.md', 'kept\n')
   const p = await planUnenroll({ bot, orca })
   assert.deepEqual(outsideCommands(p), [...orca.state.automations.slice(1).map((a) => `orca automations remove ${a.id}`), 'orca bot tools rm orca-goals --bot Testbot'])
-  assert.deepEqual(orca.state.automations.slice(1).map((a) => a.name), ['orca-goals: dream', 'orca-goals: study', 'orca-goals: skill-review'])
+  assert.deepEqual(orca.state.automations.slice(1).map((a) => a.name), ['orca-goals: dream', 'orca-goals: study', 'orca-goals: skill-review', 'orca-goals: inbox-delivery'])
   await applyUnenroll(p, { orca })
   assert.deepEqual(orca.state.automations.map((a) => a.id), ['keep-1'])
   assert.equal(orca.state.tools.own.length, 0)
