@@ -1,3 +1,4 @@
+import { signalDue } from './source-signals.mjs'
 import { createHash } from 'node:crypto'
 import { pruneUpkeepReports } from './reports.mjs'
 import { maintainIdeas } from './idea-lifecycle.mjs'
@@ -23,7 +24,7 @@ import { changeTopics, publishLearning } from './topics.mjs'
 import { studyInputs } from './study-inputs.mjs'
 import { seedDecisionInbox } from './tools/inbox.mjs'
 
-// Jobs gated on chat activity, each with its own watermark and digest.
+// Jobs gated on relevant activity, each with its own watermark and digest.
 export const ACTIVITY_JOBS = ['dream', 'study', 'skill-review', 'memory-upkeep', 'relationships', 'ideas']
 export const JOBS = [...ACTIVITY_JOBS, 'goal-checkin', 'inbox-delivery']
 
@@ -197,8 +198,9 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   const dueWork = research.length > 0 || (study?.due && !dueBlocked) || changedGoals || leadsDue
   const researchBlocked = study && researchProgress(home, env, now).blocked > 0
   const quietReason = researchBlocked ? 'research blocked: no new evidence; waiting for a change' : dueBlocked ? 'learning review blocked: no new evidence or topics' : study ? 'no relevant Study work or new signal' : 'no new activity'
+  const sourceSignalDue = signalDue(home,job,env,now,force)
   const pendingCoverage = hasPendingCoverage(home, job, env)
-  if (job !== 'skill-review' && activity <= watermark && !force && !backfill && !pendingCoverage && !dueWork) {
+  if (job !== 'skill-review' && activity <= watermark && !force && !backfill && !pendingCoverage && !dueWork && !sourceSignalDue) {
     if (study && !study.goals.length) emptyStudy(home, env)
     return { run: false, reason: quietReason, blocked: Boolean(dueBlocked || researchBlocked), mirrors }
   }
@@ -236,7 +238,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   let sessionMetrics = sessions ? { read: sessions.readCount, skipped: sessions.skipped, deferred: sessions.deferred, automationRuns: sessions.automationRuns, cacheHits: sessions.cacheHits } : null
   // The budget ran out before any chat was read: there is nothing to digest,
   // so skip and try again next time (the watermark stays).
-  if (sessions && sessions.deferred && sessions.readCount === 0 && !bf && !pendingCoverage && !dueWork) return { run: false, reason: `read budget spent, ${sessions.deferred} chat(s) unread`, mirrors, sessions: sessionMetrics }
+  if (sessions && sessions.deferred && sessions.readCount === 0 && !bf && !pendingCoverage && !dueWork && !sourceSignalDue) return { run: false, reason: `read budget spent, ${sessions.deferred} chat(s) unread`, mirrors, sessions: sessionMetrics }
   const available = sessions || collect(home, since, env, { fullText: true, includeHumanFollowups: true, includeWorkOutcomes: job === 'skill-review', includeToolOutcomes: job === 'skill-review', automations: ownAutomations, cachedSession: (id, version, start) => cachedSession(home, id, version, start, env, job) })
   const work = job === 'skill-review' ? collectWork(home, available, env, now) : []
   if (!sessions) sessionMetrics = { read: available.length, cacheHits: available.cacheHits || 0, skipped: 0, deferred: 0 }
@@ -245,10 +247,10 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   if ((bf && !state.coverage?.jobs?.[job] || legacyRecovery) && legacyText) available.push({ id: `legacy-backfill-${job}`, kind: 'legacy-digest', reference: `digest:backfill-${job}`, onlyJob: job, title: 'Legacy pending backfill (unverified provenance)', archiveTime: bf?.at || now.getTime(), limited: true, messages: [{ at: null, role: 'context', text: legacyText }] })
   const digest = writeCoverageDigest(home, job, since, { now, env, name: OWN_DIGEST.has(job) ? job : null, extendHistory: Boolean(backfill), source: agent === 'claude' ? 'transcripts' : 'orca', sessions: available })
   prune(home, now, env)
-  if (job === 'ideas' && !force && !backfill) {
+  if (job === 'ideas' && !force && !backfill && !sourceSignalDue) {
     const coverage = readState(home, env).coverage
     const progress = coverage.jobs.ideas
-    const relevant = Object.values(coverage.sources).some(s => (!s.onlyJob || s.onlyJob === job) && (s.onlyJob || s.at > progress.since) && (progress.offsets[s.id] || 0) < s.length && ['human-request', 'bot-response', 'legacy-context'].includes(s.provenance))
+    const relevant = Object.values(coverage.sources).some(s => (!s.onlyJob || s.onlyJob === job) && (s.onlyJob || s.at > progress.since) && (progress.offsets[s.id] || 0) < s.length && ['human-request', 'bot-response', 'legacy-context', 'external-source'].includes(s.provenance))
     if (!relevant && !sessions?.skipped && !sessions?.deferred && !Object.values(coverage.recovery || {}).some(g => !g.onlyJob || g.onlyJob === job)) {
       acknowledgeStudyContext(home, digest.coverage, env, 'ideas')
       updateState(home, s => ({ ...s, watermarks: { ...s.watermarks, ideas: Math.max(s.watermarks.ideas || 0, activity) } }), env)
@@ -259,7 +261,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   if (study && !force && !backfill && !bf && !dueWork) {
     const coverage = readState(home, env).coverage
     const progress = coverage.jobs.study
-    const relevant = Object.values(coverage.sources).some(s => (!s.onlyJob || s.onlyJob === 'study') && (s.onlyJob || s.at > progress.since) && (progress.offsets[s.id] || 0) < s.length && ['human-request', 'bot-response', 'legacy-context'].includes(s.provenance))
+    const relevant = Object.values(coverage.sources).some(s => (!s.onlyJob || s.onlyJob === 'study') && (s.onlyJob || s.at > progress.since) && (progress.offsets[s.id] || 0) < s.length && ['human-request', 'bot-response', 'legacy-context', 'external-source'].includes(s.provenance))
     if (!relevant && !Object.values(coverage.recovery || {}).some(g => !g.onlyJob || g.onlyJob === 'study') && !sessions?.skipped && !sessions?.deferred) {
       acknowledgeStudyContext(home, digest.coverage, env)
       if (!study.goals.length) emptyStudy(home, env)
@@ -293,8 +295,8 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
     }),
     env,
   )
-  const reason = leadsDue ? 'open leads due for review' : research.length ? `${research.length} active goal(s) due for research` : study?.due ? 'due learning review' : changedGoals ? 'changed learning goal files' : backfill ? 'backfill' : bf ? 'after backfill' : activity <= watermark ? pendingCoverage ? 'unconsumed coverage' : 'forced' : 'new activity'
-  return { run: true, reason, ...(study && !listGoals(home, env).some(g => g.status === 'active') ? { leadsOnly: true } : {}), mirrors, digest, activity, pending, pendingRead, sessions: sessionMetrics }
+  const reason = sourceSignalDue ? 'approved source polling due in bot turn' : leadsDue ? 'open leads due for review' : research.length ? `${research.length} active goal(s) due for research` : study?.due ? 'due learning review' : changedGoals ? 'changed learning goal files' : backfill ? 'backfill' : bf ? 'after backfill' : activity <= watermark ? pendingCoverage ? 'unconsumed coverage' : 'forced' : 'new activity'
+  return { run: true, sourceSignalDue, reason, ...(study && !listGoals(home, env).some(g => g.status === 'active') ? { leadsOnly: true } : {}), mirrors, digest, activity, pending, pendingRead, sessions: sessionMetrics }
 }
 
 // A backfill window: "30d", "48h" or an ISO date. Returns the start in ms.

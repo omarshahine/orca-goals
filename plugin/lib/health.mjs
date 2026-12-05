@@ -1,3 +1,4 @@
+import { signalWarning } from './source-signals.mjs'
 // Local run facts supplement Orca history; a report from yesterday is not
 // evidence that today's automation completed its contract.
 import { createHash, randomUUID } from 'node:crypto'
@@ -53,7 +54,7 @@ export async function trackedPrecheck(opts, run) {
   try {
     const result = await run()
     const status = result.run ? 'awaiting_report' : result.blocked ? 'blocked' : result.sessions?.deferred > 0 ? 'unread_backlog' : 'quiet_skip'
-    const facts = recordPrecheck(home, job, goal, { ...base, status, reason: result.reason, elapsedMs: Date.now() - started, metrics: { force: opts.force === true, ...(result.sessions || {}), digestBytes: result.digest ? Buffer.byteLength(readText(result.digest.path, ''), 'utf8') : 0, omittedFrom: result.digest?.omittedFrom ?? null, backlogCharacters: result.digest?.backlog?.characters ?? 0, oldestUnread: result.digest?.backlog?.oldest ?? null, oldestUnreadBasis: result.digest?.backlog?.oldestBasis ?? null, historyGaps: result.digest?.gaps ?? 0, coverageBatch: result.digest?.coverage ?? null } }, env)
+    const facts = recordPrecheck(home, job, goal, { ...base, status, reason: result.reason, elapsedMs: Date.now() - started, metrics: { force: opts.force === true, sourceSignalDue: result.sourceSignalDue === true, sourceSignalCheckAt: opts.now ? opts.now.getTime() : base.started, ...(result.sessions || {}), digestBytes: result.digest ? Buffer.byteLength(readText(result.digest.path, ''), 'utf8') : 0, omittedFrom: result.digest?.omittedFrom ?? null, backlogCharacters: result.digest?.backlog?.characters ?? 0, oldestUnread: result.digest?.backlog?.oldest ?? null, oldestUnreadBasis: result.digest?.backlog?.oldestBasis ?? null, historyGaps: result.digest?.gaps ?? 0, coverageBatch: result.digest?.coverage ?? null } }, env)
     return { ...result, precheck: facts }
   } catch (err) {
     err.precheck = recordPrecheck(home, job, goal, { ...base, status: /consent|approval/i.test(err.message) ? 'consent_failure' : /timeout|timed out/i.test(err.message) ? 'timeout' : 'failed_precheck', reason: err.message, elapsedMs: Date.now() - started }, env)
@@ -64,6 +65,8 @@ export async function trackedPrecheck(opts, run) {
 export function completionCheck(home, job, goal, noChange, env = process.env) {
   const facts = readState(home, env).health?.[healthKey(job, goal)]
   if (!facts || facts.status !== 'awaiting_report') return false
+  const signals = readState(home,env).sourceSignals
+  if (facts.metrics?.sourceSignalDue && signals?.enabled && (signals.checked?.[job]?.precheckId !== facts.id || signals.checked?.[job]?.revision !== signals.revision)) throw new Error('run source_signal_collect in this bot turn before reporting source polling complete')
   const current = artifactSnapshot(home, job, env)
   // Research coverage is checked separately; its ledger records activity, not a mandatory learning-file rewrite.
   const missing = Object.keys(current).filter(rel => rel !== 'mind/research/ledger' && (current[rel] === null || current[rel] === facts.artifacts?.[rel]))
@@ -79,8 +82,12 @@ export function jobHealth(home, key, run = null, env = process.env, now = Date.n
   const notes = []
   if (backlog && facts?.status !== 'unread_backlog') notes.push('Unread digest backlog remains')
   if (backlog && activeCoverageGaps(state, key, now).length) notes.push('Source history or retained cache coverage is incomplete')
+  if (['memory-upkeep','relationships','ideas'].includes(key) && state.sourceSignals?.enabled) {
+    const warning = signalWarning(state)
+    if (warning) notes.push(warning)
+  }
   if (state.reportRetentionWarning) notes.push(state.reportRetentionWarning)
-  return notes.length ? { ...facts, status: facts?.status || 'source_failure', reason: [facts?.reason, ...notes].filter(Boolean).join('; '), ...(backlog ? { unreadBacklog: true } : {}) } : facts
+  return notes.length ? { ...facts, status: notes.some(n => n.startsWith('Connected-source')) && (!facts || ['ok','no_change','quiet_skip'].includes(facts.status)) ? 'source_failure' : facts?.status || (backlog ? 'unread_backlog' : 'source_failure'), reason: [facts?.reason, ...notes].filter(Boolean).join('; '), ...(backlog ? { unreadBacklog: true } : {}) } : facts
 }
 
 function warningHealth(home, key, run, env, now) {
