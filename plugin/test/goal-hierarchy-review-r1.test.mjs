@@ -72,7 +72,7 @@ test('an upgrade reuses a legacy suggestion identity rather than redelivering it
  assert.equal(entries.length, 1); assert.equal(entries[0].id, legacy.id); assert.equal(entries[0].status, 'delivered')
 })
 
-test('closing a linked goal marks the held lead but keeps its posted ask answerable', async () => {
+test('closing a linked goal marks the returned global lead but keeps its posted ask answerable', async () => {
  const { readPanelLeads } = await import('../lib/overview.mjs')
  const w = await world(); const entry = lead(w)
  report(w, 'first', { kind: 'lead', lead_id: 'example', subject: 'A lead', body: 'Evidence.' })

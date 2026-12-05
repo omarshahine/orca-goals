@@ -23,11 +23,27 @@ export function muteGoalState(state, slug, muted, evidence, now) {
  if (typeof muted !== 'boolean') throw new Error('muted must be boolean')
  if (Boolean(goal.muted) === muted) return state
  const inbox = { ...state.inbox }; let reservation = state.deliveryReservation
+ const epoch = (goal.deliveryEpoch || 0) + 1
  for (const [id, entry] of Object.entries(inbox)) {
-  if (entry.goal === slug && entry.kind !== 'retirement' && entry.status === 'pending') {
-   inbox[id] = { ...entry, status: 'muted', mutedAt: now.getTime() }
+  if (entry.goal !== slug || entry.kind === 'retirement') continue
+  const running = reservation?.id === id && reservation.running
+  if (!muted && entry.source?.kind === 'lead' && ['held', 'muted', 'stale', 'pending'].includes(entry.status)) {
+   inbox[id] = { ...entry, status: 'pending', deliveryEpoch: epoch }
+  } else if (muted && !running && entry.status === 'pending') {
+   inbox[id] = { ...entry, status: entry.source?.kind === 'lead' ? 'held' : 'muted', mutedAt: now.getTime() }
    if (reservation?.id === id) reservation = null
   }
  }
- return { ...state, inbox, deliveryReservation: reservation, goals: { ...state.goals, [slug]: { ...goal, muted, deliveryEpoch: (goal.deliveryEpoch || 0) + 1, approvals: { ...goal.approvals, [muted ? 'muted' : 'unmuted']: evidence } } } }
+ return { ...state, inbox, deliveryReservation: reservation, goals: { ...state.goals, [slug]: { ...goal, muted, deliveryEpoch: epoch, approvals: { ...goal.approvals, [muted ? 'muted' : 'unmuted']: evidence } } } }
+}
+
+// A global lead survives the goal that happened to cite it. Owner decisions stay intact.
+export function releaseGoalLeads(state, slug) {
+ const inbox = { ...state.inbox }; const leads = { ...state.leads }
+ for (const [id, entry] of Object.entries(inbox)) if (entry.goal === slug && entry.source?.kind === 'lead') {
+  const restore = leads[entry.source.id]?.status === 'open' && ['held', 'muted', 'stale'].includes(entry.status)
+  inbox[id] = { ...entry, goal: null, deliveryEpoch: 0, releasedFromGoal: slug, ...(restore ? { status: 'pending' } : {}) }
+ }
+ for (const [id, lead] of Object.entries(leads)) if (lead?.goal === slug) leads[id] = { ...lead, goal: null, releasedFromGoal: slug }
+ return { ...state, inbox, leads }
 }

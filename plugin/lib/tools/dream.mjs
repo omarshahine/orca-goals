@@ -197,7 +197,10 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
           if (targetGoal && entry) link(entry.id)
         } else if (message.kind === 'proposal' && session.lastProposalId) {
           if (targetGoal) link(session.lastProposalId)
-        } else enqueueDecision(home, { ...(job === 'goal-checkin' ? { goal } : message.goal ? { goal: message.goal } : {}), kind: message.kind, subject: message.subject, body: message.body }, env, now)
+        } else {
+          const entry = enqueueDecision(home, { ...(job === 'goal-checkin' ? { goal } : message.goal ? { goal: message.goal } : {}), kind: message.kind, subject: message.subject, body: message.body }, env, now)
+          if (entry.linkWarning) suggestionWarnings.push(entry.linkWarning)
+        }
       }
       const muted = messageGoal && readState(home, env).goals?.[messageGoal]?.muted
       const reservation = message ? prepareDelivery(home, env, now) : null
@@ -210,7 +213,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       if (suggestionWarnings.length) lines.push('## Suggestion references', '', ...suggestionWarnings.map(warning => `- ${warning}`), '')
       if (coverage_batch) lines.push(status === 'ok' ? '## Processed source coverage' : `## Not processed: report ${status}`, '', `Batch: ${coverage_batch}`, '')
       if (forgets.length) lines.push('## Proposed MEMORY.md removals (the owner runs these, or says no)', '', ...forgets.map((f) => `- \`${f}\``), '')
-      if (message && (decision === 'hold' || muted)) lines.push(muted ? '## Muted message (local record; not queued for replay)' : '## Held message', '', `${message.subject}: ${message.body}`, '')
+      if (message && (decision === 'hold' || muted)) lines.push(muted ? message.kind === 'lead' ? '## Lead reference (retained independently of this goal)' : '## Muted message (local record; not queued for replay)' : '## Held message', '', `${message.subject}: ${message.body}`, '')
       const base = reportBase(d, job, job === 'goal-checkin' ? goal : null)
       let rel = `${base}.md`
       // Continue the day's counter across both name formats: the old

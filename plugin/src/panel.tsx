@@ -83,7 +83,7 @@ function Awaiting({ b }: { b: BotView }) {
   return (
     <List label={`Awaiting the owner (${b.awaiting})`}>
       {leads.map((l) => (
-        <ListItem key={`lead:${l.id}`} icon="lightbulb" title={l.title} description={l.closedGoal ? `Goal ${l.closedGoal} is closed; queued notifications are held. Posted asks and owner-chat lead controls remain available. goals/LEADS.md` : l.snoozed && l.snoozeUntil ? `Snoozed until ${new Date(l.snoozeUntil).toLocaleDateString()}. goals/LEADS.md` : `Lead to confirm, reject or defer${l.confidence ? `, ${l.confidence} confidence` : ''}. goals/LEADS.md`} />
+        <ListItem key={`lead:${l.id}`} icon="lightbulb" title={l.title} description={l.closedGoal ? `Goal ${l.closedGoal} is closed; this lead returns to the global inbox. Posted asks and owner-chat lead controls remain available. goals/LEADS.md` : l.snoozed && l.snoozeUntil ? `Snoozed until ${new Date(l.snoozeUntil).toLocaleDateString()}. goals/LEADS.md` : `Lead to confirm, reject or defer${l.confidence ? `, ${l.confidence} confidence` : ''}. goals/LEADS.md`} />
       ))}
       {proposals.map((p) => (
         <ListItem key={`proposal:${p.path}`} icon="file-text" title={p.kind === 'skill' ? `Skill: ${p.title}` : `${p.kind === 'soul' ? 'SOUL.md' : 'USER-CORE.md'}: ${p.title}`} description={`Proposal${p.date ? ` from ${p.date}` : ''}. ${p.path}`} />

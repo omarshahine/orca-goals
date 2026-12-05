@@ -31,7 +31,7 @@ function cap(text) {
 // record LEADS.md is projected from. An open lead still waits for the owner.
 export function readPanelLeads(home, env = process.env, now = new Date()) {
   const state = readState(home, env)
-  return readLeads(home, env).map((l) => ({ closedGoal: l.goal && state.goals?.[l.goal]?.status === 'closed' ? l.goal : null, id: l.id, title: l.statement, status: l.status, confidence: l.confidence, open: l.status === 'open', snoozeUntil: l.snoozeUntil || null, snoozed: l.snoozeUntil > now.getTime() }))
+  return readLeads(home, env).map((l) => ({ closedGoal: l.releasedFromGoal || (l.goal && state.goals?.[l.goal]?.status === 'closed' ? l.goal : null), id: l.id, title: l.statement, status: l.status, confidence: l.confidence, open: l.status === 'open', snoozeUntil: l.snoozeUntil || null, snoozed: l.snoozeUntil > now.getTime() }))
 }
 
 // Goals: the state record joined with the owner's GOAL.md (U8, lib/tools/goals.mjs).

@@ -9,6 +9,7 @@ import { resolveWritable } from './guard.mjs'
 import { localDate } from './paths.mjs'
 import { readState, updateState } from './state.mjs'
 import { parseDoc } from './frontmatter.mjs'
+import { releaseGoalLeads } from './goal-hierarchy.mjs'
 import { pruneClosedGoalHealth } from './health.mjs'
 import { botShell, psq, shq } from './platform.mjs'
 
@@ -68,10 +69,10 @@ export function enqueueDecision(home, input, env = process.env, now = new Date()
   const goal = input.goal || null
   const deliveryEpoch = goal ? state.goals[goal].deliveryEpoch || 0 : 0
   const identity = input.identity || JSON.stringify([input.kind, input.source || null, input.subject.trim(), input.body.trim()])
-  const id = hash(goal ? JSON.stringify([identity, goal]) : identity).slice(0, 32)
-  // Before goal associations existed these exact suggestions used the unscoped ID.
-  const existing = state.inbox?.[id] || (goal ? state.inbox?.[hash(identity).slice(0, 32)] : null)
-  if (existing) return { ...existing, enqueued: false }
+  const id = hash(identity).slice(0, 32)
+  // Recognize scoped IDs from the first hierarchy runtime without duplicating its cards.
+  const existing = state.inbox?.[id] || Object.values(state.inbox || {}).find(e => e.goal && e.id === hash(JSON.stringify([identity, e.goal])).slice(0, 32))
+  if (existing) return { ...(goal ? linkDecisionGoal(home, existing.id, goal, env) : existing), enqueued: false }
   const entry = { id, kind: input.kind, source: input.source || null, subject: input.subject.trim(), body: input.body.trim(), status: 'pending', createdAt: now.getTime(), priority: PRIORITY[input.kind], ...(goal ? { goal, deliveryEpoch } : {}) }
   let enqueued = false
   updateState(home, s => {
@@ -82,7 +83,8 @@ export function enqueueDecision(home, input, env = process.env, now = new Date()
     return { ...s, inbox: { ...(s.inbox || {}), [id]: { ...entry, ...(suppressed ? { status: 'muted' } : {}) } } }
   }, env)
   writeInHome(home, bodyPath(id), contextFor(entry) + '\n', env)
-  return { ...readState(home, env).inbox[id], enqueued }
+  const saved = readState(home, env).inbox[id]
+  return { ...(goal && saved.goal !== goal ? linkDecisionGoal(home, id, goal, env) : saved), enqueued }
 }
 
 // Associate already-created suggestion receipts without changing their decision identity.
@@ -91,16 +93,20 @@ export function linkDecisionGoal(home, id, goal, env = process.env) {
     const entry = s.inbox?.[id]
     const current = typeof goal === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(goal) && Object.hasOwn(s.goals || {}, goal) ? s.goals[goal] : null
     if (!entry || !current) return s
+    if (entry.source?.kind === 'lead' && current.status === 'closed') return releaseGoalLeads(s, goal)
     if (entry.goal && entry.goal !== goal) return s
     if (entry.goal) return s
     const suppressed = current.muted || !['active', 'paused'].includes(current.status)
-    const next = { ...s, inbox: { ...s.inbox, [id]: { ...entry, goal, deliveryEpoch: current.deliveryEpoch || 0, ...(suppressed && entry.status === 'pending' ? { status: 'muted' } : {}) } } }
-    if (entry.source?.kind === 'lead' && s.leads?.[entry.source.id]) next.leads = { ...s.leads, [entry.source.id]: { ...s.leads[entry.source.id], goal } }
-    if (suppressed && s.deliveryReservation?.id === id) next.deliveryReservation = null
+    const running = s.deliveryReservation?.id === id && s.deliveryReservation.running
+    const next = { ...s, inbox: { ...s.inbox, [id]: { ...entry, goal, releasedFromGoal: null, deliveryEpoch: current.deliveryEpoch || 0, ...(suppressed && !running && entry.status === 'pending' ? { status: entry.source?.kind === 'lead' ? 'held' : 'muted' } : {}) } } }
+    if (entry.source?.kind === 'lead' && s.leads?.[entry.source.id]) next.leads = { ...s.leads, [entry.source.id]: { ...s.leads[entry.source.id], goal, releasedFromGoal: null } }
+    if (suppressed && !running && s.deliveryReservation?.id === id) next.deliveryReservation = null
     return next
   }, env)
-  const entry = readState(home, env).inbox?.[id]
+  const state = readState(home, env)
+  const entry = state.inbox?.[id]
   if (!entry) return { id, linkWarning: `Suggestion ${id} is unavailable; reference from goal ${goal} was skipped.` }
+  if (entry.source?.kind === 'lead' && state.goals?.[goal]?.status === 'closed') return { ...entry, linkWarning: `Goal ${goal} is closed; shared lead ${id} stays in the global inbox.` }
   if (entry.goal !== goal) return { ...entry, linkWarning: entry.goal ? `Suggestion ${id} belongs to goal ${entry.goal}; goal ${goal} keeps it as a reference without moving its ask.` : `Suggestion ${id}: unknown goal ${goal}; association skipped.` }
   return entry
 }
@@ -310,7 +316,7 @@ export async function resolveDecision({ home, id, orca, env = process.env, now =
       const slug = entry.source.slug
       const goal = s.goals[slug]
       next.goals = { ...s.goals, [slug]: { ...goal, status: 'closed', checkpointRevision: (goal.checkpointRevision || 0) + 1, closed: localDate(now), closedReason: 'Owner approved retirement after quiet check-ins', checkin: null, approvals: { ...goal.approvals, retired: { ...answer, item: entry.item } } } }
-      return pruneClosedGoalHealth(next)
+      return pruneClosedGoalHealth(releaseGoalLeads(next, slug))
     }
     return next
   }, env)

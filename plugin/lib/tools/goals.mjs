@@ -28,7 +28,7 @@ import { publish } from '../projection.mjs'
 import { readState, updateState } from '../state.mjs'
 import { cadenceCompleted, cadenceOccurrence } from '../cadence.mjs'
 import { seedRetirementInbox } from '../inbox.mjs'
-import { hierarchyView, validateParent } from '../goal-hierarchy.mjs'
+import { hierarchyView, validateParent, releaseGoalLeads } from '../goal-hierarchy.mjs'
 import { pruneClosedGoalHealth } from '../health.mjs'
 
 export const GOAL_KINDS = ['learning', 'project', 'habit']
@@ -754,13 +754,16 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
         (st) => {
           const rec = goalRecord(st, g.slug)
           if (!rec) throw new Error(`no goal ${g.slug}`)
-          if (rec.status === 'closed') return pruneClosedGoalHealth(st)
-          return pruneClosedGoalHealth(withGoal(st, g.slug, { ...rec, status: 'closed', checkpointRevision: (rec.checkpointRevision || 0) + 1, closed: today(), closedReason: r, ...(completed ? { completion: { outcome: r, at: today(), approval: ok.evidence } } : {}), checkin: null, approvals: { ...(rec.approvals || {}), closed: ok.evidence } }))
+          if (rec.status === 'closed') {
+            const next = completed && !rec.completion ? withGoal(st, g.slug, { ...rec, completion: { outcome: r, at: today(), approval: ok.evidence } }) : st
+            return pruneClosedGoalHealth(releaseGoalLeads(next, g.slug))
+          }
+          return pruneClosedGoalHealth(releaseGoalLeads(withGoal(st, g.slug, { ...rec, status: 'closed', checkpointRevision: (rec.checkpointRevision || 0) + 1, closed: today(), closedReason: r, ...(completed ? { completion: { outcome: r, at: today(), approval: ok.evidence } } : {}), checkin: null, approvals: { ...(rec.approvals || {}), closed: ok.evidence } }), g.slug))
         },
         env,
       )
       publishGoalStatus(home, g.slug, env)
-    } else updateState(home, pruneClosedGoalHealth, env)
+    } else updateState(home, st => pruneClosedGoalHealth(releaseGoalLeads(st, g.slug)), env)
     return { slug: g.slug, status: 'closed', ...hierarchyView(readState(home, env), g.slug), ...await removeGoalAutomations({ home, slug: g.slug, item: g.item, orca: cli() }) }
   }
 
