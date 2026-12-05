@@ -13,5 +13,5 @@ export function reportConsumed(w, iso, job = 'dream') {
 export function selectedChunks(w, job = 'dream') {
   const tools = Object.fromEntries(allTools({ ...w, env: w.env }).map(t => [t.name, t.handler]))
   const batch = tools.digest_read({ job })
-  return batch.chunks.map(c => tools.digest_read({ job, batch: batch.id, chunk: c.id }))
+  return batch.chunks.flatMap(c => tools.digest_read({ job, batch: batch.id, chunk: c.id }).messages)
 }

@@ -83,7 +83,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   const started = clock()
   const botId = botIdOf(home)
   if (!botId) throw new Error('bot.json has no id')
-  if (readState(home, env).coverage) maintainCoverage(home, env)
+  if (readState(home, env).coverage) maintainCoverage(home, env, { now: now.getTime() })
   const state = readState(home, env)
   if (state.paused && !force) return { run: false, reason: 'paused' }
 

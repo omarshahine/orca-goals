@@ -33,7 +33,7 @@ test('agent mail and automation prompts are never labeled owner speech', () => {
   const w = fakeWorld()
   archiveSources(w.home, [{ id: 'home', title: 'Home', automationPrompt: 'Run a scheduled fixture.', lastActivityAt: fresh, messages: [{ at: fresh, role: 'user', text: '──── From: RUN:EXAMPLE (status) ────\nAgent mail, not an owner request.' }, { at: fresh, role: 'user', text: 'Please review the next issue.' }, { at: fresh, role: 'user', text: 'Run a scheduled fixture.' }, { at: fresh, role: 'user', text: '<system-reminder>Runtime context</system-reminder>' }] }], w.env)
   const batch = prepareCoverage(w.home, 'dream', { sinceMs: 0, env: w.env })
-  const expanded = batch.chunks.map(c => readCoverageChunk(w.home, 'dream', batch.id, c.id, w.env))
+  const expanded = batch.chunks.flatMap(c => readCoverageChunk(w.home, 'dream', batch.id, c.id, w.env).messages)
   assert.equal(expanded.find(c => c.text.includes('Agent mail')).provenance, 'agent-mail')
   assert.equal(expanded.find(c => c.text.includes('Please review')).provenance, 'human-request')
   assert.equal(expanded.find(c => c.text.includes('scheduled fixture')).provenance, 'automation-prompt')
@@ -332,7 +332,7 @@ test('history gaps do not mask unread chunks, expire, and clear after a complete
   assert.equal(Object.keys(readState(w.home, w.env).coverage.sources).length, 0)
 })
 
-test('repeated short replies in a changed untimed window cannot inherit consumed identities', () => {
+test('new activity does not replay already consumed untimed short messages', () => {
   const w = fakeWorld()
   archiveSources(w.home, [{ id: 'chat', title: 'Home', lastActivityAt: fresh, messages: [{ at: null, role: 'user', text: 'yes' }] }], w.env)
   const first = prepareCoverage(w.home, 'dream', { sinceMs: 0, env: w.env })
@@ -340,8 +340,7 @@ test('repeated short replies in a changed untimed window cannot inherit consumed
   finishCoverage(w.home, 'dream', first.id, w.env)
   archiveSources(w.home, [{ id: 'chat', title: 'Home', lastActivityAt: fresh + 1, messages: [{ at: null, role: 'user', text: 'yes' }] }], w.env)
   const next = prepareCoverage(w.home, 'dream', { sinceMs: 0, env: w.env })
-  assert.equal(next.chunks.length, 1)
-  assert.notEqual(next.chunks[0].source, first.chunks[0].source)
+  assert.equal(next.chunks.length, 0)
 })
 
 for (const damage of ['missing', 'corrupt']) test(`${damage} archived text is recollected without wedging later prechecks`, async () => {
@@ -372,7 +371,7 @@ for (const damage of ['missing', 'corrupt']) test(`${damage} archived text is re
 })
 
 test('unreferenced old snapshots are pruned without removing live message blobs', async () => {
-  const { existsSync } = await import('node:fs')
+  const { existsSync, utimesSync } = await import('node:fs')
   const { join } = await import('node:path')
   const { writeInHome } = await import('../lib/files.mjs')
   const { maintainCoverage } = await import('../lib/coverage.mjs')
@@ -380,6 +379,9 @@ test('unreferenced old snapshots are pruned without removing live message blobs'
   archiveSources(w.home, [sources()[1]], w.env)
   const orphan = `mind/coverage/sources/${'0'.repeat(64)}.json`
   writeInHome(w.home, orphan, '{"messages":[{"text":"old unreferenced snapshot"}]}', w.env)
+  maintainCoverage(w.home, w.env)
+  assert.equal(existsSync(join(w.home, orphan)), true, 'a just-published blob may await another job state commit')
+  utimesSync(join(w.home, orphan), new Date(0), new Date(0))
   maintainCoverage(w.home, w.env)
   assert.equal(existsSync(join(w.home, orphan)), false)
   const batch = prepareCoverage(w.home, 'dream', { sinceMs: 0, env: w.env })
@@ -421,5 +423,88 @@ test('message deduplication preserves distinct UTF-16 strings with unpaired surr
   archiveSources(w.home, [{ id: 'unicode', title: 'Unicode', lastActivityAt: fresh, messages: [{ at: old, role: 'user', text: '\ud800' }, { at: old + 1, role: 'user', text: '\udc00' }] }], w.env)
   const batch = prepareCoverage(w.home, 'dream', { sinceMs: 0, env: w.env })
   assert.equal(new Set(Object.values(readState(w.home, w.env).coverage.sources).map(s => s.archive)).size, 2)
-  assert.deepEqual(new Set(batch.chunks.map(c => readCoverageChunk(w.home, 'dream', batch.id, c.id, w.env).text)), new Set(['\ud800', '\udc00']))
+  assert.deepEqual(new Set(batch.chunks.flatMap(c => readCoverageChunk(w.home, 'dream', batch.id, c.id, w.env).messages.map(m => m.text))), new Set(['\ud800', '\udc00']))
+})
+
+
+test('a busy day of short messages and long text drains in one run with budgeted continuation', async () => {
+  const { allTools } = await import('../lib/tools/index.mjs')
+  const { readState } = await import('../lib/state.mjs')
+  const w = fakeWorld()
+  const messages = [...Array.from({ length: 200 }, (_, i) => ({ at: null, role: i % 2 ? 'assistant' : 'user', text: `Turn ${i}: useful daily activity.` })), ...Array.from({ length: 3 }, (_, i) => ({ at: null, role: 'user', text: `${i}:` + 'L'.repeat(30000) }))]
+  archiveSources(w.home, [{ id: 'busy', lastActivityAt: fresh, messages }], w.env)
+  let batch = prepareCoverage(w.home, 'dream', { env: w.env })
+  const tools = Object.fromEntries(allTools({ ...w }).map(t => [t.name, t.handler]))
+  const { updateState } = await import('../lib/state.mjs')
+  updateState(w.home, s => ({ ...s, health: { dream: { status: 'ok', metrics: { coverageBatch: batch.id, omittedFrom: batch.backlog.oldest } } } }), w.env)
+  const seen = new Map()
+  let batches = 0
+  while (batch.chunks.length) {
+    batches++
+    assert.ok(batches <= 2)
+    tools.digest_read({ job: 'dream', batch: batch.id })
+    assert.throws(() => tools.digest_read({ job: 'dream', batch: batch.id, next: true }), /report/)
+    for (const c of batch.chunks) {
+      const expanded = tools.digest_read({ job: 'dream', batch: batch.id, chunk: c.id })
+      assert.ok(expanded.text.length <= 4000)
+      for (const m of expanded.messages) seen.set(m.source, (seen.get(m.source) || '') + m.text)
+      tools.digest_consume({ job: 'dream', batch: batch.id, chunk: c.id })
+    }
+    tools.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Processed packed messages', coverage_batch: batch.id })
+    if (!batch.backlog.messages) break
+    batch = tools.digest_read({ job: 'dream', batch: batch.id, next: true })
+  }
+  const { jobHealth } = await import('../lib/health.mjs')
+  assert.equal(jobHealth(w.home, 'dream', null, w.env).status, 'no_change')
+  assert.equal(seen.size, 203)
+  assert.deepEqual([...seen.values()].sort(), messages.map(m => m.text).sort())
+  assert.equal(readState(w.home, w.env).coverage.retention, undefined)
+  archiveSources(w.home, [{ id: 'busy', lastActivityAt: fresh + 1, messages: [...messages, { at: null, role: 'user', text: 'Only new text' }] }], w.env)
+  const next = prepareCoverage(w.home, 'dream', { env: w.env })
+  assert.equal(next.available.messages, 1)
+  assert.equal(readCoverageChunk(w.home, 'dream', next.id, next.chunks[0].id, w.env).text, 'Only new text')
+})
+
+test('continuation cannot exceed the MCP session total text budget', async () => {
+  const { allTools } = await import('../lib/tools/index.mjs')
+  const w = fakeWorld()
+  archiveSources(w.home, [{ id: 'large', lastActivityAt: fresh, messages: [{ role: 'user', text: 'x'.repeat(400000) }] }], w.env)
+  let batch = prepareCoverage(w.home, 'dream', { env: w.env })
+  const tools = Object.fromEntries(allTools({ ...w }).map(t => [t.name, t.handler]))
+  for (let i = 0; i < 4; i++) {
+    tools.digest_read({ job: 'dream', batch: batch.id })
+    for (const c of batch.chunks) {
+      tools.digest_read({ job: 'dream', batch: batch.id, chunk: c.id })
+      tools.digest_consume({ job: 'dream', batch: batch.id, chunk: c.id })
+    }
+    tools.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Processed text budget', coverage_batch: batch.id })
+    if (i < 3) batch = tools.digest_read({ job: 'dream', batch: batch.id, next: true })
+  }
+  assert.throws(() => tools.digest_read({ job: 'dream', batch: batch.id, next: true }), /budget exhausted/)
+  assert.ok(prepareCoverage(w.home, 'dream', { env: w.env }).backlog.characters > 0)
+})
+
+
+test('pruned batch health still detects unread source offsets', async () => {
+  const { updateState } = await import('../lib/state.mjs')
+  const { jobHealth } = await import('../lib/health.mjs')
+  const w = fakeWorld()
+  archiveSources(w.home, [sources()[1]], w.env)
+  const batch = prepareCoverage(w.home, 'dream', { env: w.env })
+  updateState(w.home, s => ({ ...s, coverage: { ...s.coverage, batches: {} }, health: { dream: { status: 'ok', metrics: { coverageBatch: batch.id } } } }), w.env)
+  assert.equal(jobHealth(w.home, 'dream', null, w.env).status, 'unread_backlog')
+})
+
+test('digest timestamps and limited collection metadata preserve the supplied clock and scope', async () => {
+  const { writeCoverageDigest } = await import('../lib/coverage.mjs')
+  const { readState } = await import('../lib/state.mjs')
+  const w = fakeWorld()
+  const sessions = [{ ...sources()[1], reference: 'fixture:chat', onlyJob: 'dream', limited: true }]
+  sessions.collected = [{ chat: sessions[0].id, activity: fresh, limited: true }]
+  writeCoverageDigest(w.home, 'dream', 0, { sessions, now: new Date(fresh), env: w.env })
+  const coverage = readState(w.home, w.env).coverage
+  assert.equal(Object.values(coverage.batches)[0].createdAt, fresh)
+  assert.equal(Object.values(coverage.sources)[0].retainedAt, fresh)
+  assert.equal(coverage.gaps[sessions[0].id].reference, 'fixture:chat')
+  assert.equal(coverage.gaps[sessions[0].id].onlyJob, 'dream')
 })

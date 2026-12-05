@@ -1,13 +1,26 @@
-import { coverageBatch, consumeCoverageChunk, readCoverageChunk } from '../coverage.mjs'
+import { coverageBatch, consumeCoverageChunk, readCoverageChunk, prepareCoverage } from '../coverage.mjs'
 export function coverageTools({ home, env = process.env, session = {} }) {
   session.readChunks ||= new Set()
   return [
     {
       name: 'digest_read',
-      description: 'Read the current bounded digest batch, or expand one complete source-text chunk. Provenance distinguishes human requests, agent mail, automation prompts and bot responses. Limited Orca history is explicitly incomplete. Read each selected chunk before consuming it.',
-      inputSchema: { type: 'object', properties: { job: { type: 'string', enum: ['dream', 'study', 'skill-review'] }, batch: { type: 'string' }, chunk: { type: 'string' } }, required: ['job'] },
-      handler: ({ job, batch, chunk }) => {
+      description: 'Read the current bounded digest batch, or expand one complete source-text chunk. Provenance distinguishes human requests, agent mail, automation prompts and bot responses. Limited Orca history is explicitly incomplete. Read each selected chunk before consuming it; its messages array preserves each source range and provenance. After reporting a batch, next:true continues within the session text budget.',
+      inputSchema: { type: 'object', properties: { job: { type: 'string', enum: ['dream', 'study', 'skill-review'] }, batch: { type: 'string' }, chunk: { type: 'string' }, next: { type: 'boolean', description: 'After reporting a completed batch, issue the next batch within the 256,000-character session budget.' } }, required: ['job'] },
+      handler: ({ job, batch, chunk, next = false }) => {
+        session.coverageBatches ||= new Map()
+        if (next) {
+          const previous = coverageBatch(home, job, batch, env)
+          if (!previous.finished) throw new Error('report the current coverage batch before requesting the next')
+          if (!session.coverageBatches.has(previous.id)) throw new Error('read the current batch in this session first')
+          const used = [...session.coverageBatches.values()].reduce((n, v) => n + v, 0)
+          if (used + 64000 > 256000) throw new Error('session digest text budget exhausted; continue next run')
+          batch = prepareCoverage(home, job, { env }).id
+        }
         const current = coverageBatch(home, job, batch, env)
+        const size = current.chunks.reduce((n, c) => n + c.to - c.from, 0)
+        const used = [...session.coverageBatches.entries()].reduce((n, [id, size]) => n + (id === current.id ? 0 : size), 0)
+        if (used + size > 256000) throw new Error('session digest text budget exhausted; continue next run')
+        session.coverageBatches.set(current.id, size)
         if (!chunk) return current
         const result = readCoverageChunk(home, job, current.id, chunk, env)
         session.readChunks.add(`${job}:${current.id}:${chunk}`)

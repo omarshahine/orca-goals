@@ -216,8 +216,13 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
               delete next.pendingRead[job]
             }
             const key = healthKey(job, goal)
+            const metrics = { ...(next.health?.[key]?.metrics || {}) }
+            if (status === 'ok' && coverage_batch && advanceLegacy) {
+              const batch = next.coverage.batches[coverage_batch]
+              Object.assign(metrics, { coverageBatch: batch.id, omittedFrom: batch.backlog.oldest, backlogCharacters: batch.backlog.characters, oldestUnread: batch.backlog.oldest, oldestUnreadBasis: batch.backlog.oldestBasis })
+            }
             const healthStatus = status !== 'ok' ? status : verified || (no_change ? 'no_change' : 'unverified')
-            return pruneClosedGoalHealth({ ...next, health: { ...(next.health || {}), [key]: { ...(next.health?.[key] || { started: now.getTime() }), finished: now.getTime(), status: healthStatus, reason: summary.trim(), report: rel, retries: session.toolErrors || 0 } } })
+            return pruneClosedGoalHealth({ ...next, health: { ...(next.health || {}), [key]: { ...(next.health?.[key] || { started: now.getTime() }), finished: now.getTime(), status: healthStatus, reason: summary.trim(), report: rel, metrics, retries: session.toolErrors || 0 } } })
           },
           env,
         )
