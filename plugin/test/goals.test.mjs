@@ -222,7 +222,7 @@ test('check-in jobs: scheduled with approval, created with --item, reconciled, p
   assert.ok(existsSync(join(w.home, 'goals', SLUG, 'crons', `${created.id}.yaml`)))
 
   await setPaused({ bot: w.bot, orca: w.orca, paused: true })
-  assert.deepEqual(w.orca.state.automations.map((a) => a.enabled), [false, false, false, false, false, false, false])
+  assert.deepEqual(w.orca.state.automations.map((a) => a.enabled), [false, false, false, false, false, false, false, false])
   assert.equal((await runPrecheck({ bot: w.bot, job: 'goal-checkin', goal: SLUG, home: w.home, orca: w.orca })).reason, 'paused')
   await setPaused({ bot: w.bot, orca: w.orca, paused: false })
   // The next approved weekly occurrence runs even without chat activity.

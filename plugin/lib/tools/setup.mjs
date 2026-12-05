@@ -1,3 +1,4 @@
+import { refreshGoalIdeas } from '../idea-lifecycle.mjs'
 // A durable chat-to-standing-goal transaction. Candidate text never grants authority.
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
@@ -276,7 +277,7 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
           for (const a of await cli().listAutomations()) if (a.bot?.botId === botId() && a.name === checkinName(slug)) await cli().call(['automations', 'remove', a.id])
         } else if (g.checkin) await scheduleGoal(slug, () => { if (readState(home, env).goals[slug]?.status !== 'active') throw new Error('goal no longer active') })
         publishGoalStatus(home, slug, env)
-        return { slug, status: wanted, checkin: g.checkin }
+        return { slug, status: wanted, checkin: g.checkin, ...refreshGoalIdeas(home, env, clock()) }
       },
     },
   ]

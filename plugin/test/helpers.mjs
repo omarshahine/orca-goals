@@ -96,10 +96,14 @@ export function fakeOrca({ automations = [], chats = [], tools = { own: [] } } =
       if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'set') {
         const number = args[3]
         if (Number(flag(args, '--expected-version')) !== state.items[number].length + 1) throw Object.assign(new Error('item changed'), { code: 'item_changed' })
-        const options = args.flatMap((v, i) => v === '--option' ? [{ label: args[i + 1] }] : [])
+        const questions = []
+        for (let i = 0; i < args.length; i++) {
+          if (args[i] === '--ask') questions.push({ prompt: args[++i], options: [] })
+          else if (args[i] === '--option') questions.at(-1).options.push({ label: args[++i] })
+        }
         const context = fs.readFileSync(flag(args, '--comment-file'), 'utf8').trim()
         const e = api.comment(number, flag(args, '--ask'), { actor: { kind: 'bot', botId: BOT_ID }, at: new Date(state.now || Date.now()).toISOString() })
-        e.data.ask = { context, questions: [{ prompt: flag(args, '--ask'), options }] }
+        e.data.ask = { context, questions }
         return { item: { number: Number(number) }, event: e }
       }
       if (args[0] === 'automations' && args[1] === 'create') {

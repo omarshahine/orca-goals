@@ -1,0 +1,49 @@
+// Suggestions are discussion cards, never action grants or exempt task reports.
+import { createHash } from 'node:crypto'
+import { createAtomicExclusiveInHome } from './files.mjs'
+import { readState, updateState } from './state.mjs'
+import { maintainIdeas, lookupIdea, renderIdea, ideaDecisionId } from './idea-lifecycle.mjs'
+import { enqueueDecision } from './inbox.mjs'
+export const ideaIdentity = text => createHash('sha256').update(text.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim().replace(/[.!?]+$/u, '').trim()).digest('hex').slice(0, 32)
+export function writeIdeas(home, { ideas }, env = process.env, now = new Date()) {
+  if (!Array.isArray(ideas) || ideas.length > 3) throw new Error('up to three ideas per write')
+  const prepared = ideas.map(input => {
+    for (const [key, max] of [['title', 160], ['why_now', 800], ['expected_value', 800]]) if (typeof input[key] !== 'string' || !input[key].trim() || input[key].length > max) throw new Error(`idea ${key} is required (maximum ${max})`)
+    if (!Array.isArray(input.evidence) || !input.evidence.length || input.evidence.length > 5 || !input.evidence.every(e => typeof e === 'string' && e.length <= 500 && /\[(chat|item|memory|digest|journal|run):[^\]]+\]/.test(e))) throw new Error('ideas need 1 to 5 source citations')
+    const goal = input.goal || null
+    if (goal && readState(home, env).goals?.[goal]?.status !== 'active') throw new Error('idea goal must be active')
+    const id = ideaIdentity(input.title)
+    return { id, title: input.title.trim(), why_now: input.why_now.trim(), expected_value: input.expected_value.trim(), evidence: input.evidence, goal, status: 'open', createdAt: now.getTime(), snapshot: id }
+  })
+  maintainIdeas(home, env, now)
+  const results = []
+  for (const idea of prepared) {
+    let current = lookupIdea(home, readState(home, env), idea.id)
+    if (!current) {
+      updateState(home, s => {
+        if (s.ideas?.[idea.id]) return s
+        if (Object.values(s.ideas || {}).filter(i => i.status === 'open' && (!i.goal || s.goals?.[i.goal]?.status === 'active' && !s.goals[i.goal].muted)).length >= 500) throw new Error('idea ledger full; resolve pending ideas before adding more')
+        return { ...s, ideas: { ...s.ideas, [idea.id]: idea } }
+      }, env)
+      current = readState(home, env).ideas[idea.id]
+    }
+    // Repeated, dismissed and accepted identities stay quiet. enqueueDecision
+    // also repairs an interrupted first write without making a second card.
+    if (current.status === 'open' && !current.evidence) {
+      const card = readState(home, env).inbox[ideaDecisionId(idea.id)]
+      results.push({ id: idea.id, decision: card.id, status: card.status, repeated: true })
+    } else if (current.status === 'open') {
+      const full = renderIdea(current)
+      const path = `mind/ideas/${idea.id}.md`
+      createAtomicExclusiveInHome(home, path, `# ${current.title}\n\n${full}\n`, env)
+      // Preserve whole citations in a bounded preview; the complete immutable
+      // idea remains readable even when every input field is at its limit.
+      const body = full.length <= 4000 ? full : `${renderIdea(current, current.evidence.slice(0, 2))}\n\nEvidence preview: 2 of ${current.evidence.length} citations. Full idea: ${path}`
+      const card = enqueueDecision(home, { kind: 'idea', identity: `idea:${idea.id}`, ...(current.goal ? { goal: current.goal } : {}), subject: current.title,
+        body, source: { kind: 'idea', id: idea.id, snapshot: current.snapshot } }, env, now)
+      results.push({ id: idea.id, decision: card.id, status: card.status })
+    } else results.push({ id: idea.id, status: current.status, repeated: true })
+  }
+  maintainIdeas(home, env, now)
+  return { ideas: results }
+}

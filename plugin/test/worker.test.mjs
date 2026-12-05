@@ -27,9 +27,9 @@ test('concurrent panel requests cap history reads across all job rows', async ()
   activate(host, { cli, env: w.env })
   deactivate()
   const views = await Promise.all([requests['mind.overview']({}), requests['mind.overview']({})])
-  assert.equal(count, 28)
+  assert.equal(count, 30)
   assert.ok(peak <= 3, `history concurrency reached ${peak}`)
-  assert.ok(views.every(view => view.bots[0].jobs.length === 14))
+  assert.ok(views.every(view => view.bots[0].jobs.length === 15))
   assert.ok(views.every(view => view.bots[0].jobs.find(job => job.id === 'test-0').historyError === 'history read failed'))
 })
 
@@ -63,11 +63,11 @@ test('the worker registers its commands and panel requests and reconciles each b
   activate(host, { cli })
   deactivate()
   assert.deepEqual(Object.keys(handlers).sort(), ['dream-now', 'pause', 'reconcile', 'refresh-status', 'resume', 'skill-review-now', 'study-now', 'unenroll'])
-  assert.deepEqual(Object.keys(requests).sort(), ['mind.overview', 'mind.pause', 'mind.run'])
+  assert.deepEqual(Object.keys(requests).sort(), ['mind.feed.interact', 'mind.feed.read', 'mind.overview', 'mind.pause', 'mind.run'])
   const out = await handlers.reconcile()
   assert.match(out, /Testbot: \d+ steps/)
   assert.match(out, /Ghost: failed/)
-  assert.deepEqual(cli.state.automations.map((a) => a.name), ['orca-goals: dream', 'orca-goals: study', 'orca-goals: skill-review', 'orca-goals: inbox-delivery', 'orca-goals: memory-upkeep', 'orca-goals: relationships'])
+  assert.deepEqual(cli.state.automations.map((a) => a.name), ['orca-goals: dream', 'orca-goals: study', 'orca-goals: skill-review', 'orca-goals: inbox-delivery', 'orca-goals: memory-upkeep', 'orca-goals: relationships', 'orca-goals: ideas'])
 })
 
 test('upgrade defaults restore panel and command controls for enrolled bots only', async () => {
@@ -89,9 +89,9 @@ test('upgrade defaults restore panel and command controls for enrolled bots only
     deactivate()
     const view = await upgraded.requests['mind.overview']({ refreshMirrors: false })
     assert.deepEqual(view.bots.map((b) => b.bot), [w.bot])
-    assert.match(await upgraded.handlers.pause(), /LegacyBot: paused 6 automations/)
+    assert.match(await upgraded.handlers.pause(), /LegacyBot: paused 7 automations/)
     assert.ok(cli.state.automations.every((a) => !a.enabled))
-    assert.match(await upgraded.handlers.resume(), /LegacyBot: resumed 6 automations/)
+    assert.match(await upgraded.handlers.resume(), /LegacyBot: resumed 7 automations/)
     assert.ok(cli.state.automations.every((a) => a.enabled))
     assert.match(await upgraded.handlers['dream-now'](), /LegacyBot: started/)
   }
@@ -146,4 +146,22 @@ test('a relationship setup failure warns independently and leaves panel controls
  assert.equal((await requests['mind.pause']({ bot: w.bot, paused: true })).paused, true)
  assert.equal((await requests['mind.pause']({ bot: w.bot, paused: false })).paused, false)
  assert.equal((await requests['mind.run']({ bot: w.bot, job: 'dream' })).started, 'existing-dream')
+})
+
+test('Feed reads wait for activation runtime reconciliation', async () => {
+  const w = fakeWorld(); const cli = fakeOrca()
+  mkdirSync(join(w.home, 'mind'), { recursive: true }); writeFileSync(join(w.home, 'mind/VERSION'), 'legacy')
+  let release
+  const pending = new Promise(resolve => { release = resolve })
+  const list = cli.listAutomations
+  cli.listAutomations = async () => { await pending; return list() }
+  const { host, requests } = fakeHost({ bots: w.bot })
+  activate(host, { cli, env: w.env }); deactivate()
+  let finished = false
+  const read = requests['mind.feed.read']({ bot: w.bot }).then(result => { finished = true; return result })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(finished, false)
+  release()
+  const result = await read
+  assert.equal(finished, true); assert.deepEqual(result.cards, [])
 })

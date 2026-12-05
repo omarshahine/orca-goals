@@ -18,6 +18,10 @@ export function pruneClosedGoalHealth(state) {
 }
 
 export function artifactSnapshot(home, job, env = process.env) {
+  if (job === 'ideas') {
+    const ideas = readState(home, env).ideas
+    return { 'mind/ideas/ledger': ideas ? createHash('sha256').update(JSON.stringify(ideas)).digest('hex') : null }
+  }
   if (job === 'relationships') {
     const bank = readState(home, env).relationships
     return { 'mind/relationships/ledger': bank ? createHash('sha256').update(JSON.stringify(bank)).digest('hex') : null }
@@ -69,9 +73,26 @@ export function completionCheck(home, job, goal, noChange, env = process.env) {
 }
 
 export function jobHealth(home, key, run = null, env = process.env, now = Date.now()) {
+  const facts = runHealth(home, key, run, env, now)
+  if (key === 'ideas' && readState(home, env).ideaRetentionErrors?.length) {
+    const reason = readState(home, env).ideaRetentionErrors[0]
+    return !facts || ['ok', 'no_change', 'quiet_skip'].includes(facts.status) ? { ...facts, status: 'source_failure', reason } : { ...facts, reason: `${facts.reason || facts.status}; ${reason}` }
+  }
+  if (key !== 'inbox-delivery') return facts
+  const lost = Object.values(readState(home, env).inbox || {}).filter(e => e.status === 'unrecoverable' && e.recoveryError && !e.recoveryAcknowledged)
+  if (!lost.length) return facts
+  const e = lost[0]
+  const reason = `Item #${e.item} recovery failed after ${e.recoveryError.attempts} attempts; ${lost.length} quarantined decision(s) retained; current sources may be offered again. Inspect mind/inbox/${e.id}.md and the original item. Other deliveries continue.`
+  // Retain a current timeout, missing report or failed run above this older
+  // source warning; a quiet/successful run still exposes the unavailable post.
+  return !facts || ['ok', 'no_change', 'quiet_skip'].includes(facts.status) ? { ...facts, status: 'source_failure', reason } : { ...facts, reason: `${facts.reason || facts.status}; ${reason}` }
+}
+
+function runHealth(home, key, run, env, now) {
   const state = readState(home, env)
   const facts = state.health?.[key] || null
   if (key === 'memory-upkeep' && state.memoryUpkeepError && (!facts || ['ok', 'no_change', 'quiet_skip'].includes(facts.status))) return { ...facts, status: 'source_failure', reason: state.memoryUpkeepError }
+  if (key === 'ideas' && state.ideasUpkeepError && (!facts || ['ok', 'no_change', 'quiet_skip'].includes(facts.status))) return { ...facts, status: 'source_failure', reason: state.ideasUpkeepError }
   if (key === 'study' && Object.keys(state.learningArchiveErrors || {}).length && (!facts || ['ok','no_change','quiet_skip','blocked'].includes(facts.status))) return {...facts,status:'source_failure',reason:Object.values(state.learningArchiveErrors)[0]}
   if (key === 'study' && state.studyPublicationError && (!facts || ['ok','no_change','quiet_skip'].includes(facts.status))) return {...facts,status:'blocked',reason:state.studyPublicationError}
   if (key === 'relationships' && (state.relationshipUpkeepError || state.relationshipPublicationError || state.relationshipConflicts?.length) && (!facts || ['ok', 'no_change', 'quiet_skip'].includes(facts.status))) return { ...facts, status: 'source_failure', reason: state.relationshipUpkeepError || state.relationshipPublicationError || 'Relationship pages have local edits; see mind/relationships/proposed/.' }

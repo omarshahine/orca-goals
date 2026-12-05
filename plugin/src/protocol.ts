@@ -8,7 +8,10 @@ export type Proposal = { path: string; kind: 'soul' | 'user-core' | 'skill'; tit
 export type LastRunRef = { date: string; status: string; file: string }
 export type Job = { id: string; name: string; key?: string | null; enabled: boolean; schedule: string | null; nextRun: string | null; ours: boolean; lastRun?: LastRunRef | null; health?: { status: string; reason?: string; started?: number; finished?: number; retries?: number } | null; historyError?: string }
 export type LastRun = { date: string; status: string; file: string }
+export type FeedCard = { id: string; kind: string; title: string; text: string; at: number; status: string; goal?: string | null; item?: number | null; path?: string }
 export type BotView = {
+  feed?: { cards: FeedCard[]; next_offset: number | null; retained: number }
+  ideasUpkeepWarning?: string | null
   bot: string
   ok: boolean
   error?: string
@@ -30,6 +33,7 @@ export type BotView = {
   decisions?: Decision[]
   jobs?: Job[]
   lastRuns?: Record<string, LastRun>
+  ordinaryDelivery?: { limit: number; sent: number; start: string; end: string; timezone: string }
   messagedToday?: boolean
   awaiting: number
 }
@@ -40,6 +44,8 @@ declare module 'orca' {
     /** Everything the panel shows, per bot in the Bots setting. Refreshes cron.d mirrors unless refreshMirrors is false. */
     'mind.overview': { input: { refreshMirrors?: boolean }; output: Overview }
     /** Runs one system job now for one bot (Run now bypasses the precheck; the worker writes the digest first). */
+    'mind.feed.interact': { input: { bot: string; id?: string; ids?: string[]; event: 'impression' | 'click' | 'helpful' | 'unhelpful'; visible?: boolean }; output: { recorded: boolean } }
+    'mind.feed.read': { input: { bot: string; kind?: string; offset?: number }; output: { cards: FeedCard[]; next_offset: number | null; retained: number } }
     'mind.run': { input: { bot: string; job: 'dream' | 'study' | 'skill-review' }; output: { started: string } }
     /** Pauses or resumes a bot's background mind: disables or enables its orca-goals automations, never deletes them. */
     'mind.pause': { input: { bot: string; paused: boolean }; output: { paused: boolean; automations: number } }

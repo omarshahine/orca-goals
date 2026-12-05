@@ -194,3 +194,34 @@ test('completed goals without unfinished children are collapsed and returned glo
   assert.ok(panel.find({ text: /Goal done is closed; this lead returns to the global inbox/ }))
   assert.deepEqual(panel.errors, [])
 })
+
+test('rendering a Feed is not an impression; opening while visible records views, and clicks stay separate', async () => {
+  const view = structuredClone(pendingBot)
+  const page = { cards: [{ id: 'example-card', kind: 'idea', title: 'An example idea', text: 'Why now: cited example. Expected value: discussion.', at: view.at, status: 'pending' }], next_offset: null, retained: 1 }
+  view.bots[0].feed = page
+  const events: unknown[] = []
+  const host = mockHost({ requests: {
+    'mind.overview': () => view,
+    'mind.feed.read': () => page,
+    'mind.feed.interact': input => { events.push(input); return { recorded: true } }
+  } })
+  panel = await mount(panelModule, { host, visible: false })
+  assert.deepEqual(events, [])
+  await panel.toggle({ type: 'Collapsible', label: 'Feed' })
+  assert.deepEqual(events, [])
+  await panel.setVisible(true)
+  assert.deepEqual(events, [])
+  await panel.toggle({ type: 'Collapsible', label: 'Feed' })
+  await panel.toggle({ type: 'Collapsible', label: 'Feed' })
+  assert.deepEqual(events, [{ bot: 'Testbot', ids: ['example-card'], event: 'impression', visible: true }])
+  await panel.press({ type: 'Button', text: 'Details' })
+  await panel.press({ type: 'Button', text: 'Helpful' })
+  assert.deepEqual(events.slice(1), [
+    { bot: 'Testbot', id: 'example-card', event: 'click', visible: true },
+    { bot: 'Testbot', id: 'example-card', event: 'helpful', visible: true }
+  ])
+  assert.equal(page.cards[0].status, 'pending')
+  await panel.press({ type: 'IconButton', label: 'Refresh' })
+  assert.equal(events.length, 3)
+  assert.deepEqual(panel.errors, [])
+})

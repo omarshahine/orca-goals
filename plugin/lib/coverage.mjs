@@ -7,7 +7,7 @@ import { JOB_PREFIX, localDate } from './paths.mjs'
 import { readState, updateState } from './state.mjs'
 const digest = text => createHash('sha256').update(text).digest('hex')
 export const COVERAGE_LIMITS = { maxSources: 2048, maxBytes: 32 * 1024 * 1024, maxBatches: 16, maxCollections: 4096, maxConsumed: 8192, consumedKeepMs: 90 * 86400000, keepMs: 14 * 86400000 }
-const JOBS = new Set(['dream', 'study', 'skill-review', 'memory-upkeep', 'relationships'])
+const JOBS = new Set(['dream', 'study', 'skill-review', 'memory-upkeep', 'relationships', 'ideas'])
 function jobName(job) { if (!JOBS.has(job)) throw new Error('unknown coverage job'); return job }
 const ranges = chunk => chunk.ranges || [chunk]
 const sourcePath = id => `mind/coverage/sources/${id}.json`
@@ -18,7 +18,7 @@ export function provenance(message, session) {
   if (/^\s*(?:<system-reminder>|<environment_context>|# AGENTS\.md instructions|You are working inside Orca, a multi-agent IDE)/i.test(message.text)) return 'system-context'
   if (/^\s*(?:──── From:|\[Agent mail\.|<agent_notification\b|<teammate-message\b)/i.test(message.text)) return 'agent-mail'
   if (session.automationPrompt && message.text.trim() === session.automationPrompt.trim()) return 'automation-prompt'
-  if (/^\s*(?:You are .+ scheduled|Run the (?:dream|study|skill-review|goal-checkin|inbox-delivery|memory-upkeep|relationships) job)/i.test(message.text)) return 'automation-prompt'
+  if (/^\s*(?:You are .+ scheduled|Run the (?:dream|study|skill-review|goal-checkin|inbox-delivery|memory-upkeep|relationships|ideas) job)/i.test(message.text)) return 'automation-prompt'
   return message.role === 'user' ? 'human-request' : 'unknown-context'
 }
 
@@ -371,17 +371,17 @@ export function acknowledgeStudyReads(state, batchId, readChunks) {
 }
 
 // A relevance skip acknowledges classified context, not model processing.
-export function acknowledgeStudyContext(home, batchId, env = process.env) {
+export function acknowledgeStudyContext(home, batchId, env = process.env, job = 'study') {
   updateState(home, s => {
     const coverage = s.coverage
-    const progress = coverage?.jobs?.study
+    const progress = coverage?.jobs?.[job]
     const batch = coverage?.batches?.[batchId]
-    if (!batch || progress?.pending !== batchId || batch.revision !== progress.revision) throw new Error('Study coverage changed during relevance check; retry')
+    if (!batch || progress?.pending !== batchId || batch.revision !== progress.revision) throw new Error(`${job} coverage changed during relevance check; retry`)
     const offsets = { ...progress.offsets }
-    for (const source of Object.values(coverage.sources)) if (inScope(source, 'study', progress) && !['human-request', 'bot-response', 'legacy-context'].includes(source.provenance)) offsets[source.id] = source.length
+    for (const source of Object.values(coverage.sources)) if (inScope(source, job, progress) && !['human-request', 'bot-response', 'legacy-context'].includes(source.provenance)) offsets[source.id] = source.length
     const batches = { ...coverage.batches }
     delete batches[batchId]
-    return { ...s, coverage: { ...coverage, jobs: { ...coverage.jobs, study: { ...progress, offsets, pending: null, revision: progress.revision + 1 } }, batches, receipts: { ...coverage.receipts, study: {} } } }
+    return { ...s, coverage: { ...coverage, jobs: { ...coverage.jobs, [job]: { ...progress, offsets, pending: null, revision: progress.revision + 1 } }, batches, receipts: { ...coverage.receipts, [job]: {} } } }
   }, env)
 }
 

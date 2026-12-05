@@ -5,7 +5,7 @@ export function coverageTools({ home, env = process.env, session = {} }) {
     {
       name: 'digest_read',
       description: 'Read the current bounded digest batch, or expand one complete source-text chunk. Provenance distinguishes human requests, agent mail, automation prompts and bot responses. Limited Orca history is explicitly incomplete. Read each selected chunk before consuming it; its messages array preserves each source range and provenance. After reporting a batch, next:true continues within the session text budget.',
-      inputSchema: { type: 'object', properties: { job: { type: 'string', enum: ['dream', 'study', 'skill-review', 'memory-upkeep', 'relationships'] }, batch: { type: 'string' }, chunk: { type: 'string' }, next: { type: 'boolean', description: 'After reporting a completed batch, issue the next batch within the 256,000-character session budget.' } }, required: ['job'] },
+      inputSchema: { type: 'object', properties: { job: { type: 'string', enum: ['dream', 'study', 'skill-review', 'memory-upkeep', 'relationships', 'ideas'] }, batch: { type: 'string' }, chunk: { type: 'string' }, next: { type: 'boolean', description: 'After reporting a completed batch, issue the next batch within the 256,000-character session budget.' } }, required: ['job'] },
       handler: ({ job, batch, chunk, next = false }) => {
         session.coverageBatches ||= new Map()
         if (next) {
@@ -30,7 +30,7 @@ export function coverageTools({ home, env = process.env, session = {} }) {
     {
       name: 'digest_consume',
       description: 'Receipt one chunk after reading its complete text with digest_read and processing it for this job. Receipts do not advance coverage until run_report succeeds with this coverage_batch id. A failed run retries the same available text.',
-      inputSchema: { type: 'object', properties: { job: { type: 'string', enum: ['dream', 'study', 'skill-review', 'memory-upkeep', 'relationships'] }, batch: { type: 'string' }, chunk: { type: 'string' } }, required: ['job', 'batch', 'chunk'] },
+      inputSchema: { type: 'object', properties: { job: { type: 'string', enum: ['dream', 'study', 'skill-review', 'memory-upkeep', 'relationships', 'ideas'] }, batch: { type: 'string' }, chunk: { type: 'string' } }, required: ['job', 'batch', 'chunk'] },
       handler: ({ job, batch, chunk }) => {
         if (!session.readChunks.has(`${job}:${batch}:${chunk}`)) throw new Error('read this complete chunk with digest_read in this session before consuming it')
         return consumeCoverageChunk(home, job, batch, chunk, env, session.coverageOwner)
