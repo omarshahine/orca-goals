@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fakeWorld } from './helpers.mjs'
 import { allTools } from '../lib/tools/index.mjs'
-import { readState } from '../lib/state.mjs'
+import { readState, updateState } from '../lib/state.mjs'
 const clock = () => new Date('2026-12-06T10:00:00Z')
 const draft = { name: 'repeat-check', description: 'Review the saved build results when asked.', markdown: '# Review builds\n\n1. Read saved results.\n2. Report changes with citations.\n\nNever publish or apply without owner approval.', evidence: ['2026-12-03 reviewed results [chat:first 2026-12-03]', '2026-12-05 repeated the review [chat:second 2026-12-05]'] }
 function world() { const w = fakeWorld(); return { ...w, t: Object.fromEntries(allTools({ ...w, clock }).map(t => [t.name, t.handler])) } }
@@ -38,4 +38,30 @@ test('a same-name creator revision binds the live hash and cannot apply over own
  assert.throws(() => t.proposal_decide({ path: 'proposals/skills/repeat-check', decision: 'applied', owner_words: 'Approved the earlier draft.' }), /exact reviewed/)
  assert.equal(readFileSync(join(home, 'skills/repeat-check/SKILL.md'), 'utf8'), 'New owner edit')
  assert.equal(result.stage, 'owner-review')
+})
+
+test('the rolling three-draft cap spans daily sessions and legacy proposal_write, but not identical retries', () => {
+ const w = fakeWorld(); let at = new Date('2026-12-06T10:00:00Z')
+ const session = () => Object.fromEntries(allTools({ ...w, clock: () => at }).map(t => [t.name, t.handler]))
+ for (let i = 0; i < 3; i++) {
+  at = new Date(`2026-12-0${6 + i}T10:00:00Z`)
+  const t = session(); const input = { ...draft, name: `repeat-${i}` }
+  if (i === 1) t.proposal_write({ ...input, kind: 'skill' }); else t.skill_draft(input)
+  assert.equal(t.skill_draft(input).stage, 'owner-review')
+ }
+ const before = readState(w.home, w.env).skillProposalTimes
+ assert.equal(before.length, 3)
+ assert.throws(() => session().skill_draft({ ...draft, name: 'fourth' }), /rolling 7-day/)
+ assert.equal(existsSync(join(w.home, 'proposals/skills/fourth')), false)
+ at = new Date('2026-12-13T10:00:00Z')
+ assert.equal(session().skill_draft({ ...draft, name: 'fourth' }).stage, 'owner-review')
+ assert.equal(readState(w.home, w.env).skillProposalTimes.length, 3)
+})
+
+
+test('recent legacy skill revisions also occupy the rolling window after upgrade', () => {
+ const { t, home, env } = world()
+ updateState(home, s => ({ ...s, proposals: { 'skills/earlier': { status: 'applied', date: '2026-12-05', payloadHash: 'third', history: [{ date: '2026-12-03', payloadHash: 'first' }, { date: '2026-12-04', payloadHash: 'second' }] } } }), env)
+ assert.throws(() => t.skill_draft(draft), /rolling 7-day/)
+ assert.equal(existsSync(join(home, 'proposals/skills/repeat-check')), false)
 })

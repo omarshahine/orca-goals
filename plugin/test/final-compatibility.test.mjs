@@ -18,11 +18,31 @@ import { prune as pruneDigest } from '../lib/digest.mjs'
 const pluginRoot = fileURLToPath(new URL('..', import.meta.url)), now = new Date('2026-12-06T10:00:00Z')
 const tools = w => Object.fromEntries(allTools({ ...w, clock: () => now }).map(t => [t.name, t.handler]))
 
-test('Study with no active goals skips before reading chat text, despite fresh owner activity', async () => {
- const w = fakeWorld(), orca = fakeOrca({ chats: [{ id: 'fresh', lastActivityAt: now.getTime() }] })
- let reads = 0; orca.readChat = async () => { reads++; throw new Error('must not read') }
+test('Study without goals skips quiet input but preserves lead discovery and unread coverage', async () => {
+ const w = fakeWorld()
+ writeFileSync(join(w.home, 'bot.json'), JSON.stringify({ id: BOT_ID, name: w.bot, agent: 'codex' }))
+ const orca = fakeOrca({ chats: [{ id: 'aaaaaaaa-0000-4000-8000-000000000001', lastActivityAt: now.getTime(), title: 'Home' }] })
+ orca.state.reads['aaaaaaaa-0000-4000-8000-000000000001'] = { entries: [] }
+ assert.equal((await runPrecheck({ ...w, orca, job: 'study', now })).run, false)
+ orca.state.chats[0].lastActivityAt++
+ orca.state.reads['aaaaaaaa-0000-4000-8000-000000000001'] = { entries: [{ kind: 'message', role: 'user', text: 'Please help me practice design every morning.' }] }
  const result = await runPrecheck({ ...w, orca, job: 'study', now })
- assert.equal(result.run, false); assert.match(result.reason, /no active goals/); assert.equal(reads, 0)
+ assert.equal(result.run, true); assert.equal(result.leadsOnly, true)
+ assert.ok(result.digest.chunks > 0)
+ assert.equal((await runPrecheck({ ...w, orca, job: 'study', now })).run, true)
+})
+
+test('a due open lead runs Study once without active goals or fresh chats', async () => {
+ const w = fakeWorld(), orca = fakeOrca()
+ updateState(w.home, s => ({ ...s, leads: { open: { id: 'open', status: 'open', statement: 'Check recurring fixtures', updated: '2026-12-05', evidence: ['[chat:fixture]'] } } }), w.env)
+ const result = await runPrecheck({ ...w, orca, job: 'study', now })
+ assert.equal(result.run, true); assert.equal(result.leadsOnly, true); assert.match(result.reason, /leads due/)
+ tools(w).run_report({ job: 'study', status: 'ok', no_change: true, summary: 'Reviewed the due lead without changing it.' })
+ assert.equal((await runPrecheck({ ...w, orca, job: 'study', now })).run, false)
+ updateState(w.home, s => ({ ...s, leads: { open: { ...s.leads.open, updated: '2026-12-06' } } }), w.env)
+ assert.equal((await runPrecheck({ ...w, orca, job: 'study', now })).run, false)
+ updateState(w.home, s => ({ ...s, leads: { open: { ...s.leads.open, evidence: ['[chat:new-evidence]'] } } }), w.env)
+ assert.equal((await runPrecheck({ ...w, orca, job: 'study', now })).run, true)
 })
 
 test('Dream cannot report ok when it omits coverage or leaves a continuation unread', () => {
@@ -87,6 +107,8 @@ test('new enrollment is daily; an explicit settings change migrates an existing 
  job.rrule = 'FREQ=WEEKLY;BYDAY=SU;BYHOUR=5;BYMINUTE=0'
  await enroll({}); assert.match(job.rrule, /^FREQ=WEEKLY/)
  await enroll({ skillReviewTime: '05:15', skillReviewDay: 'DAILY' })
+ assert.equal(job.rrule, 'FREQ=WEEKLY;BYDAY=SU;BYHOUR=5;BYMINUTE=15')
+ await enroll({ skillReviewTime: '05:15', skillReviewDay: 'SU', skillReviewDaily: true })
  assert.equal(job.rrule, 'FREQ=DAILY;BYHOUR=5;BYMINUTE=15')
 })
 
@@ -105,6 +127,9 @@ test('task details label unsupported history and expose only existing bounded ru
  assert.equal(unsupported.historyAvailable, false); assert.equal(unsupported.history.length, 0); assert.match(unsupported.historyLabel, /local contract evidence only/); assert.equal(unsupported.health.status, 'blocked')
  const supported = await taskDetails(w.home, 'checkin', { env: w.env, history: async () => Array.from({ length: 30 }, (_, i) => ({ id: `run-${i}`, status: 'completed', createdAt: now.toISOString() })) })
  assert.equal(supported.history.length, 20); assert.equal(supported.grants.length, 1); assert.equal(supported.grants[0].id, 'real')
+ updateState(w.home, s => ({ ...s, actionGrants: { ...Object.fromEntries(Array.from({ length: 25 }, (_, i) => [`revoked-${i}`, { id: `revoked-${i}`, slug: 'example', revoked: '2026-12-01', expires_at: '2026-12-20' }])), active: { id: 'active', slug: 'example', expires_at: '2026-12-10' } } }), w.env)
+ const sorted = await taskDetails(w.home, 'checkin', { env: w.env })
+ assert.equal(sorted.grants.length, 20); assert.equal(sorted.grants[0].id, 'active')
  await assert.rejects(taskDetails(w.home, 'another-bots-task', { env: w.env }), /no plugin task/)
 })
 
@@ -113,4 +138,38 @@ test('daily digest retention is bounded across 30 days; consumed text is retaine
  for (let day = 1; day <= 30; day++) { const at = new Date(`2026-11-${String(day).padStart(2, '0')}T10:00:00Z`); writeInHome(w.home, `mind/digest/2026-11-${String(day).padStart(2, '0')}.md`, 's'.repeat(64000), w.env); pruneDigest(w.home, at, w.env) }
  const files = readdirSync(join(w.home, 'mind/digest'))
  assert.ok(files.length <= 15); assert.ok(files.reduce((n, f) => n + statSync(join(w.home, 'mind/digest', f)).size, 0) <= 15 * 64000)
+})
+
+test('actual 2ddca86 installer and tools upgrade losslessly from a temp legacy home', async () => {
+ const { execFileSync } = await import('node:child_process')
+ const { pathToFileURL } = await import('node:url')
+ const w = fakeWorld(), orca = fakeOrca()
+ const snapshot = join(w.root, 'source-2ddca86'); mkdirSync(snapshot)
+ const tar = execFileSync('git', ['archive', '2ddca86', 'plugin'], { cwd: join(pluginRoot, '..') })
+ execFileSync('tar', ['-x', '-C', snapshot], { input: tar })
+ const legacyRoot = join(snapshot, 'plugin')
+ const legacy = await import(pathToFileURL(join(legacyRoot, 'lib/enroll.mjs')).href)
+ const legacyState = await import(pathToFileURL(join(legacyRoot, 'lib/state.mjs')).href)
+ const legacyTools = await import(pathToFileURL(join(legacyRoot, 'lib/tools/index.mjs')).href)
+ await legacy.apply(await legacy.plan({ ...w, orca, pluginRoot: legacyRoot, nodePath: process.execPath }), { ...w, orca, pluginRoot: legacyRoot })
+ const oldStamp = readFileSync(join(w.home, 'mind/VERSION'), 'utf8')
+ assert.match(orca.state.automations.find(a => a.name === 'orca-goals: skill-review').rrule, /^FREQ=WEEKLY/)
+ mkdirSync(join(w.home, 'goals/fixture'), { recursive: true })
+ writeFileSync(join(w.home, 'goals/fixture/GOAL.md'), '---\ntitle: Fixture practice\nkind: learning\nquiz: on\n---\nKeep the owner instructions.\n')
+ writeFileSync(join(w.home, 'goals/fixture/notes.md'), 'Owner practice notes.\n')
+ legacyState.updateState(w.home, s => ({ ...s, watermarks: { ...s.watermarks, dream: now.getTime() - 10000 }, goals: { fixture: { status: 'active', item: 7, title: 'Fixture practice', kind: 'learning', files: true, checkpoint: 'Read first exercise', checkpointRevision: 2 } }, approvals: { legacy: { item: 7, askId: 'old-ask', answerId: 'old-answer', phrase: 'typed fallback remains' } } }), w.env)
+ const old = Object.fromEntries(legacyTools.allTools({ ...w, clock: () => now }).map(t => [t.name, t.handler]))
+ old.proposal_write({ kind: 'skill', name: 'legacy-review', description: 'Read fixture results when asked.', markdown: '# Review\nRead the fixture results.', evidence: ['2026-12-03 reviewed [chat:first 2026-12-03]', '2026-12-05 repeated [chat:second 2026-12-05]'] })
+ const kept = ['AGENTS.md', 'CLAUDE.md', 'SOUL.md', 'MEMORY.md', 'skills/example/SKILL.md', 'goals/fixture/GOAL.md', 'goals/fixture/notes.md', 'proposals/skills/legacy-review/SKILL.md']
+ const originals = Object.fromEntries(kept.map(f => [f, readFileSync(join(w.home, f), 'utf8')]))
+ await apply(await plan({ ...w, orca, pluginRoot, nodePath: process.execPath }), { ...w, orca, pluginRoot })
+ assert.notEqual(readFileSync(join(w.home, 'mind/VERSION'), 'utf8'), oldStamp)
+ for (const f of kept) assert.equal(readFileSync(join(w.home, f), 'utf8'), originals[f], f)
+ const upgraded = readState(w.home, w.env)
+ assert.equal(upgraded.watermarks.dream, now.getTime() - 10000)
+ assert.equal(upgraded.goals.fixture.checkpointRevision, 2)
+ assert.equal(upgraded.approvals.legacy.answerId, 'old-answer')
+ assert.equal(upgraded.proposals['skills/legacy-review'].status, 'proposed')
+ assert.match(orca.state.automations.find(a => a.name === 'orca-goals: skill-review').rrule, /^FREQ=WEEKLY/)
+ for (const name of Object.keys(old)) assert.equal(typeof tools(w)[name], 'function', name)
 })

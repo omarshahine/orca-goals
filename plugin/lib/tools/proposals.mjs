@@ -39,6 +39,21 @@ const DATE = /\b(\d{4}-\d{2}-\d{2})\b/
 const CITE = /\[(chat|item|memory|digest|journal|run|report):[^\]\s][^\]]*\]/
 const MAX_EVIDENCE = 40
 
+function skillWindow(state, now) {
+  const cutoff = now.getTime() - 7 * 86400000
+  if (state.skillProposalTimes) return state.skillProposalTimes.filter(p => p.at > cutoff)
+  // Legacy dates have no time; use the end of that local day conservatively.
+  const seen = new Set(), entries = []
+  for (const [key, proposal] of Object.entries(state.proposals || {}).filter(([key]) => key.startsWith('skills/'))) {
+    for (const p of [...(proposal.history || []), proposal]) {
+      const identity = JSON.stringify([key, p.payloadHash || p.rev, p.baseHash])
+      const at = new Date(`${p.date}T23:59:59`).getTime()
+      if (!seen.has(identity) && Number.isFinite(at) && at > cutoff) { entries.push({ key, at }); seen.add(identity) }
+    }
+  }
+  return entries
+}
+
 function str(v, name, max = 200000) {
   if (typeof v !== 'string' || !v.trim()) throw new Error(`${name} is required`)
   if (v.length > max) throw new Error(`${name} is too long`)
@@ -323,13 +338,16 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
         (s) => {
           const cur = proposalStatus(home, ref, s)
           terminal(cur, name, payloadHash, baseHash)
+          const times = skillWindow(s, clock())
+          const newDraft = !cur || cur.payloadHash !== payloadHash || cur.baseHash !== baseHash
+          if (newDraft && times.length >= 3) throw new Error('rolling 7-day skill proposal limit reached (3); wait for the oldest proposal to age out')
           rev = (cur ? cur.rev : 0) + 1
           const proposals = { ...(s.proposals || {}) }
           const currentLive = readText(join(home, 'skills', name, 'SKILL.md'), null)
           if ((currentLive === null ? null : hash(currentLive)) !== baseHash) throw new Error('live skill changed while preparing the revision; retry against its current content')
           const history = [...(cur?.history || []), ...(cur && cur.status !== 'proposed' ? [{ status: cur.status, rev: cur.rev, date: cur.date, decided: cur.decided, owner_words: cur.owner_words, baseHash: cur.baseHash, payloadHash: cur.payloadHash }] : [])].slice(-20)
           proposals[ref.key] = { status: 'proposed', rev, date: d, baseHash, payloadHash, history }
-          return { ...s, proposals }
+          return { ...s, proposals, skillProposalTimes: newDraft ? [...times, { key: ref.key, at: clock().getTime() }] : times }
         },
         env,
       )

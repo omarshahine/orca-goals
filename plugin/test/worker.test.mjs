@@ -165,3 +165,22 @@ test('Feed reads wait for activation runtime reconciliation', async () => {
   const result = await read
   assert.equal(finished, true); assert.deepEqual(result.cards, [])
 })
+
+test('Task details handler enforces bot scope and exposes real history or explicit local-only fallback', async () => {
+ const w = fakeWorld()
+ mkdirSync(join(w.home, 'mind'), { recursive: true }); writeFileSync(join(w.home, 'mind/VERSION'), 'copied-runtime')
+ const cli = fakeOrca({ automations: [{ id: 'detail-job', name: 'orca-goals: dream', bot: { botId: BOT_ID }, enabled: true, rrule: 'FREQ=DAILY;BYHOUR=4;BYMINUTE=0' }] })
+ let history = null
+ cli.automationRuns = async () => history
+ const { host, requests } = fakeHost({ bots: w.bot })
+ activate(host, { cli, env: w.env }); deactivate()
+ await requests['mind.overview']({ refreshMirrors: true })
+ const local = await requests['mind.task.details']({ bot: w.bot, id: 'detail-job' })
+ assert.equal(local.historyAvailable, false); assert.deepEqual(local.history, [])
+ assert.match(local.historyLabel, /local contract evidence only/)
+ history = [{ id: 'real-run', status: 'failed', startedAt: '2026-12-05T10:00:00Z', error: 'Visible failure' }]
+ const remote = await requests['mind.task.details']({ bot: w.bot, id: 'detail-job' })
+ assert.equal(remote.historyAvailable, true); assert.equal(remote.history[0].id, 'real-run'); assert.equal(remote.history[0].error, 'Visible failure')
+ await assert.rejects(requests['mind.task.details']({ bot: 'Not enrolled', id: 'detail-job' }), /not a bot/)
+ await assert.rejects(requests['mind.task.details']({ bot: w.bot, id: 'other-job' }), /no plugin task/)
+})

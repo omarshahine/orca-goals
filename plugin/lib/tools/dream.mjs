@@ -271,6 +271,10 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
               next.pendingRead = { ...(s.pendingRead || {}) }
               delete next.pendingRead[job]
             }
+            if (job === 'study' && (status === 'ok' || status === 'blocked' && !session.toolErrors) && next.pendingStudyLeads) {
+              next.studyLeadsChecked = next.pendingStudyLeads
+              delete next.pendingStudyLeads
+            }
             let studyBlocked = false
             if (advanceLegacy && next.pendingJobInputs?.[job]) {
               if (status === 'ok') next.jobInputs = { ...next.jobInputs, [job]: next.pendingJobInputs[job] }

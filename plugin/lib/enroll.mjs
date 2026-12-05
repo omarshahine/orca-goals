@@ -178,9 +178,15 @@ export async function plan({ bot, orca, pluginRoot, nodePath = null, settings = 
     if (found.length && !state[key]?.automationSeen) steps.push({ kind: `record-${marker}-seen` })
   }
   for (const job of [...SYSTEM_JOBS, ...upkeepJobs.filter(([job, key]) => state[key]?.enabled !== false && !(state[key]?.automationSeen && !state[key]?.creating && !findJob(automations, botId, jobName(job)).length)).map(([job]) => job)]) {
-    const spec = jobSpec(job, { bot, home, nodePath: node, settings: { ...settings, ordinaryDeliveryTrigger: state.deliveryPolicy?.pendingTrigger || state.deliveryPolicy?.trigger, ordinaryDeliveryLimit: state.deliveryPolicy?.limit ?? (existsSync(join(home, 'mind/VERSION')) ? 1 : 2) }, agent, platform })
+    const spec = jobSpec(job, { bot, home, nodePath: node, settings: { ...settings, ...(job === 'skill-review' && settings.skillReviewDaily === true ? { skillReviewDay: 'DAILY' } : {}), ordinaryDeliveryTrigger: state.deliveryPolicy?.pendingTrigger || state.deliveryPolicy?.trigger, ordinaryDeliveryLimit: state.deliveryPolicy?.limit ?? (existsSync(join(home, 'mind/VERSION')) ? 1 : 2) }, agent, platform })
     const requestedSchedule = spec.rrule
-    const keepSkillSchedule = job === 'skill-review' && (!applied[job]?.requestedSchedule || applied[job].requestedSchedule === requestedSchedule)
+    const observedSkill = job === 'skill-review' && findJob(automations, botId, spec.name)[0]
+    const explicitDaily = settings.skillReviewDaily === true || (settings.skillReviewDay === 'DAILY' && applied[job]?.requestedSchedule?.startsWith('FREQ=WEEKLY'))
+    if (observedSkill?.rrule?.startsWith('FREQ=WEEKLY') && requestedSchedule.startsWith('FREQ=DAILY') && !explicitDaily) {
+      const days = /BYDAY=([^;]+)/.exec(observedSkill.rrule)?.[1]
+      if (days) spec.rrule = requestedSchedule.replace('FREQ=DAILY;', `FREQ=WEEKLY;BYDAY=${days};`)
+    }
+    const keepSkillSchedule = job === 'skill-review' && !(explicitDaily && observedSkill?.rrule?.startsWith('FREQ=WEEKLY')) && (!applied[job]?.requestedSchedule || applied[job].requestedSchedule === requestedSchedule)
     const existing = (keepSkillSchedule || job === 'inbox-delivery' && !state.deliveryPolicy?.pendingTrigger || upkeepJobs.some(([name]) => name === job)) && findJob(automations, botId, spec.name)[0]
     if (typeof existing?.rrule === 'string') {
       spec.rrule = existing.rrule

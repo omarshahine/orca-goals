@@ -37,7 +37,7 @@ test('empty no-signal Study skips with a stable empty projection and structured 
  orca.state.reads[chat.id] = { entries: [] }
  const r = await runPrecheck({ ...w, job: 'study', orca, now })
  assert.equal(r.run, false)
- assert.match(r.reason, /no active goals/)
+ assert.match(r.reason, /no relevant/)
  const projection = readFileSync(join(w.home, 'goals/STUDYING.md'), 'utf8')
  const next = await runPrecheck({ ...w, job: 'study', orca, now: new Date(now.getTime() + 86400000) })
  assert.equal(next.run, false)

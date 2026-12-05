@@ -124,6 +124,13 @@
         "maxLength": 5
       },
       {
+        "key": "skillReviewDaily",
+        "title": "Use daily Skill review on existing bots",
+        "description": "Explicitly migrate an existing weekly Skill review to daily at the configured time when reconciling. Off preserves weekly unless you choose Daily after a weekday setting. New enrollment is daily by default.",
+        "type": "boolean",
+        "default": false
+      },
+      {
         "key": "skillReviewDay",
         "title": "Skill review day",
         "description": "DAILY for new bots; existing schedules are preserved on upgrade. Change day/time after reconciliation to opt in, or edit the Orca automation.",
