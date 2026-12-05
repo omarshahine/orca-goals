@@ -8,12 +8,13 @@ import { collect, collectFromOrca, readBudget, readConcurrency, prune, automatio
 import { appendInHome, botAgentOf, readJson, readText, writeInHome } from './files.mjs'
 import { hasPendingCoverage, maintainCoverage, writeCoverageDigest, cachedSession, acknowledgeStudyContext } from './coverage.mjs'
 import { writeMirrors } from './mirror.mjs'
-import { JOB_PREFIX } from './paths.mjs'
+import { JOB_PREFIX, localDate } from './paths.mjs'
 import { readState, updateState } from './state.mjs'
 import { goalItems, publishAllGoalStatus, readGoal, recoverCheckin } from './tools/goals.mjs'
 import { leadRecords, publishLeads, renderStudying } from './tools/study.mjs'
 import { trackedPrecheck } from './health.mjs'
 import { deliveryDue } from './inbox.mjs'
+import { researchDue, reuseResearch, researchProgress } from './research.mjs'
 import { studyInputs } from './study-inputs.mjs'
 import { seedDecisionInbox } from './tools/inbox.mjs'
 
@@ -170,14 +171,18 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   }
   if (backfill && agent === 'claude') throw new Error('backfill is for bots read through Orca (Codex, Copilot); a Claude bot reads its transcripts directly')
   const study = job === 'study' ? studyInputs(home, env, now) : null
+  if (study && !force && !backfill && activity <= watermark) await reuseResearch(home, env, now, { bot, orca })
+  const research = study ? researchDue(home, env, now) : []
+  if (study) updateState(home, s => ({ ...s, research: { schema: 1, records: {}, ...s.research, expectedDay: s.research?.enabled === false ? null : (research.length || Object.keys(s.research?.records || {}).length) ? localDate(now) : null } }), env)
   const dueBlocked = study?.due && state.studyDueChecked?.blocked && state.studyDueChecked.goalFingerprint === study.fingerprint && state.studyDueChecked.fingerprint === study.dueFingerprint
   const changedGoals = !dueBlocked && study?.goals.length && study.fingerprint !== state.jobInputs?.study
-  const dueWork = (study?.due && !dueBlocked) || changedGoals
-  const quietReason = dueBlocked ? 'learning review blocked: no new evidence or topics' : study ? 'no relevant Study work or new signal' : 'no new activity'
+  const dueWork = research.length > 0 || (study?.due && !dueBlocked) || changedGoals
+  const researchBlocked = study && researchProgress(home, env, now).blocked > 0
+  const quietReason = researchBlocked ? 'research blocked: no new evidence; waiting for a change' : dueBlocked ? 'learning review blocked: no new evidence or topics' : study ? 'no relevant Study work or new signal' : 'no new activity'
   const pendingCoverage = hasPendingCoverage(home, job, env)
   if (job !== 'skill-review' && activity <= watermark && !force && !backfill && !pendingCoverage && !dueWork) {
     if (study && !study.goals.length) emptyStudy(home, env)
-    return { run: false, reason: quietReason, blocked: Boolean(dueBlocked), mirrors }
+    return { run: false, reason: quietReason, blocked: Boolean(dueBlocked || researchBlocked), mirrors }
   }
 
   const readAt = (state.readAt || {})[job] || null
@@ -231,7 +236,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
       acknowledgeStudyContext(home, digest.coverage, env)
       if (!study.goals.length) emptyStudy(home, env)
       updateState(home, s => ({ ...s, watermarks: { ...s.watermarks, study: Math.max(s.watermarks.study || 0, activity) } }), env)
-      return { run: false, reason: quietReason, blocked: Boolean(dueBlocked), mirrors, sessions: sessionMetrics }
+      return { run: false, reason: quietReason, blocked: Boolean(dueBlocked || researchBlocked), mirrors, sessions: sessionMetrics }
     }
   }
   // Legacy watermarks describe collection only. Unread or deferred chats
@@ -260,7 +265,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
     }),
     env,
   )
-  const reason = study?.due ? 'due learning review' : changedGoals ? 'changed learning goal files' : backfill ? 'backfill' : bf ? 'after backfill' : activity <= watermark ? pendingCoverage ? 'unconsumed coverage' : 'forced' : 'new activity'
+  const reason = research.length ? `${research.length} active goal(s) due for research` : study?.due ? 'due learning review' : changedGoals ? 'changed learning goal files' : backfill ? 'backfill' : bf ? 'after backfill' : activity <= watermark ? pendingCoverage ? 'unconsumed coverage' : 'forced' : 'new activity'
   return { run: true, reason, mirrors, digest, activity, pending, pendingRead, sessions: sessionMetrics }
 }
 
