@@ -100,7 +100,7 @@ test('page citations survive bank compaction and interrupted journal publication
  assert.match(readFileSync(join(w.home, 'mind/relationships/people.md'), 'utf8'), /Updated label/)
 })
 
-test('an all-pinned bank retains incoming relationship evidence instead of compacting the new claim', () => {
+test('bounded relationship pins retain incoming evidence while keeping the bank compactable', () => {
  const w = fakeWorld(); const claims = {}; const entities = {}
  for (let i = 0; i < 2000; i++) {
   const ref = `slack:T1:U${i}`; const c = fact(`claim-${i}`, ref); claims[c.id] = c
@@ -110,6 +110,6 @@ test('an all-pinned bank retains incoming relationship evidence instead of compa
  updateMemory(w.home, { claims: [fact('new-evidence', 'slack:T1:U0', { date: '2020-01-01' })] }, w.env, now)
  const bank = readState(w.home, w.env).memoryBank
  assert.ok(bank.claims['new-evidence']); assert.ok(bank.claims['claim-0'])
- assert.equal(bank.capacityWarning, true)
- assert.equal(Object.keys(bank.claims).length, 2001)
+ assert.equal(bank.capacityWarning, undefined)
+ assert.ok(Object.keys(bank.claims).length <= 1900)
 })

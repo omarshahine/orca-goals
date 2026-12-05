@@ -2,7 +2,6 @@
 // It refreshes the cron.d mirrors on every call, then skips a quiet day.
 import { join } from 'node:path'
 import { discoverNativeMemory, publishMemory } from './memory.mjs'
-import { publishRelationships } from './relationships.mjs'
 import { collectWork } from './work.mjs'
 import { cadenceCompleted, cadenceOccurrence } from './cadence.mjs'
 import { collect, collectFromOrca, readBudget, readConcurrency, prune, automationOf, humanInRun } from './digest.mjs'
@@ -107,10 +106,6 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
 
   if (job === 'relationships' && !readText(join(home, 'mind/VERSION'), null)) return { run: false, reason: 'bot is not enrolled' }
   if (job === 'relationships' && state.relationshipUpkeep?.enabled === false) return { run: false, reason: 'relationship upkeep is switched off for this bot' }
-  if (job === 'relationships') {
-    try { publishRelationships(home, env, now) }
-    catch (error) { updateState(home, s => ({ ...s, relationshipPublicationError: error.message }), env) }
-  }
   if (job === 'memory-upkeep' && !readText(join(home, 'mind/VERSION'), null)) return { run: false, reason: 'bot is not enrolled' }
   if (job === 'memory-upkeep' && state.memoryUpkeep?.enabled === false) return { run: false, reason: 'plugin memory upkeep is switched off for this bot' }
   if (job === 'memory-upkeep') {
