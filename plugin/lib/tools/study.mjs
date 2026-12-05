@@ -9,7 +9,7 @@ import { publish } from '../projection.mjs'
 import { readState, updateState } from '../state.mjs'
 import { CITATION } from './dream.mjs'
 import { slugify } from './goals.mjs'
-import { BANDS, activeLearning, learningLedger, changeTopics, publishLearning, topicIssues, topicId } from '../topics.mjs'
+import { BANDS, activeLearning, learningLedger, changeTopics, publishLearning, topicIssues, topicId, findTopic } from '../topics.mjs'
 export { renderStudying } from '../topics.mjs'
 import { enqueueLead, leadSnapshot } from '../inbox.mjs'
 export { leadSnapshot } from '../inbox.mjs'
@@ -158,11 +158,12 @@ export function studyTools({ home, env = process.env, clock = () => new Date(), 
   }
   const topic_read = {
     name:'topic_read', description:'Read durable learning topics, revisions, evidence history, prerequisites and misconceptions. Omitted topics are retained. Archived or inactive goal topics are history, never active review. Results are bounded; use next_offset for another page.',
-    inputSchema:{type:'object',properties:{slug:{type:'string'},include_archived:{type:'boolean'},offset:{type:'integer',minimum:0},limit:{type:'integer',minimum:1,maximum:25}},required:['slug']},
-    handler:({slug,include_archived=false,offset=0,limit=20})=>{
+    inputSchema:{type:'object',properties:{slug:{type:'string'},id:{type:'string'},include_archived:{type:'boolean'},offset:{type:'integer',minimum:0},limit:{type:'integer',minimum:1,maximum:25}},required:['slug']},
+    handler:({slug,id,include_archived=false,offset=0,limit=20})=>{
       if(typeof slug !== 'string' || !SLUG.test(slug) || typeof include_archived !== 'boolean' || !Number.isInteger(offset) || offset<0 || !Number.isInteger(limit) || limit<1 || limit>25) throw new Error('invalid topic read page')
       const bucket=learningLedger(home,env).goals[slug]?.topics || {}
-      const all=Object.values(bucket).filter(t=>include_archived || t.status==='active').sort((a,b)=>a.id.localeCompare(b.id)); const topics=[]; let bytes=0; let cursor=offset
+      const selected=id === undefined ? Object.values(bucket) : [findTopic(bucket,id)].filter(Boolean)
+      const all=selected.filter(t=>include_archived || t.status==='active').sort((a,b)=>a.id.localeCompare(b.id)); const topics=[]; let bytes=0; let cursor=offset
       for(const t of all.slice(offset,offset+limit)) {
         let value=t; let size=Buffer.byteLength(JSON.stringify(value))
         if(size>60000) { value={...t,evidence:t.evidence.slice(-3),misconceptions:t.misconceptions.slice(-3),evidence_total:t.evidence.length,misconceptions_total:t.misconceptions.length,limited:true}; size=Buffer.byteLength(JSON.stringify(value)) }

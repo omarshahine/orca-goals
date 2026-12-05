@@ -23,7 +23,7 @@ test('legacy topic migration preserves evidence, dates and prompts, with omitted
  const w=world(); const original=legacy(w)
  w.t.study_write({goals:[{slug:'learn',topics:[topic()]}]})
  const topics=w.t.topic_read({slug:'learn'}).topics
- assert.equal(topics.length,2); const tasks=topics.find(t=>t.id==='tasks')
+ assert.equal(topics.length,2); const tasks=topics.find(t=>t.topic==='Tasks')
  assert.equal(tasks.band,'solid');assert.equal(tasks.nextReview,'2026-12-09');assert.equal(tasks.lastEvidence,'Owner implemented cancellation [item:42]');assert.deepEqual(tasks.prompts,['Explain cancellation.','Show cleanup.'])
  assert.equal(tasks.evidence.length,1)
  const dir=join(w.home,'goals/hidden_files/learning'); assert.ok(readdirSync(dir).some(f=>readFileSync(join(dir,f),'utf8')===original))
@@ -63,6 +63,7 @@ test('reading a paper cannot promote mastery and unchanged evidence cannot move 
  assert.throws(()=>w.t.topic_upsert({slug:'learn',id:'actors',revision:a.revision,band:'mastered',last_evidence:'Bot read a paper [digest:2026-12-05]',evidence_type:'research'}),/mastery|performance/)
  assert.throws(()=>w.t.study_write({goals:[{slug:'learn',topics:[topic({band:'mastered',last_evidence:'Bot read a paper [digest:2026-12-05]'})]}]}),/mastery|performance/)
  assert.throws(()=>w.t.topic_upsert({slug:'learn',id:'actors',revision:a.revision,next_review:'2026-12-09'}),/new evidence/)
+ assert.throws(()=>w.t.topic_upsert({slug:'learn',id:'actors',revision:a.revision,last_evidence:'Same event reworded [chat:fixture 2026-12-04]',next_review:'2026-12-09'}),/new evidence/)
  assert.ok(studyInputs(w.home,w.env,now).due)
 })
 test('paused or deleted goals retain topics but cannot appear in active review or accept writes',()=>{
@@ -222,4 +223,54 @@ test('normalized misconception restatements and publication failure after archiv
  try {saved=w.t.topic_archive({slug:'learn',id:a.id,revision:b.revision,reason:'Retired topic'})} finally {fsOps.rename=rename}
  assert.equal(saved.status,'archived');assert.match(saved.publication_warning,/archive projection failure/)
  assert.equal(w.t.topic_read({slug:'learn',include_archived:true}).topics[0].revision,saved.revision)
+})
+
+test('all accepted topic names have unique reachable ids and original-name lookup',()=>{
+ const names=['文法','語彙','C','C++','C#','A!','A?','Long '.repeat(18)+'first','Long '.repeat(18)+'second','abc '.repeat(20),'💡'];const w=world()
+ w.t.study_write({goals:[{slug:'learn',topics:names.map(name=>topic({topic:name}))}]})
+ const rows=w.t.topic_read({slug:'learn',limit:25}).topics;assert.equal(rows.length,names.length);assert.equal(new Set(rows.map(t=>t.id)).size,names.length)
+ for(const name of names) {const t=rows.find(t=>t.topic===name.trim());assert.match(t.id,/^[a-z0-9]+(?:-[a-z0-9]+)*$/);assert.equal(w.t.topic_read({slug:'learn',id:name}).topics.length,1);w.t.topic_upsert({slug:'learn',id:name,revision:t.revision,prompts:['Updated first?','Updated second?']})}
+ const unicode=w.t.topic_read({slug:'learn',id:'文法'}).topics[0];w.t.topic_archive({slug:'learn',id:'文法',revision:unicode.revision,reason:'Explicit archive'})
+})
+test('imported non-ASCII and punctuation headings stay reachable by original name',()=>{
+ const w=world();const md=legacy(w).replace('### Actors','### 文法').replace('### Tasks','### C++');writeFileSync(join(w.home,'goals/STUDYING.md'),md)
+ w.t.study_write({goals:[]});for(const name of ['文法','C++']) {const t=w.t.topic_read({slug:'learn',id:name}).topics[0];w.t.topic_archive({slug:'learn',id:name,revision:t.revision,reason:'Archived by name'})}
+})
+test('mastery requires a distinct newer primary owner event, including after demotion',()=>{
+ for(const legacyCall of [false,true]) {
+  const w=world();const a=w.t.topic_upsert({slug:'learn',id:'actors',revision:0,...topic()})
+  const promote=(source,rev=a.revision)=>legacyCall ? w.t.study_write({goals:[{slug:'learn',topics:[topic({id:'actors',band:'mastered',last_evidence:source,evidence_type:'owner-performance'})]}]}) : w.t.topic_upsert({slug:'learn',id:'actors',revision:rev,band:'mastered',last_evidence:source,evidence_type:'owner-performance'})
+  assert.throws(()=>promote('Reworded same observation [chat:fixture 2026-12-04]'),/new.*event|new.*evidence/)
+  assert.throws(()=>promote('Same event restamped [chat:fixture 2026-12-05]'),/new.*event|new.*evidence/)
+  assert.throws(()=>promote('Bot result [run:study 2026-12-05] owner context [chat:new 2026-12-05]'),/owner|performance/)
+  const b=w.t.topic_upsert({slug:'learn',id:'actors',revision:a.revision,band:'mastered',evidence_type:'owner-performance',last_evidence:'Owner solved exercise [chat:exam 2026-12-05]'})
+  const c=w.t.topic_upsert({slug:'learn',id:'actors',revision:b.revision,band:'learning'})
+  assert.throws(()=>promote('Old exercise paraphrased [chat:exam 2026-12-05]',c.revision),/new.*event|new.*evidence/)
+  if(legacyCall) { promote('Different old event [chat:old 2026-12-04]',c.revision);assert.equal(w.t.topic_read({slug:'learn'}).topics[0].band,'learning') }
+  else assert.throws(()=>promote('Different old event [chat:old 2026-12-04]',c.revision),/newer|new.*event|new.*evidence/)
+  const current=w.t.topic_read({slug:'learn'}).topics[0]
+  const later=Object.fromEntries(allTools({...w,clock:()=>new Date('2026-12-06T03:00:00')}).map(t=>[t.name,t.handler]))
+  later.topic_upsert({slug:'learn',id:current.id,revision:current.revision,band:'mastered',evidence_type:'owner-performance',last_evidence:'New independent performance [chat:new-exam 2026-12-06]'})
+ }
+})
+test('misconception resolution cannot launder a bot-run citation through an owner citation',()=>{
+ const w=world();const a=w.t.topic_upsert({slug:'learn',id:'actors',revision:0,...topic(),misconceptions:[{id:'thread',text:'Actor owns a thread.',evidence:'Owner said it [chat:mistake]',status:'open'}]})
+ for(const source of ['Bot resolved [run:study]','Bot resolved [run:study] with context [chat:owner]']) assert.throws(()=>w.t.topic_upsert({slug:'learn',id:'actors',revision:a.revision,evidence_type:'owner-performance',misconceptions:[{id:'thread',status:'resolved',resolution_evidence:source}]}),/owner|performance/)
+})
+
+test('learning evidence stays bounded and older citations remain in verified archives',()=>{
+ const w=world();let a=w.t.topic_upsert({slug:'learn',id:'actors',revision:0,...topic()})
+ for(let i=0;i<60;i++) a=w.t.topic_upsert({slug:'learn',id:'actors',revision:a.revision,last_evidence:`Owner observation ${i} [chat:event-${i} 2026-12-05]`})
+ const row=w.t.topic_read({slug:'learn'}).topics[0];assert.equal(row.evidence.length,50);assert.equal(row.evidenceArchived,11)
+ const dir=join(w.home,'goals/hidden_files/learning');const archived=readdirSync(dir).filter(f=>f.endsWith('.evidence.json')).flatMap(f=>JSON.parse(readFileSync(join(dir,f),'utf8')).evidence)
+ assert.equal(archived.length+row.evidence.length,61);assert.ok(archived.some(e=>e.source.includes('chat:fixture')))
+ assert.throws(()=>w.t.topic_upsert({slug:'learn',id:'actors',revision:a.revision,band:'mastered',evidence_type:'owner-performance',last_evidence:'Replayed archived observation [chat:fixture 2026-12-04]'}),/newer|new.*evidence/)
+})
+test('quiet precheck adopts an owner edit with no active learning goals and retains the archive',async()=>{
+ const {runPrecheck}=await import('../lib/precheck.mjs');const {fakeOrca}=await import('./helpers.mjs');const w=world();w.t.topic_upsert({slug:'learn',revision:0,...topic()})
+ const path=join(w.home,'goals/STUDYING.md');const owner='# Owner closed-goal note\n';writeFileSync(path,owner)
+ updateState(w.home,s=>({...s,goals:{learn:{...s.goals.learn,status:'paused'}}}),w.env)
+ const opts={...w,orca:fakeOrca(),job:'study',now};assert.equal((await runPrecheck(opts)).run,false);assert.equal(readFileSync(path,'utf8'),owner)
+ assert.equal((await runPrecheck(opts)).run,false);assert.match(readFileSync(path,'utf8'),/No active learning goals/)
+ const archive=readState(w.home,w.env).learningTopics.ownerArchive;assert.equal(readFileSync(join(w.home,archive),'utf8'),owner)
 })
