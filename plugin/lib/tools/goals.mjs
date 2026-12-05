@@ -320,6 +320,26 @@ export function checkinLaunch(home, env = process.env) {
   return { agent, launch: launchFor(agent, { model: rec.model, effort: rec.effort }) }
 }
 
+// Close and retirement share the complete live-list cleanup, including custom
+// automations linked to the goal item. State is already closed before this runs.
+export async function removeGoalAutomations({ home, slug, item, orca }) {
+  const removed = []
+  const left = []
+  try {
+    const botId = botIdOf(home)
+    for (const a of await orca.listAutomations()) {
+      if (a.bot?.botId !== botId) continue
+      const linkedItem = a.item ?? a.bot?.item ?? null
+      if (a.name !== checkinName(slug) && !(item && linkedItem === item)) continue
+      try { await orca.call(['automations', 'remove', a.id]); removed.push(a.id) }
+      catch { left.push(botCommand(['automations', 'remove', a.id])) }
+    }
+  } catch (err) {
+    return { removed, error: `could not list automations: ${err.message}`, next: 'Retry goal_close on this closed goal to remove leftover jobs.' }
+  }
+  return { removed, ...(left.length ? { remove_by_hand: left, error: 'could not remove every goal automation', next: 'Retry goal_close or run the listed remove_by_hand commands.' } : {}) }
+}
+
 export function goalTools({ bot, home, env = process.env, clock = () => new Date(), session = {}, nodePath = null, orca = null, stateHooks = {} }) {
   const today = () => localDate(clock())
   const cli = () => orca || (orca = createOrca(execRunner(findOrca(env))))
@@ -517,8 +537,8 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
   const goal_checkin_begin = {
     name: 'goal_checkin_begin',
     description: 'Read the current checkpoint and revision before gathering check-in inputs. Repairs files from an interrupted committed result. Scheduled jobs pass cadence: true; a completed occurrence returns completed: true without starting another result. Omit cadence for an ad hoc check-in. Pass its revision and run_id unchanged to goal_checkin_advance.',
-    inputSchema: { type: 'object', properties: { slug: { type: 'string' }, cadence: { type: 'boolean', description: 'Scheduled jobs use true for one result per due occurrence. Omit for an ad hoc check-in.' } }, required: ['slug'] },
-    handler: ({ slug, cadence = false }) => {
+    inputSchema: { type: 'object', properties: { slug: { type: 'string' }, cadence: { type: 'boolean', description: 'Scheduled jobs use true for one result per due occurrence. Omit for an ad hoc check-in.' }, force_id: { type: 'string', description: 'Explicit forced precheck id for this invocation only; never infer it from shared health. Ordinary scheduled jobs omit it.' } }, required: ['slug'] },
+    handler: ({ slug, cadence = false, force_id }) => {
       let g = activeGoal(home, slug, env)
       recoverCheckin(home, g.slug, env)
       g = activeGoal(home, slug, env)
@@ -526,8 +546,11 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       const state = readState(home, env)
       const rec = goalRecord(state, g.slug)
       let occurrence = cadence ? cadenceOccurrence(rec, clock()) : null
-      const forced = state.health?.[`goal-checkin ${g.slug}`]
-      if (cadence && forced?.status === 'awaiting_report' && forced.metrics?.force) occurrence = { key: forced.id, scope: `manual:${forced.id}`, at: forced.started, manual: true }
+      if (force_id !== undefined) {
+        const forced = state.health?.[`goal-checkin ${g.slug}`]
+        if (!cadence || typeof force_id !== 'string' || forced?.id !== force_id || forced.status !== 'awaiting_report' || !forced.metrics?.force) throw new Error('forced precheck changed; use its current id explicitly or begin an ad hoc check-in')
+        occurrence = { key: force_id, scope: `manual:${force_id}`, at: forced.started, manual: true }
+      }
       if (cadenceCompleted(rec, occurrence)) return { completed: true, ...(occurrence.manual ? rec.manualCadenceResult : rec.cadenceResult).result }
       if (cadence && rec.checkin && !occurrence) return { completed: true, reason: 'No occurrence is due yet' }
       return { slug: g.slug, checkpoint: g.checkpoint, ...bindCheckin(g, occurrence), recovery_warnings: goalRecord(readState(home, env), g.slug)?.checkinRecoveryWarnings || [] }
@@ -660,7 +683,12 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       } })
       recoverCheckin(home, g.slug, env)
       session.checkins.delete(g.slug)
-      seedRetirementInbox(home, env, now)
+      try { seedRetirementInbox(home, env, now) }
+      catch (err) {
+        // The checkpoint is already committed. Delivery/list seeding can retry;
+        // never turn this successful commit into an ambiguous tool failure.
+        return { ...result, retirement_warning: `Retirement inbox could not be seeded: ${err.message}. Decision delivery/list will retry.` }
+      }
       return result
     },
   }
@@ -698,27 +726,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
         )
         publishGoalStatus(home, g.slug, env)
       } else updateState(home, pruneClosedGoalHealth, env)
-      // Remove the goal's jobs from Orca's own list, not from the mirrors,
-      // which can be older than a job created minutes ago.
-      const removed = []
-      const left = []
-      try {
-        const botId = botIdOf(home)
-        for (const a of await cli().listAutomations()) {
-          if (!a.bot || a.bot.botId !== botId) continue
-          const item = a.item ?? a.bot?.item ?? null
-          if (a.name !== checkinName(g.slug) && !(g.item && item === g.item)) continue
-          try {
-            await cli().call(['automations', 'remove', a.id])
-            removed.push(a.id)
-          } catch {
-            left.push(botCommand(['automations', 'remove', a.id]))
-          }
-        }
-      } catch (err) {
-        return { slug: g.slug, status: 'closed', removed, error: `could not list automations: ${err.message}`, next: 'Run "orca-goals: Enroll or reconcile bots"; it removes the jobs of closed goals.' }
-      }
-      return { slug: g.slug, status: 'closed', removed, ...(left.length ? { remove_by_hand: left } : {}) }
+      return { slug: g.slug, status: 'closed', ...await removeGoalAutomations({ home, slug: g.slug, item: g.item, orca: cli() }) }
     },
   }
 

@@ -229,7 +229,7 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
 export async function resolveDecision({ home, id, orca, env = process.env, now = new Date() }) {
   const entry = readState(home, env).inbox?.[id]
   if (!entry) throw new Error('no inbox decision with that id')
-  if (entry.status !== 'delivered') return { id, status: entry.status }
+  if (entry.status !== 'delivered') return { id, status: entry.status, ...(entry.source?.kind === 'retirement' && entry.status === 'confirmed' ? { goal: entry.source.slug, goal_status: 'closed', cleanup: entry.cleanup } : {}) }
   const botId = readJson(join(home, 'bot.json'), {}).id
   const answer = ownerItemAnswer(await itemEvents(orca, entry.item), { ...askFor(entry, botId), askId: entry.askEvent })
   if (!answer) return { id, status: 'awaiting-owner' }
@@ -255,18 +255,12 @@ export async function resolveDecision({ home, id, orca, env = process.env, now =
     }
     return next
   }, env)
+  let cleanup = null
   if (entry.source?.kind === 'retirement' && status === 'confirmed') {
-    const { publishGoalStatus } = await import('./tools/goals.mjs')
+    const { publishGoalStatus, removeGoalAutomations } = await import('./tools/goals.mjs')
     publishGoalStatus(home, entry.source.slug, env)
-    // Closing state fences stale runs even if Orca cleanup needs a later reconcile.
-    try {
-      const { checkinName } = await import('./jobs.mjs')
-      for (const automation of await orca.listAutomations()) {
-        if (automation.bot?.botId === botId && automation.name === checkinName(entry.source.slug)) await orca.call(['automations', 'remove', automation.id])
-      }
-    } catch (err) {
-      updateState(home, s => ({ ...s, inbox: { ...s.inbox, [id]: { ...s.inbox[id], cleanupError: err.message } } }), env)
-    }
+    cleanup = await removeGoalAutomations({ home, slug: entry.source.slug, item: readState(home, env).goals[entry.source.slug].item, orca })
+    updateState(home, s => ({ ...s, inbox: { ...s.inbox, [id]: { ...s.inbox[id], cleanup, cleanupError: cleanup.error || null } } }), env)
   }
-  return { id, status, answer, ...(entry.source?.kind === 'retirement' && status === 'confirmed' ? { goal: entry.source.slug, goal_status: 'closed' } : {}) }
+  return { id, status, answer, ...(entry.source?.kind === 'retirement' && status === 'confirmed' ? { goal: entry.source.slug, goal_status: 'closed', cleanup } : {}) }
 }
