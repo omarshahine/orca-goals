@@ -194,10 +194,6 @@ export function updateMemory(home, { claims = [], expected_revision, expected_cl
     if (expected_revision !== undefined && old.revision !== expected_revision) throw new Error('stale memory revision')
     for (const [id, token] of Object.entries(expected_claims || {})) if (claimToken(old, id, Object.hasOwn(old.claims, id) ? null : relationshipArchive(home, s, id, env), relationshipArchiveIndex(s, { includeDeleted: true }).get(id)) !== token) throw new Error('target memory claim changed; ask again with its current text')
     const next = structuredClone(old)
-    const archivedIds = new Set()
-    if (!ownerEvidence && incoming.length) {
-      try { for (const name of readdirSync(join(home, 'mind/memory/archive/claims'))) { const match = /^([A-Za-z0-9_-]{1,64})-[a-f0-9]{64}\.json$/.exec(name); if (match) archivedIds.add(match[1]) } } catch (error) { if (error.code !== 'ENOENT') throw error }
-    }
     if (ownerEvidence?.event && ownerEvidence?.item) for (const id of new Set([exclude, ...Object.keys(expected_claims || {}), ...incoming.flatMap(c => [c.id, ...c.supersedes, ...c.contradicts])].filter(Boolean))) {
       if (!Object.hasOwn(next.claims, id)) { const retained = relationshipArchive(home, s, id, env); if (retained) next.claims[id] = retained }
     }
@@ -217,7 +213,7 @@ export function updateMemory(home, { claims = [], expected_revision, expected_cl
     for (const c of incoming) {
       if (next.excludedTexts?.[textKey(c)] || next.exclusions[key(c)] || next.excludedIds?.[c.id]) throw new Error('claim was excluded; resurrection is blocked')
       if (c.kind !== 'correction' && next.correctionFences?.[key(c)]) throw new Error('owner correction prevents restating this corrected-away claim')
-      if (!ownerEvidence && !Object.hasOwn(next.claims, c.id) && (archivedIds.has(c.id) || relationshipArchiveIndex(s, { includeDeleted: true }).has(c.id))) throw new Error('archived claim ID cannot be reused; use a new cited ID or owner correction')
+      if (!ownerEvidence && !Object.hasOwn(next.claims, c.id) && relationshipArchiveIndex(s, { includeDeleted: true }).has(c.id)) throw new Error('archived claim ID cannot be reused; use a new cited ID or owner correction')
       const prior = next.claims[c.id]
       if (prior?.supersededBy) throw new Error('claim was superseded; use a new cited correction rather than reviving it')
       if (prior && (prior.scope !== c.scope || prior.bank !== c.bank)) throw new Error('claim identity cannot change scope or bank')

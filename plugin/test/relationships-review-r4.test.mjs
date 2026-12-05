@@ -38,8 +38,6 @@ test('plain memory writes cannot reuse archived relationship IDs, even with a ne
  const id = Object.keys(entity.archived_claims)[0]
  for (const extra of [{}, { date: '2026-12-05', source: '[chat:new 2026-12-05]' }]) assert.throws(() => updateMemory(w.home, { claims: [{ ...fact(id, entity.ref, 'Different text.'), ...extra }] }, w.env, now), /archived.*ID/i)
  assert.equal(readState(w.home, w.env).memoryBank.claims[id], undefined)
- updateState(w.home, s => ({ ...s, relationships: { ...s.relationships, entities: {} } }), w.env)
- assert.throws(() => updateMemory(w.home, { claims: [fact(id, entity.ref)] }, w.env, now), /archived.*ID/i)
 })
 test('an owner can exclude a missing archive by bound buttons and repair never restores it', async () => {
  const { allTools } = await import('../lib/tools/index.mjs')
@@ -71,4 +69,19 @@ test('setup failure reason takes priority over archive warnings without hiding f
  assert.match(jobHealth(w.home, 'relationships', null, w.env).reason, /relationship setup failure/)
  updateState(w.home, s => ({ ...s, health: { 'memory-upkeep': { status: 'failed', reason: 'Actual run failure' } } }), w.env)
  assert.equal(jobHealth(w.home, 'memory-upkeep', null, w.env).status, 'failed')
+})
+
+test('a compacted default-ID fact can be observed again alongside unrelated input', () => {
+ const w = fakeWorld(); const { id: omitted, ...original } = fact('unused', 'chat:fixture', 'A recurring observation.')
+ updateMemory(w.home, { claims: [{ ...original, valid_until: '2026-12-04' }] }, w.env, now)
+ const id = Object.keys(readState(w.home, w.env).memoryBank.claims)[0]
+ updateState(w.home, s => { for (let i = 0; i < 1900; i++) s.memoryBank.claims[`filler-${i}`] = fact(`filler-${i}`, 'chat:other'); return s }, w.env)
+ updateMemory(w.home, { claims: [] }, w.env, now)
+ assert.equal(readState(w.home, w.env).memoryBank.claims[id], undefined)
+ assert.ok(files(join(w.home, 'mind/memory/archive/claims')).some(path => path.includes(id)))
+ updateMemory(w.home, { claims: [{ ...original, date: '2026-12-05', source: '[chat:fixture 2026-12-05]' }, fact('unrelated', 'chat:other')] }, w.env, now)
+ const bank = readState(w.home, w.env).memoryBank
+ assert.equal(bank.claims[id].text, original.text)
+ assert.equal(bank.claims[id].date, '2026-12-05')
+ assert.equal(bank.claims.unrelated.text, 'Observation unrelated.')
 })
