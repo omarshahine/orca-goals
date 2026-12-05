@@ -166,7 +166,8 @@ export function studyTools({ home, env = process.env, clock = () => new Date(), 
       const all=selected.filter(t=>include_archived || t.status==='active').sort((a,b)=>a.id.localeCompare(b.id)); const topics=[]; let bytes=0; let cursor=offset
       for(const t of all.slice(offset,offset+limit)) {
         let value=t; let size=Buffer.byteLength(JSON.stringify(value))
-        if(size>60000) { value={...t,evidence:t.evidence.slice(-3),misconceptions:t.misconceptions.slice(-3),evidence_total:t.evidence.length,misconceptions_total:t.misconceptions.length,limited:true}; size=Buffer.byteLength(JSON.stringify(value)) }
+        if(size>60000) { value={...t,evidencePending:undefined,evidenceArchives:undefined,evidence:t.evidence.slice(-3),misconceptions:t.misconceptions.slice(-3),evidence_total:t.evidence.length,misconceptions_total:t.misconceptions.length,limited:true}; size=Buffer.byteLength(JSON.stringify(value)) }
+        if(size>64000 && !topics.length) {value={id:String(t.id).slice(0,120),topic:String(t.topic).slice(0,200),revision:t.revision,status:t.status,band:t.band,limited:true,evidence_total:t.evidence.length};size=Buffer.byteLength(JSON.stringify(value))}
         if(bytes+size>64000) break
         topics.push(value); bytes+=size;cursor++
       }

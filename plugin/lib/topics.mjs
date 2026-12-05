@@ -1,4 +1,6 @@
 // Durable learning evidence. A research result is not evidence of owner mastery.
+import { isDeepStrictEqual } from 'node:util'
+import { resolveWritable } from './guard.mjs'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { readText, writeInHome } from './files.mjs'
@@ -29,7 +31,7 @@ function eventOf(source) {
  const at=stamp && validDate(day) && Number.isFinite(Date.parse(stamp)) ? dateOnly ? new Date(`${day}T23:59:59.999`).getTime() : Date.parse(stamp) : null
  const message=/\b(?:message|turn)(?:_id)?[=:]([^\s\]]+)/.exec(citation)?.[1]
  const fine=message || /(?:#|:message:|:turn:)/.test(ref)
- return {id:`${kind}:${ref}${message ? `#${message}` : fine ? '' : `@${stamp || 'undated'}`}`,at,day,dateOnly,owner:['chat','item','digest'].includes(kind)}
+ return {id:`${kind}:${ref}${message ? `#${message}` : fine ? '' : `@${stamp || 'undated'}`}`,at,day,dateOnly,owner:['chat','item'].includes(kind)}
 }
 const rel = 'goals/STUDYING.md'
 const one = (value, name, max = 2000) => { if (typeof value !== 'string' || !value.trim() || value.length > max || value.includes('\0')) throw new Error(`${name} is required and must be bounded text`); return value.trim().replace(/\s*\n+\s*/g,' ') }
@@ -62,6 +64,12 @@ export function learningLedger(home, env, state = readState(home,env)) {
  return state.learningTopics
 }
 const archiveText = (home,text,suffix,env) => archiveProjection(home,'goals/hidden_files/learning',text,suffix,env)
+function evidenceArchive(home,topic,env) {
+ const read=path=>{const text=readText(resolveWritable(home,path,env),null);if(text===null)throw new Error('learning evidence archive is unavailable');return JSON.parse(text)}
+ const slices=topic?.evidenceIndex ? read(topic.evidenceIndex).slices : topic?.evidenceArchives || (topic?.evidenceArchive ? [topic.evidenceArchive] : [])
+ const evidence=[...slices.flatMap(path=>read(path).evidence),...(topic?.evidencePending || [])]
+ return {slices,evidence}
+}
 export function topicIssues(topics) {
  const issues = []
  for (const t of Object.values(topics).filter(t=>t.status==='active')) for (const id of t.prerequisites) {
@@ -81,7 +89,7 @@ function updateTopic(prior, args, now, legacy, archivedEvidence = []) {
  if (!name) throw new Error('topic is required')
  const id = args.id ?? prior?.id ?? topicId(name)
  if (typeof id !== 'string' || !ID.test(id) || id.length > 120) throw new Error('topic id must be kebab-case')
- if (prior?.status === 'archived') { if(legacy) return prior; throw new Error('topic is archived; create a distinct topic instead') }
+ if (prior?.status === 'archived' && !legacy) throw new Error('topic is archived; create a distinct topic instead')
  if (!legacy && (!Number.isInteger(args.revision) || args.revision !== (prior?.revision || 0))) throw new Error('stale topic revision; read the topic again')
  let band = args.band ?? prior?.band
  if (!BANDS.includes(band)) throw new Error(`band must be one of ${BANDS.join(', ')}`)
@@ -89,11 +97,15 @@ function updateTopic(prior, args, now, legacy, archivedEvidence = []) {
  if (!source) throw new Error('last_evidence needs its source citation')
  const kind = args.evidence_type || 'owner-report'
  if (!['research','owner-report','owner-performance'].includes(kind)) throw new Error('invalid evidence_type')
+ if(prior?.status === 'archived') {
+  const seen=[...prior.evidence,...archivedEvidence].some(e=>e.source===source)
+  return seen ? prior : {...prior,lastEvidence:source,evidence:[...prior.evidence,{id:hash(source).slice(0,20),source,kind,date:evidenceDate(source)}],revision:prior.revision+1}
+ }
  const event=eventOf(source);const priorEvent=eventOf(prior?.lastEvidence || '')
  const sourceTime=event?.dateOnly ? Math.min(event.at ?? 0,now.getTime()) : event?.at
  const priorTime=priorEvent?.dateOnly ? Math.min(priorEvent.at ?? 0,prior?.observedAt ?? Infinity) : priorEvent?.at
  const older=legacy && sourceTime!=null && priorTime!=null && sourceTime<priorTime
- const priorEvents=[...(prior?.evidence || []),...archivedEvidence].map(e=>eventOf(e.source)).filter(Boolean)
+ const priorEvents=[...(prior?.evidence || []),...archivedEvidence,...(prior?.misconceptions || []).flatMap(m=>[{source:m.evidence},...(m.resolutionEvidence ? [{source:m.resolutionEvidence}] : [])])].map(e=>eventOf(e.source)).filter(Boolean)
  const promotion=!older && BANDS.indexOf(band)>BANDS.indexOf(prior?.band || 'new') && BANDS.indexOf(band)>=2
  const watermark=Math.max(prior?.eventWatermark || 0,...priorEvents.map(e=>e.at || 0))
  const boundary=prior?.masteryBoundary ?? (prior ? priorTime || 0 : 0)
@@ -125,25 +137,28 @@ function updateTopic(prior, args, now, legacy, archivedEvidence = []) {
    const old = misconceptions.find(x=>x.id === m.id)
    if(m.status === 'resolved') {
     const resolution = cited(m.resolution_evidence,'resolution_evidence')
-    const newCitation=eventOf(resolution)?.id !== eventOf(old?.evidence || '')?.id
-    if(!old || !newCitation || kind !== 'owner-performance' || !eventOf(resolution)?.owner) throw new Error('resolution requires new cited owner-performance evidence')
-    if(old.status === 'resolved') { if(old.resolutionEvidence === resolution) continue; throw new Error('misconception already resolved') }
+    if(old?.status === 'resolved') { if(old.resolutionEvidence === resolution) continue; throw new Error('misconception already resolved') }
+    const resolvedEvent=eventOf(resolution);const originalEvent=eventOf(old?.evidence || '')
+    const originalAt=originalEvent?.at ?? old?.createdAt ?? 0
+    if(!old || kind !== 'owner-performance' || !resolvedEvent?.owner || resolvedEvent.at===null || (resolvedEvent.dateOnly ? resolvedEvent.day>today : resolvedEvent.at>now.getTime()) || resolvedEvent.at<=originalAt || priorEvents.some(e=>e.id===resolvedEvent.id)) throw new Error('resolution requires new cited owner-performance evidence from a newer event')
     Object.assign(old,{status:'resolved',resolutionEvidence:resolution,resolved:today})
    } else {
     if(m.status !== undefined && m.status !== 'open') throw new Error('invalid misconception status')
     if(old) { if(m.text !== undefined && old.text.replace(/\s+/g,' ').toLowerCase() !== one(m.text,'misconception').replace(/\s+/g,' ').toLowerCase() || m.evidence !== undefined && old.evidence.replace(/\s+/g,' ') !== one(m.evidence,'misconception evidence').replace(/\s+/g,' ')) throw new Error('misconception identity already exists; retain its history'); continue }
-    misconceptions.push({id:m.id,text:one(m.text,'misconception',1000),evidence:cited(m.evidence,'misconception evidence'),status:'open',created:today})
+    misconceptions.push({id:m.id,text:one(m.text,'misconception',1000),evidence:cited(m.evidence,'misconception evidence'),status:'open',created:today,createdAt:now.getTime()})
    }
   }
  }
- return { ...prior,id,topic:name,band:older ? prior.band : band,lastEvidence,nextReview,prompts:older ? prior.prompts : prompts.map(p=>one(p,'prompt',500)),prerequisites:older ? prior.prerequisites : [...new Set(prerequisites)],misconceptions,evidence,masteryWarning,observedAt:older ? prior.observedAt : now.getTime(),eventWatermark:Math.max(watermark,event?.at || 0),masteryBoundary,revision:(prior?.revision || 0)+1,status:'active' }
+ const next = { ...prior,id,topic:name,band:older ? prior.band : band,lastEvidence,nextReview,prompts:older ? prior.prompts : prompts.map(p=>one(p,'prompt',500)),prerequisites:older ? prior.prerequisites : [...new Set(prerequisites)],misconceptions,evidence,masteryWarning,observedAt:older ? prior.observedAt : now.getTime(),eventWatermark:Math.max(watermark,event?.at || 0),masteryBoundary,revision:(prior?.revision || 0)+1,status:'active' }
+ if(legacy && prior) { const {revision:a,observedAt:b,...before}=prior;const {revision:c,observedAt:d,...after}=next;if(isDeepStrictEqual(before,after)) return prior }
+ return next
 }
 export function changeTopics(home, requests, env, now, { legacy = false, hooks = {} } = {}) {
  let changed = []
  updateState(home,s=>{
   const ledger = learningLedger(home,env,s); const goals = structuredClone(ledger.goals)
   const active = new Set(activeLearning(home,env).map(g=>g.slug))
-  changed = []
+  changed = [];let touched=false
   for(const args of requests) {
    if(!active.has(args.slug)) throw new Error(`${args.slug} is not an active learning goal; Studying covers learning goals only`)
    const bucket = (goals[args.slug] ||= {topics:{}}).topics
@@ -158,24 +173,33 @@ export function changeTopics(home, requests, env, now, { legacy = false, hooks =
     if(!prior || args.revision !== prior.revision) throw new Error('stale topic revision; read the topic again')
     next = {...prior,status:'archived',archiveReason:one(args.reason,'archive reason'),archived:localDate(now),revision:prior.revision+1}
    } else {
-    const archives=prior?.evidenceArchives || (prior?.evidenceArchive ? [prior.evidenceArchive] : [])
-    const archivedEvidence=archives.flatMap(path=>{ const file=readText(join(home,path),null);if(file===null) throw new Error('learning evidence archive is unavailable');return JSON.parse(file).evidence })
+    const archivedEvidence=evidenceArchive(home,prior,env).evidence
     try { next = updateTopic(prior,{...args,id},now,legacy,archivedEvidence) } catch(error) { if(legacy) error.message=`${args.where || args.slug}: ${error.message}`;throw error }
    }
    if(next.evidence.length>50) {
-    const archived=next.evidence.slice(0,-50)
-    next.evidenceArchive=archiveText(home,JSON.stringify({schema:1,slug:args.slug,id,evidence:archived})+'\n','evidence.json',env)
-    next.evidenceArchives=[...new Set([...(prior?.evidenceArchives || (prior?.evidenceArchive ? [prior.evidenceArchive] : [])),next.evidenceArchive])]
-    next.evidenceArchived=(prior?.evidenceArchived || 0)+archived.length
+    const overflow=next.evidence.slice(0,-50);const oldArchive=evidenceArchive(home,prior,env)
+    let pending=prior?.evidenceIndex ? [...(prior.evidencePending || []),...overflow] : [...oldArchive.evidence,...overflow]
+    const slices=prior?.evidenceIndex ? [...oldArchive.slices] : []
+    while(pending.length>=100) {
+     slices.push(archiveText(home,JSON.stringify({schema:1,slug:args.slug,id,evidence:pending.slice(0,100)})+'\n','evidence.json',env));pending=pending.slice(100)
+    }
+    next.evidenceIndex=slices.length ? archiveText(home,JSON.stringify({schema:1,slug:args.slug,id,slices})+'\n','evidence-index.json',env) : null
+    next.evidenceArchives=next.evidenceIndex ? [next.evidenceIndex] : []
+    next.evidenceArchive=next.evidenceIndex
+    next.evidencePending=pending
+    next.evidenceArchived=(prior?.evidenceArchived || 0)+overflow.length
     next.evidence=next.evidence.slice(-50)
    }
-   bucket[id] = next; changed.push({id:next.id,slug:args.slug,revision:next.revision,status:next.status,...(next.masteryWarning ? {warning:next.masteryWarning} : {})})
+   if(!isDeepStrictEqual(prior,next)) touched=true
+   const warning=legacy && next.status==='archived' ? 'topic is archived; cited evidence was retained on the archived record; create a distinct topic to resume active learning' : next.masteryWarning
+   bucket[id] = next; changed.push({id:next.id,slug:args.slug,revision:next.revision,status:next.status,...(warning ? {warning} : {})})
   }
   for(const group of Object.values(goals)) graph(group.topics)
   if(!s.learningTopics) {
    const original = readText(join(home,rel),null)
    if(original !== null) archiveText(home,original,'legacy.md',env)
   }
+  if(s.learningTopics && !touched) return s
   return {...s,learningTopics:{...ledger,goals,revision:ledger.revision+1}}
  },env,hooks)
  return changed
