@@ -18,7 +18,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, lstatSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { ApprovalError, gate, requireChat } from '../approval.mjs'
-import { botAgentOf, createAtomicExclusiveInHome, createExclusiveInHome, ensureDirIn, readJson, readText, removeInHome, writeInHome } from '../files.mjs'
+import { botAgentOf, appendAtomicInHome, moveExclusiveInHome, createAtomicExclusiveInHome, createExclusiveInHome, ensureDirIn, readJson, readText, removeInHome, writeInHome } from '../files.mjs'
 import { parseDoc, renderDoc } from '../frontmatter.mjs'
 import { CHECKIN_JOB, SLUG, checkSchedule, checkinName, checkinSpec, launchFor, reconcileJob, stableNode } from '../jobs.mjs'
 import { createOrca, execRunner, findOrca } from '../orca.mjs'
@@ -211,13 +211,13 @@ function activeGoal(home, slug, env) {
   return g
 }
 
-function checkinEvents(home, slug, state) {
+function checkinEvents(home, slug, state, warnings) {
   const dir = join(home, 'goals', slug, 'hidden_files/checkins')
   const events = new Map()
   for (const file of readdirSync(dir)) {
     if (!/^[A-Za-z0-9_-]{1,80}\.json$/.test(file)) continue
     const event = readJson(join(dir, file), null)
-    if (!event || `${event.id}.json` !== file || !event.result) throw new Error('damaged check-in receipt')
+    if (!event || `${event.id}.json` !== file || !Array.isArray(event.inputs) || !event.inputs.every(id => typeof id === 'string') || !['advanced', 'blocked'].includes(event.result?.status) || !Number.isSafeInteger(event.result?.revision)) { warnings.add(`Damaged check-in receipt: ${file}`); continue }
     events.set(event.id, event)
   }
   const current = goalRecord(state, slug)?.checkinCommit
@@ -230,43 +230,38 @@ function recoverCheckin(home, slug, env) {
   const commit = goalRecord(readState(home, env), slug)?.checkinCommit
   if (!commit || commit.complete) return
   requireFolder(home, slug)
+  const warnings = new Set()
   const receipt = `goals/${slug}/hidden_files/checkins/${commit.id}.json`
-  createAtomicExclusiveInHome(home, receipt, JSON.stringify({ ...commit, complete: undefined }) + '\n', env)
-  if (readJson(join(home, receipt), null)?.signature !== commit.signature) throw new Error('check-in receipt changed')
+  if (!existsSync(join(home, receipt))) createAtomicExclusiveInHome(home, receipt, JSON.stringify({ ...commit, complete: undefined }) + '\n', env)
+  if (readJson(join(home, receipt), null)?.signature !== commit.signature) warnings.add(`Damaged check-in receipt: ${commit.id}.json`)
   for (const id of commit.inputs) {
     const name = pendingName(id)
-    const from = `goals/${slug}/hidden_files/pending/${name}`
-    const to = `goals/${slug}/hidden_files/processed/${name}`
-    const saved = readText(join(home, from), null)
-    const processed = readText(join(home, to), null)
-    if (saved === null) {
-      if (processed === null) throw new Error(`committed check-in input is missing: ${id}`)
-      continue
+    if (moveExclusiveInHome(home, `goals/${slug}/hidden_files/pending/${name}`, `goals/${slug}/hidden_files/processed/${name}`, env) === 'missing') warnings.add(`Missing committed input: ${id}`)
+  }
+  const marker = `<!-- checkin:${commit.id} -->`
+  if (commit.note) {
+    const rel = `goals/${slug}/notes.md`
+    const claim = `goals/${slug}/hidden_files/checkins/${commit.id}.note`
+    if (createExclusiveInHome(home, claim, '', env)) {
+      try { appendAtomicInHome(home, rel, `\n- ${commit.date}: ${commit.note} ${marker}\n`, env) }
+      catch (err) { warnings.add(`Note append needs review: ${err.message}`) }
     }
-    if (processed !== null && processed !== saved) throw new Error(`check-in input changed: ${id}`)
-    if (processed === null) writeInHome(home, to, saved, env)
-    removeInHome(home, from, env)
+    // An existing claim is never replayed: an absent line may be an owner deletion.
   }
   const stamp = /^<!-- orca-goals state version \d+ -->\n/
-  if (checkinEvents(home, slug, readState(home, env)).some(event => event.note)) publish(home, `goals/${slug}/notes.md`, state => {
-    let before = (readText(join(home, 'goals', slug, 'notes.md'), '') || '').replace(stamp, '')
-    for (const event of checkinEvents(home, slug, state)) {
-      const marker = `<!-- checkin:${event.id} -->`
-      if (event.note && !before.includes(marker)) before = `${before.replace(/\n*$/, '\n')}- ${event.date}: ${event.note} ${marker}\n`
-    }
-    return before
-  }, env)
   publish(home, `goals/${slug}/hidden_files/log.md`, state => {
     const before = (readText(join(home, 'goals', slug, 'hidden_files/log.md'), '# Check-in log\n\n') || '').replace(stamp, '')
     const lines = before.split('\n').filter(line => !/<!-- checkin:[A-Za-z0-9_-]+ -->/.test(line))
-    for (const event of checkinEvents(home, slug, state)) lines.push(`- ${event.at} ${event.result.status}: ${event.result.status === 'blocked' ? `${event.reason} Next: ${event.nextStep}` : `${event.result.checkpoint} (inputs: ${event.inputs.length})`} <!-- checkin:${event.id} -->`)
+    for (const event of checkinEvents(home, slug, state, warnings)) lines.push(`- ${event.at} ${event.result.status}: ${event.result.status === 'blocked' ? `${event.reason} Next: ${event.nextStep}` : `${event.result.checkpoint} (inputs: ${event.inputs.length})`} <!-- checkin:${event.id} -->`)
     return (lines.length > 520 ? [lines[0], '', ...lines.slice(-500)] : lines).join('\n')
   }, env)
   publishGoalStatus(home, slug, env)
   updateState(home, s => {
     const r = goalRecord(s, slug)
-    if (r?.checkinCommit?.id !== commit.id) throw new Error('check-in recovery was superseded')
-    return withGoal(s, slug, { ...r, checkinCommit: { ...r.checkinCommit, complete: true } })
+    if (r?.checkinCommit?.id !== commit.id) return s
+    let next = withGoal(s, slug, { ...r, checkinRecoveryWarnings: [...warnings].slice(0, 10), checkinCommit: { ...r.checkinCommit, complete: true } })
+    if (warnings.size && r.status !== 'closed') next = { ...next, health: { ...next.health, [`goal-checkin ${slug}`]: { ...next.health?.[`goal-checkin ${slug}`], started: next.health?.[`goal-checkin ${slug}`]?.started ?? Date.now(), status: 'source_failure', reason: [...warnings].join('; ') } } }
+    return next
   }, env)
 }
 
@@ -502,7 +497,16 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
 
   session.checkins ||= new Map()
   const bindCheckin = g => {
-    if (!session.checkins.has(g.slug)) session.checkins.set(g.slug, { revision: g.checkpointRevision, run_id: randomUUID() })
+    if (!session.checkins.has(g.slug)) {
+      const snapshot = { revision: g.checkpointRevision, run_id: randomUUID(), goalHash: createHash('sha256').update(readText(join(home, 'goals', g.slug, 'GOAL.md'), '') || '').digest('hex') }
+      updateState(home, st => {
+        const rec = goalRecord(st, g.slug)
+        if (rec?.status !== 'active' || (rec.checkpointRevision || 0) !== snapshot.revision) throw new Error('stale check-in snapshot; begin again')
+        const snapshots = Object.fromEntries([...Object.entries(rec.checkinSnapshots || {}).slice(-63), [snapshot.run_id, snapshot]])
+        return withGoal(st, g.slug, { ...rec, checkinSnapshots: snapshots })
+      }, env)
+      session.checkins.set(g.slug, snapshot)
+    }
     return session.checkins.get(g.slug)
   }
   const goal_checkin_begin = {
@@ -510,10 +514,11 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
     description: 'Read the current checkpoint and revision before gathering check-in inputs. Repairs files from an interrupted committed result. Pass its revision and run_id unchanged to goal_checkin_advance.',
     inputSchema: { type: 'object', properties: { slug: { type: 'string' } }, required: ['slug'] },
     handler: ({ slug }) => {
-      const g = activeGoal(home, slug, env)
+      let g = activeGoal(home, slug, env)
       recoverCheckin(home, g.slug, env)
+      g = activeGoal(home, slug, env)
       session.checkins.delete(g.slug)
-      return { slug: g.slug, checkpoint: g.checkpoint, ...bindCheckin(g) }
+      return { slug: g.slug, checkpoint: g.checkpoint, ...bindCheckin(g), recovery_warnings: goalRecord(readState(home, env), g.slug)?.checkinRecoveryWarnings || [] }
     },
   }
 
@@ -571,7 +576,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
     handler: ({ slug, status, checkpoint, inputs, current_state, note, reason, next_step, expected_revision, run_id }) => {
       const g = activeGoal(home, slug, env)
       recoverCheckin(home, g.slug, env)
-      const bound = bindCheckin(g)
+      const bound = run_id === undefined ? bindCheckin(activeGoal(home, slug, env)) : { revision: expected_revision, run_id }
       if (run_id !== undefined && expected_revision === undefined) throw new Error('run_id requires expected_revision')
       const revision = expected_revision ?? bound.revision
       const id = run_id ?? bound.run_id
@@ -587,7 +592,9 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       const signature = createHash('sha256').update(JSON.stringify([status, cp, cs, ids, why, nextStep, memo, revision])).digest('hex')
       const now = clock()
       let result
+      let expectedGoalHash = null
       updateState(home, st => {
+        expectedGoalHash = null
         requireFolder(home, g.slug)
         const rec = goalRecord(st, g.slug)
         if (!rec || rec.status !== 'active') throw new Error(`goal ${g.slug} is ${rec?.status || 'closed'}`)
@@ -602,20 +609,28 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
           result = receipt.result
           return st
         }
+        const snapshot = rec.checkinSnapshots?.[id]
+        if (!snapshot || snapshot.revision !== revision) throw new Error('stale check-in snapshot; begin again')
+        expectedGoalHash = snapshot.goalHash
+        if (createHash('sha256').update(readText(join(home, 'goals', g.slug, 'GOAL.md'), '') || '').digest('hex') !== expectedGoalHash) throw new Error('GOAL.md changed during check-in; begin again')
         if ((rec.checkpointRevision || 0) !== revision) throw new Error('stale check-in revision; begin again before reviewing inputs')
         if (rec.checkinCommit && !rec.checkinCommit.complete) throw new Error('recover the previous check-in before committing another result')
         const unsaved = ids.filter(input => inputState(home, g.slug, input) === 'unsaved')
         if (unsaved.length) throw new Error(`save these inputs with goal_checkin_save_pending before advancing: ${unsaved.join(', ')}`)
         const closed = ids.filter(input => inputState(home, g.slug, input) === 'pending')
         result = { slug: g.slug, status, checkpoint: cp ?? rec.checkpoint ?? null, ...(status === 'advanced' ? { closed } : {}), run_id: id, revision: revision + 1 }
-        const next = { ...rec, checkpointRevision: revision + 1, lastCheckin: localDate(now) }
+        const snapshots = { ...rec.checkinSnapshots }; delete snapshots[id]
+        const next = { ...rec, checkinSnapshots: snapshots, checkpointRevision: revision + 1, lastCheckin: localDate(now) }
         if (status === 'advanced') { next.checkpoint = cp; if (cs) next.currentState = cs; delete next.blocked; delete next.nextStep }
         else { next.blocked = why; next.nextStep = nextStep }
         next.checkinCommit = { id, signature, inputs: ids, note: memo, reason: why, nextStep, at: now.toISOString(), date: localDate(now), result, complete: false }
         return withGoal(st, g.slug, next)
-      }, env, stateHooks)
+      }, env, { ...stateHooks, beforeCommit: attempt => {
+        stateHooks.beforeCommit?.(attempt)
+        if (expectedGoalHash && createHash('sha256').update(readText(join(home, 'goals', g.slug, 'GOAL.md'), '') || '').digest('hex') !== expectedGoalHash) throw new Error('GOAL.md changed during check-in; begin again')
+      } })
       recoverCheckin(home, g.slug, env)
-      session.checkins.set(g.slug, { revision: result.revision, run_id: randomUUID() })
+      session.checkins.delete(g.slug)
       return result
     },
   }
@@ -647,7 +662,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
             const rec = goalRecord(st, g.slug)
             if (!rec) throw new Error(`no goal ${g.slug}`)
             if (rec.status === 'closed') return pruneClosedGoalHealth(st)
-            return pruneClosedGoalHealth(withGoal(st, g.slug, { ...rec, status: 'closed', closed: today(), closedReason: r, checkin: null, approvals: { ...(rec.approvals || {}), closed: ok.evidence } }))
+            return pruneClosedGoalHealth(withGoal(st, g.slug, { ...rec, status: 'closed', checkpointRevision: (rec.checkpointRevision || 0) + 1, closed: today(), closedReason: r, checkin: null, approvals: { ...(rec.approvals || {}), closed: ok.evidence } }))
           },
           env,
         )

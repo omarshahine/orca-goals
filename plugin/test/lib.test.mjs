@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, readdirSync, readFileSync, symlinkSync, mkdtempSync } from 'node:fs'
+import { mkdirSync, readdirSync, readFileSync, symlinkSync, mkdtempSync, linkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { writeInHome } from '../lib/files.mjs'
+import { writeInHome, moveExclusiveInHome, appendAtomicInHome } from '../lib/files.mjs'
 import { GuardError, resolveWritable } from '../lib/guard.mjs'
 import { claudeProjectDir } from '../lib/paths.mjs'
 import { fakeWorld, SYMLINK_SKIP } from './helpers.mjs'
@@ -49,4 +49,14 @@ test('an allowed write is atomic and leaves no temp file', () => {
 
 test('claude project folder encoding matches Claude Code', () => {
   assert.equal(claudeProjectDir('/home/x/.orca/bots/alphabot', { ORCA_GOALS_CLAUDE_PROJECTS: '/p' }, 'darwin'), '/p/-home-x--orca-bots-alphabot')
+})
+
+test('input moves and atomic note appends refuse unrelated hard links', () => {
+  const { home, env } = fakeWorld()
+  const original = readFileSync(join(home, 'MEMORY.md'), 'utf8')
+  mkdirSync(join(home, 'goals/pending'), { recursive: true })
+  linkSync(join(home, 'MEMORY.md'), join(home, 'goals/pending/linked.md'))
+  assert.throws(() => moveExclusiveInHome(home, 'goals/pending/linked.md', 'goals/processed/linked.md', env), /hard link/)
+  assert.throws(() => appendAtomicInHome(home, 'goals/pending/linked.md', 'changed', env), /hard link/)
+  assert.equal(readFileSync(join(home, 'MEMORY.md'), 'utf8'), original)
 })

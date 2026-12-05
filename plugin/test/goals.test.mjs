@@ -333,13 +333,19 @@ for (const crashAt of ['processed', 'status']) test(`check-in recovery repairs $
   run.goal_checkin_save_pending({ slug: SLUG, source_id: 'fixture-input', source: 'fixture', content: 'A saved input.' })
   const args = { slug: SLUG, status: 'advanced', checkpoint: 'Handled fixture', inputs: ['fixture-input'], note: 'One durable result.', expected_revision: begin.revision, run_id: begin.run_id }
   const rename = fsOps.rename
+  const link = fsOps.link
+  fsOps.link = (from, to) => {
+    const result = link(from, to)
+    if (crashAt === 'processed' && String(to).replaceAll('\\', '/').includes('/hidden_files/processed/')) throw new Error('simulated crash during projection')
+    return result
+  }
   fsOps.rename = (from, to) => {
     const target = String(to).replaceAll('\\', '/')
-    if (crashAt === 'processed' ? target.includes('/hidden_files/processed/') : target.endsWith('/STATUS.md')) throw new Error('simulated crash during projection')
+    if (crashAt === 'status' && target.endsWith('/STATUS.md')) throw new Error('simulated crash during projection')
     return rename(from, to)
   }
   try { assert.throws(() => run.goal_checkin_advance(args), /simulated crash/) }
-  finally { fsOps.rename = rename }
+  finally { fsOps.rename = rename; fsOps.link = link }
   assert.equal(record(w.home).checkpoint, 'Handled fixture')
   const recovered = w.tools(null)
   const result = recovered.goal_checkin_advance(args)
@@ -373,7 +379,7 @@ test('a delayed repair preserves newer run notes and old receipts replay without
   finally { fsOps.rename = rename }
   let once = true
   fsOps.rename = (from, to) => {
-    if (once && String(to).replaceAll('\\', '/').endsWith('/notes.md')) {
+    if (once && String(to).replaceAll('\\', '/').endsWith('/STATUS.md')) {
       once = false
       const fresh = w.tools(null)
       const begin = fresh.goal_checkin_begin({ slug: SLUG })
@@ -381,7 +387,7 @@ test('a delayed repair preserves newer run notes and old receipts replay without
     }
     return rename(from, to)
   }
-  try { assert.throws(() => w.tools(null).goal_checkin_begin({ slug: SLUG }), /superseded/) }
+  try { assert.doesNotThrow(() => w.tools(null).goal_checkin_begin({ slug: SLUG })) }
   finally { fsOps.rename = rename }
   const notes = readFileSync(join(w.home, 'goals', SLUG, 'notes.md'), 'utf8')
   assert.equal(notes.match(/First note\./g).length, 1)
@@ -389,4 +395,67 @@ test('a delayed repair preserves newer run notes and old receipts replay without
   assert.equal(w.tools(null).goal_checkin_advance(args).checkpoint, 'First')
   assert.equal(record(w.home).checkpoint, 'Second')
   assert.equal(record(w.home).checkpointRevision, 2)
+})
+
+test('late duplicate pending inputs are dropped and processed content wins', async () => {
+  const w = world(); await createSwift(w)
+  w.t.goal_checkin_save_pending({ slug: SLUG, source_id: 'late-copy', source: 'fixture', content: 'Original input.' })
+  w.t.goal_checkin_advance({ slug: SLUG, status: 'advanced', checkpoint: 'First', inputs: ['late-copy'] })
+  const name = pendingName('late-copy')
+  const processed = join(w.home, 'goals', SLUG, 'hidden_files/processed', name)
+  const original = readFileSync(processed, 'utf8')
+  writeFileSync(join(w.home, 'goals', SLUG, 'hidden_files/pending', name), 'Late duplicate with a different timestamp.')
+  assert.doesNotThrow(() => w.t.goal_checkin_advance({ slug: SLUG, status: 'advanced', checkpoint: 'Second', inputs: ['late-copy'] }))
+  assert.equal(readFileSync(processed, 'utf8'), original)
+  assert.equal(existsSync(join(w.home, 'goals', SLUG, 'hidden_files/pending', name)), false)
+})
+for (const interrupted of [false, true]) test(`owner-deleted notes stay deleted (${interrupted ? 'interrupted' : 'completed'} run)`, async () => {
+  const w = world(); await createSwift(w)
+  const { fsOps } = await import('../lib/platform.mjs')
+  const rename = fsOps.rename
+  if (interrupted) fsOps.rename = (from, to) => { if (String(to).replaceAll('\\', '/').endsWith('/STATUS.md')) throw new Error('interrupted status'); return rename(from, to) }
+  try {
+    const advance = () => w.t.goal_checkin_advance({ slug: SLUG, status: 'advanced', checkpoint: 'First', note: 'Owner deleted this note.' })
+    if (interrupted) assert.throws(advance, /interrupted/); else advance()
+  } finally { fsOps.rename = rename }
+  const notes = join(w.home, 'goals', SLUG, 'notes.md')
+  writeFileSync(notes, '# Owner notes\n\nKeep this edit.\n')
+  w.t.goal_checkin_begin({ slug: SLUG })
+  w.t.goal_checkin_advance({ slug: SLUG, status: 'advanced', checkpoint: 'Second' })
+  assert.equal(readFileSync(notes, 'utf8'), '# Owner notes\n\nKeep this edit.\n')
+})
+test('owner GOAL.md edits and a pause-resume cycle fence a begun run', async () => {
+  const w = world(); await createSwift(w)
+  const first = w.t.goal_checkin_begin({ slug: SLUG })
+  const path = join(w.home, 'goals', SLUG, 'GOAL.md')
+  writeFileSync(path, readFileSync(path, 'utf8') + '\nOwner changed the objective.\n')
+  assert.throws(() => w.t.goal_checkin_advance({ slug: SLUG, status: 'advanced', checkpoint: 'Old objective', expected_revision: first.revision, run_id: first.run_id }), /changed|stale/)
+  const second = w.t.goal_checkin_begin({ slug: SLUG })
+  await withApproval(() => w.t.goal_control({ slug: SLUG, action: 'pause' }), w.orca, swift.item)
+  await withApproval(() => w.t.goal_control({ slug: SLUG, action: 'resume' }), w.orca, swift.item)
+  assert.throws(() => w.t.goal_checkin_advance({ slug: SLUG, status: 'advanced', checkpoint: 'Before pause', expected_revision: second.revision, run_id: second.run_id }), /stale/)
+  assert.equal(record(w.home).checkpoint, null)
+})
+
+for (const damage of ['missing-input', 'damaged-receipt']) test(`recovery reports ${damage} in health without locking the goal`, async () => {
+  const { fsOps } = await import('../lib/platform.mjs')
+  const { removeInHome, writeInHome } = await import('../lib/files.mjs')
+  const { jobHealth } = await import('../lib/health.mjs')
+  const w = world(); await createSwift(w)
+  if (damage === 'missing-input') {
+    w.t.goal_checkin_save_pending({ slug: SLUG, source_id: 'lost-input', source: 'fixture', content: 'Input later removed.' })
+    const link = fsOps.link
+    fsOps.link = (from, to) => { if (String(to).replaceAll('\\', '/').includes('/hidden_files/processed/')) throw new Error('crash before move'); return link(from, to) }
+    try { assert.throws(() => w.t.goal_checkin_advance({ slug: SLUG, status: 'advanced', checkpoint: 'Committed', inputs: ['lost-input'] }), /crash/) }
+    finally { fsOps.link = link }
+    removeInHome(w.home, `goals/${SLUG}/hidden_files/pending/${pendingName('lost-input')}`, w.env)
+  } else {
+    w.t.goal_checkin_advance({ slug: SLUG, status: 'advanced', checkpoint: 'First' })
+    writeInHome(w.home, `goals/${SLUG}/hidden_files/checkins/bad.json`, JSON.stringify({ id: 'bad', result: {} }), w.env)
+    w.t.goal_checkin_advance({ slug: SLUG, status: 'advanced', checkpoint: 'Second' })
+  }
+  const fresh = w.tools(null)
+  assert.ok(fresh.goal_checkin_begin({ slug: SLUG }).recovery_warnings.length > 0)
+  fresh.run_report({ job: 'goal-checkin', goal: SLUG, status: 'ok', no_change: true, summary: 'Recovered with source warnings' })
+  assert.equal(jobHealth(w.home, `goal-checkin ${SLUG}`, null, w.env).status, 'source_failure')
 })

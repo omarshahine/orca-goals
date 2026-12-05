@@ -1,7 +1,5 @@
-// Safe writes and small readers. Bot-home writes always go through the guard and
-// only ever create a new temp file (O_EXCL, never following links) and rename it
-// into place. Rename replaces the directory entry, so a hard link to a protected
-// file is never written through.
+// Guarded bot-home IO. Replacements publish a new file; appends and input moves
+// also verify the opened file or the exact two-name hard-link pair.
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, unlinkSync, writeSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { GuardError, resolveWritable } from './guard.mjs'
@@ -188,6 +186,59 @@ export function createAtomicExclusiveInHome(home, rel, text, env = process.env) 
   } finally {
     unlinkSync(staging)
   }
+}
+
+// Publish the pending inode without replacing an existing processed receipt.
+// A crash between link and unlink is recovered only for this exact two-name pair.
+export function moveExclusiveInHome(home, from, to, env = process.env) {
+  ensureDirIn(home, dirname(to), env)
+  const fromDir = resolveWritable(home, dirname(from), env)
+  const toDir = resolveWritable(home, dirname(to), env)
+  const fromPath = join(fromDir, from.split('/').at(-1))
+  const toPath = join(toDir, to.split('/').at(-1))
+  if (fromPath === toPath) return 'processed'
+  const fromIdentity = parentIdentity(home, from, env)
+  const toIdentity = parentIdentity(home, to, env)
+  const stat = path => { try { return lstatSync(path, { bigint: true }) } catch (err) { if (err.code === 'ENOENT') return null; throw err } }
+  let a = stat(fromPath)
+  let b = stat(toPath)
+  const paired = a && b && a.isFile() && b.isFile() && a.dev === b.dev && a.ino === b.ino && a.nlink === 2n && b.nlink === 2n
+  if (!paired) { resolveWritable(home, from, env); resolveWritable(home, to, env) }
+  if (!a) return b ? 'processed' : 'missing'
+  if (!b) {
+    try { retryTransient(() => { recheckParent(home, from, env, fromIdentity)(); recheckParent(home, to, env, toIdentity)(); fsOps.link(fromPath, toPath) }) }
+    catch (err) { if (err.code !== 'EEXIST' && err.code !== 'ENOENT') throw err }
+    b = stat(toPath)
+    if (!b) return 'missing'
+  }
+  // Do not run the ordinary single-link guard on our known linked pair.
+  resolveWritable(home, dirname(from), env)
+  resolveWritable(home, dirname(to), env)
+  if (parentIdentity(home, from, env) !== fromIdentity || parentIdentity(home, to, env) !== toIdentity) throw new GuardError('input folder changed during move')
+  a = stat(fromPath)
+  b = stat(toPath)
+  if (!b || !b.isFile() || b.isSymbolicLink()) throw new GuardError('processed input is not a regular file')
+  if (a) {
+    const same = a.dev === b.dev && a.ino === b.ino && a.nlink === 2n && b.nlink === 2n
+    if (!a.isFile() || a.isSymbolicLink() || (!same && (a.nlink !== 1n || b.nlink !== 1n))) throw new GuardError('unexpected input hard link')
+    try { unlinkSync(fromPath) } catch (err) { if (err.code !== 'ENOENT') throw err }
+  }
+  return 'processed'
+}
+
+// One append syscall preserves concurrent owner edits; a per-run claim owns retries.
+export function appendAtomicInHome(home, rel, text, env = process.env) {
+  ensureDirIn(home, dirname(rel), env)
+  const path = resolveWritable(home, rel, env)
+  const identity = parentIdentity(home, rel, env)
+  const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | NOFOLLOW, 0o644)
+  try {
+    recheckParent(home, rel, env, identity)()
+    const stat = fstatSync(fd, { bigint: true })
+    const current = lstatSync(path, { bigint: true })
+    if (!stat.isFile() || stat.nlink !== 1n || stat.dev !== current.dev || stat.ino !== current.ino) throw new GuardError('append target is not a private regular file')
+    if (writeSync(fd, text) !== Buffer.byteLength(text)) throw new Error('incomplete note append')
+  } finally { closeSync(fd) }
 }
 
 // Remove a guarded path inside the bot home (a file or a folder tree of our own).
