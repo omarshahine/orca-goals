@@ -149,3 +149,5 @@ orca plugin check plugin
 ```
 
 See [the design](docs/design.md) for the data and approval model. Licensed under [MIT](LICENSE).
+
+Goal check-ins call `goal_checkin_begin` before gathering inputs, then pass its revision and run ID to `goal_checkin_advance`. Revision checks reject stale or overlapping results at commit time, including blocked results. Exact retries of a recorded run return its stored result; a changed payload under that ID is rejected. A durable journal repairs pending-input moves, notes and status after an interrupted commit before another result is accepted. Existing tool arguments remain supported, with legacy sessions binding at their first check-in mutation; callers that read files before that point should use the explicit begin snapshot. Goal files and read-only action scope are unchanged. Cadence deduplication, lifecycle proposals and authorized action adapters are a subsequent review unit.

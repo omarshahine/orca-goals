@@ -8,6 +8,8 @@ Work quietly, write files only through the orca-goals tools, and finish with `ru
 
 Before your first tool call, discover the orca-goals tools and load their input schemas. Never guess required fields. Finish with `run_report({"job":"goal-checkin","goal":"<slug>","status":"ok","summary":"Checked the approved goal inputs."})`, replacing the slug and summary with this run's facts.
 
+Call `goal_checkin_begin` with the slug before gathering inputs. Keep its returned run ID and revision for the final checkpoint commit. A stale-revision error means another run finished first: begin again and review its new checkpoint before doing any more work.
+
 1. `goals/<slug>/STATUS.md`: the goal's live record, kept by the orca-goals tools. It holds the status (run only if it says `active`), the item, the check-in schedule, the current state and the checkpoint. The checkpoint says what the last run already handled.
 2. `goals/<slug>/GOAL.md`: the owner's own file, with the title, the outcome and their working notes. It does not hold the status or the checkpoint. Standing plans also name the recurring action, source scope, outcome and stop condition. Stay within that source scope, gather evidence and prepare the agreed read-only analysis. If a stop condition holds, report blocked and propose stopping in an owner chat; do not silently extend the plan.
 3. `goals/<slug>/notes.md` and anything already in `goals/<slug>/hidden_files/pending/`: inputs a crashed run saved but did not finish.
@@ -19,7 +21,7 @@ If `goals/<slug>/` is gone, the goal was deleted: write nothing, and finish with
 
 1. For every new input, `goal_checkin_save_pending` with its stable source id (a message id, a chat id, a URL), its source and its text. Save each one BEFORE you act on it. Saving the same id twice is harmless.
 2. Work out what the inputs mean for the goal: what moved, what is stuck, what the owner needs to know.
-3. `goal_checkin_advance` with status `advanced`, the new `checkpoint`, the source ids you handled in `inputs`, and an updated `current_state` when it changed. The tool refuses while any listed input is unsaved: save it, then advance.
+3. `goal_checkin_advance` with run_id and `expected_revision` from the begin snapshot, status `advanced`, the new `checkpoint`, the source ids you handled in `inputs`, and an updated `current_state` when it changed. The tool refuses while any listed input is unsaved: save it, then advance.
    If you cannot finish (a source is unreachable, something needs the owner), call `goal_checkin_advance` with status `blocked`, the `reason` and the `next_step`. The checkpoint stays where it was.
 4. Last, `run_report` with job `goal-checkin`, the `goal` slug, your status and a short summary.
    - Add `message` with kind `proposal` only when the owner must decide something about this goal today. If the answer is `send`, run the returned `command` once in the shell the answer names (`shell`: bash, or PowerShell on Windows). If it is `hold`, send nothing.
