@@ -1,0 +1,426 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync, readdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { allTools } from '../lib/tools/index.mjs'
+import { DREAM_SECTIONS } from '../lib/tools/dream.mjs'
+import { jobHealth } from '../lib/health.mjs'
+import { runPrecheck } from '../lib/precheck.mjs'
+import { archiveSources, cachedSession, prepareCoverage } from '../lib/coverage.mjs'
+import { sourceCurrent } from '../lib/inbox.mjs'
+import { collectWork, workEvidence } from '../lib/work.mjs'
+import { readSession } from '../lib/digest.mjs'
+import { reflectionHash, writeReflection } from '../lib/reflection.mjs'
+import { updateState, readState } from '../lib/state.mjs'
+import { fakeWorld, fakeOrca, fakeSession } from './helpers.mjs'
+
+function world() {
+  const w = fakeWorld(); const chat = fakeSession(w); const orca = fakeOrca(); orca.addItem(7)
+  let now = new Date('2026-12-05T10:00:00')
+  const tools = () => Object.fromEntries(allTools({ ...w, env: chat.env, orca, clock: () => now }).map(t => [t.name, t.handler]))
+  return { ...w, orca, tools, setTime: value => { now = new Date(value) } }
+}
+const fact = (over = {}) => ({ text: 'Prefers concise updates.', date: '2026-12-04', source: '[chat:fixture 2026-12-04]', speaker: 'owner', ...over })
+
+test('structured reflection deduplicates semantic claims and preserves source dates without rewriting the portrait', () => {
+  const w = world(); const t = w.tools()
+  const first = t.reflection_update({ target: 'user', claims: [fact()] })
+  const before = readFileSync(join(w.home, 'USER.md'), 'utf8')
+  const second = w.tools().reflection_update({ target: 'user', claims: [fact({ id: 'another-id', date: '2026-12-05', source: '[chat:confirmation 2026-12-05]' })] })
+  assert.equal(second.unchanged, true)
+  assert.equal(readFileSync(join(w.home, 'USER.md'), 'utf8'), before)
+  assert.match(before, /2026-12-04/)
+  assert.equal(first.delta.added.length, 1)
+  assert.equal(Object.keys(readState(w.home, w.env).reflection.user.claims).length, 1)
+})
+
+test('owner corrections survive both structured and legacy Markdown updates', () => {
+  const w = world(); const t = w.tools()
+  t.user_update({ markdown: '# Owner\n\nShared core: `~/.orca-goals/USER-CORE.md`. Only the owner edits it. This file never contradicts it.\n\n- Prefers tea. [chat:old 2026-12-01]\n' })
+  const corrected = '# Owner\n\nOwner correction: prefers coffee.\n'
+  writeFileSync(join(w.home, 'USER.md'), corrected)
+  const result = t.reflection_update({ target: 'user', claims: [fact()] })
+  assert.ok(result.written)
+  assert.match(readFileSync(join(w.home, 'USER.md'), 'utf8'), /Owner correction: prefers coffee/)
+  assert.ok(t.user_update({ markdown: '# Owner\n\nShared core: `~/.orca-goals/USER-CORE.md`. Only the owner edits it. This file never contradicts it.\n\n- Prefers tea. [chat:old 2026-12-01]\n' }).written)
+  assert.match(readFileSync(join(w.home, 'USER.md'), 'utf8'), /Owner correction: prefers coffee/)
+  assert.doesNotMatch(readFileSync(join(w.home, 'USER.md'), 'utf8'), /Prefers tea/)
+  assert.ok(t.user_update({ markdown: readFileSync(join(w.home, 'USER.md'), 'utf8') }).written)
+  assert.throws(() => t.user_update({ markdown: readFileSync(join(w.home, 'USER.md'), 'utf8') + 'Invented uncited inference.\n' }), /Uncited/)
+  assert.ok(t.run_report({ job: 'dream', status: 'ok', summary: 'Owner correction retained.', no_change: true }).report)
+})
+
+test('an applied skill can receive a new same-name proposal bound to its live content', () => {
+  const w = world(); const t = w.tools()
+  const args = { kind: 'skill', name: 'fixture-review', description: 'Review fixture outcomes.', markdown: '# Fixture\n\nRead the fixture.\n', evidence: ['2026-12-03 Reviewed fixtures [run:first 2026-12-03]', '2026-12-04 Reviewed fixtures again [run:second 2026-12-04]'] }
+  t.proposal_write(args)
+  mkdirSync(join(w.home, 'skills/fixture-review'))
+  writeFileSync(join(w.home, 'skills/fixture-review/SKILL.md'), readFileSync(join(w.home, 'proposals/skills/fixture-review/SKILL.md')))
+  t.proposal_decide({ path: 'proposals/skills/fixture-review', decision: 'applied', owner_words: 'Owner applied it.' })
+  const result = t.proposal_write({ ...args, markdown: '# Fixture\n\nRead and verify the fixture.\n' })
+  assert.ok(result.written)
+  const record = readState(w.home, w.env).proposals['skills/fixture-review']
+  assert.equal(record.status, 'proposed')
+  assert.ok(record.baseHash)
+  assert.equal(record.history[0].status, 'applied')
+})
+
+test('provisional expiry and correction supersession preserve evidence under a bounded portrait', () => {
+  const w = world(); const t = w.tools()
+  t.reflection_update({ target: 'user', claims: [fact({ id: 'guess', kind: 'provisional', valid_until: '2026-12-05' }), fact({ id: 'correct', text: 'Prefers full source links.', kind: 'correction' })] })
+  assert.throws(() => t.reflection_update({ target: 'user', claims: [fact({ text: 'Hide links.', supersedes: ['correct'] })] }), /inference cannot erase/)
+  w.setTime('2026-12-06T10:00:00')
+  const result = w.tools().reflection_update({ target: 'user', claims: [], max_chars: 1000 })
+  assert.deepEqual(result.delta.expired, ['guess'])
+  assert.doesNotMatch(readFileSync(join(w.home, 'USER.md'), 'utf8'), /Prefers concise/)
+  assert.match(readFileSync(join(w.home, 'mind/reflection/user.md'), 'utf8'), /expired 2026-12-05/)
+  assert.ok(readFileSync(join(w.home, 'USER.md'), 'utf8').length <= 1000)
+  assert.throws(() => t.reflection_update({ target: 'user', claims: [fact({ date: '2026-02-30' })] }), /claims\[0\].date/)
+  assert.throws(() => t.reflection_update({ target: 'user', claims: [], expected_revision: 0 }), /stale/)
+})
+
+test('owner edits become a durable correction baseline and stable dreams leave archives alone', () => {
+  const w = world(); const t = w.tools()
+  t.reflection_update({ target: 'user', claims: [fact()] })
+  writeFileSync(join(w.home, 'USER.md'), '# Owner correction\n')
+  t.reflection_update({ target: 'user', claims: [] })
+  assert.match(readFileSync(join(w.home, 'USER.md'), 'utf8'), /Owner correction/)
+  assert.equal(t.reflection_update({ target: 'user', claims: [] }).unchanged, true)
+  assert.ok(t.reflection_update({ target: 'user', claims: [fact({ text: 'Likes fixture examples.' })] }).written)
+  t.reflection_update({ target: 'dream', claims: [fact()] })
+  const first = readFileSync(join(w.home, 'dreams/alignment/latest.md'), 'utf8')
+  w.setTime('2026-12-06T10:00:00')
+  assert.equal(w.tools().reflection_update({ target: 'dream', claims: [] }).unchanged, true)
+  assert.equal(readFileSync(join(w.home, 'dreams/alignment/latest.md'), 'utf8'), first)
+})
+
+test('autonomous dated work supports two-day proposals while prompts and undated observations do not', () => {
+  const w = world(); const at = d => new Date(`2026-12-0${d}T10:00:00`).getTime()
+  const sessions = [{ id: 'automated-fixture', messages: [
+    { role: 'user', at: at(3), text: 'Please build the fixture.' },
+    { role: 'assistant', at: at(3), text: 'Built and verified fixture A.' },
+    { role: 'assistant', at: at(4), text: 'Built and verified fixture B.' },
+    { role: 'assistant', text: 'Completed an untimed fixture.' },
+  ] }]
+  const entries = collectWork(w.home, sessions, w.env, new Date('2026-12-05T10:00:00'))
+  assert.equal(entries.length, 3)
+  const dated = entries.filter(e => e.date)
+  const t = w.tools(); const records = t.work_read({}).entries
+  assert.equal(records.length, 3)
+  const args = { kind: 'skill', name: 'work-fixture', description: 'Repeat fixture verification.', markdown: '# Work\n\nVerify fixture outcomes.', work_ids: dated.map(e => e.id) }
+  assert.ok(t.proposal_write(args).written)
+  assert.throws(() => t.proposal_write({ ...args, name: 'undated', work_ids: [dated[0].id, entries.find(e => !e.date).id] }), /dated recent/)
+  collectWork(w.home, sessions, w.env, new Date('2026-12-06T10:00:00'))
+  assert.equal(Object.keys(readState(w.home, w.env).workEvidence).length, 3)
+  const sameDay = collectWork(w.home, [{ id: 'same-day', messages: [{ role: 'assistant', at: at(4), text: 'Tested another fixture.' }] }], w.env, new Date('2026-12-05T10:00:00')).filter(e => e.date === '2026-12-04')
+  assert.throws(() => t.proposal_write({ ...args, name: 'one-day', work_ids: sameDay.map(e => e.id) }), /two different days/)
+})
+
+test('tool-result collection redacts outputs and arguments and retains autonomous sessions', () => {
+  const w = world(); const path = join(w.root, 'fixture.jsonl')
+  writeFileSync(path, [
+    { type: 'custom-title', customTitle: 'Fixture validation run 1' },
+    { type: 'assistant', timestamp: '2026-12-03T10:00:00Z', message: { content: [{ type: 'tool_use', id: 'a', name: 'fixture_test', input: { private: 'ARGUMENT_SENTINEL' } }] } },
+    { type: 'user', timestamp: '2026-12-03T10:01:00Z', message: { content: [{ type: 'tool_result', tool_use_id: 'a', content: 'OUTPUT_SENTINEL' }] } },
+    { type: 'assistant', timestamp: '2026-12-03T10:02:00Z', message: { content: 'Verified fixture results.' } },
+  ].map(x => JSON.stringify(x)).join('\n'))
+  const session = readSession(path, 0, { fullText: true, includeToolOutcomes: true })
+  const records = collectWork(w.home, [session], w.env, new Date('2026-12-05T10:00:00'))
+  assert.equal(records.length, 2)
+  assert.match(JSON.stringify(records), /fixture_test returned/)
+  assert.doesNotMatch(JSON.stringify(records), /ARGUMENT_SENTINEL|OUTPUT_SENTINEL/)
+  const tool = records.find(e => e.provenance === 'tool-outcome')
+  assert.throws(() => workEvidence(w.home, [tool.id, tool.id], w.env, new Date('2026-12-05T10:00:00')), /tool-return metadata/)
+})
+
+test('memory-removal suggestions stay deduplicated across sessions, days and a rejection', () => {
+  const w = world(); const report = () => w.tools().run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Reviewed a stale fact.', forget: ['A synthetic stale fact.'] })
+  assert.equal(report().forget.length, 1)
+  const entry = Object.values(readState(w.home, w.env).inbox).find(e => e.kind === 'forget')
+  updateState(w.home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...entry, status: 'rejected' } } }), w.env)
+  w.setTime('2026-12-06T10:00:00')
+  assert.equal(report().forget.length, 0)
+  assert.equal(Object.values(readState(w.home, w.env).inbox).filter(e => e.kind === 'forget').length, 1)
+  assert.equal(w.tools().run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Different fact.', forget: ['A materially different stale fact.'] }).forget.length, 1)
+})
+
+test('a saved reflection write intent repairs a crash without overwriting a later owner edit', () => {
+  const w = world(); const before = '# Before\n'; const after = '# After\n'
+  writeFileSync(join(w.home, 'USER.md'), before)
+  updateState(w.home, s => ({ ...s, reflectionFiles: { user: { hash: reflectionHash(before), intent: { before: reflectionHash(before), after: reflectionHash(after), body: after, revision: null } } } }), w.env)
+  assert.equal(writeReflection(w.home, 'user', after, w.env).unchanged, true)
+  assert.equal(readFileSync(join(w.home, 'USER.md'), 'utf8'), after)
+  updateState(w.home, s => ({ ...s, reflectionFiles: { user: { hash: reflectionHash(before), intent: { before: reflectionHash(before), after: reflectionHash(after), body: after, revision: null } } } }), w.env)
+  writeFileSync(join(w.home, 'USER.md'), '# Owner changed it\n')
+  assert.ok(writeReflection(w.home, 'user', after, w.env).written)
+  assert.match(readFileSync(join(w.home, 'USER.md'), 'utf8'), /Owner changed it/)
+})
+
+test('live skill edits invalidate a pending replacement and applied requires the reviewed payload', () => {
+  const w = world(); const t = w.tools()
+  const args = { kind: 'skill', name: 'example', description: 'Review fixture.', markdown: '# Fixture\n\nVerify fixture.', evidence: ['2026-12-03 Tested fixture [run:a]', '2026-12-04 Tested fixture again [run:b]'] }
+  const proposed = t.proposal_write(args)
+  writeFileSync(join(w.home, 'skills/example/SKILL.md'), '# Owner edited this skill.\n')
+  const s = readState(w.home, w.env)
+  assert.equal(sourceCurrent(w.home, s, s.inbox[proposed.decision], w.env, new Date('2026-12-05T10:00:00')), false)
+  assert.throws(() => t.proposal_decide({ path: 'proposals/skills/example', decision: 'applied', owner_words: 'Use it.' }), /exact reviewed/)
+  assert.equal(readFileSync(join(w.home, 'skills/example/SKILL.md'), 'utf8'), '# Owner edited this skill.\n')
+})
+
+test('work retention bounds busy days without crowding out earlier workdays', () => {
+  const w = world(); const now = new Date('2026-12-05T10:00:00')
+  const messages = Array.from({ length: 500 }, (_, i) => ({ role: 'assistant', at: now.getTime(), text: `Tested fixture ${i}.` }))
+  messages.push({ role: 'assistant', at: now.getTime() - 86400000, text: 'Tested yesterday fixture.' })
+  const entries = collectWork(w.home, [{ id: 'busy', messages }], w.env, now)
+  assert.equal(entries.length, 33)
+  assert.ok(entries.some(e => e.date === '2026-12-04'))
+  assert.equal(collectWork(w.home, [], w.env, new Date(now.getTime() + 31 * 86400000)).length, 0)
+})
+
+test('a compact portrait keeps omitted claims in linked detail and exact legacy repeats do not write a new archive', () => {
+  const w = world(); const t = w.tools()
+  const result = t.reflection_update({ target: 'user', max_chars: 1000, claims: Array.from({ length: 10 }, (_, i) => fact({ id: `claim-${i}`, text: `Fixture ${i}: ${'Evidence detail. '.repeat(15)}` })) })
+  assert.ok(result.omitted > 0)
+  assert.ok(readFileSync(join(w.home, 'USER.md'), 'utf8').length <= 1000)
+  assert.match(readFileSync(join(w.home, result.detail), 'utf8'), /Fixture 9:/)
+  const md = DREAM_SECTIONS.map(s => `## ${s}\n\n- None.\n`).join('\n')
+  t.dream_write({ markdown: md })
+  const before = statSync(join(w.home, 'dreams/alignment/latest.md')).mtimeMs
+  w.setTime('2026-12-06T10:00:00')
+  assert.equal(w.tools().dream_write({ markdown: md }).unchanged, true)
+  assert.equal(statSync(join(w.home, 'dreams/alignment/latest.md')).mtimeMs, before)
+  assert.equal(existsSync(join(w.home, 'dreams/alignment/2026-12-06.md')), false)
+})
+
+test('weekly precheck through work_read produces a same-name live-skill revision from two autonomous workdays', async () => {
+  const w = world(); const transcript = fakeSession(w, { title: 'orca-goals: fixture automation run 1' })
+  writeFileSync(transcript.file, [
+    { type: 'custom-title', customTitle: 'orca-goals: fixture automation run 1' },
+    { type: 'user', timestamp: '2026-12-03T10:00:00Z', message: { content: 'Build the synthetic fixture.' } },
+    { type: 'assistant', timestamp: '2026-12-03T10:01:00Z', message: { content: 'Built and verified the synthetic fixture.' } },
+    { type: 'assistant', timestamp: '2026-12-04T10:01:00Z', message: { content: 'Built and verified the second synthetic fixture.' } },
+  ].map(x => JSON.stringify(x)).join('\n'))
+  const checked = await runPrecheck({ ...w, job: 'skill-review', now: new Date('2026-12-05T10:00:00') })
+  assert.equal(checked.run, true)
+  const t = w.tools()
+  const entries = t.work_read({}).entries
+  assert.equal(entries.length, 2)
+  const args = { kind: 'skill', name: 'example', description: 'Verify synthetic fixtures.', markdown: '# Fixture\n\nVerify the synthetic fixture.', work_ids: entries.map(e => e.id) }
+  t.proposal_write(args)
+  writeFileSync(join(w.home, 'skills/example/SKILL.md'), readFileSync(join(w.home, 'proposals/skills/example/SKILL.md')))
+  t.proposal_decide({ path: 'proposals/skills/example', decision: 'applied', owner_words: 'Apply the reviewed fixture skill.' })
+  const applied = readFileSync(join(w.home, 'skills/example/SKILL.md'), 'utf8')
+  t.proposal_write({ ...args, markdown: '# Fixture\n\nVerify and record the synthetic fixture.' })
+  const rec = readState(w.home, w.env).proposals['skills/example']
+  assert.equal(rec.status, 'proposed')
+  assert.equal(rec.baseHash, reflectionHash(applied))
+  assert.equal(rec.history[0].owner_words, 'Apply the reviewed fixture skill.')
+  assert.equal(readFileSync(join(w.home, 'skills/example/SKILL.md'), 'utf8'), applied)
+})
+
+test('pre-PR reflection files without hashes upgrade and continue on subsequent nights', () => {
+  const w = world(); const t = w.tools()
+  const user = '# Owner\n\nShared core: `~/.orca-goals/USER-CORE.md`. Only the owner edits it. This file never contradicts it.\n\n- Earlier preference. [chat:old 2026-12-01]\n'
+  const dream = DREAM_SECTIONS.map(s => `## ${s}\n\n- Earlier insight. [chat:old 2026-12-01]\n`).join('\n')
+  // These are the actual pre-PR Markdown layouts, with no reflectionFiles state.
+  writeFileSync(join(w.home, 'USER.md'), user)
+  mkdirSync(join(w.home, 'dreams/alignment'), { recursive: true })
+  writeFileSync(join(w.home, 'dreams/alignment/latest.md'), '<!-- orca-goals: copy of 2026-12-04.md -->\n' + dream)
+  assert.equal(readState(w.home, w.env).reflectionFiles, undefined)
+  for (const day of [5, 6]) {
+    w.setTime(`2026-12-0${day}T10:00:00`)
+    assert.ok(t.user_update({ markdown: user.replace('Earlier preference.', `Preference ${day}.`) }).written)
+    assert.ok(t.dream_write({ markdown: dream.replaceAll('Earlier insight.', `Insight ${day}.`) }).written)
+    assert.ok(t.run_report({ job: 'dream', status: 'ok', summary: 'Updated reflection.' }).report)
+  }
+})
+
+test('weekly-only transport evidence never enters Dream or Study coverage or cache views', () => {
+  const w = world(); const at = Date.parse('2026-12-04T12:00:00Z')
+  const sessions = [
+    { id: 'own-run', title: 'orca-goals: dream run 4', lastActivityAt: at, messages: [{ at, role: 'user', text: 'Run the dream job' }, { at, role: 'assistant', text: 'Completed fixture review.' }] },
+    { id: 'home', title: 'Home', lastActivityAt: at, messages: [{ at, role: 'assistant', text: 'Tool metadata', provenance: 'tool-outcome' }, { at, role: 'user', text: 'A genuine request.' }] },
+  ]
+  archiveSources(w.home, sessions, w.env, 'skill-review', { now: at })
+  for (const job of ['dream', 'study']) {
+    const batch = prepareCoverage(w.home, job, { sinceMs: 0, env: w.env, now: at })
+    const ids = new Set(batch.chunks.flatMap(c => (c.ranges || [c]).map(r => r.source)))
+    const selected = [...ids].map(id => readState(w.home, w.env).coverage.sources[id])
+    assert.equal(selected.length, 1)
+    assert.equal(selected[0].provenance, 'human-request')
+    assert.equal(cachedSession(w.home, 'own-run', `orca:${at}`, 0, w.env, job).messages.length, 0)
+    assert.equal(cachedSession(w.home, 'home', `orca:${at}`, 0, w.env, job).messages.length, 1)
+  }
+  assert.equal(cachedSession(w.home, 'home', `orca:${at}`, 0, w.env, 'skill-review').messages.length, 1)
+})
+
+test('claim cap archives complete oldest records, expired claims prune and explicit reassertion renews', () => {
+  const w = world(); const t = w.tools()
+  const claims = Object.fromEntries(Array.from({ length: 1000 }, (_, i) => [`c${i}`, { ...fact({ id: `c${i}`, text: `Fixture ${i}.` }), evidence: [] }]))
+  updateState(w.home, s => ({ ...s, reflection: { user: { rev: 1, created: '2026-12-04', max_chars: 1000, claims } } }), w.env)
+  const added = t.reflection_update({ target: 'user', claims: [fact({ id: 'new', text: 'Newest fixture.' })] })
+  assert.equal(Object.keys(readState(w.home, w.env).reflection.user.claims).length, 1000)
+  assert.equal(added.delta.archived.length, 1)
+  const path = join(w.home, 'mind/reflection/archive/user')
+  const archived = JSON.parse(readFileSync(join(path, readdirSync(path)[0]), 'utf8'))
+  assert.ok(archived.text && archived.source && archived.id)
+  t.reflection_update({ target: 'dream', claims: [fact({ id: 'temporary', kind: 'provisional', valid_until: '2026-12-05' })] })
+  w.setTime('2026-12-06T10:00:00')
+  w.tools().reflection_update({ target: 'dream', claims: [] })
+  assert.equal(readState(w.home, w.env).reflection.dream.claims.temporary, undefined)
+  w.tools().reflection_update({ target: 'dream', claims: [fact({ id: 'temporary', kind: 'provisional', valid_until: '2026-12-05' })] })
+  const renewed = readState(w.home, w.env).reflection.dream.claims.temporary
+  assert.ok(renewed.valid_until > '2026-12-06')
+  assert.equal(renewed.expiredAt, undefined)
+})
+
+test('empty weekly review quiet-skips and undated work follows dated work', async () => {
+  const w = world()
+  assert.equal((await runPrecheck({ ...w, job: 'skill-review', now: new Date('2026-12-05T10:00:00') })).run, false)
+  collectWork(w.home, [{ id: 'fixture', messages: [{ role: 'assistant', text: 'Completed undated work.' }, { role: 'assistant', at: Date.parse('2026-12-04T10:00:00'), text: 'Completed dated work.' }] }], w.env, new Date('2026-12-05T10:00:00'))
+  const t = w.tools()
+  const entries = t.work_read({}).entries
+  t.run_report({ job: 'skill-review', status: 'ok', summary: 'No repeated work warranted a skill.', no_change: true })
+  assert.equal((await runPrecheck({ ...w, job: 'skill-review', now: new Date('2026-12-05T10:00:00') })).run, false, 'already reviewed work stays quiet')
+  assert.ok(entries[0].date)
+  assert.equal(entries[1].date, null)
+})
+
+test('legacy starter framing migrates to neutral wording and still updates on night two', () => {
+  const w = world(); const t = w.tools()
+  const legacy = '# Owner\n\nShared core: `~/.orca-goals/USER-CORE.md`. Only Fixture Owner edits it. This file never contradicts it.\n\n- Prefers fixtures. [chat:fixture 2026-12-04]\n'
+  writeFileSync(join(w.home, 'USER.md'), legacy)
+  for (const day of [5, 6]) {
+    w.setTime(`2026-12-0${day}T10:00:00`)
+    assert.ok(t.user_update({ markdown: legacy.replace('Prefers fixtures.', `Prefers fixture ${day}.`) }).written)
+    const text = readFileSync(join(w.home, 'USER.md'), 'utf8')
+    assert.match(text, /Only the owner edits it/)
+    assert.doesNotMatch(text, /Only Fixture Owner/)
+    assert.match(text, new RegExp(`Prefers fixture ${day}`))
+  }
+})
+
+test('claim-cap archival preserves oldest owner corrections and reports an all-correction overflow in health', () => {
+  const w = world(); const t = w.tools()
+  const seeded = correctionOnly => Object.fromEntries(Array.from({ length: 1000 }, (_, i) => [`c${i}`, { ...fact({ id: `c${i}`, text: `Fixture ${i}.`, date: i === 0 ? '2026-11-01' : '2026-12-01', kind: correctionOnly || i === 0 ? 'correction' : 'observation', section: DREAM_SECTIONS[0] }), evidence: [] }]))
+  updateState(w.home, s => ({ ...s, reflection: { user: { rev: 1, created: '2026-12-04', max_chars: 1000, claims: seeded(false) } } }), w.env)
+  t.reflection_update({ target: 'user', claims: [fact({ id: 'new', text: 'A new fixture.' })] })
+  assert.equal(readState(w.home, w.env).reflection.user.claims.c0.kind, 'correction')
+  assert.match(readFileSync(join(w.home, 'USER.md'), 'utf8'), /Fixture 0/)
+  updateState(w.home, s => ({ ...s, reflection: { dream: { rev: 1, created: '2026-12-04', max_chars: 1000, claims: seeded(true) } } }), w.env)
+  const result = t.reflection_update({ target: 'dream', claims: [fact({ id: 'extra', text: 'An extra owner correction.', kind: 'correction' })] })
+  assert.match(result.warning, /retained in full/)
+  assert.equal(Object.keys(readState(w.home, w.env).reflection.dream.claims).length, 1001)
+  t.run_report({ job: 'dream', status: 'ok', summary: 'Reviewed corrections.', no_change: true })
+  assert.equal(jobHealth(w.home, 'dream', null, w.env).status, 'blocked')
+})
+
+test('maintenance transcripts do not become repeated work while goal execution remains eligible', () => {
+  const w = world(); const message = { role: 'assistant', at: Date.parse('2026-12-04T12:00:00Z'), text: 'Completed fixture housekeeping.' }
+  const entries = collectWork(w.home, ['dream', 'study', 'skill-review', 'inbox-delivery', 'goal-checkin'].map(name => ({ id: name, title: `orca-goals: ${name} run 1`, messages: [message] })), w.env, new Date('2026-12-05T10:00:00'))
+  assert.equal(entries.length, 1)
+  assert.match(entries[0].source, /goal-checkin/)
+})
+
+test('maintenance reports cannot establish workdays or defeat the weekly quiet skip, including old ledger entries', async () => {
+  const w = world()
+  mkdirSync(join(w.home, 'mind/reports'), { recursive: true })
+  for (const job of ['dream', 'study', 'inbox-delivery', 'skill-review']) for (const day of ['03', '04']) {
+    writeFileSync(join(w.home, `mind/reports/2026-12-${day}-${job}.md`), `# Run\n\n- status: ok\n- no_change: false\n\n## Summary\n\nCompleted ${job} maintenance.\n`)
+  }
+  const legacy = ['03', '04'].map(day => ({ id: `old-${day}`, date: `2026-12-${day}`, source: `[report:mind/reports/2026-12-${day}-dream.md 2026-12-${day}]`, summary: 'Completed reflection.', provenance: 'reported-outcome', observedAt: Date.parse('2026-12-05T10:00:00') }))
+  updateState(w.home, s => ({ ...s, workEvidence: Object.fromEntries(legacy.map(e => [e.id, e])) }), w.env)
+  assert.throws(() => workEvidence(w.home, legacy.map(e => e.id), w.env, new Date('2026-12-05T10:00:00')), /dated recent outcome/)
+  assert.deepEqual(w.tools().work_read({}).entries, [])
+  assert.equal((await runPrecheck({ ...w, job: 'skill-review', now: new Date('2026-12-05T10:00:00') })).run, false)
+  writeFileSync(join(w.home, 'mind/reports/2026-12-04-goal-checkin--fixture.md'), '# Run\n\n## Summary\n\nVerified synthetic project progress.\n')
+  assert.equal(w.tools().work_read({}).entries.length, 1)
+})
+
+test('superseded corrections archive before active corrections at the claim cap', () => {
+  const w = world()
+  const claims = Object.fromEntries(Array.from({ length: 1000 }, (_, i) => [`c${i}`, { ...fact({ id: `c${i}`, text: `Owner correction ${i}.`, kind: 'correction', section: DREAM_SECTIONS[0] }), evidence: [], ...(i === 0 ? { supersededBy: 'c1' } : {}) }]))
+  updateState(w.home, s => ({ ...s, reflection: { user: { rev: 1, created: '2026-12-04', max_chars: 1000, claims } } }), w.env)
+  const result = w.tools().reflection_update({ target: 'user', claims: [fact({ id: 'new-correction', text: 'Newest correction.', kind: 'correction' })] })
+  const ledger = readState(w.home, w.env).reflection.user
+  assert.deepEqual(result.delta.archived, ['c0'])
+  assert.equal(Object.keys(ledger.claims).length, 1000)
+  assert.equal(ledger.capacityWarning, false)
+  assert.equal(ledger.claims.c1.kind, 'correction')
+})
+
+test('2100 weekly tool outcomes cannot evict unread Dream or Study owner evidence', () => {
+  const w = world(); const before = Date.parse('2026-12-03T10:00:00Z'); const after = before + 86400000
+  archiveSources(w.home, [{ id: 'owner-chat', title: 'Home', messages: [{ at: before, role: 'user', text: 'An unread owner learning request.' }] }], w.env, 'dream', { now: after })
+  const ownerId = Object.keys(readState(w.home, w.env).coverage.sources)[0]
+  const sessions = [{ id: 'coding-run', title: 'Fixture build', messages: Array.from({ length: 2100 }, (_, i) => ({ at: after + i, role: 'assistant', provenance: 'tool-outcome', text: `Tool fixture-${i} returned (output omitted).` })) }]
+  collectWork(w.home, sessions, w.env, new Date(after))
+  archiveSources(w.home, sessions, w.env, 'skill-review', { now: after + 5000 })
+  const state = readState(w.home, w.env)
+  assert.ok(state.coverage.sources[ownerId])
+  assert.equal(Object.keys(state.coverage.sources).length, 1)
+  assert.ok(Object.keys(state.workEvidence).length > 0)
+  assert.ok(!state.coverage.retention?.evictedMessages)
+  for (const job of ['dream', 'study']) assert.ok(prepareCoverage(w.home, job, { sinceMs: 0, env: w.env, now: after + 5000 }).chunks.some(c => (c.ranges || [c]).some(r => r.source === ownerId)))
+})
+
+test('identical Dream payload with retained local corrections leaves the file and dated archives unchanged', () => {
+  const w = world(); const t = w.tools()
+  const md = DREAM_SECTIONS.map(s => `## ${s}\n\n- A cited fixture. [chat:fixture 2026-12-04]\n`).join('\n')
+  t.dream_write({ markdown: md })
+  const path = join(w.home, 'dreams/alignment/latest.md')
+  writeFileSync(path, readFileSync(path, 'utf8') + '\nA retained local correction.\n')
+  t.dream_write({ markdown: md })
+  const content = readFileSync(path, 'utf8'); const modified = statSync(path).mtimeMs
+  w.setTime('2026-12-06T10:00:00')
+  const result = w.tools().dream_write({ markdown: md })
+  assert.equal(result.unchanged, true)
+  assert.equal(readFileSync(path, 'utf8'), content)
+  assert.equal(statSync(path).mtimeMs, modified)
+  assert.equal(existsSync(join(w.home, 'dreams/alignment/2026-12-06.md')), false)
+})
+
+test('restating a superseded claim without an id reports the supersession rather than silently succeeding', () => {
+  const w = world(); const t = w.tools()
+  const original = t.reflection_update({ target: 'user', claims: [fact()] }).delta.added[0]
+  t.reflection_update({ target: 'user', claims: [fact({ id: 'replacement', text: 'Prefers detailed updates.', kind: 'correction', supersedes: [original] })] })
+  const revision = readState(w.home, w.env).reflection.user.rev
+  assert.throws(() => t.reflection_update({ target: 'user', claims: [fact()] }), /was superseded by replacement/)
+  assert.equal(readState(w.home, w.env).reflection.user.rev, revision)
+})
+
+test('first structured upgrade imports every cited pre-PR USER claim and archives the complete portrait', () => {
+  const w = world()
+  const original = '# Existing owner\n\nShared core: `~/.orca-goals/USER-CORE.md`. Only Fixture Owner edits it. This file never contradicts it.\n\n## Preferences\n\n- 2026-12-01 Prefers fixture tables. [chat:legacy-one 2026-12-01]\n- 2026-12-02 Prefers explicit source links. [chat:legacy-two 2026-12-02] [item:7]\n'
+  writeFileSync(join(w.home, 'USER.md'), original)
+  w.tools().reflection_update({ target: 'user', claims: [fact()] })
+  const current = readFileSync(join(w.home, 'USER.md'), 'utf8')
+  for (const text of ['Prefers fixture tables.', 'Prefers explicit source links.', '[chat:legacy-one 2026-12-01]', '[chat:legacy-two 2026-12-02]', '[item:7]']) assert.ok(current.includes(text), text)
+  const ledger = readState(w.home, w.env).reflection.user
+  assert.ok(Object.values(ledger.claims).some(c => c.text === 'Prefers fixture tables.'))
+  assert.equal(readFileSync(join(w.home, `mind/reflection/archive/user-documents/${reflectionHash(original)}.md`), 'utf8'), original)
+})
+
+test('Markdown updates import new claims into an existing structured USER ledger before rendering', () => {
+  const w = world(); const t = w.tools()
+  t.reflection_update({ target: 'user', claims: [fact()] })
+  const markdown = '# Owner\n\nShared core: `~/.orca-goals/USER-CORE.md`. Only the owner edits it. This file never contradicts it.\n\n- 2026-12-03 Needs fixture A. [chat:markdown-a 2026-12-03]\n- 2026-12-04 Needs fixture B. [chat:markdown-b 2026-12-04]\n'
+  t.user_update({ markdown })
+  t.reflection_update({ target: 'user', claims: [] })
+  const current = readFileSync(join(w.home, 'USER.md'), 'utf8')
+  assert.match(current, /Needs fixture A.*\[chat:markdown-a 2026-12-03\]/)
+  assert.match(current, /Needs fixture B.*\[chat:markdown-b 2026-12-04\]/)
+  assert.equal(Object.values(readState(w.home, w.env).reflection.user.claims).filter(c => c.text.startsWith('Needs fixture')).length, 2)
+})
+
+test('a forced USER shrink archives every removed claim with its complete citations', () => {
+  const w = world(); const t = w.tools()
+  t.reflection_update({ target: 'user', claims: Array.from({ length: 12 }, (_, i) => fact({ id: `shrink-${i}`, text: `Fixture ${i}: ${'Detailed evidence. '.repeat(12)}` })) })
+  const before = readFileSync(join(w.home, 'USER.md'), 'utf8')
+  t.reflection_update({ target: 'user', claims: [], max_chars: 1000 })
+  const after = readFileSync(join(w.home, 'USER.md'), 'utf8')
+  assert.ok(after.length < before.length)
+  const archive = readFileSync(join(w.home, `mind/reflection/archive/user-documents/${reflectionHash(before)}.md`), 'utf8')
+  assert.equal(archive, before)
+  for (const line of before.split('\n').filter(line => /\[chat:/.test(line) && !after.includes(line))) assert.ok(archive.includes(line))
+})

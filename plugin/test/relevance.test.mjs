@@ -177,12 +177,16 @@ for (const noTopics of [false, true]) test(`quiet due work runs once and blocks 
  updateState(w.home, s => ({ ...s, goals: { ...s.goals, fixture: { title: 'Fixture learning', kind: 'learning', status: 'active', item: 7, checkin: 'FREQ=DAILY;BYHOUR=10' } } }), w.env)
  assert.equal((await runPrecheck({ ...w, job: 'study', orca, now })).run, true, 'a changed schedule unblocks a due review')
 })
-test('skill-review leaves automation-only work outcomes out of its transport budget', async () => {
+test('skill-review collects autonomous outcomes without inventing an untimed workday', async () => {
  const w = world()
  const orca = fakeOrca({ chats: [{ ...chat, title: 'Fixture build run 1', lastAsked: 'Build fixture' }], automations: [{ name: 'Fixture build', prompt: 'Build fixture' }] })
  orca.state.reads[chat.id] = { entries: [{ kind: 'message', role: 'assistant', text: 'Fixture build completed.' }] }
  await runPrecheck({ ...w, job: 'skill-review', orca, now })
- assert.equal(orca.calls.filter(c => c[0] === 'agent').length, 0)
+ assert.equal(orca.calls.filter(c => c[0] === 'agent').length, 1)
+ const work = Object.values(readState(w.home, w.env).workEvidence)
+ assert.equal(work.length, 1)
+ assert.equal(work[0].date, null)
+ assert.equal(work[0].provenance, 'bot-outcome')
 })
 
 
@@ -287,4 +291,16 @@ for (const due of [false, true]) test(`a tool-failure block keeps the learning r
  assert.equal(retry.run, true)
  assert.ok(retry.digest)
  assert.deepEqual(readState(w.home, w.env).coverage.jobs.study.offsets, {})
+})
+
+test('Study excludes own-run chats before spending its Orca read budget', async () => {
+ const w = world()
+ const own = Array.from({ length: 40 }, (_, i) => ({ id: `bbbbbbbb-0000-4000-8000-${String(i).padStart(12, '0')}`, title: `orca-goals: dream run ${i}`, lastActivityAt: at + i }))
+ const orca = fakeOrca({ chats: [...own, structuredClone(chat)] })
+ orca.state.reads[chat.id] = { entries: [{ kind: 'message', role: 'user', text: '──── From: RUN:FIXTURE (status) ────\nNo new learning signal.' }] }
+ const result = await runPrecheck({ ...w, job: 'study', orca, now })
+ assert.equal(result.run, false)
+ assert.equal(orca.calls.filter(c => c[0] === 'agent').length, 1)
+ assert.ok(!orca.calls.some(c => c[0] === 'agent' && c[2].includes('bbbbbbbb')))
+ assert.equal(result.sessions.deferred, 0)
 })
