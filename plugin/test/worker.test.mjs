@@ -109,3 +109,22 @@ test('upgrade defaults restore panel and command controls for enrolled bots only
   assert.match(await upgraded.handlers.unenroll(), /LegacyBot: removed:/)
   assert.deepEqual(enrolledBots(w.env), [])
 })
+
+test('an activation upkeep CLI failure warns without blocking panel controls', async () => {
+ const { readState, updateState } = await import('../lib/state.mjs')
+ const { jobHealth } = await import('../lib/health.mjs')
+ const w = fakeWorld(); mkdirSync(join(w.home, 'mind'), { recursive: true }); writeFileSync(join(w.home, 'mind/VERSION'), 'legacy-runtime')
+ const cli = fakeOrca({ automations: [{ id: 'existing-dream', name: 'orca-goals: dream', bot: { botId: BOT_ID }, enabled: true }] })
+ const list = cli.listAutomations; let first = true
+ cli.listAutomations = async () => { if (first) { first = false; throw new Error('Synthetic startup CLI failure') } return list() }
+ const { host, requests } = fakeHost({ bots: w.bot })
+ activate(host, { cli, env: w.env }); deactivate()
+ const view = (await requests['mind.overview']({ refreshMirrors: false })).bots[0]
+ assert.equal(view.runtimeCompatible, true); assert.match(view.memoryUpkeepWarning, /Synthetic startup CLI failure/)
+ assert.equal(readState(w.home, w.env).memoryUpkeepError.includes('startup CLI'), true)
+ updateState(w.home, s => ({ ...s, health: { ...s.health, 'memory-upkeep': { status: 'failed', reason: 'A real failed run' } } }), w.env)
+ assert.equal(jobHealth(w.home, 'memory-upkeep', null, w.env).status, 'failed')
+ assert.equal((await requests['mind.pause']({ bot: w.bot, paused: true })).paused, true)
+ assert.equal((await requests['mind.pause']({ bot: w.bot, paused: false })).paused, false)
+ assert.equal((await requests['mind.run']({ bot: w.bot, job: 'dream' })).started, 'existing-dream')
+})

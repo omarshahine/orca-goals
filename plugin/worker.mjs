@@ -12,6 +12,7 @@ import { goalItems } from './lib/tools/goals.mjs'
 import { botHome, botsRoot } from './lib/paths.mjs'
 import { readJson, readText } from './lib/files.mjs'
 import { botIdOf } from './lib/precheck.mjs'
+import { updateState } from './lib/state.mjs'
 import { repairProposals } from './lib/tools/proposals.mjs'
 import { jobHealth } from './lib/health.mjs'
 
@@ -110,9 +111,14 @@ export default function activate(orca, deps = {}) {
     for (const bot of parseBots(settings.bots)) {
       try {
         reconcileRuntime({ bot, pluginRoot, env })
-        await reconcileMemoryUpkeep({ bot, orca: cli, pluginRoot, settings, env })
       }
-      catch (err) { runtimeErrors[bot] = err.message; orca.log(`runtime ${bot}: ${err.message}`) }
+      catch (err) { runtimeErrors[bot] = err.message; orca.log(`runtime ${bot}: ${err.message}`); continue }
+      if (!existsSync(join(botHome(bot, env), 'mind/VERSION'))) continue
+      let upkeepError = null
+      try { await reconcileMemoryUpkeep({ bot, orca: cli, pluginRoot, settings, env }) }
+      catch (err) { upkeepError = `Memory upkeep setup failed: ${err.message}`; orca.log(upkeepError) }
+      try { updateState(botHome(bot, env), s => ({ ...s, memoryUpkeepError: upkeepError }), env) }
+      catch (err) { orca.log(`Could not record upkeep health: ${err.message}`) }
     }
   })()
   function requireRuntime(bot) {
@@ -140,6 +146,7 @@ export default function activate(orca, deps = {}) {
       const p = await plan({ bot, orca: cli, pluginRoot, env, settings: settingsOf(s) })
       const done = await apply(p, { orca: cli, pluginRoot, env })
       delete runtimeErrors[bot]
+      updateState(botHome(bot, env), s => ({ ...s, memoryUpkeepError: null }), env)
       const notes = p.steps.filter((x) => x.note).map((x) => x.note)
       return `${done.length} steps (${[...new Set(done)].join(', ')})${notes.length ? `; ${notes.join('; ')}` : ''}`
     }, env),

@@ -12,8 +12,8 @@ export function memoryTools({ bot, home, env = process.env, clock = () => new Da
  async function syncUpkeep(operation) {
    const state = readState(home, env); const botId = readJson(join(home, 'bot.json'), {})?.id
    const agent = readJson(join(home, 'bot.json'), {})?.agent || 'claude'
-   const launch = [state.jobSettings?.['memory-upkeep'], state.jobSettings?.dream].find(saved => saved?.agent === agent) || null
-   const spec = jobSpec('memory-upkeep', { bot, home, nodePath: state.nodePath || stableNode(), agent, launch, platform })
+   const launch = state.upkeepSettings ? null : [state.jobSettings?.['memory-upkeep'], state.jobSettings?.dream].find(saved => saved?.agent === agent) || null
+   const spec = jobSpec('memory-upkeep', { bot, home, nodePath: state.nodePath || stableNode(), agent, launch, platform, settings: state.upkeepSettings || {} })
    const found = findJob(await cli().listAutomations(), botId, spec.name)
    if (operation === 'disable') {
     for (const a of found) await cli().call(['automations', 'remove', a.id])

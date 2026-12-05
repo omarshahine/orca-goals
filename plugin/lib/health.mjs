@@ -17,9 +17,9 @@ export function pruneClosedGoalHealth(state) {
   return { ...state, health }
 }
 
-export function artifactSnapshot(home, job) {
+export function artifactSnapshot(home, job, env = process.env) {
   if (job === 'memory-upkeep') {
-    const bank = readState(home).memoryBank
+    const bank = readState(home, env).memoryBank
     return { 'mind/memory/ledger': bank ? createHash('sha256').update(JSON.stringify(bank)).digest('hex') : null }
   }
   return Object.fromEntries((required[job] || []).map(rel => {
@@ -37,7 +37,7 @@ export function recordPrecheck(home, job, goal, facts, env = process.env) {
 export async function trackedPrecheck(opts, run) {
   const { home, job, goal, env = process.env } = opts
   const started = Date.now()
-  const base = { id: randomUUID(), started, artifacts: artifactSnapshot(home, job) }
+  const base = { id: randomUUID(), started, artifacts: artifactSnapshot(home, job, env) }
   recordPrecheck(home, job, goal, { ...base, status: 'prechecking', reason: 'collecting inputs' }, env)
   try {
     const result = await run()
@@ -53,7 +53,7 @@ export async function trackedPrecheck(opts, run) {
 export function completionCheck(home, job, goal, noChange, env = process.env) {
   const facts = readState(home, env).health?.[healthKey(job, goal)]
   if (!facts || facts.status !== 'awaiting_report') return false
-  const current = artifactSnapshot(home, job)
+  const current = artifactSnapshot(home, job, env)
   const missing = Object.keys(current).filter(rel => current[rel] === null || current[rel] === facts.artifacts?.[rel])
   if (missing.length && !noChange) throw new Error(`required writes missing or unchanged: ${missing.join(', ')}; use no_change: true only after checking that no update is needed`)
   const changed = Object.keys(current).some(rel => current[rel] !== null && current[rel] !== facts.artifacts?.[rel])
@@ -61,7 +61,9 @@ export function completionCheck(home, job, goal, noChange, env = process.env) {
 }
 
 export function jobHealth(home, key, run = null, env = process.env, now = Date.now()) {
-  const facts = readState(home, env).health?.[key] || null
+  const state = readState(home, env)
+  const facts = state.health?.[key] || null
+  if (key === 'memory-upkeep' && state.memoryUpkeepError && (!facts || ['ok', 'no_change', 'quiet_skip'].includes(facts.status))) return { ...facts, status: 'source_failure', reason: state.memoryUpkeepError }
   // Legacy runtimes wrote reports without structured health records.
   if (!facts) return null
   const time = run?.precheckResult?.startedAt ?? run?.startedAt ?? run?.createdAt

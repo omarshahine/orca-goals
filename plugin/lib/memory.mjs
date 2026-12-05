@@ -102,7 +102,12 @@ export function updateMemory(home, { claims = [], expected_revision, exclude = n
     result = next
     return { ...s, memoryBank: next }
   }, env)
-  return { revision: result.revision, ...publishMemory(home, env, now) }
+  try { return { revision: result.revision, ...publishMemory(home, env, now) } }
+  catch (error) {
+    const warning = `Memory view refresh failed after committed revision ${result.revision}: ${error.message}`
+    updateState(home, s => ({ ...s, memoryPublicationError: warning }), env)
+    return { revision: result.revision, warning, pending: true }
+  }
 }
 export function publishMemory(home, env = process.env, now = new Date(), attempt = 0) {
   if (attempt >= 50) throw new Error('memory projections kept changing; retry upkeep')

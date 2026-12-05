@@ -212,6 +212,8 @@ test('one-bank ledger update completes an upkeep report without no_change', asyn
  tools.memory_update({ claims: [claim('two', { text: 'Another world fact.' })] })
  const result = await tools.run_report({ job: 'memory-upkeep', status: 'ok', summary: 'Updated one bank.' })
  assert.ok(result)
+ const { readState } = await import('../lib/state.mjs')
+ assert.equal(readState(w.home, w.env).health['memory-upkeep'].status, 'ok')
 })
 
 test('a failed projection refresh reports health without breaking a quiet precheck', async () => {
@@ -226,4 +228,45 @@ test('a failed projection refresh reports health without breaking a quiet preche
  assert.equal(result.run, false)
  const health = jobHealth(w.home, 'memory-upkeep', null, w.env, now.getTime())
  assert.equal(health.status, 'source_failure'); assert.match(health.reason, /Memory view refresh failed/)
+})
+
+test('a projection failure after commit returns the durable revision and a warning', async () => {
+ const { readState } = await import('../lib/state.mjs')
+ const w = fakeWorld(); updateMemory(w.home, { claims: [claim()] }, w.env, now)
+ writeFileSync(join(w.home, 'mind/memory/world.md'), 'Locally edited view.\n')
+ writeFileSync(join(w.home, 'mind/memory/proposed'), 'Blocks candidate writes.\n')
+ const result = updateMemory(w.home, { claims: [claim('two', { text: 'Another fact.' })], expected_revision: 1 }, w.env, now)
+ assert.equal(result.revision, 2); assert.match(result.warning, /publication|refresh/i)
+ assert.equal(readState(w.home, w.env).memoryBank.revision, 2)
+ assert.match(readState(w.home, w.env).memoryPublicationError, /refresh failed/)
+})
+
+test('manual reconciliation preserves a custom upkeep cadence', async () => {
+ const { plan, apply } = await import('../lib/enroll.mjs')
+ const { fakeOrca } = await import('./helpers.mjs')
+ const { fileURLToPath } = await import('node:url')
+ const w = fakeWorld(); const orca = fakeOrca(); const pluginRoot = fileURLToPath(new URL('..', import.meta.url))
+ const reconcile = async () => apply(await plan({ ...w, orca, pluginRoot, nodePath: process.execPath }), { orca, pluginRoot, env: w.env })
+ await reconcile()
+ orca.state.automations.find(a => a.name === 'orca-goals: memory-upkeep').rrule = 'FREQ=HOURLY;BYMINUTE=42'
+ await reconcile()
+ assert.equal(orca.state.automations.find(a => a.name === 'orca-goals: memory-upkeep').rrule, 'FREQ=HOURLY;BYMINUTE=42')
+})
+
+test('tool reconciliation uses saved plugin agentModels instead of a stale applied launch', async () => {
+ const { plan, apply } = await import('../lib/enroll.mjs')
+ const { fakeOrca, BOT_ID } = await import('./helpers.mjs')
+ const { fileURLToPath } = await import('node:url')
+ const { updateState } = await import('../lib/state.mjs')
+ const { allTools } = await import('../lib/tools/index.mjs')
+ const w = fakeWorld(); const orca = fakeOrca(); const pluginRoot = fileURLToPath(new URL('..', import.meta.url))
+ writeFileSync(join(w.home, 'bot.json'), JSON.stringify({ id: BOT_ID, name: w.bot, agent: 'codex' }))
+ const p = await plan({ ...w, orca, pluginRoot, nodePath: process.execPath, settings: { agentModels: 'codex=fixture-codex:high' } })
+ await apply(p, { orca, pluginRoot, env: w.env })
+ orca.state.automations = orca.state.automations.filter(a => a.name !== 'orca-goals: memory-upkeep')
+ updateState(w.home, s => ({ ...s, memoryUpkeep: { enabled: true }, jobSettings: { ...s.jobSettings, 'memory-upkeep': { agent: 'codex', model: 'stale-model', effort: 'low' } } }), w.env)
+ const tools = Object.fromEntries(allTools({ ...w, orca }).map(t => [t.name, t.handler]))
+ assert.equal((await tools.memory_control({ operation: 'enable', item: 7 })).enabled, true)
+ const created = orca.state.automations.find(a => a.name === 'orca-goals: memory-upkeep')
+ assert.equal(created.model, 'fixture-codex'); assert.equal(created.effort, 'high')
 })

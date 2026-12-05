@@ -167,7 +167,14 @@ export async function plan({ bot, orca, pluginRoot, nodePath = null, settings = 
   // The node every job of this bot runs with, recorded so a check-in the bot
   // schedules from chat (goal_checkin_schedule) uses the same one.
   if (state.nodePath !== node) steps.push({ kind: 'record-node', nodePath: node })
-  for (const job of [...SYSTEM_JOBS, ...(state.memoryUpkeep?.enabled !== false ? ['memory-upkeep'] : [])]) steps.push(...reconcileJob({ bot, botId, automations, job, spec: jobSpec(job, { bot, home, nodePath: node, settings, agent, platform }), applied: applied[job], paused }))
+  const upkeepSettings = Object.fromEntries(['model', 'effort', 'agentModels', 'nodePath'].map(key => [key, settings[key] ?? DEFAULTS[key]]))
+  if (JSON.stringify(state.upkeepSettings) !== JSON.stringify(upkeepSettings)) steps.push({ kind: 'record-upkeep-settings', settings: upkeepSettings })
+  for (const job of [...SYSTEM_JOBS, ...(state.memoryUpkeep?.enabled !== false ? ['memory-upkeep'] : [])]) {
+    const spec = jobSpec(job, { bot, home, nodePath: node, settings, agent, platform })
+    const existing = job === 'memory-upkeep' && findJob(automations, botId, spec.name)[0]
+    if (typeof existing?.rrule === 'string') spec.rrule = existing.rrule
+    steps.push(...reconcileJob({ bot, botId, automations, job, spec, applied: applied[job], paused }))
+  }
   if (state.memoryUpkeep?.enabled === false) for (const a of findJob(automations, botId, jobName('memory-upkeep'))) steps.push({ kind: 'remove-automation', id: a.id, args: ['automations', 'remove', a.id] })
   steps.push(...reconcileCheckins({ bot, botId, home, automations, nodePath: node, settings, applied: applied[CHECKIN_JOB], paused, env, agent, platform }))
 
@@ -240,6 +247,9 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
       case 'remove-mcp':
       case 'remove-automation':
         await orca.call(s.args)
+        break
+      case 'record-upkeep-settings':
+        updateState(home, st => ({ ...st, upkeepSettings: s.settings }), env)
         break
       case 'record-node':
         updateState(home, (st) => ({ ...st, nodePath: s.nodePath }), env)
@@ -323,6 +333,8 @@ export async function reconcileMemoryUpkeep({ bot, orca, pluginRoot, settings = 
   if (!existsSync(join(home, 'mind/VERSION'))) return false
   const state = readState(home, env); const botId = botIdOf(home)
   if (!botId) throw new Error('bot.json has no id')
+  const upkeepSettings = Object.fromEntries(['model', 'effort', 'agentModels', 'nodePath'].map(key => [key, settings[key] ?? DEFAULTS[key]]))
+  updateState(home, s => ({ ...s, upkeepSettings }), env)
   const found = findJob(await orca.listAutomations(), botId, jobName('memory-upkeep'))
   if (state.memoryUpkeep?.enabled === false) {
     for (const a of found) await orca.call(['automations', 'remove', a.id])
