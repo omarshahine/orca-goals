@@ -201,6 +201,8 @@ test('bin/mcp.mjs answers tools/list over stdio for an enrolled bot', async () =
     'research_source_read',
     'research_write',
     'run_report',
+    'skill_draft',
+    'skill_validate',
     'study_write',
     'topic_archive',
     'topic_read',

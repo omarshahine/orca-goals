@@ -73,10 +73,21 @@ export function completionCheck(home, job, goal, noChange, env = process.env) {
 }
 
 export function jobHealth(home, key, run = null, env = process.env, now = Date.now()) {
+  const state = readState(home, env)
+  const facts = warningHealth(home, key, run, env, now)
+  const backlog = facts?.status === 'unread_backlog' || state.health?.[key]?.status === 'unread_backlog' || state.health?.[key]?.metrics?.unreadBacklog || hasPendingCoverage(home, key, env)
+  const notes = []
+  if (backlog && facts?.status !== 'unread_backlog') notes.push('Unread digest backlog remains')
+  if (backlog && activeCoverageGaps(state, key, now).length) notes.push('Source history or retained cache coverage is incomplete')
+  if (state.reportRetentionWarning) notes.push(state.reportRetentionWarning)
+  return notes.length ? { ...facts, status: facts?.status || 'source_failure', reason: [facts?.reason, ...notes].filter(Boolean).join('; '), ...(backlog ? { unreadBacklog: true } : {}) } : facts
+}
+
+function warningHealth(home, key, run, env, now) {
   const facts = runHealth(home, key, run, env, now)
   if (key === 'ideas' && readState(home, env).ideaRetentionErrors?.length) {
     const reason = readState(home, env).ideaRetentionErrors[0]
-    return !facts || ['ok', 'no_change', 'quiet_skip'].includes(facts.status) ? { ...facts, status: 'source_failure', reason } : { ...facts, reason: `${facts.reason || facts.status}; ${reason}` }
+    return !facts || ['ok', 'no_change', 'quiet_skip', 'unread_backlog'].includes(facts.status) ? { ...facts, status: 'source_failure', reason } : { ...facts, reason: `${facts.reason || facts.status}; ${reason}` }
   }
   if (key !== 'inbox-delivery') return facts
   const lost = Object.values(readState(home, env).inbox || {}).filter(e => e.status === 'unrecoverable' && e.recoveryError && !e.recoveryAcknowledged)
@@ -85,18 +96,18 @@ export function jobHealth(home, key, run = null, env = process.env, now = Date.n
   const reason = `Item #${e.item} recovery failed after ${e.recoveryError.attempts} attempts; ${lost.length} quarantined decision(s) retained; current sources may be offered again. Inspect mind/inbox/${e.id}.md and the original item. Other deliveries continue.`
   // Retain a current timeout, missing report or failed run above this older
   // source warning; a quiet/successful run still exposes the unavailable post.
-  return !facts || ['ok', 'no_change', 'quiet_skip'].includes(facts.status) ? { ...facts, status: 'source_failure', reason } : { ...facts, reason: `${facts.reason || facts.status}; ${reason}` }
+  return !facts || ['ok', 'no_change', 'quiet_skip', 'unread_backlog'].includes(facts.status) ? { ...facts, status: 'source_failure', reason } : { ...facts, reason: `${facts.reason || facts.status}; ${reason}` }
 }
 
 function runHealth(home, key, run, env, now) {
   const state = readState(home, env)
   const facts = state.health?.[key] || null
-  if (key === 'memory-upkeep' && state.memoryUpkeepError && (!facts || ['ok', 'no_change', 'quiet_skip'].includes(facts.status))) return { ...facts, status: 'source_failure', reason: state.memoryUpkeepError }
-  if (key === 'ideas' && state.ideasUpkeepError && (!facts || ['ok', 'no_change', 'quiet_skip'].includes(facts.status))) return { ...facts, status: 'source_failure', reason: state.ideasUpkeepError }
-  if (key === 'study' && Object.keys(state.learningArchiveErrors || {}).length && (!facts || ['ok','no_change','quiet_skip','blocked'].includes(facts.status))) return {...facts,status:'source_failure',reason:Object.values(state.learningArchiveErrors)[0]}
-  if (key === 'study' && state.studyPublicationError && (!facts || ['ok','no_change','quiet_skip'].includes(facts.status))) return {...facts,status:'blocked',reason:state.studyPublicationError}
-  if (key === 'relationships' && (state.relationshipUpkeepError || state.relationshipPublicationError || state.relationshipConflicts?.length) && (!facts || ['ok', 'no_change', 'quiet_skip'].includes(facts.status))) return { ...facts, status: 'source_failure', reason: state.relationshipUpkeepError || state.relationshipPublicationError || 'Relationship pages have local edits; see mind/relationships/proposed/.' }
-  if (['memory-upkeep', 'relationships'].includes(key) && Object.keys(state.relationshipArchiveErrors || {}).length && (!facts || ['ok', 'no_change', 'quiet_skip'].includes(facts.status))) return { ...facts, status: 'source_failure', reason: `${state.relationshipArchiveErrorCount || Object.keys(state.relationshipArchiveErrors).length} archived relationship citation(s) are unavailable; other claims remain usable. Repair the archive and retry publication to clear this warning.` }
+  if (key === 'memory-upkeep' && state.memoryUpkeepError && (!facts || ['ok', 'no_change', 'quiet_skip', 'unread_backlog'].includes(facts.status))) return { ...facts, status: 'source_failure', reason: state.memoryUpkeepError }
+  if (key === 'ideas' && state.ideasUpkeepError && (!facts || ['ok', 'no_change', 'quiet_skip', 'unread_backlog'].includes(facts.status))) return { ...facts, status: 'source_failure', reason: state.ideasUpkeepError }
+  if (key === 'study' && Object.keys(state.learningArchiveErrors || {}).length && (!facts || ['ok','no_change','quiet_skip','unread_backlog','blocked'].includes(facts.status))) return {...facts,status:'source_failure',reason:Object.values(state.learningArchiveErrors)[0]}
+  if (key === 'study' && state.studyPublicationError && (!facts || ['ok','no_change','quiet_skip','unread_backlog'].includes(facts.status))) return {...facts,status:'blocked',reason:state.studyPublicationError}
+  if (key === 'relationships' && (state.relationshipUpkeepError || state.relationshipPublicationError || state.relationshipConflicts?.length) && (!facts || ['ok', 'no_change', 'quiet_skip', 'unread_backlog'].includes(facts.status))) return { ...facts, status: 'source_failure', reason: state.relationshipUpkeepError || state.relationshipPublicationError || 'Relationship pages have local edits; see mind/relationships/proposed/.' }
+  if (['memory-upkeep', 'relationships'].includes(key) && Object.keys(state.relationshipArchiveErrors || {}).length && (!facts || ['ok', 'no_change', 'quiet_skip', 'unread_backlog'].includes(facts.status))) return { ...facts, status: 'source_failure', reason: `${state.relationshipArchiveErrorCount || Object.keys(state.relationshipArchiveErrors).length} archived relationship citation(s) are unavailable; other claims remain usable. Repair the archive and retry publication to clear this warning.` }
   // Legacy runtimes wrote reports without structured health records.
   if (!facts) return null
   const time = run?.precheckResult?.startedAt ?? run?.startedAt ?? run?.createdAt
@@ -116,7 +127,7 @@ function runHealth(home, key, run, env, now) {
   }
   if (facts?.status === 'awaiting_report' && now - facts.started > 3600000) return { ...facts, status: 'missing_report', reason: 'No final report after one hour; inspect Orca run history' }
   if (facts?.status === 'prechecking' && now - facts.started > 60000) return { ...facts, status: 'timeout', reason: 'Precheck did not finish within one minute' }
-  if (['ok', 'no_change', 'quiet_skip'].includes(facts?.status)) {
+  if (['ok', 'no_change', 'quiet_skip', 'unread_backlog'].includes(facts?.status)) {
     if (key === 'memory-upkeep' && readState(home, env).memoryBank?.capacityWarning) return { ...facts, status: 'blocked', reason: 'Owner corrections, exclusions, live relationship citations or pending decisions exceed the normal memory budget; retained in full. Inferred claims compact to immutable archives.' }
     if (key === 'memory-upkeep' && readState(home, env).memoryPublicationError) return { ...facts, status: 'source_failure', reason: readState(home, env).memoryPublicationError }
     if (key === 'memory-upkeep' && readState(home, env).memoryConflicts?.length) return { ...facts, status: 'source_failure', reason: 'Plugin memory projections have local edits; proposed views are in mind/memory/proposed/. Retrieval uses the authoritative claim ledger.' }
@@ -127,7 +138,7 @@ function runHealth(home, key, run, env, now) {
     const batch = facts.metrics?.coverageBatch && readState(home, env).coverage?.batches?.[facts.metrics.coverageBatch]
     if ((batch?.chunks.length && !batch.finished) || (!batch && hasPendingCoverage(home, key, env))) return { ...facts, status: 'unread_backlog', reason: 'Digest chunks were collected but have no completed consumption receipt' }
     if (facts.metrics?.deferred || facts.metrics?.omittedFrom) return { ...facts, status: 'unread_backlog', reason: `Unread input remains; ${facts.reason || ''}` }
-    if (activeCoverageGaps(readState(home, env), key, now).length) return { ...facts, status: 'history_gap', reason: 'Source history or retained cache coverage is incomplete' }
+    if (facts.status !== 'unread_backlog' && activeCoverageGaps(readState(home, env), key, now).length) return { ...facts, status: 'history_gap', reason: 'Source history or retained cache coverage is incomplete' }
   }
   return facts
 }

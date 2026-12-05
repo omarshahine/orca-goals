@@ -7,6 +7,12 @@
 // YYYY-MM-DD-<job>[--<goal>][~<n>].md: "--" separates the goal slug (job names
 // never contain it) and "~" the counter, so a slug with digits (learn-swift-6)
 // is never mistaken for a counter.
+import { readState, updateState } from './state.mjs'
+import { createHash } from 'node:crypto'
+import { existsSync, readdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { readText, removeInHome } from './files.mjs'
+import { localDate } from './paths.mjs'
 import { JOB_PREFIX } from './paths.mjs'
 
 const SLUG = /^[a-z0-9][a-z0-9-]{0,63}$/
@@ -45,4 +51,33 @@ export function parseReportName(file) {
   const [, date, job, goal, n1, n2] = m
   if (job.includes('--')) return null
   return { date, job, goal: goal ?? null, key: goal ? `${job} ${goal}` : job, n: Number(n1 || n2 || 1) }
+}
+
+// Hourly upkeep does not generate a new no-change report. Changed/error reports
+// have a verifiable content marker so retention never removes an owner edit.
+export function markedUpkeepReport(text) {
+  return `<!-- orca-goals upkeep sha256:${createHash('sha256').update(text).digest('hex')} -->\n${text}`
+}
+export function pruneUpkeepReports(home, env, now = new Date()) {
+  let warning = null
+  try { pruneReports(home, env, now) }
+  catch (err) { warning = `Report retention deferred: ${String(err.message).slice(0, 500)}` }
+  // A cleanup or warning-write failure must never invalidate a committed run
+  // or prevent an unrelated job from reaching its own gate.
+  try {
+    if ((readState(home, env).reportRetentionWarning || null) !== warning) updateState(home, s => ({ ...s, reportRetentionWarning: warning }), env)
+  } catch {}
+  return { warning }
+}
+function pruneReports(home, env, now) {
+  const dir = join(home, 'mind/reports')
+  if (!existsSync(dir)) return
+  const files = readdirSync(dir).filter(f => parseReportName(f)?.job === 'memory-upkeep').sort((a, b) => { const x = parseReportName(a), y = parseReportName(b); return y.date.localeCompare(x.date) || y.n - x.n })
+  for (const [i, file] of files.entries()) {
+    const report = parseReportName(file)
+    if (i < 200 && report.date >= localDate(new Date(now.getTime() - 90 * 86400000))) continue
+    const text = readText(join(dir, file), '')
+    const match = /^<!-- orca-goals upkeep sha256:([a-f0-9]{64}) -->\n([\s\S]*)$/.exec(text)
+    if (match && createHash('sha256').update(match[2]).digest('hex') === match[1]) removeInHome(home, `mind/reports/${file}`, env)
+  }
 }

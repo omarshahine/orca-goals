@@ -1,3 +1,4 @@
+import { pendingCoverageState } from '../coverage.mjs'
 // Dreaming tools (R3, R5, R6, R7, R22, R29): user_update, dream_write and
 // run_report. Each tool enforces its own rule. proposal_write lives in
 // proposals.mjs.
@@ -9,11 +10,11 @@ import { resolveWritable } from '../guard.mjs'
 import { displayCommand } from '../platform.mjs'
 import { localDate } from '../paths.mjs'
 import { REFLECTION_FRAMING, normalizeUserFraming, ownerReflectionLines, writeReflection } from '../reflection.mjs'
-import { parseReportName, reportBase } from '../reports.mjs'
+import { parseReportName, reportBase, markedUpkeepReport, pruneUpkeepReports } from '../reports.mjs'
 import { readState, updateState } from '../state.mjs'
 import { finishCoverageState, acknowledgeStudyReads } from '../coverage.mjs'
 import { studyInputs } from '../study-inputs.mjs'
-import { completionCheck, healthKey, pruneClosedGoalHealth } from '../health.mjs'
+import { completionCheck, jobHealth, healthKey, pruneClosedGoalHealth } from '../health.mjs'
 import { researchProgress } from '../research.mjs'
 import { deliveryCommand, linkDecisionGoal, enqueueDecision, enqueueLead, pendingDecisions, prepareDelivery, seedLeadInbox } from '../inbox.mjs'
 
@@ -241,7 +242,10 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       }
       if (top > 0) rel = `${base}~${top + 1}.md`
       for (let i = top + 2; existsSync(resolveWritable(home, rel, env)); i++) rel = `${base}~${i}.md`
-      writeInHome(home, rel, lines.join('\n'), env)
+      const silent = job === 'memory-upkeep' && status === 'ok' && no_change && (!verified || verified === 'no_change') && !message && !forgets.length
+      if (silent) rel = null
+      const saveReport = text => { if (rel) writeInHome(home, rel, job === 'memory-upkeep' ? markedUpkeepReport(text) : text, env) }
+      saveReport(lines.join('\n'))
       try {
         updateState(
           home,
@@ -267,6 +271,10 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
               next.pendingRead = { ...(s.pendingRead || {}) }
               delete next.pendingRead[job]
             }
+            if (job === 'study' && (status === 'ok' || status === 'blocked' && !session.toolErrors) && next.pendingStudyLeads) {
+              next.studyLeadsChecked = next.pendingStudyLeads
+              delete next.pendingStudyLeads
+            }
             let studyBlocked = false
             if (advanceLegacy && next.pendingJobInputs?.[job]) {
               if (status === 'ok') next.jobInputs = { ...next.jobInputs, [job]: next.pendingJobInputs[job] }
@@ -288,7 +296,10 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
             }
             const research = job === 'study' ? researchProgress(home, env, now, next) : null
             if (research?.expected) Object.assign(metrics, { researchActive: research.active, researchReviewed: research.reviewed, researchRemaining: research.remaining, researchBlocked: research.blocked })
-            const healthStatus = status !== 'ok' ? status : research?.expected && research.remaining ? 'unverified' : research?.expected && research.blocked ? 'blocked' : !verified ? (no_change ? 'no_change' : 'unverified') : studyBlocked ? 'blocked' : verified
+            const unreadBacklog = pendingCoverageState(next, job)
+            if (unreadBacklog) metrics.unreadBacklog = true
+            else delete metrics.unreadBacklog
+            const healthStatus = status !== 'ok' ? status : research?.expected && research.remaining ? 'unverified' : research?.expected && research.blocked ? 'blocked' : !verified && !no_change ? 'unverified' : studyBlocked ? 'blocked' : unreadBacklog ? 'unread_backlog' : !verified ? 'no_change' : verified
             return pruneClosedGoalHealth({ ...next, health: { ...(next.health || {}), [key]: { ...(next.health?.[key] || { started: now.getTime() }), finished: now.getTime(), status: healthStatus, reason: research?.expected && (research.remaining || research.blocked) ? `${research.reason} ${summary.trim()}` : summary.trim(), report: rel, metrics, retries: session.toolErrors || 0 } } })
           },
           env,
@@ -297,12 +308,15 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
         if (reservation) {
           try { updateState(home, s => s.deliveryReservation?.token === reservation.token ? { ...s, deliveryReservation: null } : s, env) } catch {}
         }
-        try { writeInHome(home, rel, lines.join('\n').replace('- status: ok', '- status: failed').replace('## Processed source coverage', '## Uncommitted source coverage') + `\n\nCoverage commit failed: ${err.message}\n`, env) } catch {}
+        try { saveReport(lines.join('\n').replace('- status: ok', '- status: failed').replace('## Processed source coverage', '## Uncommitted source coverage') + `\n\nCoverage commit failed: ${err.message}\n`) } catch {}
         throw err
       }
 
+      const outcome = jobHealth(home, healthKey(job, goal), null, env, now.getTime())?.status
+      if (status === 'ok' && pendingCoverageState(readState(home, env), job)) saveReport(lines.join('\n').replace('- status: ok', `- status: ${outcome}`) + '\nUnread digest input remains for continuation.\n')
+      const retention = pruneUpkeepReports(home, env, now)
       if (coverage_batch) for (const id of effects) session.reportEffects.add(id)
-      return { report: rel, message: decision, ...(suggestionWarnings.length ? { suggestion_warnings: suggestionWarnings } : {}), ...(muted ? { delivery_muted: true } : {}), ...(send ? { ...send, deliveryToken: reservation.token } : {}), forget: forgets }
+      return { report: rel, status: outcome, ...(retention.warning ? { health_note: retention.warning } : {}), message: decision, ...(suggestionWarnings.length ? { suggestion_warnings: suggestionWarnings } : {}), ...(muted ? { delivery_muted: true } : {}), ...(send ? { ...send, deliveryToken: reservation.token } : {}), forget: forgets }
     },
   }
 

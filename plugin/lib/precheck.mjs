@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+import { pruneUpkeepReports } from './reports.mjs'
 import { maintainIdeas } from './idea-lifecycle.mjs'
 import { pruneFeedInteractions } from './feed.mjs'
 // Precheck logic (R20, R23, KTD6, KTD7). Exit 0 runs the job, 1 skips it.
@@ -12,7 +14,7 @@ import { hasPendingCoverage, maintainCoverage, writeCoverageDigest, cachedSessio
 import { writeMirrors } from './mirror.mjs'
 import { JOB_PREFIX, localDate } from './paths.mjs'
 import { readState, updateState } from './state.mjs'
-import { goalItems, publishAllGoalStatus, readGoal, recoverCheckin } from './tools/goals.mjs'
+import { goalItems, publishAllGoalStatus, listGoals, readGoal, recoverCheckin } from './tools/goals.mjs'
 import { leadRecords, publishLeads, renderStudying } from './tools/study.mjs'
 import { trackedPrecheck } from './health.mjs'
 import { deliveryDue } from './inbox.mjs'
@@ -127,6 +129,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
       catch (error) { updateState(home, s => ({ ...s, memoryPublicationError: `Memory view refresh failed: ${error.message}` }), env) }
     }
   }
+  pruneUpkeepReports(home, env, now)
   const automations = await orca.listAutomations()
   const mirrors = writeMirrors(home, botId, automations, { goalItems: goalItems(home, env), env })
   if (job === 'inbox-delivery') {
@@ -188,7 +191,10 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   if (study) updateState(home, s => ({ ...s, research: { schema: 1, records: {}, ...s.research, expectedDay: s.research?.enabled === false ? null : (research.length || Object.keys(s.research?.records || {}).length) ? localDate(now) : null } }), env)
   const dueBlocked = study?.due && state.studyDueChecked?.blocked && state.studyDueChecked.goalFingerprint === study.fingerprint && state.studyDueChecked.fingerprint === study.dueFingerprint
   const changedGoals = !dueBlocked && study?.goals.length && study.fingerprint !== state.jobInputs?.study
-  const dueWork = research.length > 0 || (study?.due && !dueBlocked) || changedGoals
+  const dueLeads = study ? Object.values(state.leads || {}).filter(l => l.status === 'open' && (!l.snoozeUntil || l.snoozeUntil <= now.getTime())).map(l => [l.id, l.statement, l.snoozeUntil || null, l.evidence, l.confidence, l.kind, l.confirmIf, l.rejectIf]).sort(([a], [b]) => String(a).localeCompare(String(b))) : []
+  const leadFingerprint = dueLeads.length ? createHash('sha256').update(JSON.stringify(dueLeads)).digest('hex') : null
+  const leadsDue = Boolean(leadFingerprint && leadFingerprint !== state.studyLeadsChecked)
+  const dueWork = research.length > 0 || (study?.due && !dueBlocked) || changedGoals || leadsDue
   const researchBlocked = study && researchProgress(home, env, now).blocked > 0
   const quietReason = researchBlocked ? 'research blocked: no new evidence; waiting for a change' : dueBlocked ? 'learning review blocked: no new evidence or topics' : study ? 'no relevant Study work or new signal' : 'no new activity'
   const pendingCoverage = hasPendingCoverage(home, job, env)
@@ -281,14 +287,14 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
     (s) => ({
       ...s,
       pendingActivity: { ...s.pendingActivity, [job]: pending },
-      ...(study ? { pendingJobInputs: { ...s.pendingJobInputs, study: study.fingerprint }, pendingStudyDue: Boolean(study.due && !dueBlocked) } : {}),
+      ...(study ? { pendingStudyLeads: leadFingerprint, pendingJobInputs: { ...s.pendingJobInputs, study: study.fingerprint }, pendingStudyDue: Boolean(study.due && !dueBlocked) } : {}),
       pendingRead: { ...(s.pendingRead || {}), [job]: pendingRead },
       ...(backfill ? { backfill: { ...(s.backfill || {}), [job]: record } } : {}),
     }),
     env,
   )
-  const reason = research.length ? `${research.length} active goal(s) due for research` : study?.due ? 'due learning review' : changedGoals ? 'changed learning goal files' : backfill ? 'backfill' : bf ? 'after backfill' : activity <= watermark ? pendingCoverage ? 'unconsumed coverage' : 'forced' : 'new activity'
-  return { run: true, reason, mirrors, digest, activity, pending, pendingRead, sessions: sessionMetrics }
+  const reason = leadsDue ? 'open leads due for review' : research.length ? `${research.length} active goal(s) due for research` : study?.due ? 'due learning review' : changedGoals ? 'changed learning goal files' : backfill ? 'backfill' : bf ? 'after backfill' : activity <= watermark ? pendingCoverage ? 'unconsumed coverage' : 'forced' : 'new activity'
+  return { run: true, reason, ...(study && !listGoals(home, env).some(g => g.status === 'active') ? { leadsOnly: true } : {}), mirrors, digest, activity, pending, pendingRead, sessions: sessionMetrics }
 }
 
 // A backfill window: "30d", "48h" or an ISO date. Returns the start in ms.

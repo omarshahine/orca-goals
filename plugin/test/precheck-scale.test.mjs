@@ -5,7 +5,7 @@ import { reportConsumed } from './coverage-helpers.mjs'
 // lookback, automation run chats left out, a read budget, a few reads at a
 // time, and a one-time backfill run by hand.
 import assert from 'node:assert/strict'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { test } from 'node:test'
 import { automationOf, collectFromOrca, humanInRun } from '../lib/digest.mjs'
@@ -181,6 +181,8 @@ test('first run (watermark 0): Dream and Study look back 48 h, Skill review 7 da
   const counts = {}
   for (const job of ['dream', 'study', 'skill-review']) {
     const w = copilotWorld()
+    mkdirSync(path.join(w.home, 'goals/context-fixture'), { recursive: true })
+    writeFileSync(path.join(w.home, 'goals/context-fixture/GOAL.md'), '---\ntitle: Legacy project\nkind: project\n---\nRead relevant input.\n')
     const orca = slowOrca({}, 1)
     orca.state.chats = ages.map((a, i) => ({ id: id(i + 1), title: `Chat ${i + 1}`, lastActivityAt: NOW.getTime() - a }))
     for (const c of orca.state.chats) orca.state.reads[c.id] = say(c.title)
@@ -285,6 +287,8 @@ test('backfill reads every human chat in its window with no budget; the precheck
 
 test('a chat that arrives between the backfill and its run is added after the backfill text', async () => {
   const w = copilotWorld()
+    mkdirSync(path.join(w.home, 'goals/context-fixture'), { recursive: true })
+    writeFileSync(path.join(w.home, 'goals/context-fixture/GOAL.md'), '---\ntitle: Legacy project\nkind: project\n---\nRead relevant input.\n')
   const orca = slowOrca({}, 1)
   orca.state.chats = humanChats(orca, 3)
   await runPrecheck({ bot: 'ResearchBot', job: 'study', home: w.home, orca, now: NOW, env: w.env, backfill: { sinceMs: NOW.getTime() - 30 * DAY } })

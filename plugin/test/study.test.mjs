@@ -209,6 +209,8 @@ test('leads from two sessions are both kept (versioned state, no lock)', () => {
 
 test('the study precheck gates on its own watermark, writes its own digest and refreshes LEADS.md', async () => {
   const { home, bot } = fakeWorld()
+  mkdirSync(join(home, 'goals/context-fixture'), { recursive: true })
+  writeFileSync(join(home, 'goals/context-fixture/GOAL.md'), '---\ntitle: Legacy project\nkind: project\n---\nRead relevant input.\n')
   const T0 = Date.parse('2026-11-29T12:00:00Z')
   writeState(home, { ...emptyState(), watermarks: { dream: T0 + 10, study: T0 + 10 } })
   const orca = fakeOrca({ chats: [{ id: 'c1', title: 'Home', lastActivityAt: T0 }] })

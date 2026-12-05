@@ -132,6 +132,7 @@ export function readVersioned(home, env = process.env) {
     for (const v of vs) {
       const f = parse(v === vs[0] ? topText : readText(home, v, env))
       if (f) {
+        if (f.state.version !== undefined && f.state.version !== 1) throw new Error(`unsupported orca-goals state schema ${f.state.version}; upgrade the runtime before reading or writing`)
         found = f
         break
       }

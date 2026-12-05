@@ -387,7 +387,10 @@ export function acknowledgeStudyContext(home, batchId, env = process.env, job = 
 
 export function hasPendingCoverage(home, job, env = process.env) {
   if (!JOBS.has(job)) return false
-  const coverage = readState(home, env).coverage
+  return pendingCoverageState(readState(home, env), job)
+}
+export function pendingCoverageState(state, job) {
+  const coverage = state.coverage
   const progress = coverage?.jobs?.[job]
   if (!progress) return false
   if (Object.values(coverage.recovery || {}).some(g => !g.onlyJob || g.onlyJob === job)) return true

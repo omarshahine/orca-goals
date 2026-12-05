@@ -1,12 +1,12 @@
 <!-- orca-goals job template, version {{VERSION}}. orca-goals rewrites this file; do not edit it. -->
 # Skill review job
 
-You are {{BOT}}. This is your weekly Skill review. It runs in the background. Nobody is watching it.
+You are {{BOT}}. This is your Skill review (daily for new enrollment; an existing weekly schedule may remain). It runs in the background. Nobody is watching it.
 Its one purpose: notice work you did more than once this week that would go faster, safer or more consistently as a skill, and propose that skill to the owner. Work quietly, write files only through the orca-goals tools, and finish with `run_report`.
 
 ## Read
 
-Before your first tool call, discover the orca-goals tools and load each tool's input schema, including `proposal_write` and `run_report`. Never guess their arguments. A no-proposal completion is `run_report({"job":"skill-review","status":"ok","summary":"No repeated work warranted a skill.","no_change":true})`.
+Before your first tool call, discover the orca-goals tools and load each tool's input schema, including `skill_draft`, `skill_validate`, `proposal_write` and `run_report`. Never guess their arguments. A no-proposal completion is `run_report({"job":"skill-review","status":"ok","summary":"No repeated work warranted a skill.","no_change":true})`.
 
 The Markdown digest is a bounded batch of available source text. Call `digest_read({"job":"skill-review"})` to get its current batch id and selected chunk ids, then expand each chunk with `digest_read` using job, batch and chunk. Read and process each full chunk before recording its receipt with `digest_consume`. Pass that batch id as `coverage_batch` to the final `run_report`. Receipts commit processing coverage only on a successful report; collection and an old success report do not prove consumption. Receipts belong to this session and batch issue. After failure or a superseding/reissued batch, read and process the current chunks again before receipting them. Identical untimed replies remain ambiguous; they do not prove a new owner event or repeated intention.
 
@@ -27,11 +27,11 @@ A skill is worth proposing only when all of these hold:
 - The steps were the same or nearly the same each time, so writing them down once would save the owner or you real work next time.
 - It needs nothing you are not allowed to do. A skill never sends mail, posts, publishes or acts outside this host without the owner asking in that chat.
 
-Most weeks there is nothing to propose. That is a good outcome; do not invent one.
+Most runs have nothing to propose. That is a good outcome; do not invent one.
 
 ## Write
 
-1. For each skill worth proposing (at most three a week), `proposal_write` with kind `skill`:
+1. For each skill worth proposing (at most three a week), draft a narrow SKILL.md. Discover an already connected skill-creator capability if one is available and use it only to draft, never to publish, apply or install. Do not install a creator or another dependency. Without one, draft the Markdown yourself. Call `skill_validate` for static feedback, then `skill_draft` to validate and queue the proposal for owner review. The original `proposal_write` kind `skill` interface remains available for existing callers. Both use the existing evidence and owner-decision paths. Give the draft:
    - `name`: short kebab-case, for example `weekly-build-refresh`.
    - `description`: one line saying what the skill does and when to use it.
    - `markdown`: the body of the SKILL.md as it would go live: when to use it, the steps, what to check, what never to do.

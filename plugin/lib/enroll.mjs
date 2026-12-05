@@ -178,13 +178,22 @@ export async function plan({ bot, orca, pluginRoot, nodePath = null, settings = 
     if (found.length && !state[key]?.automationSeen) steps.push({ kind: `record-${marker}-seen` })
   }
   for (const job of [...SYSTEM_JOBS, ...upkeepJobs.filter(([job, key]) => state[key]?.enabled !== false && !(state[key]?.automationSeen && !state[key]?.creating && !findJob(automations, botId, jobName(job)).length)).map(([job]) => job)]) {
-    const spec = jobSpec(job, { bot, home, nodePath: node, settings: { ...settings, ordinaryDeliveryTrigger: state.deliveryPolicy?.pendingTrigger || state.deliveryPolicy?.trigger, ordinaryDeliveryLimit: state.deliveryPolicy?.limit ?? (existsSync(join(home, 'mind/VERSION')) ? 1 : 2) }, agent, platform })
-    const existing = (job === 'inbox-delivery' && !state.deliveryPolicy?.pendingTrigger || upkeepJobs.some(([name]) => name === job)) && findJob(automations, botId, spec.name)[0]
+    const spec = jobSpec(job, { bot, home, nodePath: node, settings: { ...settings, ...(job === 'skill-review' && settings.skillReviewDaily === true ? { skillReviewDay: 'DAILY' } : {}), ordinaryDeliveryTrigger: state.deliveryPolicy?.pendingTrigger || state.deliveryPolicy?.trigger, ordinaryDeliveryLimit: state.deliveryPolicy?.limit ?? (existsSync(join(home, 'mind/VERSION')) ? 1 : 2) }, agent, platform })
+    const requestedSchedule = spec.rrule
+    const observedSkill = job === 'skill-review' && findJob(automations, botId, spec.name)[0]
+    const explicitDaily = settings.skillReviewDaily === true || (settings.skillReviewDay === 'DAILY' && applied[job]?.requestedSchedule?.startsWith('FREQ=WEEKLY'))
+    if (observedSkill?.rrule?.startsWith('FREQ=WEEKLY') && requestedSchedule.startsWith('FREQ=DAILY') && !explicitDaily) {
+      const days = /BYDAY=([^;]+)/.exec(observedSkill.rrule)?.[1]
+      if (days) spec.rrule = requestedSchedule.replace('FREQ=DAILY;', `FREQ=WEEKLY;BYDAY=${days};`)
+    }
+    const keepSkillSchedule = job === 'skill-review' && !(explicitDaily && observedSkill?.rrule?.startsWith('FREQ=WEEKLY')) && (!applied[job]?.requestedSchedule || applied[job].requestedSchedule === requestedSchedule)
+    const existing = (keepSkillSchedule || job === 'inbox-delivery' && !state.deliveryPolicy?.pendingTrigger || upkeepJobs.some(([name]) => name === job)) && findJob(automations, botId, spec.name)[0]
     if (typeof existing?.rrule === 'string') {
       spec.rrule = existing.rrule
       if (job === 'inbox-delivery' && state.deliveryPolicy?.trigger !== existing.rrule) steps.push({ kind: 'record-delivery-trigger', trigger: existing.rrule })
     }
     steps.push(...reconcileJob({ bot, botId, automations, job, spec, applied: applied[job], paused }))
+    if (job === 'skill-review') steps.push({ kind: 'record-skill-schedule', requestedSchedule })
   }
   for (const [job, key] of upkeepJobs) if (state[key]?.enabled === false) for (const a of findJob(automations, botId, jobName(job))) steps.push({ kind: 'remove-automation', id: a.id, args: ['automations', 'remove', a.id] })
   steps.push(...reconcileCheckins({ bot, botId, home, automations, nodePath: node, settings, applied: applied[CHECKIN_JOB], paused, env, agent, platform }))
@@ -264,6 +273,9 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
         updateState(home, (st) => ({ ...st, jobSettings: { ...(st.jobSettings || {}), [s.job]: s.spec } }), env)
         break
       }
+      case 'record-skill-schedule':
+        updateState(home, st => ({ ...st, jobSettings: { ...st.jobSettings, 'skill-review': { ...st.jobSettings?.['skill-review'], requestedSchedule: s.requestedSchedule } } }), env)
+        break
       case 'record-delivery-trigger':
         rememberDeliveryTrigger(home, s.trigger, env)
         break

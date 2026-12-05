@@ -32,7 +32,7 @@ test('a dry plan changes nothing and lists the outside commands', async () => {
   assert.equal(cmds.length, 8)
   assert.match(cmds[0], /^orca automations create --name 'orca-goals: dream' --bot Testbot --trigger 'FREQ=DAILY;BYHOUR=4;BYMINUTE=0' .*--runs-in new --results-to none --model sonnet --effort medium$/)
   assert.match(cmds[1], /^orca automations create --name 'orca-goals: study' --bot Testbot --trigger 'FREQ=DAILY;BYHOUR=4;BYMINUTE=30' .*--job study' --runs-in new --results-to none --model sonnet --effort medium$/)
-  assert.match(cmds[2], /^orca automations create --name 'orca-goals: skill-review' --bot Testbot --trigger 'FREQ=WEEKLY;BYDAY=SU;BYHOUR=5;BYMINUTE=0' .*--precheck '.*--job skill-review' --runs-in new --results-to none --model sonnet --effort medium$/)
+  assert.match(cmds[2], /^orca automations create --name 'orca-goals: skill-review' --bot Testbot --trigger 'FREQ=DAILY;BYHOUR=5;BYMINUTE=0' .*--precheck '.*--job skill-review' --runs-in new --results-to none --model sonnet --effort medium$/)
   assert.match(cmds[3], /--name 'orca-goals: inbox-delivery'.*--trigger 'FREQ=DAILY;BYHOUR=8,16;BYMINUTE=5'/)
   // POSIX quoting of a Windows home path (a test on a Windows host) nests quotes.
   if (process.platform !== 'win32') assert.match(cmds[7], /^orca bot tools add '\/usr\/local\/bin\/node .*mind\/bin\/mcp\.mjs --bot Testbot' --name orca-goals --bot Testbot$/)
