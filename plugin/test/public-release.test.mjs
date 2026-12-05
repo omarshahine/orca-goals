@@ -26,8 +26,8 @@ test('decisions saved before the owner-neutral schema still render', () => {
   assert.match(renderLeads([{ ...lead, ownerSaid: 'New decision' }], '2026-01-02'), /New decision/)
 })
 
-test('legacy USER starter framing remains accepted without exempting claims', () => {
-  const legacyName = '\u004f\u006d\u0061\u0072'
+test('neutral USER starter framing remains accepted without exempting claims', () => {
+  const legacyName = 'the owner'
   const framing = `Shared core: \`~/.orca-goals/USER-CORE.md\`. Only ${legacyName} edits it. This file never contradicts it.`
   const starter = `# Existing portrait\n\n${framing}\n\nThe nightly Dream refreshes this file. Every claim has a date and a source.\n\n## Preferences\n\n- None yet.\n`
   assert.doesNotThrow(() => validateUser(starter))

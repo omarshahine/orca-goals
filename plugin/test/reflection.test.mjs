@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync } from 'node:fs'
+import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { allTools } from '../lib/tools/index.mjs'
 import { DREAM_SECTIONS } from '../lib/tools/dream.mjs'
 import { runPrecheck } from '../lib/precheck.mjs'
+import { archiveSources, cachedSession, prepareCoverage } from '../lib/coverage.mjs'
 import { sourceCurrent } from '../lib/inbox.mjs'
 import { collectWork, workEvidence } from '../lib/work.mjs'
 import { readSession } from '../lib/digest.mjs'
@@ -38,9 +39,14 @@ test('owner corrections survive both structured and legacy Markdown updates', ()
   const corrected = '# Owner\n\nOwner correction: prefers coffee.\n'
   writeFileSync(join(w.home, 'USER.md'), corrected)
   const result = t.reflection_update({ target: 'user', claims: [fact()] })
-  assert.equal(result.conflict, true)
-  assert.equal(readFileSync(join(w.home, 'USER.md'), 'utf8'), corrected)
-  assert.equal(t.user_update({ markdown: '# Owner\n\nShared core: `~/.orca-goals/USER-CORE.md`. Only the owner edits it. This file never contradicts it.\n\n- Prefers tea. [chat:old 2026-12-01]\n' }).conflict, true)
+  assert.ok(result.written)
+  assert.match(readFileSync(join(w.home, 'USER.md'), 'utf8'), /Owner correction: prefers coffee/)
+  assert.ok(t.user_update({ markdown: '# Owner\n\nShared core: `~/.orca-goals/USER-CORE.md`. Only the owner edits it. This file never contradicts it.\n\n- Prefers tea. [chat:old 2026-12-01]\n' }).written)
+  assert.match(readFileSync(join(w.home, 'USER.md'), 'utf8'), /Owner correction: prefers coffee/)
+  assert.doesNotMatch(readFileSync(join(w.home, 'USER.md'), 'utf8'), /Prefers tea/)
+  assert.ok(t.user_update({ markdown: readFileSync(join(w.home, 'USER.md'), 'utf8') }).written)
+  assert.throws(() => t.user_update({ markdown: readFileSync(join(w.home, 'USER.md'), 'utf8') + 'Invented uncited inference.\n' }), /Uncited/)
+  assert.ok(t.run_report({ job: 'dream', status: 'ok', summary: 'Owner correction retained.', no_change: true }).report)
 })
 
 test('an applied skill can receive a new same-name proposal bound to its live content', () => {
@@ -72,12 +78,12 @@ test('provisional expiry and correction supersession preserve evidence under a b
   assert.throws(() => t.reflection_update({ target: 'user', claims: [], expected_revision: 0 }), /stale/)
 })
 
-test('owner-requested manual copy accepts a conflict candidate and stable dreams leave archives alone', () => {
+test('owner edits become a durable correction baseline and stable dreams leave archives alone', () => {
   const w = world(); const t = w.tools()
   t.reflection_update({ target: 'user', claims: [fact()] })
   writeFileSync(join(w.home, 'USER.md'), '# Owner correction\n')
-  const conflict = t.reflection_update({ target: 'user', claims: [] })
-  writeFileSync(join(w.home, 'USER.md'), readFileSync(join(w.home, conflict.proposed)))
+  t.reflection_update({ target: 'user', claims: [] })
+  assert.match(readFileSync(join(w.home, 'USER.md'), 'utf8'), /Owner correction/)
   assert.equal(t.reflection_update({ target: 'user', claims: [] }).unchanged, true)
   assert.ok(t.reflection_update({ target: 'user', claims: [fact({ text: 'Likes fixture examples.' })] }).written)
   t.reflection_update({ target: 'dream', claims: [fact()] })
@@ -145,8 +151,8 @@ test('a saved reflection write intent repairs a crash without overwriting a late
   assert.equal(readFileSync(join(w.home, 'USER.md'), 'utf8'), after)
   updateState(w.home, s => ({ ...s, reflectionFiles: { user: { hash: reflectionHash(before), intent: { before: reflectionHash(before), after: reflectionHash(after), body: after, revision: null } } } }), w.env)
   writeFileSync(join(w.home, 'USER.md'), '# Owner changed it\n')
-  assert.equal(writeReflection(w.home, 'user', after, w.env).conflict, true)
-  assert.equal(readFileSync(join(w.home, 'USER.md'), 'utf8'), '# Owner changed it\n')
+  assert.ok(writeReflection(w.home, 'user', after, w.env).written)
+  assert.match(readFileSync(join(w.home, 'USER.md'), 'utf8'), /Owner changed it/)
 })
 
 test('live skill edits invalidate a pending replacement and applied requires the reviewed payload', () => {
@@ -209,4 +215,72 @@ test('weekly precheck through work_read produces a same-name live-skill revision
   assert.equal(rec.baseHash, reflectionHash(applied))
   assert.equal(rec.history[0].owner_words, 'Apply the reviewed fixture skill.')
   assert.equal(readFileSync(join(w.home, 'skills/example/SKILL.md'), 'utf8'), applied)
+})
+
+test('pre-PR reflection files without hashes upgrade and continue on subsequent nights', () => {
+  const w = world(); const t = w.tools()
+  const user = '# Owner\n\nShared core: `~/.orca-goals/USER-CORE.md`. Only the owner edits it. This file never contradicts it.\n\n- Earlier preference. [chat:old 2026-12-01]\n'
+  const dream = DREAM_SECTIONS.map(s => `## ${s}\n\n- Earlier insight. [chat:old 2026-12-01]\n`).join('\n')
+  // These are the actual pre-PR Markdown layouts, with no reflectionFiles state.
+  writeFileSync(join(w.home, 'USER.md'), user)
+  mkdirSync(join(w.home, 'dreams/alignment'), { recursive: true })
+  writeFileSync(join(w.home, 'dreams/alignment/latest.md'), '<!-- orca-goals: copy of 2026-12-04.md -->\n' + dream)
+  assert.equal(readState(w.home, w.env).reflectionFiles, undefined)
+  for (const day of [5, 6]) {
+    w.setTime(`2026-12-0${day}T10:00:00`)
+    assert.ok(t.user_update({ markdown: user.replace('Earlier preference.', `Preference ${day}.`) }).written)
+    assert.ok(t.dream_write({ markdown: dream.replaceAll('Earlier insight.', `Insight ${day}.`) }).written)
+    assert.ok(t.run_report({ job: 'dream', status: 'ok', summary: 'Updated reflection.' }).report)
+  }
+})
+
+test('weekly-only transport evidence never enters Dream or Study coverage or cache views', () => {
+  const w = world(); const at = Date.parse('2026-12-04T12:00:00Z')
+  const sessions = [
+    { id: 'own-run', title: 'orca-goals: dream run 4', lastActivityAt: at, messages: [{ at, role: 'user', text: 'Run the dream job' }, { at, role: 'assistant', text: 'Completed fixture review.' }] },
+    { id: 'home', title: 'Home', lastActivityAt: at, messages: [{ at, role: 'assistant', text: 'Tool metadata', provenance: 'tool-outcome' }, { at, role: 'user', text: 'A genuine request.' }] },
+  ]
+  archiveSources(w.home, sessions, w.env, 'skill-review', { now: at })
+  for (const job of ['dream', 'study']) {
+    const batch = prepareCoverage(w.home, job, { sinceMs: 0, env: w.env, now: at })
+    const ids = new Set(batch.chunks.flatMap(c => (c.ranges || [c]).map(r => r.source)))
+    const selected = [...ids].map(id => readState(w.home, w.env).coverage.sources[id])
+    assert.equal(selected.length, 1)
+    assert.equal(selected[0].provenance, 'human-request')
+    assert.equal(cachedSession(w.home, 'own-run', `orca:${at}`, 0, w.env, job).messages.length, 0)
+    assert.equal(cachedSession(w.home, 'home', `orca:${at}`, 0, w.env, job).messages.length, 1)
+  }
+  assert.equal(cachedSession(w.home, 'home', `orca:${at}`, 0, w.env, 'skill-review').messages.length, 2)
+})
+
+test('claim cap archives complete oldest records, expired claims prune and explicit reassertion renews', () => {
+  const w = world(); const t = w.tools()
+  const claims = Object.fromEntries(Array.from({ length: 1000 }, (_, i) => [`c${i}`, { ...fact({ id: `c${i}`, text: `Fixture ${i}.` }), evidence: [] }]))
+  updateState(w.home, s => ({ ...s, reflection: { user: { rev: 1, created: '2026-12-04', max_chars: 1000, claims } } }), w.env)
+  const added = t.reflection_update({ target: 'user', claims: [fact({ id: 'new', text: 'Newest fixture.' })] })
+  assert.equal(Object.keys(readState(w.home, w.env).reflection.user.claims).length, 1000)
+  assert.equal(added.delta.archived.length, 1)
+  const path = join(w.home, 'mind/reflection/archive/user')
+  const archived = JSON.parse(readFileSync(join(path, readdirSync(path)[0]), 'utf8'))
+  assert.ok(archived.text && archived.source && archived.id)
+  t.reflection_update({ target: 'dream', claims: [fact({ id: 'temporary', kind: 'provisional', valid_until: '2026-12-05' })] })
+  w.setTime('2026-12-06T10:00:00')
+  w.tools().reflection_update({ target: 'dream', claims: [] })
+  assert.equal(readState(w.home, w.env).reflection.dream.claims.temporary, undefined)
+  w.tools().reflection_update({ target: 'dream', claims: [fact({ id: 'temporary', kind: 'provisional', valid_until: '2026-12-05' })] })
+  const renewed = readState(w.home, w.env).reflection.dream.claims.temporary
+  assert.ok(renewed.valid_until > '2026-12-06')
+  assert.equal(renewed.expiredAt, undefined)
+})
+
+test('empty weekly review quiet-skips and undated work follows dated work', async () => {
+  const w = world()
+  assert.equal((await runPrecheck({ ...w, job: 'skill-review', now: new Date('2026-12-05T10:00:00') })).run, false)
+  collectWork(w.home, [{ id: 'fixture', messages: [{ role: 'assistant', text: 'Completed undated work.' }, { role: 'assistant', at: Date.parse('2026-12-04T10:00:00'), text: 'Completed dated work.' }] }], w.env, new Date('2026-12-05T10:00:00'))
+  const t = w.tools()
+  const entries = t.work_read({}).entries
+  t.run_report({ job: 'skill-review', status: 'ok', summary: 'No repeated work warranted a skill.', no_change: true })
+  assert.equal((await runPrecheck({ ...w, job: 'skill-review', now: new Date('2026-12-05T10:00:00') })).run, false, 'already reviewed work stays quiet')
+  assert.ok(entries[0].date)
+  assert.equal(entries[1].date, null)
 })

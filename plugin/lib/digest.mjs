@@ -98,7 +98,7 @@ export function collect(home, sinceMs, env = process.env, options = {}) {
     s.transportVersion = version
     s.collectionSince = sinceMs
     s.automationPrompt = automationOf(s.title, options.automations || [])?.prompt || null
-    if (isOwnRun(s.title) && !options.includeWorkOutcomes && !(options.includeHumanFollowups && s.messages.slice(1).some(m => m.role === 'user' && provenance(m, s) === 'human-request'))) continue
+    if (isOwnRun(s.title) && !options.includeWorkOutcomes && !(options.includeHumanFollowups && s.messages.some((m, i) => (m.order ?? i) > 0 && m.role === 'user' && provenance(m, s) === 'human-request'))) continue
     if (s.messages.length === 0) continue
     sessions.push(s)
   }
@@ -261,7 +261,7 @@ export async function collectFromOrca(
     collected.push({ chat: c.id, activity: c.lastActivityAt, limited: r?.limited === true })
     const messages = entries
       .filter((e) => e && e.kind === 'message' && (e.role === 'user' || e.role === 'assistant') && typeof e.text === 'string' && e.text.trim())
-      .map((e) => ({ at: null, role: e.role, text: fullText ? e.text : cut(e.text.trim()), ...(res.cached ? { provenance: e.provenance } : {}) }))
+      .map((e) => ({ at: null, role: e.role, text: fullText ? e.text : cut(e.text.trim()), ...(res.cached ? { provenance: e.provenance, onlyJob: e.onlyJob, order: e.order } : {}) }))
     if (messages.length === 0) continue
     sessions.push({ id: c.id, title: typeof c.title === 'string' ? c.title : null, lastActivityAt: c.lastActivityAt, messages, limited: r?.limited === true, automationPrompt: automationOf(c.title, automations)?.prompt || null })
   }

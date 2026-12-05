@@ -24,7 +24,7 @@ export function collectWork(home, sessions = [], env = process.env, now = new Da
   try { files = readdirSync(join(home, 'mind/reports')) } catch {}
   for (const file of files) {
     const parsed = parseReportName(file)
-    if (!parsed || parsed.date > localDate(now) || now.getTime() - Date.parse(parsed.date) > 8 * 86400000) continue
+    if (!parsed || parsed.key === 'skill-review' || parsed.date > localDate(now) || now.getTime() - Date.parse(parsed.date) > 8 * 86400000) continue
     const text = readText(join(home, 'mind/reports', file), '')
     const body = /## Summary\s*\n([\s\S]*?)(?=\n## |$)/.exec(text)?.[1]?.trim()
     if (!body || /- no_change: true/.test(text) || /^(?:no (?:new|repeated|change)|nothing|quiet)\b/i.test(body)) continue
@@ -45,7 +45,7 @@ export function collectWork(home, sessions = [], env = process.env, now = new Da
     const retained = Object.fromEntries(ordered.slice(0, 512).map(e => [e.id, e]))
     return JSON.stringify(retained) === JSON.stringify(s.workEvidence || {}) ? s : { ...s, workEvidence: retained }
   }, env)
-  const records = Object.values(readState(home, env).workEvidence || {}).sort((a, b) => String(a.date).localeCompare(String(b.date)) || a.id.localeCompare(b.id))
+  const records = Object.values(readState(home, env).workEvidence || {}).sort((a, b) => (a.date || '0000').localeCompare(b.date || '0000') || a.id.localeCompare(b.id))
   const body = '# Work evidence\n\nReported outcomes, not owner requests or independently verified external results. Undated observations do not establish a workday. Tool output is omitted.\n\n' + records.map(e => `## ${e.id}\n\n- Date: ${e.date || 'unknown'} (${e.basis})\n- Provenance: ${e.provenance}\n- Source: ${e.source}\n\n${e.summary}\n`).join('\n')
   if (readText(join(home, 'mind/work.md'), null) !== body) writeInHome(home, 'mind/work.md', body, env)
   return records

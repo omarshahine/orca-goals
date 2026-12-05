@@ -189,13 +189,13 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
           fullText: true,
           fair: true,
           includeWorkOutcomes: ['study', 'skill-review'].includes(job),
-          cachedSession: backfill ? null : (id, version, since) => cachedSession(home, id, version, since, env),
+          cachedSession: backfill ? null : (id, version, since) => cachedSession(home, id, version, since, env, job),
         })
   let sessionMetrics = sessions ? { read: sessions.readCount, skipped: sessions.skipped, deferred: sessions.deferred, automationRuns: sessions.automationRuns, cacheHits: sessions.cacheHits } : null
   // The budget ran out before any chat was read: there is nothing to digest,
   // so skip and try again next time (the watermark stays).
   if (sessions && sessions.deferred && sessions.readCount === 0 && !bf && !pendingCoverage && !dueWork) return { run: false, reason: `read budget spent, ${sessions.deferred} chat(s) unread`, mirrors, sessions: sessionMetrics }
-  const available = sessions || collect(home, since, env, { fullText: true, includeHumanFollowups: true, includeWorkOutcomes: job === 'skill-review', includeToolOutcomes: job === 'skill-review', automations: ownAutomations, cachedSession: (id, version, start) => cachedSession(home, id, version, start, env) })
+  const available = sessions || collect(home, since, env, { fullText: true, includeHumanFollowups: true, includeWorkOutcomes: job === 'skill-review', includeToolOutcomes: job === 'skill-review', automations: ownAutomations, cachedSession: (id, version, start) => cachedSession(home, id, version, start, env, job) })
   const work = job === 'skill-review' ? collectWork(home, available, env, now) : []
   if (!sessions) sessionMetrics = { read: available.length, cacheHits: available.cacheHits || 0, skipped: 0, deferred: 0 }
   const legacyRecovery = recoveries.find(g => g.reference === `digest:backfill-${job}`)
@@ -203,7 +203,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   if ((bf && !state.coverage?.jobs?.[job] || legacyRecovery) && legacyText) available.push({ id: `legacy-backfill-${job}`, kind: 'legacy-digest', reference: `digest:backfill-${job}`, onlyJob: job, title: 'Legacy pending backfill (unverified provenance)', archiveTime: bf?.at || now.getTime(), limited: true, messages: [{ at: null, role: 'context', text: legacyText }] })
   const digest = writeCoverageDigest(home, job, since, { now, env, name: OWN_DIGEST.has(job) ? job : null, extendHistory: Boolean(backfill), source: agent === 'claude' ? 'transcripts' : 'orca', sessions: available })
   prune(home, now, env)
-  if (job === 'skill-review' && !digest.chunks && !work.length && !force && !backfill) return { run: false, reason: 'no work evidence', mirrors, sessions: sessionMetrics }
+  if (job === 'skill-review' && !digest.chunks && !work.some(e => !(state.workReviewed || []).includes(e.id)) && !force && !backfill) return { run: false, reason: 'no work evidence', mirrors, sessions: sessionMetrics }
   if (study && !force && !backfill && !bf && !dueWork) {
     const coverage = readState(home, env).coverage
     const progress = coverage.jobs.study

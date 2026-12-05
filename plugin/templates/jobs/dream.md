@@ -25,7 +25,7 @@ Prefer a small `reflection_update` delta for each changed target (`user` or `dre
 
 Use `max_chars` (default 8000, range 1000–32000) to bound the portrait; full evidence and history remain linked in `mind/reflection/`. Do not rewrite stable claims just to date them tonight. An empty delta can expire provisional claims. If there is no material change, leave the portrait untouched and report `no_change: true`. The complete Markdown tools below remain available.
 
-If either update returns `conflict`, preserve the owner-edited file, report `blocked`, and offer the candidate path for owner review. Never copy that candidate during a background run. Only an owner-requested manual copy accepts it. Do not call an unresolved conflict no-change.
+Existing reflection files are baselined on upgrade. Later owner-added and owner-deleted lines win over generated replacements and persist as corrections. Keep those corrections in mind when interpreting new evidence. An actual concurrent-write error requires rereading and retrying; never discard an owner edit to make a report succeed.
 
 1. `dream_write`: tonight's dream with exactly these five `## ` sections:
    - `## Portrait of the owner`

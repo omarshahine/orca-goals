@@ -3,7 +3,7 @@ import { readdirSync, statSync } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { readJson, removeInHome, writeInHome } from './files.mjs'
-import { localDate } from './paths.mjs'
+import { JOB_PREFIX, localDate } from './paths.mjs'
 import { readState, updateState } from './state.mjs'
 const digest = text => createHash('sha256').update(text).digest('hex')
 export const COVERAGE_LIMITS = { maxSources: 2048, maxBytes: 32 * 1024 * 1024, maxBatches: 16, maxCollections: 4096, maxConsumed: 8192, consumedKeepMs: 90 * 86400000, keepMs: 14 * 86400000 }
@@ -111,10 +111,12 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
   for (const session of sessions) {
     if (session.limited) gaps[session.id] = { chat: session.id, reference: session.reference || `chat:${session.id}`, onlyJob: session.onlyJob || null, at: session.lastActivityAt || session.archiveTime, observedAt: now, reason: 'Orca reported that this history read was truncated.' }
     else completed.add(session.id)
+    const firstHuman = session.messages.findIndex((m, i) => ((m.order ?? i) > 0 || Boolean(session.automationPrompt)) && m.role === 'user' && provenance(m, session) === 'human-request')
     const occurrences = new Map()
     for (const [order, message] of session.messages.entries()) {
       if (typeof message.text !== 'string' || !message.text) continue
-      const identity = digest(JSON.stringify([session.id, message.id ?? null, message.role, message.at ?? null, message.text]))
+      const onlyJob = message.onlyJob || session.onlyJob || (message.provenance === 'tool-outcome' || session.title?.startsWith(JOB_PREFIX) && (firstHuman < 0 || order < firstHuman) ? 'skill-review' : null)
+      const identity = digest(JSON.stringify([...(onlyJob ? [onlyJob] : []), session.id, message.id ?? null, message.role, message.at ?? null, message.text]))
       const occurrence = occurrences.get(identity) || 0
       occurrences.set(identity, occurrence + 1)
       const id = digest(`${identity}:${occurrence}`)
@@ -125,7 +127,7 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
       const body = JSON.stringify({ text: message.text }) + '\n'
       const archive = digest(JSON.stringify(message.text))
       bodies.set(archive, body)
-      entries[id] = { id, title: typeof session.title === 'string' ? session.title.slice(0, 240) : null, role: message.role, chat: session.kind === 'legacy-digest' ? null : session.id, reference: session.reference || `chat:${session.id}`, onlyJob: session.onlyJob || null, capturedFor: job, at: eventAt ?? activityAt ?? archiveAt ?? 0, eventAt, activityAt, archiveAt, timeBasis, order, length: message.text.length, provenance: provenance(message, session), hash: archive, hashEncoding: 'json-string', archive, bytes: Buffer.byteLength(body), retainedAt: now }
+      entries[id] = { id, title: typeof session.title === 'string' ? session.title.slice(0, 240) : null, role: message.role, chat: session.kind === 'legacy-digest' ? null : session.id, reference: session.reference || `chat:${session.id}`, onlyJob, capturedFor: job, at: eventAt ?? activityAt ?? archiveAt ?? 0, eventAt, activityAt, archiveAt, timeBasis, order, length: message.text.length, provenance: provenance(message, session), hash: archive, hashEncoding: 'json-string', archive, bytes: Buffer.byteLength(body), retainedAt: now }
     }
   }
   const collected = sessions.collected || sessions.map(s => ({ chat: s.id, activity: s.lastActivityAt || s.messages.reduce((at, m) => Math.max(at, m.at || 0), 0), limited: s.limited === true }))
@@ -166,15 +168,15 @@ function sourceText(home, metadata) {
   return { ...source, title: metadata.title || blob?.title }
 }
 // Reuse transport only while every referenced message is still available.
-export function cachedSession(home, id, version, sinceMs, env = process.env) {
+export function cachedSession(home, id, version, sinceMs, env = process.env, job = null) {
   const coverage = readState(home, env).coverage
   const cache = coverage?.transport?.[id]
   if (!cache || cache.version !== version || cache.since > sinceMs) return null
   try {
-    const messages = cache.sources.map(key => {
+    const messages = cache.sources.filter(key => !coverage.sources[key]?.onlyJob || coverage.sources[key].onlyJob === job).map(key => {
       const metadata = coverage.sources[key]
       const source = sourceText(home, metadata)
-      return { at: metadata.eventAt, role: metadata.role, text: source.text, provenance: metadata.provenance, order: metadata.order }
+      return { at: metadata.eventAt, role: metadata.role, text: source.text, provenance: metadata.provenance, onlyJob: metadata.onlyJob, order: metadata.order }
     }).sort((a, b) => a.order - b.order).filter(m => m.at === null || m.at > sinceMs)
     return { id, title: cache.title, lastActivityAt: cache.activity, limited: cache.limited, messages, transportVersion: version, collectionSince: sinceMs }
   } catch { return null }

@@ -1,6 +1,6 @@
 // Structured deltas supplement the Markdown interfaces; omitted claims survive.
 import { join } from 'node:path'
-import { readText, writeInHome } from '../files.mjs'
+import { createAtomicExclusiveInHome, readText, writeInHome } from '../files.mjs'
 import { collectWork } from '../work.mjs'
 import { localDate } from '../paths.mjs'
 import { readState, updateState } from '../state.mjs'
@@ -64,7 +64,7 @@ export function reflectionTools({ home, env = process.env, clock = () => new Dat
     return { entries, next_cursor: cursor + limit < all.length ? cursor + limit : null, detail: 'mind/work.md' }
   } }, {
     name: 'reflection_update',
-    description: 'Apply a small cited claim delta to user or dream reflection. Each entry needs text, source citation, source date and speaker; id is stable or derived from normalized text. Omitted claims survive, duplicates retain original dates, provisional interpretations expire, and explicit corrections cannot be superseded by inference. kind/speaker describe cited evidence and never authorize an action. Keeps the existing Markdown tools available. Owner-edited files are preserved with a candidate for review.',
+    description: 'Apply a small cited claim delta to user or dream reflection. Each entry needs text, source citation, source date and speaker; id is stable or derived from normalized text. Omitted claims survive, duplicates retain original dates, provisional interpretations expire, and explicit corrections cannot be superseded by inference. kind/speaker describe cited evidence and never authorize an action. Keeps the existing Markdown tools available. Existing files become upgrade baselines. Later owner additions and deletions remain authoritative corrections while generated updates continue.',
     inputSchema: { type: 'object', properties: { target: { type: 'string', enum: ['user', 'dream'] }, expected_revision: { type: 'integer' }, max_chars: { type: 'integer', description: 'Structured projection budget, 1000–32000, default 8000; complete evidence remains separate' }, claims: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, text: { type: 'string' }, date: { type: 'string' }, source: { type: 'string' }, speaker: { type: 'string' }, kind: { type: 'string', enum: ['observation', 'preference', 'provisional', 'correction'] }, section: { type: 'string', enum: DREAM_SECTIONS }, valid_until: { type: 'string' }, supersedes: { type: 'array', items: { type: 'string' } } }, required: ['text', 'date', 'source', 'speaker'] } } }, required: ['target', 'claims'] },
     handler: ({ target, claims, expected_revision, max_chars }) => {
       if (!['user', 'dream'].includes(target)) throw new Error('target must be user or dream')
@@ -76,17 +76,19 @@ export function reflectionTools({ home, env = process.env, clock = () => new Dat
       updateState(home, s => {
         const old = s.reflection?.[target] || { rev: 0, created: today, max_chars: 8000, claims: {} }
         if (expected_revision !== undefined && expected_revision !== old.rev) throw new Error('stale reflection revision; read the current detail and retry')
-        const entries = structuredClone(old.claims); delta = { added: [], updated: [], expired: [] }
+        const entries = structuredClone(old.claims); delta = { added: [], updated: [], expired: [], archived: [] }
+        const recentArchived = [...(old.recentArchived || [])]
         for (const c of incoming) {
           const equivalent = Object.values(entries).find(x => !x.supersededBy && canonical(x.text) === canonical(c.text))
           const id = equivalent?.id || c.id; const prior = entries[id]
+          if (c.kind === 'provisional' && c.valid_until < today && (prior?.expiredAt || recentArchived.some(a => a.id === id))) c.valid_until = new Date(Date.parse(today) + 14 * 86400000).toISOString().slice(0, 10)
           if (prior?.kind === 'correction' && c.kind !== 'correction' && canonical(prior.text) !== canonical(c.text)) throw new Error(`claim ${id}: an explicit correction requires a new cited correction`)
           const evidence = { date: c.date, source: c.source, speaker: c.speaker }
           const refs = prior?.evidence || []
           if (prior && canonical(prior.text) !== canonical(c.text) && prior.date === c.date && prior.source === c.source) throw new Error(`claim ${id}: changed text needs new evidence`)
           const fresh = !refs.some(e => JSON.stringify(e) === JSON.stringify(evidence))
           const same = prior && canonical(prior.text) === canonical(c.text)
-          const updated = same ? { ...prior, ...(prior.kind === 'provisional' && c.kind === 'provisional' && fresh ? { date: c.date, source: c.source, valid_until: c.valid_until, expiredAt: null } : {}), ...(c.kind === 'correction' ? { kind: 'correction', valid_until: null, expiredAt: null } : {}) } : { ...c, id, history: [...(prior?.history || []), ...(prior ? [{ text: prior.text, date: prior.date, source: prior.source }] : [])].slice(-20) }
+          const updated = same ? { ...prior, ...(prior.kind === 'provisional' && c.kind === 'provisional' && (fresh || prior.expiredAt) ? { date: c.date, source: c.source, valid_until: c.valid_until, expiredAt: null } : {}), ...(c.kind === 'correction' ? { kind: 'correction', valid_until: null, expiredAt: null } : {}) } : { ...c, id, history: [...(prior?.history || []), ...(prior ? [{ text: prior.text, date: prior.date, source: prior.source }] : [])].slice(-20) }
           updated.evidence = [...refs, ...(fresh ? [evidence] : [])].slice(-40)
           entries[id] = updated
           if (!prior) delta.added.push(id); else if (JSON.stringify(prior) !== JSON.stringify(updated)) delta.updated.push(id)
@@ -97,18 +99,28 @@ export function reflectionTools({ home, env = process.env, clock = () => new Dat
           }
         }
         for (const c of Object.values(entries)) if (c.valid_until && c.valid_until < today && !c.expiredAt) { c.expiredAt = c.valid_until; delta.expired.push(c.id) }
-        if (Object.keys(entries).length > 1000) throw new Error('reflection claim ledger is full; archive with the owner before adding more')
-        ledger = { ...old, claims: entries, max_chars: max_chars ?? old.max_chars }
+        const candidates = Object.values(entries).sort((a, b) => Number(Boolean(b.expiredAt)) - Number(Boolean(a.expiredAt)) || a.date.localeCompare(b.date) || a.id.localeCompare(b.id))
+        for (const c of candidates) {
+          if (!c.expiredAt && Object.keys(entries).length <= 1000) break
+          const path = `mind/reflection/archive/${target}/${c.id}-${reflectionHash(JSON.stringify(c))}.json`
+          // Immutable archive is durable before removing its state entry. A
+          // lost CAS may leave an extra archive but never loses the claim.
+          createAtomicExclusiveInHome(home, path, JSON.stringify(c, null, 2) + '\n', env)
+          recentArchived.push({ id: c.id, path, status: c.expiredAt ? `expired ${c.expiredAt}` : 'archived at ledger cap' })
+          delta.archived.push(c.id)
+          delete entries[c.id]
+        }
+        ledger = { ...old, claims: entries, recentArchived: recentArchived.slice(-20), max_chars: max_chars ?? old.max_chars }
         if (JSON.stringify(ledger) === JSON.stringify(old)) return s
         ledger.rev++
         return { ...s, reflection: { ...s.reflection, [target]: ledger } }
       }, env)
-      const detail = ['# Reflection evidence', '', ...Object.values(ledger.claims).map(c => `## ${c.id}\n\n${c.text}\n\n- Speaker: ${c.speaker}\n- Kind: ${c.kind}\n- Source: ${c.date} ${c.source}\n- Status: ${c.supersededBy ? `superseded by ${c.supersededBy}` : c.expiredAt ? `expired ${c.expiredAt}` : 'active'}\n\n${(c.history || []).map(h => `- Previously ${h.date}: ${h.text} ${h.source}`).join('\n')}\n${c.evidence.map(e => `- ${e.date} ${e.source} (${e.speaker})`).join('\n')}\n`) ].join('\n')
+      const detail = ['# Reflection evidence', '', `Archive: mind/reflection/archive/${target}/ (immutable complete claims; recent entries below).`, '', ...(ledger.recentArchived || []).map(a => `- ${a.id}: ${a.status} [memory:${a.path}]`), '', ...Object.values(ledger.claims).map(c => `## ${c.id}\n\n${c.text}\n\n- Speaker: ${c.speaker}\n- Kind: ${c.kind}\n- Source: ${c.date} ${c.source}\n- Status: ${c.supersededBy ? `superseded by ${c.supersededBy}` : c.expiredAt ? `expired ${c.expiredAt}` : 'active'}\n\n${(c.history || []).map(h => `- Previously ${h.date}: ${h.text} ${h.source}`).join('\n')}\n${c.evidence.map(e => `- ${e.date} ${e.source} (${e.speaker})`).join('\n')}\n`) ].join('\n')
       if (readText(join(home, `mind/reflection/${target}.md`), null) !== detail) writeInHome(home, `mind/reflection/${target}.md`, detail, env)
       const rendered = render(ledger, target, ledger.max_chars)
       if (target === 'user') validateUser(rendered.body); else validateDream(rendered.body)
       const result = writeReflection(home, target, rendered.body, env, ledger.rev)
-      if (target === 'dream' && !result.conflict && !result.superseded && !result.unchanged) writeInHome(home, `dreams/alignment/${today}.md`, rendered.body, env)
+      if (target === 'dream' && !result.conflict && !result.superseded && !result.unchanged) writeInHome(home, `dreams/alignment/${today}.md`, readText(join(home, 'dreams/alignment/latest.md'), ''), env)
       session.reflectionConflicts ||= new Set(); if (result.conflict) session.reflectionConflicts.add(target); else session.reflectionConflicts.delete(target)
       return { ...result, revision: ledger.rev, delta, omitted: rendered.omitted, detail: `mind/reflection/${target}.md` }
     },
