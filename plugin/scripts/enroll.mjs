@@ -37,9 +37,9 @@ for (const bot of values.bot) {
     const p = values.unenroll ? await planUnenroll({ bot, orca }) : await plan({ bot, orca, pluginRoot, settings })
     console.log(`# ${bot} (${p.home})${p.agent ? ` agent ${p.agent}, node ${p.nodePath}` : ''}`)
     for (const s of p.steps) console.log(`- ${s.kind}${s.rel ? ` ${s.rel}` : ''}${s.note ? `: ${s.note}` : ''}`)
+    if (values.apply) console.log(`\napplied: ${(values.unenroll ? await applyUnenroll(p, { orca }) : await apply(p, { orca, pluginRoot })).join(', ')}`)
     const cmds = outsideCommands(p)
     if (cmds.length) console.log('\nOutside commands:\n' + cmds.map((c) => `  ${c}`).join('\n'))
-    if (values.apply) console.log(`\napplied: ${(values.unenroll ? await applyUnenroll(p, { orca }) : await apply(p, { orca, pluginRoot })).join(', ')}`)
     console.log('')
   } catch (err) {
     failed = true

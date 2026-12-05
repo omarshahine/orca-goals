@@ -4,7 +4,7 @@ import { createInterface } from 'node:readline'
 export const PROTOCOL_VERSION = '2025-06-18'
 
 // tools: [{ name, description, inputSchema, handler(args) -> string | object }]
-export function createServer({ name, version, tools }) {
+export function createServer({ name, version, tools, instructions = null }) {
   const byName = new Map(tools.map((t) => [t.name, t]))
 
   async function handle(msg) {
@@ -21,6 +21,7 @@ export function createServer({ name, version, tools }) {
           protocolVersion: params?.protocolVersion || PROTOCOL_VERSION,
           capabilities: { tools: {} },
           serverInfo: { name, version },
+          ...(instructions ? { instructions } : {}),
         },
       }
     }

@@ -169,6 +169,27 @@ export function createExclusiveInHome(home, rel, text = '', env = process.env) {
   return true
 }
 
+// Publish a fully written file only if its destination is absent. A crash
+// cannot leave a partial owner document that a resumed setup would overwrite.
+export function createAtomicExclusiveInHome(home, rel, text, env = process.env) {
+  ensureDirIn(home, dirname(rel), env)
+  const path = resolveWritable(home, rel, env)
+  const identity = parentIdentity(home, rel, env)
+  const staging = writeInHome(home, `${rel}.staging-${process.pid}-${counter++}`, text, env)
+  try {
+    retryTransient(() => {
+      recheckParent(home, rel, env, identity)()
+      fsOps.link(staging, path)
+    })
+    return true
+  } catch (err) {
+    if (err.code === 'EEXIST') return false
+    throw err
+  } finally {
+    unlinkSync(staging)
+  }
+}
+
 // Remove a guarded path inside the bot home (a file or a folder tree of our own).
 export function removeInHome(home, rel, env = process.env) {
   const path = resolveWritable(home, rel, env)

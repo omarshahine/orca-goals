@@ -111,7 +111,7 @@ function Goals({ b }: { b: BotView }) {
       ]}
       rows={goals.map((g) => ({
         key: g.slug,
-        cells: { goal: g.title, item: g.item ? `#${g.item}` : 'none', status: g.blocked ? `${g.status}, blocked` : g.checkin ? `${g.status}, check-ins on` : g.status }
+        cells: { goal: g.title, item: g.item ? `#${g.item}` : 'none', status: g.status === 'paused' ? 'paused, cadence saved' : g.blocked ? `${g.status}, blocked` : g.checkin ? `${g.status}, check-ins on` : g.status }
       }))}
     />
   )

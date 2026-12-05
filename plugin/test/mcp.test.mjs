@@ -148,19 +148,27 @@ test('bin/mcp.mjs answers tools/list over stdio for an enrolled bot', async () =
     tick()
   })
   child.kill()
+  const init = JSON.parse(out.split('\n')[0])
+  assert.match(init.result.instructions, /Standing goals/)
+  assert.match(init.result.instructions, /goal_setup_cancel/)
   const list = JSON.parse(out.split('\n')[1])
   assert.deepEqual(list.result.tools.map((t) => t.name).sort(), [
     'decision_deliver',
     'decision_list',
     'decision_resolve',
     'dream_write',
+    'goal_capture',
     'goal_checkin_advance',
     'goal_checkin_save_pending',
     'goal_checkin_schedule',
     'goal_close',
+    'goal_control',
     'goal_create',
     'goal_link_item',
     'goal_search',
+    'goal_setup',
+    'goal_setup_cancel',
+    'goal_setup_status',
     'lead_decide',
     'lead_upsert',
     'proposal_decide',

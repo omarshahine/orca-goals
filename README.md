@@ -4,7 +4,7 @@ A background mind for your Orca bots. It keeps learning, goals and proposals in 
 
 - **Dreaming** reviews recent conversations, updates a cited portrait of the owner and writes a nightly reflection.
 - **Studying** tracks learning goals, review dates and retrieval prompts. Quizzing starts only when you enable it in a goal's `GOAL.md`.
-- **Goals** connect an agreed outcome to an Orca item, with optional scheduled check-ins and saved inputs.
+- **Goals** capture recurring objectives from chat and connect an agreed outcome to an Orca item, with optional scheduled check-ins and saved inputs.
 - **Skill review** proposes reusable skills from repeated work. Proposals stay proposals until you approve them.
 
 The **Background mind on this host** panel shows pending leads, proposals, decisions, goals and job health for bots managed by this host's plugin. Its total is a host aggregate and stays the same when you switch chats. Paired hosts have separate bot data. The current Orca plugin API exposes workspace context, without the active bot chat or its host, so the panel does not select or highlight a bot from the open chat. Its controls run jobs, pause and resume bots. Owner approval for goal creation, scheduling, closure and lead decisions uses an Orca item question with buttons. The exact typed approval phrase remains available as a fallback.
@@ -25,7 +25,7 @@ Review the requested access. Run the exact approval command Orca returns, includ
 
 The installed key is `omarshahine.goals`. The repository and display name remain orca-goals. Orca reserves manifest IDs starting with `orca-` for official catalog plugins, so this plugin uses the ID `goals`. Select `--ref main` to follow merged changes, rather than an older version tag. Update nightly with `orca plugin update omarshahine.goals`; review any new access request Orca returns.
 
-In Orca's plugin settings, set **Bots** to the comma-separated names of the bots you want to enroll. Run **orca-goals: Enroll or reconcile bots** from the command palette. On activation, the plugin refreshes code and job templates for already enrolled bots. It preserves their owner files, approvals, pause state and schedules. Reconcile after moving Node or to retry an interrupted runtime upgrade.
+In Orca's plugin settings, set **Bots** to the comma-separated names of the bots you want to enroll. Run **orca-goals: Enroll or reconcile bots** from the command palette. On activation, the plugin refreshes code, capture instructions and job templates for already enrolled bots. It preserves their owner files, approvals, pause state and schedules. Reconcile after moving Node or to retry an interrupted runtime upgrade. The shell enrollment preview lists outside commands; `--apply` performs them and omits completed commands from that list. Stale enrollment plans check live bot/job names before creating automations.
 
 ### Migrate an existing development install
 
@@ -74,6 +74,18 @@ For a lead, the buttons are **Yes**, **No** and **Not now**. Yes confirms a lead
 In an owner chat, the bot can use `decision_list` at a natural pause, `decision_deliver` to offer one pending suggestion, and `decision_resolve` to record the owner's item answer. Suggestions remain in Markdown and the panel. A reserved slot is separate from a successful delivery receipt: failures retry, and a lost response is recovered using the item's file link and existing ask event. Run the delivery command returned by `run_report` so it can record a confirmed receipt. Reports without a message never reserve a delivery slot.
 
 Every gated action returns an item-ask command with **Approve** and **Not now** buttons. Approval requires an owner-authored answer bound to that question's immutable ask event ID, the current action and its arguments. Bot replies, unbound comments and answers to other asks do not count. The exact typed phrase remains a fallback. An ordinary chat quote or model-supplied yes never approves an action.
+
+## Set up a standing goal in chat
+
+Tell your bot what should recur, for example: “Every day at 9, check my assigned issues in example/project and figure out the next steps.” Goals can be chores, projects, habits or learning objectives. Repeated owner signals can also become candidates. A candidate grants no recurring authority.
+
+The enrolled MCP server supplies capture instructions automatically; a readable copy lives at `mind/GOAL-CAPTURE.md`. The bot completes any already-authorized first request, searches existing goals, then offers a concrete plan: action, local-time cadence, source scope, done-means and stop condition. Current standing goals gather evidence and prepare analysis in read-only mode. Recurring outward actions are not enabled by this setup.
+
+`goal_capture` saves the candidate and searches for duplicate goals or pending setups. `goal_setup` creates or recovers one linked review item and returns an **Approve / Not now** question. Answering Approve authorizes that exact plan and cadence together. The same tool then creates the goal files and reconciles its check-in schedule. A lead's Yes starts discussion; it does not approve a recurring plan. A bare chat yes or model-supplied quote cannot authorize setup. The tools discover the host's command surface and report that direct chat approval is unavailable until a supported, authenticated owner-event adapter exists.
+
+If setup is interrupted, ask the bot to resume with the same saved candidate id. `goal_setup_status` lists candidates and progress. Saved approval survives a new owner chat; item and automation recovery prevent repeated creation after a lost response. Files are published completely and never overwrite an existing owner document. An unapproved plan is immutable: use `goal_setup_cancel`, then draft a replacement to change it.
+
+Ask the bot to pause, resume or stop a goal at a natural chat moment. `goal_control` offers a bound approval question for pause/resume. Pausing removes check-in jobs, keeps the cadence and files, and makes the precheck skip; resuming restores the saved schedule. `goal_close` stops the goal and retains its history. The existing `goal_search`, `goal_create`, `goal_link_item`, `goal_checkin_schedule` and Markdown flows remain available.
 
 ## Operations and recovery
 

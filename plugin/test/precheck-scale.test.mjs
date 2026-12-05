@@ -340,11 +340,12 @@ else process.stdout.write(JSON.stringify({ ok: false, error: { code: 'unknown', 
 `,
   )
   chmodSync(fake, 0o755)
+  // Scheduled prechecks use plain Node, without the panel test runner's transpiler.
   const bin = fileURLToPath(new URL('../bin/precheck.mjs', import.meta.url))
   const run = (args, extra = {}) =>
     new Promise((resolve) => {
       const t0 = Date.now()
-      const p = spawn(process.execPath, [bin, '--bot', 'ResearchBot', '--job', 'dream', ...args], { env: { ...process.env, ...w.env, ORCA_GOALS_ORCA_BIN: fake, ...extra } })
+      const p = spawn(process.execPath, [bin, '--bot', 'ResearchBot', '--job', 'dream', ...args], { env: { ...process.env, ...w.env, NODE_OPTIONS: '', ORCA_GOALS_ORCA_BIN: fake, ...extra } })
       let stdout = ''
       let stderr = ''
       p.stdout.on('data', (d) => (stdout += d))

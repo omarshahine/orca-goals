@@ -39,3 +39,5 @@ Before your first tool call, discover the orca-goals tools and load each tool's 
 - Never copy anything from this folder into a repository.
 
 When you are done, reply `NO_REPLY`.
+
+Standing-goal setup and control (`goal_setup`, `goal_setup_cancel`, `goal_control`) require an owner chat and a verified item approval. Never invoke them from this job. `goal_capture` may save a candidate from cited owner signals; it grants no execution authority.
