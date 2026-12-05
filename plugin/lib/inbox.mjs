@@ -25,8 +25,8 @@ function sent(home, state, day) {
   return Boolean(state.deliveryReceipts?.[day] || state.lastMessageDate === day || existsSync(join(home, `mind/messages/${day}.sent`)))
 }
 
-export function sourceCurrent(home, state, entry, env, now) {
-  if (entry.goal && entry.kind !== 'retirement') {
+export function sourceCurrent(home, state, entry, env, now, forAnswer = false) {
+  if (!forAnswer && entry.goal && entry.kind !== 'retirement') {
     const goal = state.goals?.[entry.goal]
     if (!goal || goal.muted || !['active', 'paused'].includes(goal.status) || (entry.deliveryEpoch || 0) !== (goal.deliveryEpoch || 0)) return false
   }
@@ -69,7 +69,8 @@ export function enqueueDecision(home, input, env = process.env, now = new Date()
   const deliveryEpoch = goal ? state.goals[goal].deliveryEpoch || 0 : 0
   const identity = input.identity || JSON.stringify([input.kind, input.source || null, input.subject.trim(), input.body.trim()])
   const id = hash(goal ? JSON.stringify([identity, goal]) : identity).slice(0, 32)
-  const existing = readState(home, env).inbox?.[id]
+  // Before goal associations existed these exact suggestions used the unscoped ID.
+  const existing = state.inbox?.[id] || (goal ? state.inbox?.[hash(identity).slice(0, 32)] : null)
   if (existing) return { ...existing, enqueued: false }
   const entry = { id, kind: input.kind, source: input.source || null, subject: input.subject.trim(), body: input.body.trim(), status: 'pending', createdAt: now.getTime(), priority: PRIORITY[input.kind], ...(goal ? { goal, deliveryEpoch } : {}) }
   let enqueued = false
@@ -89,16 +90,19 @@ export function linkDecisionGoal(home, id, goal, env = process.env) {
   updateState(home, s => {
     const entry = s.inbox?.[id]
     const current = typeof goal === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(goal) && Object.hasOwn(s.goals || {}, goal) ? s.goals[goal] : null
-    if (!entry || !current) throw new Error('decision and goal must exist before linking')
-    if (entry.goal && entry.goal !== goal) throw new Error('decision already belongs to a different goal')
+    if (!entry || !current) return s
+    if (entry.goal && entry.goal !== goal) return s
     if (entry.goal) return s
     const suppressed = current.muted || !['active', 'paused'].includes(current.status)
-    const next = { ...s, inbox: { ...s.inbox, [id]: { ...entry, goal, deliveryEpoch: current.deliveryEpoch || 0, ...(suppressed && ['pending', 'delivered'].includes(entry.status) ? { status: 'muted' } : {}) } } }
+    const next = { ...s, inbox: { ...s.inbox, [id]: { ...entry, goal, deliveryEpoch: current.deliveryEpoch || 0, ...(suppressed && entry.status === 'pending' ? { status: 'muted' } : {}) } } }
     if (entry.source?.kind === 'lead' && s.leads?.[entry.source.id]) next.leads = { ...s.leads, [entry.source.id]: { ...s.leads[entry.source.id], goal } }
     if (suppressed && s.deliveryReservation?.id === id) next.deliveryReservation = null
     return next
   }, env)
-  return readState(home, env).inbox[id]
+  const entry = readState(home, env).inbox?.[id]
+  if (!entry) return { id, linkWarning: `Suggestion ${id} is unavailable; reference from goal ${goal} was skipped.` }
+  if (entry.goal !== goal) return { ...entry, linkWarning: entry.goal ? `Suggestion ${id} belongs to goal ${entry.goal}; goal ${goal} keeps it as a reference without moving its ask.` : `Suggestion ${id}: unknown goal ${goal}; association skipped.` }
+  return entry
 }
 
 export function enqueueLead(home, lead, env = process.env, now = new Date()) {
@@ -288,7 +292,7 @@ export async function resolveDecision({ home, id, orca, env = process.env, now =
     if (current?.status !== 'delivered' || current.askEvent !== entry.askEvent) throw new Error('decision changed while reading its answer')
     const lead = entry.source?.kind === 'lead' && s.leads?.[entry.source.id]
     const identityDecision = lead && lead.status === 'open' && lead.statement === JSON.parse(entry.source.snapshot)[0] && ['No', 'Not now'].includes(answer.answer)
-    if (!identityDecision && !sourceCurrent(home, s, entry, env, now)) {
+    if (!identityDecision && !sourceCurrent(home, s, entry, env, now, true)) {
       if (entry.source?.kind !== 'retirement') throw new Error('the suggestion changed; ask about the current version instead')
       status = 'stale'
       return { ...s, inbox: { ...s.inbox, [id]: { ...current, status, staleReason: 'Goal changed after retirement was proposed' } } }

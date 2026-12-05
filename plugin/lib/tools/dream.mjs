@@ -146,6 +146,13 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       if (!['ok', 'blocked', 'failed'].includes(status)) throw new Error('status must be ok, blocked or failed')
       str(summary, 'summary', 20000)
       if (typeof no_change !== 'boolean') throw new Error('no_change must be boolean')
+      const suggestionWarnings = []
+      let messageGoal = job === 'goal-checkin' ? goal : message?.goal
+      if (message && messageGoal !== undefined && (typeof messageGoal !== 'string' || !Object.hasOwn(readState(home, env).goals || {}, messageGoal))) {
+        suggestionWarnings.push(`Suggestion skipped: unknown goal ${String(messageGoal)}.`)
+        message = null
+        messageGoal = null
+      }
       const verified = status === 'ok' && completionCheck(home, job, goal, no_change, env)
       if (status === 'ok' && coverage_batch && !finishCoverageState(readState(home, env), job, coverage_batch, session.coverageOwner).complete) throw new Error('read and consume every selected digest chunk before reporting this coverage batch complete')
       const studyReadChunks = new Set(session.readChunks || [])
@@ -183,26 +190,27 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
         str(message.subject, 'message.subject', 200)
         str(message.body, 'message.body', 4000)
         const lead = readState(home, env).leads?.[message.lead_id || session.lastLeadId]
-        const targetGoal = job === 'goal-checkin' ? goal : message.goal
+        const targetGoal = messageGoal
+        const link = id => { const result = linkDecisionGoal(home, id, targetGoal, env); if (result.linkWarning) suggestionWarnings.push(result.linkWarning) }
         if (message.kind === 'lead' && lead) {
           const entry = enqueueLead(home, lead, env, now)
-          if (targetGoal && entry) linkDecisionGoal(home, entry.id, targetGoal, env)
+          if (targetGoal && entry) link(entry.id)
         } else if (message.kind === 'proposal' && session.lastProposalId) {
-          if (targetGoal) linkDecisionGoal(home, session.lastProposalId, targetGoal, env)
+          if (targetGoal) link(session.lastProposalId)
         } else enqueueDecision(home, { ...(job === 'goal-checkin' ? { goal } : message.goal ? { goal: message.goal } : {}), kind: message.kind, subject: message.subject, body: message.body }, env, now)
       }
-      const messageGoal = job === 'goal-checkin' ? goal : message?.goal
       const muted = messageGoal && readState(home, env).goals?.[messageGoal]?.muted
-      const reservation = message && !muted ? prepareDelivery(home, env, now) : null
+      const reservation = message ? prepareDelivery(home, env, now) : null
       const decision = reservation ? 'send' : message || pendingDecisions(home, env, now).length ? 'hold' : 'none'
       const send = reservation ? deliveryCommand(home, bot, reservation, env) : null
 
 
 
-      const lines = [`# ${job}${job === 'goal-checkin' ? ` ${goal}` : ''} run ${d}`, '', `- status: ${status}`, `- no_change: ${no_change}`, `- finished: ${now.toISOString()}`, `- message: ${decision}${message ? ` (${message.kind}: ${message.subject})` : ''}`, '', '## Summary', '', summary.trim(), '']
+      const lines = [`# ${job}${job === 'goal-checkin' ? ` ${goal}` : ''} run ${d}`, '', `- status: ${status}`, `- no_change: ${no_change}`, `- finished: ${now.toISOString()}`, `- message: ${decision}${muted && reservation ? ' (own suggestion muted; delivering another queued decision)' : message ? ` (${message.kind}: ${message.subject})` : ''}`, '', '## Summary', '', summary.trim(), '']
+      if (suggestionWarnings.length) lines.push('## Suggestion references', '', ...suggestionWarnings.map(warning => `- ${warning}`), '')
       if (coverage_batch) lines.push(status === 'ok' ? '## Processed source coverage' : `## Not processed: report ${status}`, '', `Batch: ${coverage_batch}`, '')
       if (forgets.length) lines.push('## Proposed MEMORY.md removals (the owner runs these, or says no)', '', ...forgets.map((f) => `- \`${f}\``), '')
-      if (decision === 'hold' && message) lines.push(muted ? '## Muted message (local record; not queued for replay)' : '## Held message', '', `${message.subject}: ${message.body}`, '')
+      if (message && (decision === 'hold' || muted)) lines.push(muted ? '## Muted message (local record; not queued for replay)' : '## Held message', '', `${message.subject}: ${message.body}`, '')
       const base = reportBase(d, job, job === 'goal-checkin' ? goal : null)
       let rel = `${base}.md`
       // Continue the day's counter across both name formats: the old
@@ -280,7 +288,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       }
 
       if (coverage_batch) for (const id of effects) session.reportEffects.add(id)
-      return { report: rel, message: decision, ...(muted ? { delivery_muted: true } : {}), ...(send ? { ...send, deliveryToken: reservation.token } : {}), forget: forgets }
+      return { report: rel, message: decision, ...(suggestionWarnings.length ? { suggestion_warnings: suggestionWarnings } : {}), ...(muted ? { delivery_muted: true } : {}), ...(send ? { ...send, deliveryToken: reservation.token } : {}), forget: forgets }
     },
   }
 

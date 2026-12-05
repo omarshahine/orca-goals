@@ -180,3 +180,17 @@ test('goal rows show hierarchy, remaining child work, completion and notificatio
   assert.ok(panel.find({ text: /active, check-ins on, notifications muted/ }))
   assert.deepEqual(panel.errors, [])
 })
+
+
+test('completed goals without unfinished children are collapsed and closed-goal leads are marked', async () => {
+  const view = structuredClone(pendingBot)
+  view.bots[0].goals = [
+    { slug: 'done', title: 'Finished goal', kind: 'project', status: 'closed', item: '1', itemStatus: null, checkpoint: null, noItem: false, completion: { outcome: 'Delivered.', at: '2026-12-05' } },
+  ]
+  view.bots[0].leads![0].closedGoal = 'done'
+  const host = mockHost({ requests: { 'mind.overview': () => view } })
+  panel = await mount(panelModule, { host })
+  assert.ok(panel.find({ type: 'Collapsible', label: 'Completed goals (1)' }))
+  assert.ok(panel.find({ text: /Goal done is closed; queued notifications are held/ }))
+  assert.deepEqual(panel.errors, [])
+})

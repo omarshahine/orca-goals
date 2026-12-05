@@ -257,7 +257,7 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
         if (['mute', 'unmute'].includes(action)) {
           const muted = action === 'mute'
           if (g.muted !== muted) {
-            const result = await gate({ home, env, clock, orca: cli(), item: g.item, verb: action, target: slug, params: { slug, muted }, describe: `${action} ordinary notifications for ${g.title}; work, saved cadence and action grants stay unchanged. Unmute never replays old cards. Explicit approval questions remain available. Children stay unchanged.`, commit: (s, evidence) => muteGoalState(s, slug, muted, evidence, clock()) })
+            const result = await gate({ home, env, clock, orca: cli(), item: g.item, verb: action, target: slug, params: { slug, muted }, describe: `${action} ordinary notifications for ${g.title}; work, saved cadence and action grants stay unchanged. Unmute never replays old cards. Posted asks remain answerable. Explicit approval questions remain available. Children stay unchanged.`, commit: (s, evidence) => muteGoalState(s, slug, muted, evidence, clock()) })
             if (!result.approved) return approvalRequest(result)
           }
           publishGoalStatus(home, slug, env)

@@ -24,7 +24,7 @@ export function muteGoalState(state, slug, muted, evidence, now) {
  if (Boolean(goal.muted) === muted) return state
  const inbox = { ...state.inbox }; let reservation = state.deliveryReservation
  for (const [id, entry] of Object.entries(inbox)) {
-  if (entry.goal === slug && entry.kind !== 'retirement' && ['pending', 'delivered'].includes(entry.status)) {
+  if (entry.goal === slug && entry.kind !== 'retirement' && entry.status === 'pending') {
    inbox[id] = { ...entry, status: 'muted', mutedAt: now.getTime() }
    if (reservation?.id === id) reservation = null
   }
