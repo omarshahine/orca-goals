@@ -335,7 +335,7 @@ const fs = require('fs'); const a = process.argv.slice(2); const dir = ${JSON.st
 const out = (result) => process.stdout.write(JSON.stringify({ ok: true, result }))
 if (a[0] === 'automations' && a[1] === 'list') out({ automations: [${JSON.stringify(pollAutomation)}] })
 else if (a[0] === 'bot' && a[1] === 'chats') out({ chats: JSON.parse(fs.readFileSync(dir + '/chats.json', 'utf8')) })
-else if (a[0] === 'agent' && a[1] === 'read') { fs.appendFileSync(dir + '/reads.log', a[2] + '\\n'); setTimeout(() => out({ entries: [{ kind: 'message', role: 'user', text: 'Text of ' + a[2] }] }), 150) }
+else if (a[0] === 'agent' && a[1] === 'read') { fs.appendFileSync(process.env.TEST_READ_LOG || dir + '/reads.log', a[2] + '\\n'); setTimeout(() => out({ entries: [{ kind: 'message', role: 'user', text: 'Text of ' + a[2] }] }), 500) }
 else process.stdout.write(JSON.stringify({ ok: false, error: { code: 'unknown', message: a.join(' ') } }))
 `,
   )
@@ -351,24 +351,21 @@ else process.stdout.write(JSON.stringify({ ok: false, error: { code: 'unknown', 
       p.stderr.on('data', (d) => (stderr += d))
       p.on('close', (code) => resolve({ code, stdout, stderr, ms: Date.now() - t0 }))
     })
-  const reads = () => {
+  const reads = (file = readsLog) => {
     try {
-      return readFileSync(readsLog, 'utf8').split('\n').filter(Boolean).length
+      return readFileSync(file, 'utf8').split('\n').filter(Boolean).length
     } catch {
       return 0
     }
   }
-  // 60 reads at 150 ms, 4 at a time, need ~2.3 s; the budget is 1 s.
-  const a = await run([], { ORCA_GOALS_READ_BUDGET_MS: '1000' })
-  const outcome = JSON.parse(a.stdout)
-  assert.equal(a.code, outcome.run ? 0 : 1, a.stderr)
-  if (!outcome.run) {
-    assert.equal(outcome.precheck.status, 'unread_backlog')
-    assert.equal(outcome.precheck.metrics.deferred, 60)
-  }
-  assert.ok(a.ms < 5000, `took ${a.ms} ms`)
-  const first = reads()
-  assert.ok(first >= 0 && first < 60, `read ${first}`)
+  // 60 reads at 500 ms, 4 at a time, need at least 7.5 s.
+  // Separate logs keep late children from the budgeted run out of backfill counts.
+  const firstLog = path.join(dir, 'budgeted-reads.log')
+  const a = await run([], { ORCA_GOALS_READ_BUDGET_MS: '4000', TEST_READ_LOG: firstLog })
+  assert.equal(a.code, 0, a.stderr)
+  assert.ok(a.ms < 10000, `took ${a.ms} ms`)
+  const first = reads(firstLog)
+  assert.ok(first > 0 && first < 60, `read ${first}`)
   // Reads still in flight at the budget finish on their own after the exit.
   await new Promise((r) => setTimeout(r, 400))
   writeFileSync(readsLog, '')

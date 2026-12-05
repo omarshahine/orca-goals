@@ -148,7 +148,7 @@ export function itemAsk(events, { question, context, options, botId, sinceMs = 0
     const q = ask?.questions?.[0]
     return e?.actor?.kind === 'bot' && e.actor.botId === botId && e.kind === 'commented' &&
       Number(e.at) > sinceMs && typeof e.id === 'string' && (!askId || e.id === askId) &&
-      ask && ask.context === context && ask.questions?.length === 1 && q?.prompt === question && !q.multi &&
+      ask && typeof ask.context === 'string' && ask.context.trim() === context.trim() && ask.questions?.length === 1 && q?.prompt === question && !q.multi &&
       JSON.stringify(q.options?.map(o => o.label)) === JSON.stringify(options)
   })
   return asks.at(-1) || null
@@ -170,13 +170,13 @@ export function ownerItemAnswer(events, spec) {
 export async function findOwnerApproval(orca, item, phrase, sinceMs, challenge = null) {
   const events = await itemEvents(orca, item)
   const answer = challenge && ownerItemAnswer(events, { ...challenge, sinceMs })
-  if (answer) return answer
+  if (answer?.answer === 'Approve') return answer
   for (const e of events) {
     if (e?.actor?.kind !== 'owner' || !APPROVAL_KINDS.has(e.kind) || typeof e.id !== 'string') continue
     const at = Number(e.at)
     if (Number.isFinite(at) && at > sinceMs && eventText(e)?.trim() === String(phrase)) return { answer: 'Approve', event: e.id, at: new Date(at).toISOString() }
   }
-  return null
+  return answer || null
 }
 
 export function defaultOrca(env = process.env) {
@@ -214,7 +214,6 @@ export async function gate({ home, env = process.env, clock = () => new Date(), 
   )
   if (pending) {
     const [code, a] = pending
-    if (a.deferred) return { approved: false, phrase: a.phrase, ask: 'The owner chose Not now. Do not repeat this approval request today.' }
     const request = approvalRequest(home, env, n, code, a.phrase, a.describe || describe)
     const hit = await findOwnerApproval(cli, n, a.phrase, a.requestedAt, { ...request, botId: readJson(join(home, 'bot.json'), {})?.id })
     if (hit?.answer === 'Not now') {
@@ -227,7 +226,7 @@ export async function gate({ home, env = process.env, clock = () => new Date(), 
         home,
         (s) => {
           const approvals = { ...(s.approvals || {}) }
-          consumed = Object.hasOwn(approvals, code) && !approvals[code].deferred
+          consumed = Object.hasOwn(approvals, code)
           if (consumed) delete approvals[code]
           return { ...s, approvals }
         },
@@ -236,6 +235,7 @@ export async function gate({ home, env = process.env, clock = () => new Date(), 
       if (!consumed) throw new ApprovalError('that approval was already used; ask again')
       return { approved: true, evidence: { phrase: a.phrase, item: n, event: hit.event, askEvent: hit.askEvent ?? null, at: hit.at, session: ctx.sessionId } }
     }
+    if (a.deferred) return { approved: false, phrase: a.phrase, ask: 'The owner chose Not now. Do not repeat this approval request today.' }
     return request
   }
   // The item must be readable before a challenge is issued (fail closed).

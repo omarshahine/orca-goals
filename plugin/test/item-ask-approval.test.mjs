@@ -40,3 +40,14 @@ for (const invalid of ['bot', 'unbound', 'wrong-ask', 'not-now']) test(`item app
   assert.equal(result.needs_approval, true)
   if (invalid === 'not-now') assert.equal(result.command, undefined)
 })
+
+test('a deferred button challenge still accepts its exact owner typed fallback', async () => {
+  const w = await setup()
+  const ask = postAsk(w)
+  ask.data.ask.context += '\n  '
+  const answer = w.orca.comment(12, 'Not now', { at: '2026-12-04T10:02:00' })
+  answer.data.answers = ask.id
+  assert.equal((await w.tools.goal_create(w.args)).needs_approval, true)
+  w.orca.comment(12, w.first.phrase, { at: '2026-12-04T10:03:00' })
+  assert.ok((await w.tools.goal_create(w.args)).created)
+})

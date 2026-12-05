@@ -183,6 +183,7 @@ function BotSection({ b, open }: { b: BotView; open: boolean }) {
             {b.mirrorError}
           </Callout>
         ) : null}
+        {b.deliveryJobMissing ? <Callout tone="warning" title="Decision delivery needs setup">Run Enroll or reconcile bots to add the daytime decision delivery job.</Callout> : null}
         {b.enrolled && (b.runtimeCompatible === false || b.runtimeError) ? (
           <Callout tone="warning" title="Runtime upgrade needed">
             {`Installed: ${b.version ?? 'missing'}. Plugin expects: ${b.expectedRuntime ?? 'unknown'}. ${b.runtimeError ?? ''} Run Enroll or reconcile bots before starting a job.`}

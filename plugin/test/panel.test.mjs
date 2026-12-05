@@ -142,3 +142,19 @@ test('a paused bot: reconcile creates a missing job disabled, and the panel show
   assert.deepEqual(o.bots[0].jobs.map((j) => j.enabled), [false, false, false, false])
   assert.ok(existsSync(join(home, 'mind/state')))
 })
+
+ test('upgraded runtime warns about missing delivery job and delivered entries stop increasing count', async () => {
+  const w = await enrolled()
+  const now = new Date('2026-12-04T10:00:00')
+  assert.equal(botOverview(w.bot, { env: w.env, now }).deliveryJobMissing, false)
+  const baseline = botOverview(w.bot, { env: w.env, now }).awaiting
+  const entry = enqueueDecision(w.home, { kind: 'repair', subject: 'Example', body: 'Example review.' }, w.env, now)
+  assert.equal(botOverview(w.bot, { env: w.env, now }).awaiting, baseline + 1)
+  updateState(w.home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], status: 'delivered' } } }), w.env)
+  assert.equal(botOverview(w.bot, { env: w.env, now }).awaiting, baseline)
+  for (const name of readdirSync(join(w.home, 'cron.d'))) {
+    const path = join(w.home, 'cron.d', name)
+    if (readFileSync(path, 'utf8').includes('inbox-delivery')) writeInHome(w.home, `cron.d/${name}`, '', w.env)
+  }
+  assert.equal(botOverview(w.bot, { env: w.env, now }).deliveryJobMissing, true)
+})

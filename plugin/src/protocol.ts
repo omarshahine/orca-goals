@@ -18,6 +18,7 @@ export type BotView = {
   version?: string | null
   expectedRuntime?: string | null
   runtimeCompatible?: boolean | null
+  deliveryJobMissing?: boolean
   runtimeError?: string
   dream?: { date: string | null; markdown: string | null } | null
   studying?: string | null

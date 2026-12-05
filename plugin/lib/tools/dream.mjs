@@ -157,7 +157,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
         if (message.kind === 'lead' && lead) enqueueLead(home, lead, env, now)
         else if (!(message.kind === 'proposal' && session.lastProposalId)) enqueueDecision(home, { kind: message.kind, subject: message.subject, body: message.body }, env, now)
       }
-      const reservation = prepareDelivery(home, env, now)
+      const reservation = message ? prepareDelivery(home, env, now) : null
       const decision = reservation ? 'send' : message || pendingDecisions(home, env, now).length ? 'hold' : 'none'
       const send = reservation ? deliveryCommand(home, bot, reservation, env) : null
 
@@ -182,7 +182,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
 
       const lines = [`# ${job}${job === 'goal-checkin' ? ` ${goal}` : ''} run ${d}`, '', `- status: ${status}`, `- finished: ${now.toISOString()}`, `- message: ${decision}${message ? ` (${message.kind}: ${message.subject})` : ''}`, '', '## Summary', '', summary.trim(), '']
       if (forgets.length) lines.push('## Proposed MEMORY.md removals (the owner runs these, or says no)', '', ...forgets.map((f) => `- \`${f}\``), '')
-      if (decision === 'hold') lines.push('## Held message', '', `${message.subject}: ${message.body}`, '')
+      if (decision === 'hold' && message) lines.push('## Held message', '', `${message.subject}: ${message.body}`, '')
       const base = reportBase(d, job, job === 'goal-checkin' ? goal : null)
       let rel = `${base}.md`
       // Continue the day's counter across both name formats: the old

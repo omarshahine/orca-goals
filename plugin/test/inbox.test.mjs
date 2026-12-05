@@ -149,3 +149,50 @@ test('owner-bound Not now snoozes a lead and a rejection suppresses repeat infer
   enqueueLead(w.home, readState(w.home, w.env).leads.example, w.env, next)
   assert.equal(prepareDelivery(w.home, w.env, new Date('2026-12-13T08:05:00')), null)
 })
+
+for (const response of ['No', 'Not now']) test(`refreshed lead preserves owner ${response} by identity before next delivery`, async () => {
+  const w = world()
+  const lead = { id: 'example', statement: 'Explore an example', kind: 'project', confidence: 'high', evidence: ['[chat:example 2026-12-04]'], confirmIf: 'Repeated request', rejectIf: 'One-off', status: 'open' }
+  updateState(w.home, s => ({ ...s, leads: { example: lead } }), w.env)
+  enqueueLead(w.home, lead, w.env, early)
+  const delivery = await deliverInbox({ ...w, now: morning })
+  const answer = w.orca.comment(delivery.item, response, { at: '2026-12-04T08:06:00' })
+  answer.data.answers = delivery.askEvent
+  updateState(w.home, s => ({ ...s, leads: { example: { ...s.leads.example, evidence: ['[chat:refresh 2026-12-05]'] } } }), w.env)
+  const tomorrow = new Date('2026-12-05T08:05:00')
+  assert.equal((await deliverInbox({ ...w, now: tomorrow })).status, 'hold')
+  assert.equal(readState(w.home, w.env).leads.example.status, response === 'No' ? 'rejected' : 'open')
+  if (response === 'Not now') {
+    // Another Study refresh during the snooze must remain eligible after expiry.
+    updateState(w.home, s => ({ ...s, leads: { example: { ...s.leads.example, evidence: ['[chat:refresh2 2026-12-06]'] } } }), w.env)
+    assert.equal((await deliverInbox({ ...w, now: new Date('2026-12-06T08:05:00') })).status, 'hold')
+    w.orca.state.now = new Date('2026-12-14T08:05:00').getTime()
+    assert.equal((await deliverInbox({ ...w, now: new Date(w.orca.state.now) })).status, 'delivered')
+  }
+})
+
+test('a report without a message does not reserve the pending inbox delivery', () => {
+  const w = world()
+  enqueueDecision(w.home, { kind: 'repair', subject: 'Example', body: 'Review an example.' }, w.env, early)
+  allTools({ ...w, clock: () => morning }).find(t => t.name === 'run_report').handler({ job: 'dream', status: 'ok', no_change: true, summary: 'Nothing changed' })
+  assert.equal(readState(w.home, w.env).deliveryReservation, undefined)
+  assert.ok(prepareDelivery(w.home, w.env, morning))
+})
+
+test('real CLI trailing context whitespace is normalized and retry recovers one ask', async () => {
+  const w = world()
+  enqueueDecision(w.home, { kind: 'repair', subject: 'Example', body: 'Review an example.' }, w.env, early)
+  const call = w.orca.call
+  let lose = true
+  w.orca.call = async args => {
+    const result = await call(args)
+    if (args[2] === 'set') {
+      for (const e of Object.values(w.orca.state.items).flat()) if (e.data.ask) e.data.ask.context += '\n  '
+      if (lose) { lose = false; throw new Error('lost response') }
+    }
+    return result
+  }
+  await assert.rejects(deliverInbox({ ...w, now: morning }), /lost response/)
+  assert.equal((await deliverInbox({ ...w, now: morning })).status, 'delivered')
+  assert.equal(w.orca.calls.filter(a => a[2] === 'set').length, 1)
+})

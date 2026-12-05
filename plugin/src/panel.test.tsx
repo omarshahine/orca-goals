@@ -148,3 +148,12 @@ test('a goal check-in row shows its own last run, a failed one, for a slug with 
   assert.ok(panel.find({ text: /ok 2026-11-29/ }))
   assert.deepEqual(panel.errors, [])
 })
+
+ test('missing delivery automation has actionable setup warning even with a current runtime', async () => {
+  const view = structuredClone(pendingBot)
+  view.bots[0].runtimeCompatible = true
+  view.bots[0].deliveryJobMissing = true
+  panel = await mount(panelModule, { host: mockHost({ requests: { 'mind.overview': () => view } }) })
+  assert.ok(panel.find({ type: 'Callout', label: 'Decision delivery needs setup' }))
+  assert.ok(panel.find({ text: /Run Enroll or reconcile bots to add/ }))
+})

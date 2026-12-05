@@ -57,7 +57,9 @@ export function enqueueDecision(home, input, env = process.env, now = new Date()
 export function enqueueLead(home, lead, env = process.env, now = new Date()) {
   if (lead?.status !== 'open' || typeof lead.id !== 'string' || typeof lead.statement !== 'string' || !lead.statement ||
       !['medium', 'high'].includes(lead.confidence) || !Array.isArray(lead.evidence) || !lead.evidence.length || !lead.evidence.every(e => typeof e === 'string')) return null
-  return enqueueDecision(home, { kind: 'lead', subject: lead.statement.slice(0, 200), body: `Possible standing goal: ${lead.statement}\n\nWhy: ${lead.evidence[0]}\n\nYes confirms the lead for discussion; it does not create or run a goal.`, source: { kind: 'lead', id: lead.id, snapshot: leadSnapshot(lead) } }, env, now)
+  const entry = enqueueDecision(home, { kind: 'lead', subject: lead.statement.slice(0, 200), body: `Possible standing goal: ${lead.statement}\n\nWhy: ${lead.evidence[0]}\n\nYes confirms the lead for discussion; it does not create or run a goal.`, source: { kind: 'lead', id: lead.id, snapshot: leadSnapshot(lead) } }, env, now)
+  if (lead.snoozeUntil > now.getTime()) updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], snoozeUntil: lead.snoozeUntil } } }), env)
+  return entry
 }
 
 export function enqueueProposal(home, path, key, env = process.env, now = new Date()) {
@@ -99,7 +101,7 @@ export function prepareDelivery(home, env = process.env, now = new Date()) {
     if (s.paused || sent(home, s, day) || (s.deliveryReservation?.until > now.getTime())) return s
     const inbox = { ...(s.inbox || {}) }
     for (const [id, entry] of Object.entries(inbox)) {
-      if (['pending', 'delivered'].includes(entry.status) && (!entry.snoozeUntil || entry.snoozeUntil <= now.getTime()) && !sourceCurrent(home, s, entry, env, now)) inbox[id] = { ...entry, status: 'stale' }
+      if (entry.status === 'pending' && (!entry.snoozeUntil || entry.snoozeUntil <= now.getTime()) && !sourceCurrent(home, s, entry, env, now)) inbox[id] = { ...entry, status: 'stale' }
     }
     const entry = Object.values(inbox).filter(e => e.status === 'pending' && (!e.snoozeUntil || e.snoozeUntil <= now.getTime()) && sourceCurrent(home, s, e, env, now))
       .sort(byPriority)[0]
@@ -116,6 +118,13 @@ function askFor(entry, botId) {
 }
 
 export async function deliverInbox({ home, bot, orca, env = process.env, now = new Date(), token = null }) {
+  // Consume authenticated owner decisions before considering refreshed lead snapshots.
+  for (const entry of Object.values(readState(home, env).inbox || {})) {
+    if (entry.status === 'delivered') {
+      try { await resolveDecision({ home, id: entry.id, orca, env, now }) }
+      catch (err) { if (!err.message.startsWith('the suggestion changed;')) throw err }
+    }
+  }
   seedLeadInbox(home, env, now)
   const reservation = token ? readState(home, env).deliveryReservation : prepareDelivery(home, env, now)
   if (!reservation || (token && reservation.token !== token) || !inWindow(now)) return { status: 'hold' }
@@ -161,10 +170,12 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
         updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], status: 'closed' } } }), env)
         return { status: 'closed', id: entry.id, item }
       }
+      if (!ask && entry.posting && shown.item?.version !== entry.posting.version) throw new Error('previous ask outcome unconfirmed; refusing to repost')
       if (!Number.isInteger(shown.item?.version)) throw new Error('item version unavailable; refusing an unguarded ask')
       state = readState(home, env)
       entry = state.inbox[entry.id]
       if (!sourceCurrent(home, state, entry, env, now) || state.deliveryReservation?.token !== token || state.paused || sent(home, state, localDate(now))) throw new Error('decision changed before delivery')
+      updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], posting: { version: shown.item.version, at: now.getTime() } } } }), env)
       await orca.call(['bot', 'item', 'set', String(item), '--expected-version', String(shown.item.version), '--status', 'needs-you', '--comment-file', file, '--ask', spec.question, ...spec.options.flatMap(option => ['--option', option])])
       events = await itemEvents(orca, item)
       ask = itemAsk(events, spec)
@@ -196,7 +207,9 @@ export async function resolveDecision({ home, id, orca, env = process.env, now =
   updateState(home, s => {
     const current = s.inbox?.[id]
     if (current?.status !== 'delivered' || current.askEvent !== entry.askEvent) throw new Error('decision changed while reading its answer')
-    if (!sourceCurrent(home, s, entry, env, now)) throw new Error('the suggestion changed; ask about the current version instead')
+    const lead = entry.source?.kind === 'lead' && s.leads?.[entry.source.id]
+    const identityDecision = lead && lead.status === 'open' && lead.statement === JSON.parse(entry.source.snapshot)[0] && ['No', 'Not now'].includes(answer.answer)
+    if (!identityDecision && !sourceCurrent(home, s, entry, env, now)) throw new Error('the suggestion changed; ask about the current version instead')
     const snooze = answer.answer === 'Not now'
     status = snooze ? 'snoozed' : ['No', 'Dismiss'].includes(answer.answer) ? 'rejected' : 'confirmed'
     const next = { ...s, inbox: { ...s.inbox, [id]: { ...current, status: snooze ? 'pending' : status, snoozeUntil: snooze ? now.getTime() + WEEK_MS : null, answer } } }

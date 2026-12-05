@@ -123,7 +123,7 @@ export function botOverview(bot, { env = process.env, now = new Date(), expected
   const today = localDate(now)
   const decisions = Object.values(state.inbox || {}).filter(e => ['pending', 'delivered'].includes(e.status) && !['lead', 'proposal'].includes(e.source?.kind))
     .map(e => ({ id: e.id, kind: e.kind, title: e.subject, status: e.status, item: e.item || null, snoozeUntil: e.snoozeUntil || null }))
-  const awaiting = leads.filter(l => !l.snoozed).length + proposals.length + goals.filter((g) => g.noItem).length + decisions.filter(e => !e.snoozeUntil || e.snoozeUntil <= now.getTime()).length
+  const awaiting = leads.filter(l => !l.snoozed).length + proposals.length + goals.filter((g) => g.noItem).length + decisions.filter(e => e.status === 'pending' && (!e.snoozeUntil || e.snoozeUntil <= now.getTime())).length
   return {
     bot,
     ok: true,
@@ -131,6 +131,7 @@ export function botOverview(bot, { env = process.env, now = new Date(), expected
     paused: state.paused === true,
     version: (readText(join(home, 'mind', 'VERSION'), '') || '').trim() || null,
     expectedRuntime,
+    deliveryJobMissing: enrolled && !jobsWithRuns(home, env).some(j => j.key === 'inbox-delivery'),
     runtimeCompatible: enrolled && expectedRuntime ? readText(join(home, 'mind/VERSION'), '').trim() === expectedRuntime : null,
     dream: latest ? { date: dreamDate, markdown: cap(latest.replace(/^<!--.*-->\n/, '')) } : null,
     studying: cap(readText(join(home, 'goals', 'STUDYING.md'), null)),

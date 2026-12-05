@@ -121,3 +121,5 @@ orca plugin check plugin
 ```
 
 See [the design](docs/design.md) for the data and approval model. Licensed under [MIT](LICENSE).
+
+The panel warns when an enrolled bot is missing the daytime delivery automation, even when its runtime is current. Run Enroll or reconcile bots once to finish setup after an update. Owner No and Not now decisions remain bound to lead identity across evidence refreshes; delivery consumes these authenticated answers before choosing another suggestion. Reports without a message never reserve a delivery slot.
