@@ -141,7 +141,7 @@ Prerequisites refer to topics in the same goal. Missing references and cycles ar
 
 Paused, closed and missing goal files are excluded from active review; their topic history remains readable. Topic tools never change GOAL.md or enable quiz. An owner edit to STUDYING.md is archived byte-for-byte and adopted as the next publication base, with the first proposed projection kept separately under `goals/hidden_files/learning/`. The next publication can continue; a deleted projection can regenerate. The durable ledger stays current, and publication health clears after recovery. A write whose topic revision committed but whose publication failed returns that committed revision with a publication warning, so callers do not retry a stale revision. Interrupted and overlapping publication recovers from the committed ledger. No jobs, schedules, permissions or enrollments are added by this upgrade.
 
-## Reflection and weekly skills
+## Reflection and skills
 
 Dream can send small cited deltas through `reflection_update`, alongside the existing `user_update` and `dream_write` Markdown tools. Claims retain their source dates and speakers. Repeated claims merge evidence instead of restamping the portrait; provisional interpretations expire after 14 days unless renewed (or use an explicit expiry within 90 days). Explicit cited owner corrections cannot be replaced by inferred claims. These classifications describe evidence and never authorize an action.
 
