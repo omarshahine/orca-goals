@@ -70,7 +70,7 @@ test('a superseded batch cannot move coverage for a later batch', () => {
   assert.throws(() => finishCoverage(w.home, 'dream', oldBatch.id, w.env), /superseded/)
 })
 
-test('source windows marked limited remain visible as history gaps after available chunks finish', () => {
+test('history gaps clear after available coverage catches up', () => {
   const w = fakeWorld()
   archiveSources(w.home, [{ ...sources()[1], limited: true }], w.env)
   const batch = prepareCoverage(w.home, 'dream', { sinceMs: 0, env: w.env })
@@ -78,7 +78,7 @@ test('source windows marked limited remain visible as history gaps after availab
   finishCoverage(w.home, 'dream', batch.id, w.env)
   const after = prepareCoverage(w.home, 'dream', { sinceMs: 0, env: w.env })
   assert.equal(after.chunks.length, 0)
-  assert.equal(after.gaps.length, 1)
+  assert.equal(after.gaps.length, 0)
 })
 
 test('digest tools require complete chunk reads before receipts and bind them to each job', async () => {
@@ -128,7 +128,9 @@ test('failed and incomplete reports cannot commit coverage or reserve a notifica
   }
   tools.run_report({ job: 'dream', status: 'failed', summary: 'No verified result', coverage_batch: batch.id })
   assert.equal(readState(w.home, w.env).coverage.jobs.dream.offsets[batch.chunks[0].source], undefined)
-  tools.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Processed', coverage_batch: batch.id })
+  assert.throws(() => tools.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Processed', coverage_batch: batch.id }), /consume every selected/)
+  for (const c of batch.chunks) { tools.digest_read({ job: 'dream', batch: batch.id, chunk: c.id }); tools.digest_consume({ job: 'dream', batch: batch.id, chunk: c.id }) }
+  tools.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Processed again', coverage_batch: batch.id })
   assert.equal(readState(w.home, w.env).coverage.jobs.dream.offsets[batch.chunks[0].source], batch.chunks[0].to)
 })
 
@@ -164,7 +166,8 @@ test('legacy reporting stays compatible while missing consumption receipts remai
   const second = await runPrecheck({ ...w, orca, job: 'dream', now: new Date(fresh + 3000) })
   assert.equal(second.run, true)
   assert.equal(second.reason, 'unconsumed coverage')
-  assert.equal(second.digest.coverage, first.digest.coverage)
+  assert.notEqual(second.digest.coverage, first.digest.coverage)
+  assert.equal(second.digest.messages, first.digest.messages)
   const batch = tools.digest_read({ job: 'dream' })
   for (const c of batch.chunks) {
     tools.digest_read({ job: 'dream', batch: batch.id, chunk: c.id })
@@ -254,4 +257,169 @@ test('explicit backfill extends a job baseline while preserving already complete
   const backfill = prepareCoverage(w.home, 'dream', { sinceMs: 0, extendHistory: true, env: w.env })
   assert.ok(backfill.chunks.length > 0)
   assert.ok(backfill.chunks.every(c => c.chat === 'old-chat'))
+})
+
+test('an exact 100-entry read is not a history gap unless Orca reports truncation', async () => {
+  const { collectFromOrca } = await import('../lib/digest.mjs')
+  const { fakeOrca } = await import('./helpers.mjs')
+  const id = 'aaaaaaaa-0000-4000-8000-000000000002'
+  const orca = fakeOrca({ chats: [{ id, title: 'Home', lastActivityAt: fresh }] })
+  orca.state.reads[id] = { entries: Array.from({ length: 100 }, (_, i) => ({ kind: 'message', role: 'user', text: `Available ${i}` })) }
+  const sessions = await collectFromOrca(orca, 'Testbot', 0, { fullText: true })
+  assert.equal(sessions[0].limited, false)
+})
+
+test('twenty-five growing windows keep archive bytes and coverage metadata bounded', async () => {
+  const { readdirSync, statSync } = await import('node:fs')
+  const { join } = await import('node:path')
+  const { readState } = await import('../lib/state.mjs')
+  const w = fakeWorld()
+  const limits = { maxSources: 8, maxBytes: 48000, maxBatches: 3, maxCollections: 8, keepMs: 14 * 86400000 }
+  for (let n = 1; n <= 25; n++) {
+    archiveSources(w.home, [{ id: 'growing', title: 'Growing chat', lastActivityAt: fresh + n, messages: Array.from({ length: n }, (_, i) => ({ at: old + i, role: 'user', text: `${i}: ${'x'.repeat(5000)}` })) }], w.env, 'dream', { now: fresh + n, limits })
+    prepareCoverage(w.home, 'dream', { sinceMs: 0, env: w.env, now: fresh + n, limits })
+  }
+  const dir = join(w.home, 'mind/coverage/sources')
+  const bytes = readdirSync(dir).reduce((n, file) => n + statSync(join(dir, file)).size, 0)
+  const coverage = readState(w.home, w.env).coverage
+  assert.ok(bytes <= 48000, `archive bytes ${bytes}`)
+  assert.ok(Object.keys(coverage.sources).length <= 8)
+  assert.ok(Object.keys(coverage.batches).length <= 3)
+  assert.ok(JSON.stringify(coverage).length < 30000)
+  assert.ok(coverage.retention.evictedMessages > 0)
+})
+
+test('a new MCP session cannot commit receipts from a failed session without rereading', async () => {
+  const { allTools } = await import('../lib/tools/index.mjs')
+  const w = fakeWorld()
+  archiveSources(w.home, [sources()[1]], w.env)
+  const batch = prepareCoverage(w.home, 'dream', { sinceMs: 0, env: w.env })
+  const make = () => Object.fromEntries(allTools({ ...w }).map(t => [t.name, t.handler]))
+  const first = make()
+  for (const c of batch.chunks) {
+    first.digest_read({ job: 'dream', batch: batch.id, chunk: c.id })
+    first.digest_consume({ job: 'dream', batch: batch.id, chunk: c.id })
+  }
+  assert.throws(() => make().run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Another session read nothing', coverage_batch: batch.id }), /consume|receipt/)
+  first.run_report({ job: 'dream', status: 'failed', summary: 'Processing failed using the legacy argument shape' })
+  const next = prepareCoverage(w.home, 'dream', { sinceMs: 0, env: w.env })
+  const second = make()
+  assert.throws(() => second.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Read nothing', coverage_batch: next.id }), /consume|receipt/)
+  for (const c of next.chunks) {
+    second.digest_read({ job: 'dream', batch: next.id, chunk: c.id })
+    second.digest_consume({ job: 'dream', batch: next.id, chunk: c.id })
+  }
+  assert.ok(second.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Read this session', coverage_batch: next.id }).report)
+})
+
+test('history gaps do not mask unread chunks, expire, and clear after a complete read', async () => {
+  const { activeCoverageGaps, maintainCoverage, COVERAGE_LIMITS } = await import('../lib/coverage.mjs')
+  const { readState, updateState } = await import('../lib/state.mjs')
+  const { jobHealth } = await import('../lib/health.mjs')
+  const w = fakeWorld()
+  archiveSources(w.home, [{ ...sources()[1], limited: true }], w.env)
+  const batch = prepareCoverage(w.home, 'dream', { sinceMs: 0, env: w.env })
+  updateState(w.home, s => ({ ...s, health: { dream: { status: 'ok', metrics: { coverageBatch: batch.id, historyGaps: 1 } } } }), w.env)
+  assert.equal(jobHealth(w.home, 'dream', null, w.env).status, 'unread_backlog')
+  const gap = Object.values(readState(w.home, w.env).coverage.gaps)[0]
+  assert.equal(activeCoverageGaps(readState(w.home, w.env), 'dream', gap.observedAt + COVERAGE_LIMITS.keepMs + 1).length, 0)
+  archiveSources(w.home, [{ ...sources()[1], limited: false }], w.env)
+  assert.equal(Object.keys(readState(w.home, w.env).coverage.gaps).length, 0)
+  for (const c of batch.chunks) consumeCoverageChunk(w.home, 'dream', batch.id, c.id, w.env)
+  finishCoverage(w.home, 'dream', batch.id, w.env)
+  assert.equal(jobHealth(w.home, 'dream', null, w.env).status, 'ok')
+  maintainCoverage(w.home, w.env, { now: Date.now() + COVERAGE_LIMITS.keepMs + 1 })
+  assert.equal(Object.keys(readState(w.home, w.env).coverage.sources).length, 0)
+})
+
+test('repeated short replies in a changed untimed window cannot inherit consumed identities', () => {
+  const w = fakeWorld()
+  archiveSources(w.home, [{ id: 'chat', title: 'Home', lastActivityAt: fresh, messages: [{ at: null, role: 'user', text: 'yes' }] }], w.env)
+  const first = prepareCoverage(w.home, 'dream', { sinceMs: 0, env: w.env })
+  for (const c of first.chunks) consumeCoverageChunk(w.home, 'dream', first.id, c.id, w.env)
+  finishCoverage(w.home, 'dream', first.id, w.env)
+  archiveSources(w.home, [{ id: 'chat', title: 'Home', lastActivityAt: fresh + 1, messages: [{ at: null, role: 'user', text: 'yes' }] }], w.env)
+  const next = prepareCoverage(w.home, 'dream', { sinceMs: 0, env: w.env })
+  assert.equal(next.chunks.length, 1)
+  assert.notEqual(next.chunks[0].source, first.chunks[0].source)
+})
+
+for (const damage of ['missing', 'corrupt']) test(`${damage} archived text is recollected without wedging later prechecks`, async () => {
+  const { allTools } = await import('../lib/tools/index.mjs')
+  const { fakeOrca, BOT_ID } = await import('./helpers.mjs')
+  const { writeFileSync } = await import('node:fs')
+  const { join } = await import('node:path')
+  const { readState } = await import('../lib/state.mjs')
+  const { writeInHome, removeInHome } = await import('../lib/files.mjs')
+  const { runPrecheck } = await import('../lib/precheck.mjs')
+  const w = fakeWorld()
+  writeFileSync(join(w.home, 'bot.json'), JSON.stringify({ id: BOT_ID, name: w.bot, agent: 'copilot' }))
+  const id = 'aaaaaaaa-0000-4000-8000-000000000003'
+  const orca = fakeOrca({ chats: [{ id, title: 'Home', lastActivityAt: fresh }] })
+  orca.state.reads[id] = { entries: [{ kind: 'message', role: 'user', text: 'Recover this text.' }] }
+  await runPrecheck({ ...w, orca, job: 'dream', now: new Date(fresh + 1000) })
+  const tools = Object.fromEntries(allTools({ ...w }).map(t => [t.name, t.handler]))
+  tools.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Legacy marker advanced' })
+  const source = Object.values(readState(w.home, w.env).coverage.sources)[0]
+  const path = `mind/coverage/sources/${source.archive}.json`
+  if (damage === 'missing') removeInHome(w.home, path, w.env)
+  else writeInHome(w.home, path, '{"text":"corrupted"}', w.env)
+  assert.equal((await runPrecheck({ ...w, orca, job: 'dream', now: new Date(fresh + 2000) })).run, true)
+  await runPrecheck({ ...w, orca, job: 'dream', now: new Date(fresh + 3000) })
+  const batch = tools.digest_read({ job: 'dream' })
+  assert.ok(batch.chunks.length)
+  assert.equal(tools.digest_read({ job: 'dream', batch: batch.id, chunk: batch.chunks[0].id }).text, 'Recover this text.')
+})
+
+test('unreferenced old snapshots are pruned without removing live message blobs', async () => {
+  const { existsSync } = await import('node:fs')
+  const { join } = await import('node:path')
+  const { writeInHome } = await import('../lib/files.mjs')
+  const { maintainCoverage } = await import('../lib/coverage.mjs')
+  const w = fakeWorld()
+  archiveSources(w.home, [sources()[1]], w.env)
+  const orphan = `mind/coverage/sources/${'0'.repeat(64)}.json`
+  writeInHome(w.home, orphan, '{"messages":[{"text":"old unreferenced snapshot"}]}', w.env)
+  maintainCoverage(w.home, w.env)
+  assert.equal(existsSync(join(w.home, orphan)), false)
+  const batch = prepareCoverage(w.home, 'dream', { sinceMs: 0, env: w.env })
+  assert.equal(readCoverageChunk(w.home, 'dream', batch.id, batch.chunks[0].id, w.env).text, sources()[1].messages[0].text)
+})
+
+test('a report that loses its coverage commit is labeled failed instead of processed', async () => {
+  const { allTools } = await import('../lib/tools/index.mjs')
+  const { fsOps } = await import('../lib/platform.mjs')
+  const { readFileSync, readdirSync } = await import('node:fs')
+  const { join } = await import('node:path')
+  const w = fakeWorld()
+  archiveSources(w.home, [sources()[1]], w.env)
+  const batch = prepareCoverage(w.home, 'dream', { sinceMs: 0, env: w.env })
+  const tools = Object.fromEntries(allTools({ ...w }).map(t => [t.name, t.handler]))
+  for (const c of batch.chunks) { tools.digest_read({ job: 'dream', batch: batch.id, chunk: c.id }); tools.digest_consume({ job: 'dream', batch: batch.id, chunk: c.id }) }
+  const rename = fsOps.rename
+  let once = true
+  fsOps.rename = (from, to) => {
+    const result = rename(from, to)
+    if (once && String(to).replaceAll('\\', '/').includes('/mind/reports/')) {
+      once = false
+      prepareCoverage(w.home, 'dream', { sinceMs: 0, env: w.env })
+    }
+    return result
+  }
+  try { assert.throws(() => tools.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Lost commit', coverage_batch: batch.id }), /superseded/) }
+  finally { fsOps.rename = rename }
+  const reports = readdirSync(join(w.home, 'mind/reports'))
+  const text = readFileSync(join(w.home, 'mind/reports', reports[0]), 'utf8')
+  assert.match(text, /status: failed/)
+  assert.match(text, /Uncommitted source coverage/)
+  assert.doesNotMatch(text, /## Processed source coverage/)
+})
+
+test('message deduplication preserves distinct UTF-16 strings with unpaired surrogate code units', async () => {
+  const { readState } = await import('../lib/state.mjs')
+  const w = fakeWorld()
+  archiveSources(w.home, [{ id: 'unicode', title: 'Unicode', lastActivityAt: fresh, messages: [{ at: old, role: 'user', text: '\ud800' }, { at: old + 1, role: 'user', text: '\udc00' }] }], w.env)
+  const batch = prepareCoverage(w.home, 'dream', { sinceMs: 0, env: w.env })
+  assert.equal(new Set(Object.values(readState(w.home, w.env).coverage.sources).map(s => s.archive)).size, 2)
+  assert.deepEqual(new Set(batch.chunks.map(c => readCoverageChunk(w.home, 'dream', batch.id, c.id, w.env).text)), new Set(['\ud800', '\udc00']))
 })

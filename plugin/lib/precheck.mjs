@@ -3,7 +3,7 @@
 import { join } from 'node:path'
 import { collect, collectFromOrca, readBudget, readConcurrency, prune } from './digest.mjs'
 import { appendInHome, botAgentOf, readJson, readText, writeInHome } from './files.mjs'
-import { hasPendingCoverage, writeCoverageDigest } from './coverage.mjs'
+import { hasPendingCoverage, maintainCoverage, writeCoverageDigest } from './coverage.mjs'
 import { writeMirrors } from './mirror.mjs'
 import { JOB_PREFIX } from './paths.mjs'
 import { readState, updateState } from './state.mjs'
@@ -83,6 +83,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   const started = clock()
   const botId = botIdOf(home)
   if (!botId) throw new Error('bot.json has no id')
+  if (readState(home, env).coverage) maintainCoverage(home, env)
   const state = readState(home, env)
   if (state.paused && !force) return { run: false, reason: 'paused' }
 
@@ -135,6 +136,8 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   // Keep an existing boundary marker eligible during migration; archived
   // snapshots and range receipts supersede its old whole-chat skip list.
   if (agent !== 'claude' && readAt && readAt.at === watermark + 1) since = watermark
+  const recoveries = Object.values(state.coverage?.recovery || {}).filter(g => !g.onlyJob || g.onlyJob === job)
+  for (const recovery of recoveries) if (typeof recovery.at === 'number') since = Math.min(since, recovery.at - 1)
   if (backfill) since = backfill.sinceMs
   // After a backfill only the chats past it are read; its digest has the rest.
   if (bf) since = Math.max(watermark, bf.pending)
@@ -158,7 +161,9 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   // so skip and try again next time (the watermark stays).
   if (sessions && sessions.deferred && sessions.readCount === 0 && !bf && !pendingCoverage) return { run: false, reason: `read budget spent, ${sessions.deferred} chat(s) unread`, mirrors, sessions: sessionMetrics }
   const available = sessions || collect(home, since, env, { fullText: true })
-  if (bf && !state.coverage?.jobs?.[job]) available.push({ id: `legacy-backfill-${job}`, kind: 'legacy-digest', reference: `digest:backfill-${job}`, onlyJob: job, title: 'Legacy pending backfill (unverified provenance)', archiveTime: bf.at || now.getTime(), limited: true, messages: [{ at: null, role: 'context', text: bf.text }] })
+  const legacyRecovery = recoveries.find(g => g.reference === `digest:backfill-${job}`)
+  const legacyText = bf?.text || (legacyRecovery ? readText(join(home, backfillRel(job)), null) : null)
+  if ((bf && !state.coverage?.jobs?.[job] || legacyRecovery) && legacyText) available.push({ id: `legacy-backfill-${job}`, kind: 'legacy-digest', reference: `digest:backfill-${job}`, onlyJob: job, title: 'Legacy pending backfill (unverified provenance)', archiveTime: bf?.at || now.getTime(), limited: true, messages: [{ at: null, role: 'context', text: legacyText }] })
   const digest = writeCoverageDigest(home, job, since, { now, env, name: OWN_DIGEST.has(job) ? job : null, extendHistory: Boolean(backfill), source: agent === 'claude' ? 'transcripts' : 'orca', sessions: available })
   prune(home, now, env)
   // Legacy watermarks describe collection only. Unread or deferred chats

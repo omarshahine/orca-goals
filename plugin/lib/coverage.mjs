@@ -1,10 +1,12 @@
 // Available source text and per-job consumption are separate durable records.
-import { createHash } from 'node:crypto'
+import { readdirSync, statSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
-import { readJson, writeInHome } from './files.mjs'
+import { readJson, removeInHome, writeInHome } from './files.mjs'
 import { localDate } from './paths.mjs'
 import { readState, updateState } from './state.mjs'
 const digest = text => createHash('sha256').update(text).digest('hex')
+export const COVERAGE_LIMITS = { maxSources: 2048, maxBytes: 32 * 1024 * 1024, maxBatches: 16, maxCollections: 4096, keepMs: 14 * 86400000 }
 const JOBS = new Set(['dream', 'study', 'skill-review'])
 function jobName(job) { if (!JOBS.has(job)) throw new Error('unknown coverage job'); return job }
 const sourcePath = id => `mind/coverage/sources/${id}.json`
@@ -18,18 +20,86 @@ function provenance(message, session) {
   return message.role === 'user' ? 'human-request' : 'unknown-context'
 }
 
-export function archiveSources(home, sessions, env = process.env, job = null) {
+function inScope(source, job, progress) {
+  return source.onlyJob ? source.onlyJob === job : source.at > (progress?.since ?? 0)
+}
+function boundedCoverage(coverage, now, limits) {
+  const sources = {}
+  const archives = new Set()
+  let bytes = 0
+  let evictedMessages = 0
+  let evictedBytes = 0
+  let count = 0
+  const ordered = Object.values(coverage.sources || {}).sort((a, b) => b.at - a.at || b.order - a.order || a.id.localeCompare(b.id))
+  for (const source of ordered) {
+    const size = archives.has(source.archive) ? 0 : source.bytes || source.length * 4 + 64
+    if (now - (source.retainedAt ?? now) > limits.keepMs || count >= limits.maxSources || bytes + size > limits.maxBytes) {
+      const jobs = Object.entries(coverage.jobs || {})
+      if (!jobs.length || (source.capturedFor && !coverage.jobs?.[source.capturedFor]) || jobs.some(([job, progress]) => inScope(source, job, progress) && (progress.offsets[source.id] || 0) < source.length)) { evictedMessages++; evictedBytes += size }
+      continue
+    }
+    sources[source.id] = source
+    count++
+    archives.add(source.archive)
+    bytes += size
+  }
+  const pending = new Set(Object.values(coverage.jobs || {}).map(j => j.pending))
+  const batches = Object.fromEntries(Object.values(coverage.batches || {}).filter(b => now - b.createdAt <= limits.keepMs && b.chunks.every(c => sources[c.source])).sort((a, b) => Number(pending.has(b.id)) - Number(pending.has(a.id)) || b.createdAt - a.createdAt).slice(0, limits.maxBatches).map(b => [b.id, b]))
+  const jobs = Object.fromEntries(Object.entries(coverage.jobs || {}).map(([job, progress]) => [job, { ...progress, offsets: Object.fromEntries(Object.entries(progress.offsets || {}).filter(([id]) => sources[id])), pending: batches[progress.pending] ? progress.pending : null }]))
+  const receipts = Object.fromEntries(Object.entries(coverage.receipts || {}).map(([job, values]) => [job, Object.fromEntries(Object.entries(values).filter(([, receipt]) => receipt && batches[receipt.batch] && !batches[receipt.batch].finished))]))
+  const collections = Object.fromEntries(Object.entries(coverage.collections || {}).map(([job, values]) => [job, Object.fromEntries(Object.entries(values).sort((a, b) => b[1] - a[1]).slice(0, limits.maxCollections))]))
+  const gaps = Object.fromEntries(Object.entries(coverage.gaps || {}).filter(([, gap]) => now - (gap.observedAt ?? gap.at ?? 0) <= limits.keepMs).sort((a, b) => b[1].observedAt - a[1].observedAt).slice(0, limits.maxCollections))
+  const recovery = Object.fromEntries(Object.entries(coverage.recovery || {}).filter(([, g]) => now - (g.observedAt ?? g.at ?? 0) <= limits.keepMs).slice(-limits.maxCollections))
+  const retention = evictedMessages ? { evictedMessages: (coverage.retention?.evictedMessages || 0) + evictedMessages, evictedBytes: (coverage.retention?.evictedBytes || 0) + evictedBytes, at: now } : coverage.retention
+  return { ...coverage, sources, jobs, batches, receipts, collections, gaps, recovery, retention, archiveBytes: bytes }
+}
+function collectGarbage(home, env) {
+  const referenced = new Set(Object.values(readState(home, env).coverage?.sources || {}).map(s => s.archive))
+  let files = []
+  try { files = readdirSync(join(home, 'mind/coverage/sources')) } catch { return }
+  for (const file of files) {
+    if (/^[a-f0-9]{64}\.json\.tmp-[0-9-]+$/.test(file)) {
+      try { if (Date.now() - statSync(join(home, 'mind/coverage/sources', file)).mtimeMs > 3600000) removeInHome(home, `mind/coverage/sources/${file}`, env) } catch {}
+      continue
+    }
+    if (/^[a-f0-9]{64}\.json$/.test(file) && !referenced.has(file.slice(0, -5))) {
+      // Recheck live references before removing an immutable plugin-owned blob.
+      if (!Object.values(readState(home, env).coverage?.sources || {}).some(s => s.archive === file.slice(0, -5))) removeInHome(home, `mind/coverage/sources/${file}`, env)
+    }
+  }
+}
+export function maintainCoverage(home, env = process.env, { now = Date.now(), limits = COVERAGE_LIMITS } = {}) {
+  updateState(home, s => {
+    const coverage = s.coverage || {}
+    const sources = Object.fromEntries(Object.entries(coverage.sources || {}).map(([id, source]) => {
+      if (!source.bytes && /^[a-f0-9]{64}$/.test(source.archive)) {
+        try { source = { ...source, bytes: statSync(join(home, sourcePath(source.archive))).size } } catch {}
+      }
+      return [id, source]
+    }))
+    return { ...s, coverage: boundedCoverage({ ...coverage, sources }, now, limits) }
+  }, env)
+  collectGarbage(home, env)
+}
+
+export function archiveSources(home, sessions, env = process.env, job = null, { now = Date.now(), limits = COVERAGE_LIMITS } = {}) {
   if (job !== null) jobName(job)
+  collectGarbage(home, env)
+  const previous = readState(home, env).coverage || {}
   const entries = {}
+  const bodies = new Map()
   const gaps = {}
+  const completed = new Set()
   for (const session of sessions) {
-    if (session.limited) gaps[session.id] = { chat: session.id, reference: session.reference || `chat:${session.id}`, onlyJob: session.onlyJob || null, at: session.lastActivityAt || session.archiveTime, reason: 'Orca reported limited history or reached its read bound; coverage of older entries is unknown.' }
+    if (session.limited) gaps[session.id] = { chat: session.id, reference: session.reference || `chat:${session.id}`, onlyJob: session.onlyJob || null, at: session.lastActivityAt || session.archiveTime, observedAt: now, reason: 'Orca reported that this history read was truncated.' }
+    else completed.add(session.id)
     const occurrences = new Map()
-    const messages = []
-    const metadata = []
     for (const [order, message] of session.messages.entries()) {
       if (typeof message.text !== 'string' || !message.text) continue
-      const identity = digest(JSON.stringify([session.id, message.role, message.at ?? null, message.text]))
+      // Without event IDs, conservatively replay short repeated replies in a
+      // changed window rather than silently inheriting an older reply's receipt.
+      const window = message.at == null && message.text.length <= 256 ? session.lastActivityAt || session.archiveTime || null : null
+      const identity = digest(JSON.stringify([session.id, message.role, message.at ?? null, window, message.text]))
       const occurrence = occurrences.get(identity) || 0
       occurrences.set(identity, occurrence + 1)
       const id = digest(`${identity}:${occurrence}`)
@@ -37,31 +107,54 @@ export function archiveSources(home, sessions, env = process.env, job = null) {
       const activityAt = Number.isFinite(session.lastActivityAt) ? session.lastActivityAt : null
       const archiveAt = Number.isFinite(session.archiveTime) ? session.archiveTime : null
       const timeBasis = eventAt !== null ? 'message-time' : activityAt !== null ? 'chat-activity' : 'archive-time'
-      const item = { id, role: message.role, provenance: provenance(message, session), at: eventAt ?? activityAt ?? archiveAt ?? 0, eventAt, activityAt, archiveAt, timeBasis, text: message.text }
-      metadata.push({ id, chat: session.kind === 'legacy-digest' ? null : session.id, reference: session.reference || `chat:${session.id}`, onlyJob: session.onlyJob || null, at: item.at, timeBasis, order, length: message.text.length, provenance: item.provenance, hash: digest(message.text), index: messages.length })
-      messages.push(item)
+      const body = JSON.stringify({ text: message.text }) + '\n'
+      const archive = digest(JSON.stringify(message.text))
+      bodies.set(archive, body)
+      entries[id] = { id, title: typeof session.title === 'string' ? session.title.slice(0, 240) : null, role: message.role, chat: session.kind === 'legacy-digest' ? null : session.id, reference: session.reference || `chat:${session.id}`, onlyJob: session.onlyJob || null, capturedFor: job, at: eventAt ?? activityAt ?? archiveAt ?? 0, eventAt, activityAt, archiveAt, timeBasis, order, length: message.text.length, provenance: provenance(message, session), hash: archive, hashEncoding: 'json-string', archive, bytes: Buffer.byteLength(body), retainedAt: previous.sources?.[id]?.retainedAt ?? now }
     }
-    const snapshot = JSON.stringify({ chat: session.id, title: session.title, messages })
-    const archive = digest(snapshot)
-    if (messages.length) writeInHome(home, sourcePath(archive), snapshot + '\n', env)
-    for (const item of metadata) entries[item.id] = { ...item, archive }
   }
-  const collected = sessions.collected || sessions.map(s => ({ chat: s.id, activity: s.lastActivityAt || s.messages.reduce((at, m) => Math.max(at, m.at || 0), 0) }))
-  for (const c of collected) if (c.limited) gaps[c.chat] = { chat: c.chat, at: c.activity, reason: 'Orca reported limited history or reached its read bound; coverage of older entries is unknown.' }
+  const collected = sessions.collected || sessions.map(s => ({ chat: s.id, activity: s.lastActivityAt || s.messages.reduce((at, m) => Math.max(at, m.at || 0), 0), limited: s.limited === true }))
+  for (const c of collected) {
+    if (c.limited) gaps[c.chat] = { chat: c.chat, at: c.activity, observedAt: now, reason: 'Orca reported that this history read was truncated.' }
+    else completed.add(c.chat)
+  }
+  const accepted = boundedCoverage({ ...previous, sources: { ...(previous.sources || {}), ...entries } }, now, limits)
+  for (const source of Object.values(accepted.sources)) if (bodies.has(source.archive)) writeInHome(home, sourcePath(source.archive), bodies.get(source.archive), env)
   updateState(home, s => {
     const coverage = s.coverage || {}
     const collections = { ...(coverage.collections || {}) }
     if (job) collections[job] = { ...(collections[job] || {}), ...Object.fromEntries(collected.map(c => [c.chat, c.activity])) }
-    return { ...s, coverage: { ...coverage, sources: { ...(coverage.sources || {}), ...entries }, gaps: { ...(coverage.gaps || {}), ...gaps }, collections } }
+    const nextGaps = { ...(coverage.gaps || {}), ...gaps }
+    const recovery = { ...(coverage.recovery || {}) }
+    for (const chat of completed) delete nextGaps[chat]
+    for (const c of collected) delete recovery[c.chat]
+    for (const session of sessions) { delete recovery[session.id]; if (session.reference) delete recovery[session.reference] }
+    const retained = Object.fromEntries(Object.entries(entries).filter(([id]) => accepted.sources[id]))
+    const result = boundedCoverage({ ...coverage, sources: { ...(coverage.sources || {}), ...retained }, gaps: nextGaps, collections, recovery }, now, limits)
+    const discarded = Object.values(entries).filter(source => !accepted.sources[source.id])
+    if (discarded.length) result.retention = { evictedMessages: (result.retention?.evictedMessages || 0) + discarded.length, evictedBytes: (result.retention?.evictedBytes || 0) + discarded.reduce((n, source) => n + source.bytes, 0), at: now }
+    return { ...s, coverage: result }
   }, env)
+  collectGarbage(home, env)
 }
 
 function sourceText(home, metadata) {
-  const snapshot = readJson(join(home, sourcePath(metadata.archive)), null)
-  const source = snapshot?.messages?.[metadata.index]
-  if (!source || source.id !== metadata.id || typeof source.text !== 'string' || digest(source.text) !== metadata.hash) throw new Error('coverage source is missing or changed')
-  return { ...source, title: snapshot.title }
+  if (!metadata || !/^[a-f0-9]{64}$/.test(metadata.archive)) throw new Error('coverage source is missing or changed')
+  const blob = readJson(join(home, sourcePath(metadata.archive)), null)
+  const source = typeof blob?.text === 'string' ? { ...metadata, text: blob.text } : blob?.messages?.[metadata.index]
+  if (!source || typeof source.text !== 'string' || (metadata.hashEncoding === 'json-string' ? digest(JSON.stringify(source.text)) : digest(source.text)) !== metadata.hash) throw new Error('coverage source is missing or changed')
+  return { ...source, title: metadata.title || blob?.title }
 }
+export function activeCoverageGaps(state, job, now = Date.now()) {
+  const coverage = state.coverage || {}
+  const progress = coverage.jobs?.[job]
+  const sources = Object.values(coverage.sources || {})
+  const gaps = Object.values(coverage.gaps || {}).filter(g => (!g.onlyJob || g.onlyJob === job) && now - (g.observedAt ?? g.at ?? 0) <= COVERAGE_LIMITS.keepMs && sources.some(source => (source.chat === g.chat || source.reference === g.reference) && inScope(source, job, progress) && (progress?.offsets?.[source.id] || 0) < source.length))
+  for (const gap of Object.values(coverage.recovery || {})) if ((!gap.onlyJob || gap.onlyJob === job) && now - (gap.observedAt ?? gap.at ?? 0) <= COVERAGE_LIMITS.keepMs) gaps.push(gap)
+  if (coverage.retention?.at && now - coverage.retention.at <= COVERAGE_LIMITS.keepMs) gaps.push({ reference: 'coverage:retention', reason: `${coverage.retention.evictedMessages} source record(s) expired or exceeded the cache retention limits; unavailable ranges were not marked processed.` })
+  return gaps
+}
+
 function remaining(sources, offsets) {
   const pending = sources.filter(s => (offsets[s.id] || 0) < s.length)
   const oldest = pending.reduce((first, source) => first === null || source.at < first.at ? source : first, null)
@@ -84,12 +177,13 @@ function fairSources(sources, newest) {
   return result
 }
 
-export function prepareCoverage(home, job, { sinceMs = 0, env = process.env, maxChunks = 16, chunkSize = 4000, extendHistory = false } = {}) {
+export function prepareCoverage(home, job, { sinceMs = 0, env = process.env, maxChunks = 16, chunkSize = 4000, extendHistory = false, now = Date.now(), limits = COVERAGE_LIMITS } = {}) {
   jobName(job)
   if (!Number.isInteger(maxChunks) || maxChunks < 1 || maxChunks > 64 || !Number.isInteger(chunkSize) || chunkSize < 256 || chunkSize > 16000) throw new Error('invalid coverage chunk budget')
+  maintainCoverage(home, env, { now, limits })
   let batch
   updateState(home, s => {
-    const coverage = s.coverage || {}
+    const coverage = { ...(s.coverage || {}), sources: { ...(s.coverage?.sources || {}) }, collections: { ...(s.coverage?.collections || {}) }, recovery: { ...(s.coverage?.recovery || {}) } }
     const previous = { ...(coverage.jobs?.[job] || { since: sinceMs, revision: 0, offsets: {} }) }
     if (extendHistory) previous.since = Math.min(previous.since, sinceMs)
     const sources = Object.values(coverage.sources || {}).filter(source => (source.onlyJob ? source.onlyJob === job : source.at > previous.since) && (previous.offsets[source.id] || 0) < source.length)
@@ -112,16 +206,30 @@ export function prepareCoverage(home, job, { sinceMs = 0, env = process.env, max
       else oldIndex = index
       const from = offsets[chosen.id] || 0
       let to = Math.min(chosen.length, from + chunkSize)
-      const text = sourceText(home, chosen).text
+      let text
+      try { text = sourceText(home, chosen).text }
+      catch {
+        const chat = chosen.chat || chosen.reference
+        coverage.recovery[chat] = { chat: chosen.chat, reference: chosen.reference, onlyJob: chosen.onlyJob, at: chosen.at, observedAt: now, reason: 'Archived text is missing or corrupt; recollection is pending.' }
+        delete coverage.sources[chosen.id]
+        for (const name of Object.keys(coverage.collections)) {
+          coverage.collections[name] = { ...coverage.collections[name] }
+          delete coverage.collections[name][chat]
+        }
+        chosen.length = 0
+        i--
+        continue
+      }
       if (to < text.length && /[\uD800-\uDBFF]/.test(text[to - 1])) to--
       const id = digest(`${job}:${chosen.id}:${from}:${to}`)
       chunks.push({ id, source: chosen.id, from, to, at: chosen.at, timeBasis: chosen.timeBasis, provenance: chosen.provenance, chat: chosen.chat, reference: chosen.reference })
       offsets[chosen.id] = to
     }
-    const id = digest(JSON.stringify([job, previous.revision, chunks.map(c => c.id)]))
-    batch = { id, job, revision: previous.revision, chunks, gaps: Object.values(coverage.gaps || {}).filter(g => typeof g.at !== 'number' || g.at > previous.since).filter(g => !g.onlyJob || g.onlyJob === job), backlog: remaining(sources, offsets), available: remaining(sources, previous.offsets), createdAt: Date.now() }
-    return { ...s, coverage: { ...coverage, jobs: { ...(coverage.jobs || {}), [job]: { ...previous, pending: id } }, batches: { ...(coverage.batches || {}), [id]: coverage.batches?.[id] || batch } } }
+    const id = digest(JSON.stringify([job, previous.revision, chunks.map(c => c.id), randomUUID()]))
+    batch = { id, job, revision: previous.revision, chunks, gaps: activeCoverageGaps({ ...s, coverage: { ...coverage, jobs: { ...coverage.jobs, [job]: previous } } }, job, now), backlog: remaining(sources, offsets), available: remaining(sources, previous.offsets), createdAt: now }
+    return { ...s, coverage: boundedCoverage({ ...coverage, jobs: { ...(coverage.jobs || {}), [job]: { ...previous, pending: id } }, receipts: { ...(coverage.receipts || {}), [job]: {} }, batches: { ...(coverage.batches || {}), [id]: batch } }, now, limits) }
   }, env)
+  collectGarbage(home, env)
   return batch
 }
 
@@ -141,21 +249,23 @@ export function readCoverageChunk(home, job, batchId, chunkId, env = process.env
   const source = sourceText(home, metadata)
   return { ...chunk, batch: batch.id, title: source.title, eventAt: source.eventAt, activityAt: source.activityAt, archiveAt: source.archiveAt, text: source.text.slice(chunk.from, chunk.to), units: 'UTF-16 string offsets' }
 }
-export function consumeCoverageChunk(home, job, batchId, chunkId, env = process.env) {
+export function consumeCoverageChunk(home, job, batchId, chunkId, env = process.env, owner = 'library') {
   const batch = coverageBatch(home, job, batchId, env)
+  if (batch.finished) return { batch: batch.id, chunk: chunkId, consumed: true }
+  if (readState(home, env).coverage.jobs[job].pending !== batch.id) throw new Error('coverage batch was superseded')
   if (!batch.chunks.some(c => c.id === chunkId)) throw new Error('chunk is not in this job batch')
-  updateState(home, s => ({ ...s, coverage: { ...s.coverage, receipts: { ...(s.coverage.receipts || {}), [job]: { ...(s.coverage.receipts?.[job] || {}), [chunkId]: true } } } }), env)
+  updateState(home, s => ({ ...s, coverage: { ...s.coverage, receipts: { ...(s.coverage.receipts || {}), [job]: { ...(s.coverage.receipts?.[job] || {}), [chunkId]: { owner, batch: batchId } } } } }), env)
   return { batch: batch.id, chunk: chunkId, consumed: true }
 }
-export function finishCoverageState(s, job, batchId) {
+export function finishCoverageState(s, job, batchId, owner = 'library') {
   const coverage = s.coverage
   const batch = coverage?.batches?.[batchId]
   if (!batch || batch.job !== job) throw new Error('no matching coverage batch')
   if (batch.finished) return { state: s, complete: true, advanced: false }
-  if (batch.chunks.some(c => !coverage.receipts?.[job]?.[c.id])) return { state: s, complete: false }
   const current = coverage.jobs[job]
   if (current.pending !== batchId) throw new Error('coverage batch was superseded; read the current batch')
   if (batch.revision !== current.revision) throw new Error('coverage batch is stale; read the current batch')
+  if (batch.chunks.some(c => coverage.receipts?.[job]?.[c.id]?.owner !== owner || coverage.receipts[job][c.id].batch !== batchId)) return { state: s, complete: false }
   const offsets = { ...current.offsets }
   for (const chunk of batch.chunks) {
     if ((offsets[chunk.source] || 0) !== chunk.from) throw new Error('noncontiguous coverage receipt')
@@ -163,9 +273,9 @@ export function finishCoverageState(s, job, batchId) {
   }
   return { complete: true, advanced: true, state: { ...s, coverage: { ...coverage, jobs: { ...coverage.jobs, [job]: { ...current, revision: current.revision + 1, offsets, pending: current.pending === batchId ? null : current.pending } }, batches: { ...coverage.batches, [batchId]: { ...batch, finished: true } } } } }
 }
-export function finishCoverage(home, job, batchId, env = process.env) {
+export function finishCoverage(home, job, batchId, env = process.env, owner = 'library') {
   let complete = false
-  updateState(home, s => { const result = finishCoverageState(s, job, batchId); complete = result.complete; return result.state }, env)
+  updateState(home, s => { const result = finishCoverageState(s, job, batchId, owner); complete = result.complete; return result.state }, env)
   return { complete }
 }
 
@@ -196,5 +306,6 @@ export function hasPendingCoverage(home, job, env = process.env) {
   const coverage = readState(home, env).coverage
   const progress = coverage?.jobs?.[job]
   if (!progress) return false
+  if (Object.values(coverage.recovery || {}).some(g => !g.onlyJob || g.onlyJob === job)) return true
   return Object.values(coverage.sources || {}).some(source => (source.onlyJob ? source.onlyJob === job : source.at > progress.since) && (progress.offsets[source.id] || 0) < source.length)
 }

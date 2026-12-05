@@ -20,7 +20,7 @@ export function coverageTools({ home, env = process.env, session = {} }) {
       inputSchema: { type: 'object', properties: { job: { type: 'string', enum: ['dream', 'study', 'skill-review'] }, batch: { type: 'string' }, chunk: { type: 'string' } }, required: ['job', 'batch', 'chunk'] },
       handler: ({ job, batch, chunk }) => {
         if (!session.readChunks.has(`${job}:${batch}:${chunk}`)) throw new Error('read this complete chunk with digest_read in this session before consuming it')
-        return consumeCoverageChunk(home, job, batch, chunk, env)
+        return consumeCoverageChunk(home, job, batch, chunk, env, session.coverageOwner)
       },
     },
   ]

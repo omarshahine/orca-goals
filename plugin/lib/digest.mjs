@@ -239,12 +239,12 @@ export async function collectFromOrca(
     readCount++
     const r = res.r
     const entries = r && Array.isArray(r.entries) ? r.entries : []
-    collected.push({ chat: c.id, activity: c.lastActivityAt, limited: r?.limited === true || (r?.limited !== false && entries.length >= limit) })
+    collected.push({ chat: c.id, activity: c.lastActivityAt, limited: r?.limited === true })
     const messages = entries
       .filter((e) => e && e.kind === 'message' && (e.role === 'user' || e.role === 'assistant') && typeof e.text === 'string' && e.text.trim())
       .map((e) => ({ at: null, role: e.role, text: fullText ? e.text : cut(e.text.trim()) }))
     if (messages.length === 0) continue
-    sessions.push({ id: c.id, title: typeof c.title === 'string' ? c.title : null, lastActivityAt: c.lastActivityAt, messages, limited: r?.limited === true || (r?.limited !== false && entries.length >= limit), automationPrompt: automationOf(c.title, automations)?.prompt || null })
+    sessions.push({ id: c.id, title: typeof c.title === 'string' ? c.title : null, lastActivityAt: c.lastActivityAt, messages, limited: r?.limited === true, automationPrompt: automationOf(c.title, automations)?.prompt || null })
   }
   // Oldest first; chats with the same last activity in id order, so a cut
   // falls at the same place in a group every time and skip moves past it.

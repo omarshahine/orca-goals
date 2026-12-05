@@ -3,6 +3,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { readText } from './files.mjs'
+import { activeCoverageGaps } from './coverage.mjs'
 import { readState, updateState } from './state.mjs'
 
 export const healthKey = (job, goal) => goal ? `${job} ${goal}` : job
@@ -78,10 +79,10 @@ export function jobHealth(home, key, run = null, env = process.env, now = Date.n
   if (facts?.status === 'prechecking' && now - facts.started > 60000) return { ...facts, status: 'timeout', reason: 'Precheck did not finish within one minute' }
   if (['ok', 'no_change', 'quiet_skip'].includes(facts?.status)) {
     if (facts.metrics?.skipped) return { ...facts, status: 'source_failure', reason: `${facts.metrics.skipped} chat(s) could not be read; ${facts.reason || ''}` }
-    if (facts.metrics?.historyGaps) return { ...facts, status: 'history_gap', reason: 'Orca returned a limited history window; coverage of older entries is unknown' }
     const batch = facts.metrics?.coverageBatch && readState(home, env).coverage?.batches?.[facts.metrics.coverageBatch]
     if (batch?.chunks.length && !batch.finished) return { ...facts, status: 'unread_backlog', reason: 'Digest chunks were collected but have no completed consumption receipt' }
     if (facts.metrics?.deferred || facts.metrics?.omittedFrom) return { ...facts, status: 'unread_backlog', reason: `Unread input remains; ${facts.reason || ''}` }
+    if (activeCoverageGaps(readState(home, env), key, now).length) return { ...facts, status: 'history_gap', reason: 'Source history or retained cache coverage is incomplete' }
   }
   return facts
 }

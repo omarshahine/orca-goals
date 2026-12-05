@@ -144,7 +144,11 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       str(summary, 'summary', 20000)
       if (typeof no_change !== 'boolean') throw new Error('no_change must be boolean')
       const verified = status === 'ok' && completionCheck(home, job, goal, no_change, env)
-      if (status === 'ok' && coverage_batch && !finishCoverageState(readState(home, env), job, coverage_batch).complete) throw new Error('read and consume every selected digest chunk before reporting this coverage batch complete')
+      if (status === 'ok' && coverage_batch && !finishCoverageState(readState(home, env), job, coverage_batch, session.coverageOwner).complete) throw new Error('read and consume every selected digest chunk before reporting this coverage batch complete')
+      if (status !== 'ok') {
+        for (const key of session.readChunks || []) if (key.startsWith(`${job}:`)) session.readChunks.delete(key)
+        updateState(home, s => s.coverage ? ({ ...s, coverage: { ...s.coverage, receipts: { ...(s.coverage.receipts || {}), [job]: Object.fromEntries(Object.entries(s.coverage.receipts?.[job] || {}).filter(([, r]) => r.owner !== session.coverageOwner)) } } }) : s, env)
+      }
       const now = clock()
       const d = today(now)
       const forgets = (Array.isArray(forget) ? forget : []).filter((f) => typeof f === 'string' && f.trim()).map((f) => displayCommand(['bot', 'memory', 'forget', '--fact', f.trim(), '--bot', bot]))
@@ -189,33 +193,38 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       if (top > 0) rel = `${base}~${top + 1}.md`
       for (let i = top + 2; existsSync(resolveWritable(home, rel, env)); i++) rel = `${base}~${i}.md`
       writeInHome(home, rel, lines.join('\n'), env)
-      updateState(
-        home,
-        (s) => {
-          let next = { ...s, watermarks: { ...s.watermarks }, pendingActivity: { ...s.pendingActivity } }
-          let advanceLegacy = true
-          if (status === 'ok' && coverage_batch) {
-            const result = finishCoverageState(next, job, coverage_batch)
-            if (!result.complete) throw new Error('read and consume every selected digest chunk before reporting this coverage batch complete')
-            next = result.state
-            advanceLegacy = result.advanced
-          }
-          if (status === 'ok' && advanceLegacy && next.pendingActivity[job]) {
-            next.watermarks[job] = Math.max(next.watermarks[job] || 0, next.pendingActivity[job])
-            delete next.pendingActivity[job]
-            // Which chats at the watermark's edge this run already read
-            // (precheck's pendingRead), so the next digest skips them.
-            const pr = (s.pendingRead || {})[job] || null
-            next.readAt = { ...(s.readAt || {}), [job]: pr }
-            next.pendingRead = { ...(s.pendingRead || {}) }
-            delete next.pendingRead[job]
-          }
-          const key = healthKey(job, goal)
-          const healthStatus = status !== 'ok' ? status : verified || (no_change ? 'no_change' : 'unverified')
-          return pruneClosedGoalHealth({ ...next, health: { ...(next.health || {}), [key]: { ...(next.health?.[key] || { started: now.getTime() }), finished: now.getTime(), status: healthStatus, reason: summary.trim(), report: rel, retries: session.toolErrors || 0 } } })
-        },
-        env,
-      )
+      try {
+        updateState(
+          home,
+          (s) => {
+            let next = { ...s, watermarks: { ...s.watermarks }, pendingActivity: { ...s.pendingActivity } }
+            let advanceLegacy = true
+            if (status === 'ok' && coverage_batch) {
+              const result = finishCoverageState(next, job, coverage_batch, session.coverageOwner)
+              if (!result.complete) throw new Error('read and consume every selected digest chunk before reporting this coverage batch complete')
+              next = result.state
+              advanceLegacy = result.advanced
+            }
+            if (status === 'ok' && advanceLegacy && next.pendingActivity[job]) {
+              next.watermarks[job] = Math.max(next.watermarks[job] || 0, next.pendingActivity[job])
+              delete next.pendingActivity[job]
+              // Which chats at the watermark's edge this run already read
+              // (precheck's pendingRead), so the next digest skips them.
+              const pr = (s.pendingRead || {})[job] || null
+              next.readAt = { ...(s.readAt || {}), [job]: pr }
+              next.pendingRead = { ...(s.pendingRead || {}) }
+              delete next.pendingRead[job]
+            }
+            const key = healthKey(job, goal)
+            const healthStatus = status !== 'ok' ? status : verified || (no_change ? 'no_change' : 'unverified')
+            return pruneClosedGoalHealth({ ...next, health: { ...(next.health || {}), [key]: { ...(next.health?.[key] || { started: now.getTime() }), finished: now.getTime(), status: healthStatus, reason: summary.trim(), report: rel, retries: session.toolErrors || 0 } } })
+          },
+          env,
+        )
+      } catch (err) {
+        try { writeInHome(home, rel, lines.join('\n').replace('- status: ok', '- status: failed').replace('## Processed source coverage', '## Uncommitted source coverage') + `\n\nCoverage commit failed: ${err.message}\n`, env) } catch {}
+        throw err
+      }
 
       return { report: rel, message: decision, ...(send ? { ...send, deliveryToken: reservation.token } : {}), forget: forgets }
     },
