@@ -18,6 +18,7 @@ import {
   read,
   RelativeTime,
   Row,
+  Select,
   set,
   Spinner,
   Stack,
@@ -25,12 +26,16 @@ import {
   Text,
   type PanelContext
 } from 'orca'
-import type { BotView, Goal, Job, LastRunRef, Overview } from './protocol'
+import type { FeedCard, BotView, Goal, Job, LastRunRef, Overview } from './protocol'
 
 const view = atom<Overview | null>(null)
 const failure = atom<string | null>(null)
 const busy = atom<string | null>(null)
 const notice = atom<string | null>(null)
+let visibility: PanelContext['visible'] | null = null
+const feedViews = atom<Record<string, { cards: FeedCard[]; next_offset: number | null; retained: number }>>({})
+const feedFilters = atom<Record<string, string>>({})
+const feedDetails = atom<Record<string, boolean>>({})
 
 function message(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
@@ -70,8 +75,45 @@ const pause = (bot: string, paused: boolean) =>
   })
 
 export function setup(ctx: PanelContext): void {
+  visibility = ctx.visible
   ctx.subscriptions.push(plugin.on('mind.changed', () => void load(false)))
   void load(true)
+}
+
+async function interact(bot: string, id: string, event: 'impression' | 'click' | 'helpful' | 'unhelpful'): Promise<void> {
+  const visible = visibility !== null && read(visibility) === true
+  if (event === 'impression' && !visible) return
+  try { await plugin.request('mind.feed.interact', { bot, id, event, visible }) }
+  catch (err) { set(notice, `Feed feedback failed: ${message(err)}`) }
+}
+async function readFeed(bot: string, kind: string, offset = 0): Promise<void> {
+  try {
+    const page = await plugin.request('mind.feed.read', { bot, kind, offset })
+    set(feedViews, { ...read(feedViews), [bot]: page })
+    set(feedFilters, { ...read(feedFilters), [bot]: kind })
+    if (visibility !== null && read(visibility) === true) await plugin.request('mind.feed.interact', { bot, ids: page.cards.map(c => c.id), event: 'impression', visible: true })
+  } catch (err) { set(notice, `Feed read failed: ${message(err)}`) }
+}
+function Feed({ b }: { b: BotView }) {
+  const page = read(feedViews)[b.bot] || b.feed
+  if (!page) return null
+  const details = read(feedDetails)
+  const kind = read(feedFilters)[b.bot] || 'all'
+  return <Collapsible title="Feed" defaultOpen={false} onChange={open => { if (open) void readFeed(b.bot, kind) }}>
+    <Stack>
+      <Select label="Feed filter" value={kind} options={['all', 'idea', 'research', 'reflection', 'outcome', 'delivery'].map(value => ({ value, label: value }))} onChange={value => void readFeed(b.bot, value)} />
+      <Text muted size="sm">Recent cards on this host. View and feedback never accept an idea. Use its item buttons to Accept, Dismiss or choose Not now.</Text>
+      {page.cards.map(c => <Stack key={c.id}>
+        <Row wrap>{c.at > 0 ? <RelativeTime at={c.at} /> : <Text muted>Undated</Text>}<Text>{`${c.title} (${c.kind}, ${c.status})${c.goal ? `; goal ${c.goal}` : ''}${c.item ? `; item #${c.item}` : ''}`}</Text>
+          <Button size="sm" onPress={() => { set(feedDetails, { ...read(feedDetails), [c.id]: !details[c.id] }); void interact(b.bot, c.id, 'click') }}>Details</Button>
+          <Button size="sm" onPress={() => void interact(b.bot, c.id, 'helpful')}>Helpful</Button>
+          <Button size="sm" onPress={() => void interact(b.bot, c.id, 'unhelpful')}>Not helpful</Button>
+        </Row>
+        {details[c.id] ? <Markdown content={c.text} /> : null}
+      </Stack>)}
+      {page.next_offset !== null ? <Button size="sm" onPress={() => void readFeed(b.bot, kind, page.next_offset!)}>Older cards</Button> : null}
+    </Stack>
+  </Collapsible>
 }
 
 function Awaiting({ b }: { b: BotView }) {
@@ -225,6 +267,9 @@ function BotSection({ b, open }: { b: BotView; open: boolean }) {
             {b.paused ? 'Resume' : 'Pause'}
           </Button>
         </Row>
+        {b.ideasUpkeepWarning ? <Callout tone="warning" title="Ideas need attention">{b.ideasUpkeepWarning}</Callout> : null}
+        {b.ordinaryDelivery ? <Text muted size="sm">{`Ordinary sends: ${b.ordinaryDelivery.sent}/${b.ordinaryDelivery.limit} today; waking window ${b.ordinaryDelivery.start}-${b.ordinaryDelivery.end} (${b.ordinaryDelivery.timezone}). Per bot on this host.`}</Text> : null}
+        <Feed b={b} />
         <Awaiting b={b} />
         <Goals b={b} />
         <Jobs b={b} />
@@ -264,7 +309,7 @@ export default function Panel() {
       {o ? o.bots.map((b) => <BotSection key={b.bot} b={b} open={o.bots.length === 1} />) : null}
       {o ? (
         <Text muted size="xs">
-          Read <RelativeTime at={o.at} />. Approve leads and proposals in the bot's chat; this panel only reads.
+          Read <RelativeTime at={o.at} />. Approve leads and proposals in the bot's chat; Feed feedback is separate from approval.
         </Text>
       ) : null}
     </Stack>

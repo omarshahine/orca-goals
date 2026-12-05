@@ -18,6 +18,10 @@ export function pruneClosedGoalHealth(state) {
 }
 
 export function artifactSnapshot(home, job, env = process.env) {
+  if (job === 'ideas') {
+    const ideas = readState(home, env).ideas
+    return { 'mind/ideas/ledger': ideas ? createHash('sha256').update(JSON.stringify(ideas)).digest('hex') : null }
+  }
   if (job === 'relationships') {
     const bank = readState(home, env).relationships
     return { 'mind/relationships/ledger': bank ? createHash('sha256').update(JSON.stringify(bank)).digest('hex') : null }
@@ -72,6 +76,7 @@ export function jobHealth(home, key, run = null, env = process.env, now = Date.n
   const state = readState(home, env)
   const facts = state.health?.[key] || null
   if (key === 'memory-upkeep' && state.memoryUpkeepError && (!facts || ['ok', 'no_change', 'quiet_skip'].includes(facts.status))) return { ...facts, status: 'source_failure', reason: state.memoryUpkeepError }
+  if (key === 'ideas' && state.ideasUpkeepError && (!facts || ['ok', 'no_change', 'quiet_skip'].includes(facts.status))) return { ...facts, status: 'source_failure', reason: state.ideasUpkeepError }
   if (key === 'study' && Object.keys(state.learningArchiveErrors || {}).length && (!facts || ['ok','no_change','quiet_skip','blocked'].includes(facts.status))) return {...facts,status:'source_failure',reason:Object.values(state.learningArchiveErrors)[0]}
   if (key === 'study' && state.studyPublicationError && (!facts || ['ok','no_change','quiet_skip'].includes(facts.status))) return {...facts,status:'blocked',reason:state.studyPublicationError}
   if (key === 'relationships' && (state.relationshipUpkeepError || state.relationshipPublicationError || state.relationshipConflicts?.length) && (!facts || ['ok', 'no_change', 'quiet_skip'].includes(facts.status))) return { ...facts, status: 'source_failure', reason: state.relationshipUpkeepError || state.relationshipPublicationError || 'Relationship pages have local edits; see mind/relationships/proposed/.' }

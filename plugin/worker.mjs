@@ -4,9 +4,10 @@
 import { existsSync, readdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { DEFAULTS, apply, applyUnenroll, plan, planUnenroll, reconcileMemoryUpkeep, reconcileRelationshipUpkeep, reconcileRuntime, runtimeStamp, runNow, setPaused } from './lib/enroll.mjs'
+import { DEFAULTS, apply, applyUnenroll, plan, planUnenroll, reconcileMemoryUpkeep, reconcileRelationshipUpkeep, reconcileIdeas, reconcileRuntime, runtimeStamp, runNow, setPaused } from './lib/enroll.mjs'
 import { writeMirrors } from './lib/mirror.mjs'
 import { createOrca } from './lib/orca.mjs'
+import { feedInteraction, feedPage } from './lib/feed.mjs'
 import { overview, statusFor } from './lib/overview.mjs'
 import { goalItems } from './lib/tools/goals.mjs'
 import { botHome, botsRoot } from './lib/paths.mjs'
@@ -119,6 +120,11 @@ export default function activate(orca, deps = {}) {
       catch (err) { upkeepError = `Memory upkeep setup failed: ${err.message}`; orca.log(upkeepError) }
       try { updateState(botHome(bot, env), s => ({ ...s, memoryUpkeepError: upkeepError }), env) }
       catch (err) { orca.log(`Could not record upkeep health: ${err.message}`) }
+      let ideasError = null
+      try { await reconcileIdeas({ bot, orca: cli, settings, env }) }
+      catch (error) { ideasError = `Ideas automation setup failed: ${error.message}`; orca.log(ideasError) }
+      try { updateState(botHome(bot, env), s => ({ ...s, ideasUpkeepError: ideasError }), env) }
+      catch (error) { orca.log(`Ideas warning could not be recorded: ${error.message}`) }
       let relationshipError = null
       try { await reconcileRelationshipUpkeep({ bot, orca: cli, pluginRoot, settings, env }) }
       catch (error) { relationshipError = `Relationship automation setup failed: ${error.message}`; orca.log(relationshipError) }
@@ -222,6 +228,12 @@ export default function activate(orca, deps = {}) {
     return o
   })
 
+  orca.panels.handle('mind.feed.read', async input => { const bot = await settingsBot(orca, input?.bot, env); return feedPage(botHome(bot, env), input, env) })
+  orca.panels.handle('mind.feed.interact', async input => {
+    const bot = await settingsBot(orca, input?.bot, env)
+    requireRuntime(bot)
+    return feedInteraction(botHome(bot, env), input, env)
+  })
   orca.panels.handle('mind.run', async (input) => {
     await runtimeReady
     const bot = await settingsBot(orca, input && input.bot, env)

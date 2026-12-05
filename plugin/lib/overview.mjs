@@ -1,3 +1,5 @@
+import { deliveryCount, deliveryPolicy } from './delivery-policy.mjs'
+import { feedPage } from './feed.mjs'
 // What the panel and status bar show (R27, R28). Reads a bot home and never
 // writes it. Goals and leads come from the bot's own state and files, never
 // from Orca's private items store.
@@ -125,7 +127,6 @@ export function botOverview(bot, { env = process.env, now = new Date(), expected
     goals = readGoals(home, env).filter((g) => (['active', 'paused'].includes(g.status) || g.completion || g.openChildren?.length))
   } catch {}
   const proposals = pendingProposals(home)
-  const today = localDate(now)
   const decisions = Object.values(state.inbox || {}).filter(e => ['pending', 'delivered'].includes(e.status) && !['lead', 'proposal'].includes(e.source?.kind))
     .map(e => ({ id: e.id, kind: e.kind, title: e.subject, status: e.status, item: e.item || null, snoozeUntil: e.snoozeUntil || null }))
   const awaiting = leads.filter(l => !l.snoozed).length + proposals.length + goals.filter((g) => g.noItem).length + decisions.filter(e => e.status === 'pending' && (!e.snoozeUntil || e.snoozeUntil <= now.getTime())).length
@@ -137,6 +138,8 @@ export function botOverview(bot, { env = process.env, now = new Date(), expected
     version: (readText(join(home, 'mind', 'VERSION'), '') || '').trim() || null,
     expectedRuntime,
     memoryUpkeepWarning: state.memoryUpkeepError || null,
+    feed: feedPage(home, {}, env, now),
+    ideasUpkeepWarning: state.ideasUpkeepError || null,
     relationshipUpkeepWarning: state.relationshipUpkeepError || null,
     deliveryJobMissing: enrolled && !jobsWithRuns(home, env).some(j => j.key === 'inbox-delivery'),
     runtimeCompatible: enrolled && expectedRuntime ? readText(join(home, 'mind/VERSION'), '').trim() === expectedRuntime : null,
@@ -148,7 +151,8 @@ export function botOverview(bot, { env = process.env, now = new Date(), expected
     decisions,
     jobs: jobsWithRuns(home, env),
     lastRuns: lastRuns(home),
-    messagedToday: Boolean(state.deliveryReceipts?.[today] || existsSync(join(home, 'mind', 'messages', `${today}.sent`))),
+    messagedToday: deliveryCount(home, state, now) > 0,
+    ordinaryDelivery: { ...deliveryPolicy(state), sent: deliveryCount(home, state, now) },
     awaiting,
   }
 }

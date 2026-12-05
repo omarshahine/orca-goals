@@ -1,0 +1,323 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { fakeWorld, fakeOrca, fakeSession } from './helpers.mjs'
+import { writeIdeas } from '../lib/ideas.mjs'
+import { feedPage, feedInteraction } from '../lib/feed.mjs'
+import { deliveryClock, deliveryCount, deliveryFull, validatePolicy } from '../lib/delivery-policy.mjs'
+import { deliverInbox, resolveDecision, enqueueDecision } from '../lib/inbox.mjs'
+import { readState, updateState } from '../lib/state.mjs'
+import { allTools } from '../lib/tools/index.mjs'
+import { runPrecheck } from '../lib/precheck.mjs'
+import { jobHealth } from '../lib/health.mjs'
+import { claudeProjectDir } from '../lib/paths.mjs'
+import { apply, plan, reconcileIdeas, applyUnenroll, planUnenroll } from '../lib/enroll.mjs'
+const pluginRoot = fileURLToPath(new URL('..', import.meta.url))
+const now = new Date('2026-12-05T10:00:00Z')
+const later = new Date(now.getTime() + 60000)
+function world() {
+  const w = { ...fakeWorld(), orca: fakeOrca() }
+  w.orca.state.now = now.getTime()
+  updateState(w.home, s => ({ ...s, deliveryPolicy: { limit: 2, start: '08:00', end: '20:00', timezone: 'UTC' } }), w.env)
+  return w
+}
+const idea = (title = 'Discuss the example') => ({ title, why_now: 'The owner raised the example today.', expected_value: 'A small useful next discussion.', evidence: ['[chat:example 2026-12-05]'] })
+const tools = w => Object.fromEntries(allTools({ ...w, clock: () => now }).map(t => [t.name, t.handler]))
+const write = (w, ...ideas) => writeIdeas(w.home, { ideas }, w.env, now)
+function answer(w, d, text, options = {}) { const e = w.orca.comment(d.item, text, { at: later.toISOString(), ...options }); e.data.answers = d.askEvent; return e }
+
+test('source-qualified Ideas dedupe punctuation, retain why/value/goal, and acceptance grants no action', async () => {
+  const w = world()
+  updateState(w.home, s => ({ ...s, goals: { example: { status: 'active' } } }), w.env)
+  const card = write(w, { ...idea(), goal: 'example' }).ideas[0]
+  assert.equal(write(w, idea('Discuss the example!')).ideas[0].decision, card.decision)
+  const entry = readState(w.home, w.env).inbox[card.decision]
+  assert.equal(entry.goal, 'example'); assert.match(entry.body, /Why now:.*\n\nExpected value:/)
+  const d = await deliverInbox({ ...w, now })
+  answer(w, d, 'Accept')
+  assert.equal((await resolveDecision({ ...w, id: card.decision, now: later })).status, 'confirmed')
+  assert.equal(readState(w.home, w.env).goals.example.status, 'active')
+  assert.equal(readState(w.home, w.env).actionGrants, undefined)
+  assert.equal(write(w, idea()).ideas[0].repeated, true)
+  assert.ok(existsSync(join(w.home, 'mind/ideas/archive', `${card.id}.json`)))
+  assert.equal(write(w, idea()).ideas[0].status, 'confirmed')
+})
+
+test('compatible new ideas batch in one real post with individually bound named owner answers', async () => {
+  const w = world(); const cards = write(w, idea('First idea'), idea('Second idea')).ideas
+  const d = await deliverInbox({ ...w, now })
+  const asks = Object.values(w.orca.state.items).flat().filter(e => e.data.ask)
+  assert.equal(asks.length, 1); assert.equal(asks[0].data.ask.questions.length, 2)
+  assert.equal(deliveryCount(w.home, readState(w.home, w.env), now), 1)
+  const [q1, q2] = asks[0].data.ask.questions
+  // Real Orca uses "Question → answer" for several buttons, as one or more comments.
+  answer(w, d, `${q1.prompt} → ${q1.options[1].label}\n${q2.prompt} → ${q2.options[0].label}`)
+  for (const c of cards) await resolveDecision({ ...w, id: c.decision, now: later })
+  assert.deepEqual(new Set(cards.map(c => readState(w.home, w.env).inbox[c.decision].status)), new Set(['rejected', 'confirmed']))
+})
+
+for (const invalid of ['bot', 'unbound', 'wrong-question', 'changed-options']) test(`batch answers fail closed for ${invalid}`, async () => {
+  const w = world(); const cards = write(w, idea('First idea'), idea('Second idea')).ideas
+  const d = await deliverInbox({ ...w, now })
+  const ask = Object.values(w.orca.state.items).flat().find(e => e.data.ask)
+  const q = ask.data.ask.questions[0]
+  const text = `${invalid === 'wrong-question' ? 'Different question' : q.prompt} → ${q.options[0].label}`
+  const event = answer(w, d, text, invalid === 'bot' ? { actor: { kind: 'bot' } } : {})
+  if (invalid === 'unbound') delete event.data.answers
+  if (invalid === 'changed-options') ask.data.ask.questions[0].options[0].label = 'Changed'
+  for (const c of cards) assert.equal((await resolveDecision({ ...w, id: c.decision, now: later })).status, 'awaiting-owner')
+})
+
+test('snoozing one batch question never replaces its unanswered sibling', async () => {
+  const w = world(); const cards = write(w, idea('First idea'), idea('Second idea')).ideas
+  const d = await deliverInbox({ ...w, now })
+  const ask = Object.values(w.orca.state.items).flat().find(e => e.data.ask)
+  const q = ask.data.ask.questions[0]; const first = cards.find(c => q.prompt.includes(c.decision.slice(0, 8)))
+  answer(w, d, `${q.prompt} → ${q.options[2].label}`)
+  await resolveDecision({ ...w, id: first.decision, now: later })
+  assert.equal((await deliverInbox({ ...w, now: new Date('2026-12-06T10:00:00Z') })).status, 'hold')
+  const next = new Date('2026-12-13T10:00:00Z'); w.orca.state.now = next.getTime()
+  const secondPost = await deliverInbox({ ...w, now: next })
+  assert.notEqual(secondPost.item, d.item)
+  assert.equal(w.orca.state.items[d.item].filter(e => e.data.ask).length, 1)
+})
+
+test('repairs, proposals, retirements and different goals never share an Ideas ask', async () => {
+  const w = world()
+  updateState(w.home, s => ({ ...s, goals: { a: { status: 'active' }, b: { status: 'active' } } }), w.env)
+  write(w, { ...idea('First idea'), goal: 'a' }, { ...idea('Second idea'), goal: 'b' })
+  enqueueDecision(w.home, { kind: 'repair', subject: 'Separate repair', body: 'Review separately.' }, w.env, now)
+  const d = await deliverInbox({ ...w, now })
+  assert.equal(w.orca.state.items[d.item].find(e => e.data.ask).data.ask.questions.length, 1)
+  const d2 = await deliverInbox({ ...w, now })
+  assert.equal(w.orca.state.items[d2.item].find(e => e.data.ask).data.ask.questions.length, 1)
+})
+
+test('muted, stale and rejected cards never enter a new batch or post', async () => {
+  const w = world()
+  updateState(w.home, s => ({ ...s, goals: { muted: { status: 'active', muted: true } } }), w.env)
+  const cards = write(w, { ...idea('Muted idea'), goal: 'muted' }, idea('Stale idea'), idea('Rejected idea')).ideas
+  updateState(w.home, s => ({ ...s, ideas: { ...s.ideas, [cards[1].id]: { ...s.ideas[cards[1].id], snapshot: 'changed' } }, inbox: { ...s.inbox, [cards[2].decision]: { ...s.inbox[cards[2].decision], status: 'rejected' } } }), w.env)
+  assert.equal((await deliverInbox({ ...w, now })).status, 'hold')
+  assert.equal(w.orca.calls.length, 0)
+})
+
+test('concurrent ordinary jobs share two slots, not two per job, and failures spend none', async () => {
+  const w = world()
+  for (let i = 0; i < 4; i++) enqueueDecision(w.home, { kind: 'repair', subject: `Repair ${i}`, body: 'Ordinary review.' }, w.env, now)
+  const call = w.orca.call; let fail = true
+  w.orca.call = async a => { if (fail && a[2] === 'set') { fail = false; throw new Error('offline') }; return call(a) }
+  await assert.rejects(deliverInbox({ ...w, now }), /offline/)
+  assert.equal(deliveryCount(w.home, readState(w.home, w.env), now), 0)
+  for (let i = 0; i < 3; i++) await Promise.all([deliverInbox({ ...w, now }), deliverInbox({ ...w, now })])
+  assert.equal(deliveryCount(w.home, readState(w.home, w.env), now), 2)
+  assert.equal(Object.values(w.orca.state.items).flat().filter(e => e.data.ask).length, 2)
+  assert.equal(deliveryFull(w.home, readState(w.home, w.env), now), true)
+})
+
+test('lost batch reply is recovered before any other post, with its actual send day across midnight', async () => {
+  const w = world(); write(w, idea('First idea'), idea('Second idea'))
+  updateState(w.home, s => ({ ...s, deliveryPolicy: { ...s.deliveryPolicy, start: '20:00', end: '12:00' } }), w.env)
+  const night = new Date('2026-12-05T23:59:00Z'); w.orca.state.now = night.getTime()
+  const call = w.orca.call; let lose = true
+  w.orca.call = async a => { const r = await call(a); if (lose && a[2] === 'set') { lose = false; throw new Error('lost reply') }; return r }
+  await assert.rejects(deliverInbox({ ...w, now: night }), /lost reply/)
+  enqueueDecision(w.home, { kind: 'repair', subject: 'Higher priority', body: 'Later repair.' }, w.env, later)
+  const midnight = new Date('2026-12-06T00:01:00Z'); w.orca.state.now = midnight.getTime()
+  const recovered = await deliverInbox({ ...w, now: midnight })
+  assert.equal(recovered.recovered, true); assert.equal(recovered.at, night.toISOString())
+  assert.equal(Object.values(w.orca.state.items).flat().filter(e => e.data.ask).length, 1)
+  assert.equal(deliveryCount(w.home, readState(w.home, w.env), night), 1)
+  assert.equal(deliveryCount(w.home, readState(w.home, w.env), midnight), 0)
+  assert.equal((await deliverInbox({ ...w, now: midnight })).status, 'delivered')
+})
+
+test('legacy receipts and marker-only sends count against the upgraded allowance', () => {
+  const w = world()
+  const day = new Date(); day.setHours(10, 0, 0, 0)
+  const local = [day.getFullYear(), day.getMonth() + 1, day.getDate()].map(n => String(n).padStart(2, '0')).join('-')
+  updateState(w.home, s => ({ ...s, lastMessageDate: local, deliveryReceipts: { [local]: { id: 'old', at: day.toISOString(), askEvent: 'old-ask' } } }), w.env)
+  assert.equal(deliveryCount(w.home, readState(w.home, w.env), day), 1)
+  updateState(w.home, s => ({ ...s, deliveryReceipts: {} }), w.env)
+  assert.equal(deliveryCount(w.home, readState(w.home, w.env), day), 1)
+})
+
+test('waking windows follow IANA calendar days, overnight hours and both DST transitions', () => {
+  const state = { deliveryPolicy: { limit: 2, start: '22:00', end: '08:00', timezone: 'America/Los_Angeles' } }
+  for (const at of ['2026-03-08T09:30:00Z', '2026-03-08T10:30:00Z', '2026-11-01T08:30:00Z', '2026-11-01T09:30:00Z']) assert.equal(deliveryClock(state, new Date(at)).awake, true)
+  assert.equal(deliveryClock(state, new Date('2026-12-06T07:59:00Z')).day, '2026-12-05')
+  assert.equal(deliveryClock(state, new Date('2026-12-06T08:00:00Z')).day, '2026-12-06')
+  assert.equal(deliveryClock(state, new Date('2026-12-06T16:00:00Z')).awake, false)
+  assert.throws(() => validatePolicy({ ...state.deliveryPolicy, limit: 3 }), /limit/)
+  assert.throws(() => validatePolicy({ ...state.deliveryPolicy, timezone: 'fictional/place' }))
+})
+
+test('Ideas default on, fresh allowance is two, upgrade stays one and custom schedules/deletion stick', async () => {
+  for (const existing of [false, true]) {
+    const w = fakeWorld(); const orca = fakeOrca()
+    if (existing) { mkdirSync(join(w.home, 'mind')); writeFileSync(join(w.home, 'mind/VERSION'), 'legacy') }
+    await apply(await plan({ ...w, orca, pluginRoot, nodePath: process.execPath }), { ...w, orca, pluginRoot })
+    assert.equal(readState(w.home, w.env).deliveryPolicy.limit, existing ? 1 : 2)
+    const job = orca.state.automations.find(a => a.name === 'orca-goals: ideas')
+    assert.ok(job); job.rrule = 'FREQ=DAILY;BYHOUR=12;BYMINUTE=15'
+    const delivery = orca.state.automations.find(a => a.name === 'orca-goals: inbox-delivery')
+    delivery.rrule = 'FREQ=DAILY;BYHOUR=13;BYMINUTE=17'
+    await apply(await plan({ ...w, orca, pluginRoot, nodePath: process.execPath }), { ...w, orca, pluginRoot })
+    assert.equal(job.rrule, 'FREQ=DAILY;BYHOUR=12;BYMINUTE=15'); assert.equal(delivery.rrule, 'FREQ=DAILY;BYHOUR=13;BYMINUTE=17')
+    orca.state.automations = orca.state.automations.filter(a => a.id !== job.id)
+    await reconcileIdeas({ ...w, orca })
+    assert.equal(readState(w.home, w.env).ideasUpkeep.enabled, false)
+    const p = planUnenroll({ ...w, orca })
+    await applyUnenroll(await p, { ...w, orca })
+    await apply(await plan({ ...w, orca, pluginRoot, nodePath: process.execPath }), { ...w, orca, pluginRoot })
+    assert.ok(orca.state.automations.some(a => a.name === 'orca-goals: ideas'))
+  }
+})
+
+test('Ideas consumes a signal once, then quiet-skips without model or agent-context discovery', async () => {
+  const w = world(); const at = now.getTime() - 1000
+  mkdirSync(join(w.home, 'mind'), { recursive: true }); writeFileSync(join(w.home, 'mind/VERSION'), 'fixture')
+  w.orca.state.chats = [{ id: 'fixture-chat', title: 'Home', lastActivityAt: at }]
+  const dir = claudeProjectDir(w.home, w.env); mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'fixture-chat.jsonl'), JSON.stringify({ type: 'user', timestamp: new Date(at).toISOString(), message: { role: 'user', content: 'Please think about the fictional example.' } }) + '\n')
+  assert.equal((await runPrecheck({ ...w, job: 'ideas', now })).run, true)
+  const t = tools(w); const batch = t.digest_read({ job: 'ideas' })
+  for (const c of batch.chunks) { t.digest_read({ job: 'ideas', batch: batch.id, chunk: c.id }); t.digest_consume({ job: 'ideas', batch: batch.id, chunk: c.id }) }
+  t.run_report({ job: 'ideas', status: 'ok', summary: 'No useful suggestion.', no_change: true, coverage_batch: batch.id })
+  assert.equal((await runPrecheck({ ...w, job: 'ideas', now: later })).run, false)
+  assert.ok(!w.orca.calls.some(a => a[0] === 'agent' || a.includes('context')))
+  updateState(w.home, s => ({ ...s, ideasUpkeep: { enabled: false } }), w.env)
+  assert.equal((await runPrecheck({ ...w, job: 'ideas', force: true, now })).run, false)
+})
+
+test('Feed filters and pagination are bounded; view/click feedback never accepts, retention keeps rejection identity', async () => {
+  const w = world(); const c = write(w, idea()).ideas[0]; const d = await deliverInbox({ ...w, now })
+  answer(w, d, 'Dismiss'); await resolveDecision({ ...w, id: c.decision, now: later })
+  const page = feedPage(w.home, { kind: 'idea' }, w.env, later)
+  assert.equal(page.cards.length, 1)
+  const id = page.cards[0].id
+  assert.equal(feedInteraction(w.home, { id, event: 'impression', visible: false }, w.env, later).recorded, false)
+  assert.equal(feedInteraction(w.home, { id, event: 'impression', visible: true }, w.env, later).recorded, true)
+  assert.equal(feedInteraction(w.home, { id, event: 'impression', visible: true }, w.env, later).recorded, false)
+  for (const event of ['click', 'helpful']) feedInteraction(w.home, { id, event }, w.env, later)
+  assert.equal(readState(w.home, w.env).inbox[c.decision].status, 'rejected')
+  assert.equal(feedPage(w.home, {}, w.env).cards.filter(c => c.kind === 'delivery').length, 1)
+  for (let day = 1; day <= 40; day++) feedInteraction(w.home, { id, event: 'click' }, w.env, new Date(later.getTime() + day * 86400000))
+  assert.ok(readState(w.home, w.env).feedInteractions.length <= 31)
+  write(w, idea()); assert.equal(write(w, idea()).ideas[0].status, 'rejected')
+  assert.deepEqual(feedInteraction(w.home, { id: 'arbitrary-text', event: 'click' }, w.env, later), { recorded: false })
+  assert.throws(() => feedInteraction(w.home, { id, event: 'execute' }, w.env, later), /unknown/)
+  assert.equal(feedPage(w.home, { offset: 200 }, w.env).next_offset, null)
+})
+
+test('owner button approval changes Ideas off switch and delivery preferences without granting other authority', async () => {
+  const w = world(); const session = fakeSession(w)
+  mkdirSync(join(w.home, 'mind'), { recursive: true }); writeFileSync(join(w.home, 'mind/VERSION'), 'fixture')
+  w.orca.addItem(7)
+  const t = Object.fromEntries(allTools({ ...w, env: session.env, clock: () => now }).map(t => [t.name, t.handler]))
+  const args = { item: 7, enabled: false, limit: 1, start: '09:00', end: '18:00', timezone: 'UTC' }
+  const request = await t.ideas_control(args)
+  assert.equal(request.needs_approval, true)
+  assert.equal(readState(w.home, w.env).deliveryPolicy.limit, 2)
+  const { BOT_ID } = await import('./helpers.mjs')
+  const ask = w.orca.comment(7, request.question, { actor: { kind: 'bot', botId: BOT_ID }, at: new Date(now.getTime() + 1000).toISOString() })
+  ask.data.ask = { context: request.context, questions: [{ prompt: request.question, options: request.options.map(label => ({ label })) }] }
+  const reply = w.orca.comment(7, 'Approve', { at: new Date(now.getTime() + 2000).toISOString() }); reply.data.answers = ask.id
+  const result = await t.ideas_control(args)
+  assert.equal(result.enabled, false)
+  assert.equal(readState(w.home, w.env).deliveryPolicy.limit, 1)
+  assert.equal(readState(w.home, w.env).ideasUpkeep.approval.askEvent, ask.id)
+  assert.equal(readState(w.home, w.env).actionGrants, undefined)
+})
+
+test('context-only Ideas skip consumes context and remains quiet beyond retention', async () => {
+  const w = world()
+  writeFileSync(join(w.home, 'bot.json'), JSON.stringify({ id: '00000000-0000-4000-8000-000000000001', name: w.bot, agent: 'codex' }))
+  mkdirSync(join(w.home, 'mind'), { recursive: true }); writeFileSync(join(w.home, 'mind/VERSION'), 'fixture')
+  w.orca.state.chats = [{ id: 'context-chat', title: 'Home', lastActivityAt: now.getTime() - 1000 }]
+  w.orca.state.reads['context-chat'] = { entries: [{ kind: 'message', role: 'user', text: '──── From: RUN:FIXTURE (status) ────\nOnly agent mail.' }] }
+  assert.equal((await runPrecheck({ ...w, job: 'ideas', now })).run, false)
+  assert.equal((await runPrecheck({ ...w, job: 'ideas', now: new Date(now.getTime() + 16 * 86400000) })).run, false)
+  assert.equal(jobHealth(w.home, 'ideas', null, w.env).status, 'quiet_skip')
+})
+
+test('a dated legacy receipt and a marker-only legacy send each leave only one upgraded slot', async () => {
+  for (const dated of [false, true]) {
+    const w = world(); const localDay = new Date(); localDay.setHours(10, 0, 0, 0)
+    const date = [localDay.getFullYear(), localDay.getMonth() + 1, localDay.getDate()].map(n => String(n).padStart(2, '0')).join('-')
+    updateState(w.home, s => ({ ...s, deliveryPolicy: { ...s.deliveryPolicy, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone }, lastMessageDate: date, ...(dated ? { deliveryReceipts: { [date]: { at: localDay.toISOString(), askEvent: 'legacy-ask' } } } : {}) }), w.env)
+    for (let i = 0; i < 2; i++) enqueueDecision(w.home, { kind: 'repair', subject: `Repair ${i}`, body: 'Ordinary review.' }, w.env, new Date(localDay.getTime() - 60000))
+    w.orca.state.now = localDay.getTime()
+    assert.equal((await deliverInbox({ ...w, now: localDay })).status, 'delivered')
+    assert.equal((await deliverInbox({ ...w, now: localDay })).status, 'hold')
+    assert.equal(deliveryCount(w.home, readState(w.home, w.env), localDay), 2)
+  }
+})
+
+test('delivery preference scheduling retries from its durable intent without changing a custom Ideas cadence', async () => {
+  const w = world()
+  await apply(await plan({ ...w, pluginRoot, nodePath: process.execPath }), { ...w, pluginRoot })
+  const delivery = w.orca.state.automations.find(a => a.name === 'orca-goals: inbox-delivery')
+  const job = w.orca.state.automations.find(a => a.name === 'orca-goals: ideas')
+  job.rrule = 'FREQ=DAILY;BYHOUR=11;BYMINUTE=17'
+  updateState(w.home, s => ({ ...s, deliveryPolicy: { ...s.deliveryPolicy, start: '22:10', end: '08:10', timezone: 'Asia/Kathmandu', pendingTrigger: 'FREQ=HOURLY;BYMINUTE=10' } }), w.env)
+  const call = w.orca.call
+  w.orca.call = async args => { if (args[1] === 'edit') throw new Error('CLI unavailable'); return call(args) }
+  await assert.rejects(reconcileIdeas(w), /CLI unavailable/)
+  assert.equal(readState(w.home, w.env).deliveryPolicy.pendingTrigger, 'FREQ=HOURLY;BYMINUTE=10')
+  w.orca.call = call
+  await reconcileIdeas(w)
+  assert.equal(readState(w.home, w.env).deliveryPolicy.pendingTrigger, null)
+  assert.equal(delivery.rrule, 'FREQ=HOURLY;BYMINUTE=10')
+  assert.equal(job.rrule, 'FREQ=DAILY;BYHOUR=11;BYMINUTE=17')
+  await apply(await plan({ ...w, pluginRoot, nodePath: process.execPath }), { ...w, pluginRoot })
+  assert.equal(delivery.rrule, 'FREQ=HOURLY;BYMINUTE=10')
+})
+
+test('Feed shows original research publication rather than the newest quiet probe, with bounded advancing pages', () => {
+  const w = world(); const id = 'abc123'
+  mkdirSync(join(w.home, 'goals/example/hidden_files/research'), { recursive: true })
+  writeFileSync(join(w.home, `goals/example/hidden_files/research/${id}.json`), JSON.stringify({ attemptedAt: now.getTime() - 86400000 }))
+  updateState(w.home, s => ({ ...s, research: { records: { example: { id, attemptedAt: now.getTime(), status: 'no_change', summary: 'Original read-only brief.' } } }, inbox: Object.fromEntries(Array.from({ length: 80 }, (_, i) => [`idea-${i}`, { id: `idea-${i}`, kind: 'idea', subject: `Idea ${i}`, body: 'B'.repeat(4000), status: 'pending', createdAt: now.getTime() + i }])) }), w.env)
+  const research = feedPage(w.home, { kind: 'research' }, w.env).cards[0]
+  assert.equal(research.at, now.getTime() - 86400000)
+  const seen = new Set(); let offset = 0; let reads = 0
+  do {
+    const page = feedPage(w.home, { kind: 'idea', offset }, w.env)
+    assert.ok(Buffer.byteLength(JSON.stringify(page)) < 50000)
+    for (const c of page.cards) { assert.ok(!seen.has(c.id)); seen.add(c.id) }
+    assert.ok(page.next_offset === null || page.next_offset > offset)
+    offset = page.next_offset; reads++
+  } while (offset !== null && reads < 10)
+  assert.equal(offset, null); assert.equal(seen.size, 80)
+})
+
+test('quiet daily maintenance prunes interaction retention without dropping rejection identities', async () => {
+  const w = world(); const c = write(w, idea()).ideas[0]; const d = await deliverInbox({ ...w, now })
+  answer(w, d, 'Dismiss'); await resolveDecision({ ...w, id: c.decision, now: later })
+  const card = feedPage(w.home, { kind: 'idea' }, w.env).cards[0]
+  feedInteraction(w.home, { ids: [card.id], event: 'impression', visible: true }, w.env, now)
+  mkdirSync(join(w.home, 'mind'), { recursive: true }); writeFileSync(join(w.home, 'mind/VERSION'), 'fixture')
+  const old = new Date(now.getTime() + 31 * 86400000)
+  assert.equal((await runPrecheck({ ...w, job: 'ideas', now: old })).run, false)
+  assert.deepEqual(readState(w.home, w.env).feedInteractions, [])
+  assert.equal(write(w, idea()).ideas[0].status, 'rejected')
+})
+
+test('undated legacy receipts conservatively count when the owner changes timezone across midnight', async () => {
+  const w = world(); const date = [now.getFullYear(), now.getMonth() + 1, now.getDate()].map(n => String(n).padStart(2, '0')).join('-')
+  updateState(w.home, s => ({ ...s, deliveryPolicy: { limit: 2, start: '22:00', end: '20:00', timezone: 'Pacific/Kiritimati' }, lastMessageDate: date, deliveryReceipts: { [date]: { id: 'old-undated' } } }), w.env)
+  assert.equal(deliveryCount(w.home, readState(w.home, w.env), now), 1)
+  enqueueDecision(w.home, { kind: 'repair', subject: 'New repair', body: 'Discuss.' }, w.env, new Date(now.getTime() - 60000))
+  await deliverInbox({ ...w, now })
+  assert.equal(deliveryCount(w.home, readState(w.home, w.env), now), 2)
+})
+
+test('idea identity preserves meaningful punctuation and non-ASCII names', () => {
+  const w = world()
+  const first = write(w, idea('Learn C'), idea('Learn C++'), idea('Learn C#')).ideas
+  assert.equal(new Set(first.map(c => c.id)).size, 3)
+  assert.ok(write(w, idea('文法')).ideas[0].id)
+})

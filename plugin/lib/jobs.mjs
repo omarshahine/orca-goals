@@ -93,13 +93,14 @@ export function precheckCommand({ nodePath, home, bot, job, goal = null, platfor
 }
 
 const TRIGGERS = {
+  ideas: () => rrule('07:00'),
   relationships: () => 'FREQ=HOURLY;BYMINUTE=30',
   'memory-upkeep': () => 'FREQ=HOURLY;BYMINUTE=15',
   dream: (s) => rrule(s.dreamTime),
   study: (s) => rrule(s.studyTime),
   // Weekly (KD6): Sunday 05:00 by default, after the night's Dream and Study.
   'skill-review': (s) => rrule(s.skillReviewTime, s.skillReviewDay),
-  'inbox-delivery': () => rrule('08:05'),
+  'inbox-delivery': s => s.ordinaryDeliveryTrigger || (s.ordinaryDeliveryLimit === 2 ? 'FREQ=DAILY;BYHOUR=8,16;BYMINUTE=5' : rrule('08:05')),
 }
 
 // agent is the bot's agent (claude, codex, copilot...). launch, when given,

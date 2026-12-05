@@ -1,5 +1,6 @@
 // Durable owner decisions. A reserved daily slot becomes spent only after
 // Orca confirms the item ask; retries recover by the entry's file link.
+import { deliveryAwake, deliveryFull, deliveryClock, spendDelivery } from './delivery-policy.mjs'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
@@ -14,16 +15,11 @@ import { botShell, psq, shq } from './platform.mjs'
 
 const LEASE_MS = 5 * 60000
 const WEEK_MS = 7 * 86400000
-const PRIORITY = { repair: 4, lead: 3, proposal: 2, retirement: 2, forget: 1 }
+const PRIORITY = { repair: 4, lead: 3, proposal: 2, retirement: 2, idea: 2, forget: 1 }
 const byPriority = (a, b) => b.priority - a.priority || a.createdAt - b.createdAt || a.id.localeCompare(b.id)
 const hash = text => createHash('sha256').update(text).digest('hex')
 export const leadSnapshot = lead => JSON.stringify([lead.statement, lead.kind, lead.confidence, lead.evidence, lead.confirmIf, lead.rejectIf, lead.status])
 const bodyPath = id => `mind/inbox/${id}.md`
-
-function inWindow(now) { return now.getHours() >= 8 && now.getHours() < 20 }
-function sent(home, state, day) {
-  return Boolean(state.deliveryReceipts?.[day] || state.lastMessageDate === day || existsSync(join(home, `mind/messages/${day}.sent`)))
-}
 
 const mutedForDelivery = (state, entry) => entry.kind !== 'retirement' && entry.goal && state.goals?.[entry.goal]?.muted === true
 
@@ -34,6 +30,7 @@ export function sourceCurrent(home, state, entry, env, now, forAnswer = false) {
   }
   const source = entry.source
   if (!source) return true
+  if (source.kind === 'idea') return state.ideas?.[source.id]?.status === 'open' && state.ideas[source.id].snapshot === source.snapshot
   if (source.kind === 'lead') {
     const lead = state.leads?.[source.id]
     return Boolean(lead && lead.status === 'open' && ['medium', 'high'].includes(lead.confidence) &&
@@ -142,8 +139,8 @@ export function pendingDecisions(home, env = process.env, now = new Date()) {
 
 export function deliveryDue(home, env = process.env, now = new Date()) {
   const state = readState(home, env)
-  return inWindow(now) && !state.paused && !sent(home, state, localDate(now)) &&
-    !(state.deliveryReservation?.until > now.getTime()) && pendingDecisions(home, env, now).length > 0
+  return deliveryAwake(readState(home, env), now) && !state.paused && !deliveryFull(home, state, now) &&
+    !(state.deliveryReservation?.until > now.getTime()) && (pendingDecisions(home, env, now).length > 0 || Object.values(state.inbox || {}).some(e => e.posting && e.status !== 'delivered'))
 }
 
 export function deliveryCommand(home, bot, reservation, env = process.env) {
@@ -153,12 +150,12 @@ export function deliveryCommand(home, bot, reservation, env = process.env) {
 }
 
 export function prepareDelivery(home, env = process.env, now = new Date()) {
-  if (!inWindow(now)) return null
+  if (!deliveryAwake(readState(home, env), now)) return null
   let reserved = null
   updateState(home, s => {
     reserved = null
-    const day = localDate(now)
-    if (s.paused || sent(home, s, day) || (s.deliveryReservation?.until > now.getTime())) return s
+    const day = deliveryClock(s, now).day
+    if (s.paused || deliveryFull(home, s, now) || (s.deliveryReservation?.until > now.getTime())) return s
     const inbox = { ...(s.inbox || {}) }
     for (const [id, entry] of Object.entries(inbox)) {
       if (entry.status === 'pending' && (!entry.snoozeUntil || entry.snoozeUntil <= now.getTime()) && !sourceCurrent(home, s, entry, env, now)) inbox[id] = { ...entry, status: 'stale' }
@@ -166,7 +163,12 @@ export function prepareDelivery(home, env = process.env, now = new Date()) {
     const entry = Object.values(inbox).filter(e => e.status === 'pending' && (!e.snoozeUntil || e.snoozeUntil <= now.getTime()) && sourceCurrent(home, s, e, env, now) && !mutedForDelivery(s, e))
       .sort(byPriority)[0]
     if (!entry) return { ...s, inbox }
-    reserved = { id: entry.id, token: randomUUID(), day, until: now.getTime() + LEASE_MS, running: false }
+    // Batch only new idea cards with the same goal. Approval/retirement,
+    // existing asks and other suggestion kinds retain their own contexts.
+    let ids = entry.batch?.ids || [entry.id]
+    if (!entry.batch && entry.kind === 'idea' && !entry.item) ids = Object.values(inbox).filter(e => e.kind === 'idea' && e.goal === entry.goal && !e.item && !e.batch && e.status === 'pending' && (!e.snoozeUntil || e.snoozeUntil <= now.getTime()) && sourceCurrent(home, s, e, env, now) && !mutedForDelivery(s, e)).sort(byPriority).slice(0, 3).map(e => e.id)
+    if (ids.length > 1) for (const id of ids) inbox[id] = { ...inbox[id], batch: { ids } }
+    reserved = { ids, id: entry.id, token: randomUUID(), day, until: now.getTime() + LEASE_MS, running: false }
     return { ...s, inbox, deliveryReservation: reserved }
   }, env)
   return reserved
@@ -174,10 +176,66 @@ export function prepareDelivery(home, env = process.env, now = new Date()) {
 
 function contextFor(entry) { return `${entry.subject}\n\n${entry.body}\n\nDecision ${entry.id}` }
 function askFor(entry, botId) {
-  return { question: `${entry.kind === 'retirement' ? 'Stop this standing goal' : entry.kind === 'lead' ? 'Explore this standing goal' : 'Review this suggestion'} (${entry.id.slice(0, 8)})?`, context: contextFor(entry), options: entry.kind === 'retirement' ? ['Approve', 'Not now'] : entry.kind === 'lead' ? ['Yes', 'No', 'Not now'] : ['Review', 'Dismiss', 'Not now'], botId, sinceMs: entry.createdAt - 1 }
+  return { question: `${entry.kind === 'retirement' ? 'Stop this standing goal' : entry.kind === 'lead' ? 'Explore this standing goal' : 'Review this suggestion'} (${entry.id.slice(0, 8)})?`, context: contextFor(entry), options: entry.kind === 'idea' ? ['Accept', 'Dismiss', 'Not now'] : entry.kind === 'retirement' ? ['Approve', 'Not now'] : entry.kind === 'lead' ? ['Yes', 'No', 'Not now'] : ['Review', 'Dismiss', 'Not now'], botId, sinceMs: entry.createdAt - 1 }
+}
+
+function deliverySpec(state, entry, botId) {
+  if (!entry.batch) return askFor(entry, botId)
+  const entries = entry.batch.ids.map(id => state.inbox[id])
+  const questions = entries.map(e => { const q = askFor(e, botId); return { prompt: q.question, options: q.options.map(o => `${o} (${e.id.slice(0, 8)})`) } })
+  const own = questions[entry.batch.ids.indexOf(entry.id)]
+  return { ...askFor(entry, botId), question: own.prompt, options: own.options, context: entries.map(contextFor).join('\n\n---\n\n'), questions }
+}
+function batchEvents(events, spec) {
+  if (!spec.questions) return events
+  return events.map(event => {
+    const ask = event.data?.ask
+    if (!ask) {
+      const text = event.data?.text
+      if (typeof text !== 'string') return event
+      const prefix = `${spec.question} →`
+      const lines = text.split('\n').map(line => line.trim()).filter(line => line.startsWith(prefix))
+      if (lines.length !== 1) return event
+      const words = lines[0].slice(prefix.length).trim()
+      return { ...event, data: { ...event.data, text: spec.options.includes(words) ? words : '' } }
+    }
+    const valid = ask.questions?.length === spec.questions.length && ask.questions.every((q, i) => !q.multi && q.prompt === spec.questions[i].prompt && JSON.stringify(q.options?.map(o => o.label)) === JSON.stringify(spec.questions[i].options))
+    return { ...event, data: { ...event.data, ask: { ...ask, questions: valid ? [ask.questions.find(q => q.prompt === spec.question)] : [] } } }
+  })
+}
+
+// Resolve uncertain posts before spending another slot, including across midnight
+// or when the original source changed. An unreadable uncertain post fails closed.
+async function recoverPosts(home, orca, env, now) {
+  const recovered = []
+  const initial = readState(home, env)
+  if (initial.deliveryReservation?.running && initial.deliveryReservation.until > now.getTime()) return recovered
+  const botId = readJson(join(home, 'bot.json'), {}).id
+  for (const entry of Object.values(initial.inbox || {})) {
+    if (!entry.posting || !entry.item || entry.status === 'delivered') continue
+    const spec = deliverySpec(initial, entry, botId)
+    const ask = itemAsk(batchEvents(await itemEvents(orca, entry.item), spec), spec)
+    if (ask && ask.id !== entry.askEvent) {
+      const ids = entry.batch?.ids || [entry.id]
+      const receipt = { id: entry.id, ids, item: entry.item, askEvent: ask.id, at: new Date(Number(ask.at)).toISOString() }
+      updateState(home, s => spendDelivery({ ...s, inbox: { ...s.inbox, ...Object.fromEntries(ids.map(id => [id, { ...s.inbox[id], status: 'delivered', askEvent: ask.id, deliveredAt: Number(ask.at), posting: null }])) } }, receipt, now, home), env)
+      writeInHome(home, `mind/messages/${localDate(new Date(Number(ask.at)))}.sent`, JSON.stringify(receipt) + '\n', env)
+      recovered.push(receipt)
+    } else {
+      updateState(home, s => {
+        const inbox = { ...s.inbox }
+        const ids = entry.batch?.ids || [entry.id]
+        const dissolve = ids.some(id => !sourceCurrent(home, s, inbox[id], env, now) || mutedForDelivery(s, inbox[id]))
+        for (const id of ids) inbox[id] = { ...inbox[id], posting: null, ...(dissolve && entry.batch ? { batch: null, item: null } : {}) }
+        return { ...s, inbox }
+      }, env)
+    }
+  }
+  return recovered
 }
 
 export async function deliverInbox({ home, bot, orca, env = process.env, now = new Date(), token = null }) {
+  const recovered = await recoverPosts(home, orca, env, now)
   // Consume authenticated owner decisions before considering refreshed lead snapshots.
   for (const entry of Object.values(readState(home, env).inbox || {})) {
     if (entry.status === 'delivered') {
@@ -190,14 +248,15 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
   }
   seedLeadInbox(home, env, now)
   seedRetirementInbox(home, env, now)
+  if (recovered.length) return { status: 'delivered', recovered: true, ...recovered[0] }
   const reservation = token ? readState(home, env).deliveryReservation : prepareDelivery(home, env, now)
-  if (!reservation || (token && reservation.token !== token) || !inWindow(now)) return { status: 'hold' }
+  if (!reservation || (token && reservation.token !== token) || !deliveryAwake(readState(home, env), now)) return { status: 'hold' }
   token = reservation.token
   let claimed = false
   updateState(home, s => {
     claimed = false
     const r = s.deliveryReservation
-    if (!r || r.token !== token || r.running || r.until <= now.getTime() || s.paused || sent(home, s, localDate(now))) return s
+    if (!r || r.token !== token || r.running || r.until <= now.getTime() || s.paused || deliveryFull(home, s, now)) return s
     claimed = true
     return { ...s, deliveryReservation: { ...r, running: true } }
   }, env)
@@ -205,11 +264,11 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
   try {
     let state = readState(home, env)
     let entry = state.inbox[reservation.id]
-    if (!sourceCurrent(home, state, entry, env, now) || mutedForDelivery(state, entry)) return { status: 'hold' }
+    if (!(entry.batch?.ids || [entry.id]).every(id => sourceCurrent(home, state, state.inbox[id], env, now) && !mutedForDelivery(state, state.inbox[id]))) return { status: 'hold' }
     const botId = readJson(join(home, 'bot.json'), {}).id
     if (typeof botId !== 'string' || !botId) throw new Error('bot identity unavailable')
-    const spec = askFor(entry, botId)
-    const file = writeInHome(home, bodyPath(entry.id), spec.context + '\n', env)
+    const spec = deliverySpec(state, entry, botId)
+    const file = writeInHome(home, bodyPath(entry.deliveryKey || entry.batch?.ids[0] || entry.id), spec.context + '\n', env)
     let item = entry.item
     if (!item) {
       const listed = await orca.call(['bot', 'item', 'list', '--bot', bot, '--all', '--link', file, '--limit', '100'])
@@ -223,11 +282,11 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
       item = Number(item)
       updateState(home, s => {
         if (s.deliveryReservation?.token !== token) throw new Error('delivery reservation changed before saving the item')
-        return { ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], item } } }
+        return { ...s, inbox: { ...s.inbox, ...Object.fromEntries((entry.batch?.ids || [entry.id]).map(id => [id, { ...s.inbox[id], item }])) } }
       }, env)
     }
     let events = await itemEvents(orca, item)
-    let ask = itemAsk(events, spec)
+    let ask = itemAsk(batchEvents(events, spec), spec)
     if (!ask || ask.id === entry.askEvent) {
       const shown = await orca.itemShow(item)
       if (['done', 'canceled'].includes(shown.item?.status)) {
@@ -239,22 +298,22 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
       if (!Number.isInteger(shown.item?.version)) throw new Error('item version unavailable; refusing an unguarded ask')
       state = readState(home, env)
       entry = state.inbox[entry.id]
-      if (!sourceCurrent(home, state, entry, env, now) || mutedForDelivery(state, entry) || state.deliveryReservation?.token !== token || state.paused || sent(home, state, localDate(now))) throw new Error('decision changed before delivery')
+      if (!(entry.batch?.ids || [entry.id]).every(id => sourceCurrent(home, state, state.inbox[id], env, now) && !mutedForDelivery(state, state.inbox[id])) || state.deliveryReservation?.token !== token || state.paused || deliveryFull(home, state, now)) throw new Error('decision changed before delivery')
       updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], posting: { version: shown.item.version, at: now.getTime() } } } }), env)
-      await orca.call(['bot', 'item', 'set', String(item), '--expected-version', String(shown.item.version), '--status', 'needs-you', '--comment-file', file, '--ask', spec.question, ...spec.options.flatMap(option => ['--option', option])])
+      await orca.call(['bot', 'item', 'set', String(item), '--expected-version', String(shown.item.version), '--status', 'needs-you', '--comment-file', file, ...(spec.questions || [{ prompt: spec.question, options: spec.options }]).flatMap(q => ['--ask', q.prompt, ...q.options.flatMap(option => ['--option', option])])])
       events = await itemEvents(orca, item)
-      ask = itemAsk(events, spec)
+      ask = itemAsk(batchEvents(events, spec), spec)
     }
     if (!ask) throw new Error('Orca did not return the posted decision ask')
-    const receipt = { id: entry.id, item, askEvent: ask.id, at: now.toISOString() }
+    const receipt = { id: entry.id, ids: entry.batch?.ids || [entry.id], item, askEvent: ask.id, at: new Date(Number(ask.at)).toISOString() }
     updateState(home, s => {
       if (s.deliveryReservation?.token !== token) {
-        if (s.deliveryReceipts?.[localDate(now)]?.askEvent === ask.id) return s
+        if (s.ordinaryDeliveries?.some(r => r.askEvent === ask.id) || s.deliveryReceipts?.[localDate(now)]?.askEvent === ask.id) return s
         throw new Error('delivery reservation changed before recording the receipt')
       }
-      return { ...s, lastMessageDate: localDate(now), deliveryReceipts: { ...(s.deliveryReceipts || {}), [localDate(now)]: receipt }, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], status: 'delivered', item, askEvent: ask.id, deliveredAt: now.getTime() } } }
+      return spendDelivery({ ...s, inbox: { ...s.inbox, ...Object.fromEntries(receipt.ids.map(id => [id, { ...s.inbox[id], status: 'delivered', item, askEvent: ask.id, deliveredAt: Number(ask.at), posting: null }])) } }, receipt, now, home)
     }, env)
-    writeInHome(home, `mind/messages/${localDate(now)}.sent`, JSON.stringify(receipt) + '\n', env)
+    writeInHome(home, `mind/messages/${localDate(new Date(receipt.at))}.sent`, JSON.stringify(receipt) + '\n', env)
     return { status: 'delivered', ...receipt }
   } finally {
     updateState(home, s => s.deliveryReservation?.token === token ? { ...s, deliveryReservation: null } : s, env)
@@ -274,7 +333,9 @@ export async function resolveDecision({ home, id, orca, env = process.env, now =
     if (readState(home, env).inbox[id].status === 'stale') return { id, status: 'stale' }
   }
   const botId = readJson(join(home, 'bot.json'), {}).id
-  const answer = ownerItemAnswer(await itemEvents(orca, entry.item), { ...askFor(entry, botId), askId: entry.askEvent })
+  const spec = deliverySpec(readState(home, env), entry, botId)
+  const answer = ownerItemAnswer(batchEvents(await itemEvents(orca, entry.item), spec), { ...spec, askId: entry.askEvent })
+  if (answer && entry.batch) answer.answer = answer.answer.replace(/ \([a-f0-9]{8}\)$/, '')
   if (!answer) return { id, status: 'awaiting-owner' }
   let status
   updateState(home, s => {
@@ -289,7 +350,8 @@ export async function resolveDecision({ home, id, orca, env = process.env, now =
     }
     const snooze = answer.answer === 'Not now'
     status = snooze ? 'snoozed' : ['No', 'Dismiss'].includes(answer.answer) ? 'rejected' : 'confirmed'
-    const next = { ...s, inbox: { ...s.inbox, [id]: { ...current, status: snooze ? 'pending' : status, snoozeUntil: snooze ? now.getTime() + WEEK_MS : null, answer, answerError: null } } }
+    const next = { ...s, inbox: { ...s.inbox, [id]: { ...current, status: snooze ? 'pending' : status, snoozeUntil: snooze ? now.getTime() + WEEK_MS : null, ...(snooze && entry.batch ? { batch: null, item: null, askEvent: null, deliveryKey: `${entry.id}-after-${hash(entry.askEvent).slice(0, 16)}` } : {}), answer, answerError: null } } }
+    if (entry.source?.kind === 'idea') next.ideas = { ...s.ideas, [entry.source.id]: { ...s.ideas[entry.source.id], status: snooze ? 'open' : status, answer } }
     if (entry.source?.kind === 'lead') {
       const lead = s.leads[entry.source.id]
       next.leads = { ...s.leads, [lead.id]: { ...lead, ...(snooze ? { snoozeUntil: now.getTime() + WEEK_MS } : { status, decided: localDate(now), ownerSaid: answer.answer, approval: { ...answer, item: entry.item } }) } }
