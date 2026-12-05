@@ -64,7 +64,7 @@ export function reflectionTools({ home, env = process.env, clock = () => new Dat
     return { entries, next_cursor: cursor + limit < all.length ? cursor + limit : null, detail: 'mind/work.md' }
   } }, {
     name: 'reflection_update',
-    description: 'Apply a small cited claim delta to user or dream reflection. Each entry needs text, source citation, source date and speaker; id is stable or derived from normalized text. Omitted claims survive, duplicates retain original dates, provisional interpretations expire, and explicit corrections cannot be superseded by inference. kind/speaker describe cited evidence and never authorize an action. Keeps the existing Markdown tools available. Existing files become upgrade baselines. Later owner additions and deletions remain authoritative corrections while generated updates continue.',
+    description: 'Apply a small cited claim delta to user or dream reflection. Each entry needs text, source citation, source date and speaker; id is stable or derived from normalized text. Omitted claims survive, duplicates retain original dates, provisional interpretations expire, and explicit corrections cannot be superseded by inference. kind/speaker describe cited evidence and never authorize an action. Keeps the existing Markdown tools available. Existing files become upgrade baselines. Later local additions and deletions are preserved as corrections while generated updates continue; this does not authenticate who edited the file.',
     inputSchema: { type: 'object', properties: { target: { type: 'string', enum: ['user', 'dream'] }, expected_revision: { type: 'integer' }, max_chars: { type: 'integer', description: 'Structured projection budget, 1000–32000, default 8000; complete evidence remains separate' }, claims: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, text: { type: 'string' }, date: { type: 'string' }, source: { type: 'string' }, speaker: { type: 'string' }, kind: { type: 'string', enum: ['observation', 'preference', 'provisional', 'correction'] }, section: { type: 'string', enum: DREAM_SECTIONS }, valid_until: { type: 'string' }, supersedes: { type: 'array', items: { type: 'string' } } }, required: ['text', 'date', 'source', 'speaker'] } } }, required: ['target', 'claims'] },
     handler: ({ target, claims, expected_revision, max_chars }) => {
       if (!['user', 'dream'].includes(target)) throw new Error('target must be user or dream')
@@ -99,7 +99,7 @@ export function reflectionTools({ home, env = process.env, clock = () => new Dat
           }
         }
         for (const c of Object.values(entries)) if (c.valid_until && c.valid_until < today && !c.expiredAt) { c.expiredAt = c.valid_until; delta.expired.push(c.id) }
-        const candidates = Object.values(entries).filter(c => c.kind !== 'correction' || c.expiredAt).sort((a, b) => Number(Boolean(b.expiredAt)) - Number(Boolean(a.expiredAt)) || a.date.localeCompare(b.date) || a.id.localeCompare(b.id))
+        const candidates = Object.values(entries).filter(c => c.kind !== 'correction' || c.expiredAt || c.supersededBy).sort((a, b) => Number(Boolean(b.expiredAt || b.supersededBy)) - Number(Boolean(a.expiredAt || a.supersededBy)) || a.date.localeCompare(b.date) || a.id.localeCompare(b.id))
         for (const c of candidates) {
           if (!c.expiredAt && Object.keys(entries).length <= 1000) break
           const path = `mind/reflection/archive/${target}/${c.id}-${reflectionHash(JSON.stringify(c))}.json`

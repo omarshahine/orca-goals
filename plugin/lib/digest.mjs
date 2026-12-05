@@ -1,3 +1,4 @@
+import { isMaintenanceRun } from './maintenance.mjs'
 // Nightly chat digest (KTD6). For a Claude bot it reads the bot's Claude Code
 // session files and keeps only the user and assistant text written after the
 // watermark. For any other agent (Codex, Copilot), whose transcripts live in
@@ -68,7 +69,7 @@ export function readSession(path, sinceMs, { fullText = false, includeToolOutcom
   return { id, title, messages }
 }
 
-export const isMaintenanceRun = title => typeof title === 'string' && /^orca-goals: (?:dream|study|skill-review|inbox-delivery)\b/.test(title)
+export { isMaintenanceRun } from './maintenance.mjs'
 
 export function isOwnRun(title) {
   return typeof title === 'string' && title.startsWith(JOB_PREFIX)

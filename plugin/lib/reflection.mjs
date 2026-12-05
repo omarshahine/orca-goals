@@ -17,8 +17,9 @@ export const reflectionPath = target => target === 'user' ? 'USER.md' : 'dreams/
 const claimLine = line => line.trim() && !line.trim().startsWith('#') && !line.trim().startsWith('<!--') && !REFLECTION_FRAMING.includes(line.trim()) && !/^[-*] (?:None|None yet)\.?$/i.test(line.trim())
 const digest = (home, path) => reflectionHash(readText(join(home, path), null))
 
-// Validation exempts only lines read from the actual owner-edited file or
-// already recorded corrections, never a model-supplied assertion of ownership.
+// Local file edits are preserved for file safety, not authenticated as owner
+// speech: the bot also has shell access. This never grants action authority.
+// Validation exemptions come from disk, not a model-supplied ownership flag.
 export function ownerReflectionLines(home, target, env = process.env) {
   const slot = readState(home, env).reflectionFiles?.[target]
   const current = readText(join(home, reflectionPath(target)), '')

@@ -321,3 +321,30 @@ test('maintenance transcripts do not become repeated work while goal execution r
   assert.equal(entries.length, 1)
   assert.match(entries[0].source, /goal-checkin/)
 })
+
+test('maintenance reports cannot establish workdays or defeat the weekly quiet skip, including old ledger entries', async () => {
+  const w = world()
+  mkdirSync(join(w.home, 'mind/reports'), { recursive: true })
+  for (const job of ['dream', 'study', 'inbox-delivery', 'skill-review']) for (const day of ['03', '04']) {
+    writeFileSync(join(w.home, `mind/reports/2026-12-${day}-${job}.md`), `# Run\n\n- status: ok\n- no_change: false\n\n## Summary\n\nCompleted ${job} maintenance.\n`)
+  }
+  const legacy = ['03', '04'].map(day => ({ id: `old-${day}`, date: `2026-12-${day}`, source: `[report:mind/reports/2026-12-${day}-dream.md 2026-12-${day}]`, summary: 'Completed reflection.', provenance: 'reported-outcome', observedAt: Date.parse('2026-12-05T10:00:00') }))
+  updateState(w.home, s => ({ ...s, workEvidence: Object.fromEntries(legacy.map(e => [e.id, e])) }), w.env)
+  assert.throws(() => workEvidence(w.home, legacy.map(e => e.id), w.env, new Date('2026-12-05T10:00:00')), /dated recent outcome/)
+  assert.deepEqual(w.tools().work_read({}).entries, [])
+  assert.equal((await runPrecheck({ ...w, job: 'skill-review', now: new Date('2026-12-05T10:00:00') })).run, false)
+  writeFileSync(join(w.home, 'mind/reports/2026-12-04-goal-checkin--fixture.md'), '# Run\n\n## Summary\n\nVerified synthetic project progress.\n')
+  assert.equal(w.tools().work_read({}).entries.length, 1)
+})
+
+test('superseded corrections archive before active corrections at the claim cap', () => {
+  const w = world()
+  const claims = Object.fromEntries(Array.from({ length: 1000 }, (_, i) => [`c${i}`, { ...fact({ id: `c${i}`, text: `Owner correction ${i}.`, kind: 'correction', section: DREAM_SECTIONS[0] }), evidence: [], ...(i === 0 ? { supersededBy: 'c1' } : {}) }]))
+  updateState(w.home, s => ({ ...s, reflection: { user: { rev: 1, created: '2026-12-04', max_chars: 1000, claims } } }), w.env)
+  const result = w.tools().reflection_update({ target: 'user', claims: [fact({ id: 'new-correction', text: 'Newest correction.', kind: 'correction' })] })
+  const ledger = readState(w.home, w.env).reflection.user
+  assert.deepEqual(result.delta.archived, ['c0'])
+  assert.equal(Object.keys(ledger.claims).length, 1000)
+  assert.equal(ledger.capacityWarning, false)
+  assert.equal(ledger.claims.c1.kind, 'correction')
+})

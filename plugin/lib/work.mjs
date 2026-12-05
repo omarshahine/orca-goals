@@ -4,14 +4,16 @@ import { readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { readText, writeInHome } from './files.mjs'
 import { localDate } from './paths.mjs'
+import { isMaintenanceJob, isMaintenanceRun } from './maintenance.mjs'
 import { parseReportName } from './reports.mjs'
 import { readState, updateState } from './state.mjs'
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+const maintenanceEvidence = entry => isMaintenanceJob(entry?.job) || isMaintenanceJob(parseReportName(/\[report:mind\/reports\/([^\s\]]+\.md)(?:\s|\])/.exec(entry?.source || '')?.[1] || '')?.job)
 const summary = text => text.trim().replace(/\s+/g, ' ').slice(0, 1200)
 
 export function collectWork(home, sessions = [], env = process.env, now = new Date()) {
   const entries = []
-  for (const s of sessions.filter(s => !/^orca-goals: (?:dream|study|skill-review|inbox-delivery)\b/.test(s.title || ''))) for (const m of s.messages || []) {
+  for (const s of sessions.filter(s => !isMaintenanceRun(s.title))) for (const m of s.messages || []) {
     if (m.role !== 'assistant' || !m.text?.trim()) continue
     if (m.provenance !== 'tool-outcome' && !/\b(completed|fixed|implemented|verified|tested|failed|blocked|result|built|merged|passed)\b/i.test(m.text)) continue
     const at = typeof m.at === 'number' && Number.isFinite(m.at) ? m.at : null
@@ -24,19 +26,19 @@ export function collectWork(home, sessions = [], env = process.env, now = new Da
   try { files = readdirSync(join(home, 'mind/reports')) } catch {}
   for (const file of files) {
     const parsed = parseReportName(file)
-    if (!parsed || parsed.key === 'skill-review' || parsed.date > localDate(now) || now.getTime() - Date.parse(parsed.date) > 8 * 86400000) continue
+    if (!parsed || isMaintenanceJob(parsed.job) || parsed.date > localDate(now) || now.getTime() - Date.parse(parsed.date) > 8 * 86400000) continue
     const text = readText(join(home, 'mind/reports', file), '')
     const body = /## Summary\s*\n([\s\S]*?)(?=\n## |$)/.exec(text)?.[1]?.trim()
     if (!body || /- no_change: true/.test(text) || /^(?:no (?:new|repeated|change)|nothing|quiet)\b/i.test(body)) continue
     const brief = summary(body)
     const id = hash([parsed.date, parsed.key, brief])
-    entries.push({ id, date: parsed.date, basis: 'run-report', source: `[report:mind/reports/${file} ${parsed.date}]`, summary: brief, provenance: 'reported-outcome', observedAt: now.getTime() })
+    entries.push({ id, date: parsed.date, basis: 'run-report', source: `[report:mind/reports/${file} ${parsed.date}]`, summary: brief, provenance: 'reported-outcome', job: parsed.job, observedAt: now.getTime() })
   }
   updateState(home, s => {
     const merged = { ...s.workEvidence }
     for (const e of entries) merged[e.id] ||= e
     const groups = new Map()
-    for (const e of Object.values(merged).filter(e => now.getTime() - e.observedAt <= 30 * 86400000)) {
+    for (const e of Object.values(merged).filter(e => !maintenanceEvidence(e) && now.getTime() - e.observedAt <= 30 * 86400000)) {
       const key = e.date || '0000'
       if (!groups.has(key)) groups.set(key, [])
       groups.get(key).push(e)
@@ -56,7 +58,7 @@ export function workEvidence(home, ids, env, now = new Date()) {
   const records = readState(home, env).workEvidence || {}
   return [...new Set(ids)].map(id => {
     const e = records[id]
-    if (!e?.date || e.provenance === 'tool-outcome' || e.date > localDate(now) || now.getTime() - Date.parse(e.date) > 8 * 86400000) throw new Error(`work_ids ${id}: a dated recent outcome is required; tool-return metadata and observation time are not proof of a workday`)
+    if (!e?.date || maintenanceEvidence(e) || e.provenance === 'tool-outcome' || e.date > localDate(now) || now.getTime() - Date.parse(e.date) > 8 * 86400000) throw new Error(`work_ids ${id}: a dated recent outcome is required; tool-return metadata and observation time are not proof of a workday`)
     return `${e.date} ${e.summary.slice(0, 600)} ${e.source}`
   })
 }
