@@ -64,7 +64,7 @@ export function completionCheck(home, job, goal, noChange, env = process.env) {
   // Research coverage is checked separately; its ledger records activity, not a mandatory learning-file rewrite.
   const missing = Object.keys(current).filter(rel => rel !== 'mind/research/ledger' && (current[rel] === null || current[rel] === facts.artifacts?.[rel]))
   if (missing.length && !noChange) throw new Error(`required writes missing or unchanged: ${missing.join(', ')}; use no_change: true only after checking that no update is needed`)
-  const changed = Object.keys(current).some(rel => current[rel] !== null && current[rel] !== facts.artifacts?.[rel])
+  const changed = Object.keys(current).some(rel => rel !== 'mind/research/ledger' && current[rel] !== null && current[rel] !== facts.artifacts?.[rel])
   return noChange && !changed ? 'no_change' : 'ok'
 }
 

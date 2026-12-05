@@ -334,3 +334,58 @@ test('a no-change review adopts the owner brief without replacing it or retrying
  assert.equal(researchDue(w.home,w.env,new Date('2026-12-07T03:00:00')).length,0)
  assert.equal(readFileSync(path,'utf8'),'# Owner research correction\n')
 })
+
+test('unprobed blocked sources remain due beyond the quiet probe count and time budgets', async () => {
+ const { reuseResearch, researchDue } = await import('../lib/research.mjs')
+ for (const timed of [false,true]) {
+  const w=world(timed ? 2 : 21)
+  for (let i=0;i<(timed?2:21);i++) {
+   const path=join(w.home,`goals/goal-${i}/GOAL.md`)
+   writeFileSync(path,readFileSync(path,'utf8').replace('quiz: off', 'quiz: off\nresearch_sources: [{"service":"gmail","resource":"gmail:thread:fixture","account":"fixture@example.com"}]'))
+  }
+  for (let i=0;i<(timed?1:5);i++) {
+   const t=w.tools(); const b=t.research_begin({})
+   for (const g of b.goals) t.research_write({batch:b.batch,slug:g.slug,status:'blocked',summary:'Waiting for evidence.'})
+  }
+  let ticks=Date.now(); const realNow=Date.now; let reads=0
+  w.orca.call=async args=> { reads++; if(timed) ticks+=16000; return args.join(' ')==='bot connectors' ? {bot:w.bot,services:[]} : {} }
+  try {
+   if(timed) Date.now=()=>ticks
+   await reuseResearch(w.home,w.env,new Date('2026-12-06T03:00:00'),{bot:w.bot,orca:w.orca})
+  } finally { Date.now=realNow }
+  assert.ok(reads<=20)
+  assert.ok(researchDue(w.home,w.env,new Date('2026-12-06T03:00:00')).length>0)
+ }
+})
+test('owner research text is archived before an adopted brief is replaced', async () => {
+ const w=world(1); const b=w.t.research_begin({}); w.t.research_write(result(b.batch,'goal-0'))
+ const path=join(w.home,'goals/goal-0/research.md'); const owner='# Owner correction to retain\n'; writeFileSync(path,owner)
+ const second=w.tools(()=>new Date('2026-12-06T03:00:00')); const c=second.research_begin({})
+ second.research_write({batch:c.batch,slug:'goal-0',status:'no_change',summary:'Adopt owner correction.'})
+ const third=w.tools(()=>new Date('2026-12-07T03:00:00')); const d=third.research_begin({})
+ const args=result(d.batch,'goal-0',{brief:'# New research\n',valid_until:'2026-12-08'})
+ const { fsOps }=await import('../lib/platform.mjs'); const link=fsOps.link
+ fsOps.link=(from,to)=> { if(String(to).endsWith('.owner.md')) throw new Error('archive unavailable'); return link(from,to) }
+ try { assert.throws(()=>third.research_write(args),/archive unavailable/) } finally { fsOps.link=link }
+ assert.equal(readFileSync(path,'utf8'),owner)
+ third.research_write(args)
+ const dir=join(w.home,'goals/goal-0/hidden_files/research')
+ assert.ok(readdirSync(dir).some(f=>f.endsWith('.owner.md') && readFileSync(join(dir,f),'utf8')===owner))
+})
+test('research-only activity does not satisfy learning writes and no-change renews an expired date', async () => {
+ const { runPrecheck }=await import('../lib/precheck.mjs'); const { completionCheck }=await import('../lib/health.mjs'); const w=world(1)
+ const b=w.t.research_begin({}); w.t.research_write(result(b.batch,'goal-0',{valid_until:'2026-12-05'}))
+ const day=new Date('2026-12-06T03:00:00'); await runPrecheck({...w,job:'study',now:day,force:true})
+ const t=w.tools(()=>day); const c=t.research_begin({})
+ t.research_write({batch:c.batch,slug:'goal-0',status:'no_change',summary:'Reviewed unchanged evidence.'})
+ assert.equal(readState(w.home,w.env).research.records['goal-0'].valid_until,'2026-12-06')
+ assert.equal(completionCheck(w.home,'study',null,true,w.env),'no_change')
+})
+test('receipt pruning retains proposed briefs and missing-file hashes cannot equal text null', async () => {
+ const { researchHash }=await import('../lib/research.mjs'); assert.notEqual(researchHash(null),researchHash('null'))
+ const w=world(1); const b=w.t.research_begin({}); w.t.research_write(result(b.batch,'goal-0'))
+ const dir=join(w.home,'goals/goal-0/hidden_files/research'); const id=readState(w.home,w.env).research.records['goal-0'].id
+ const proposed=join(dir,`${id}.proposed.md`); writeFileSync(proposed,'# Retain this proposal\n')
+ for(let i=1;i<36;i++) { const t=w.tools(()=>new Date(now.getTime()+i*6*60000)); const c=t.research_begin({refresh:true}); t.research_write({batch:c.batch,slug:'goal-0',status:'no_change',summary:`Review ${i}`}) }
+ assert.equal(readFileSync(proposed,'utf8'),'# Retain this proposal\n')
+})
