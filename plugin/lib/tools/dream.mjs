@@ -223,8 +223,10 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
               next = result.state
               advanceLegacy = result.advanced
             }
-            if (job === 'study' && status === 'blocked' && coverage_batch) next = acknowledgeStudyReads(next, coverage_batch, studyReadChunks)
-            if ((status === 'ok' || (job === 'study' && status === 'blocked' && coverage_batch)) && advanceLegacy && next.pendingActivity[job]) {
+            const dueReviewBlock = job === 'study' && status === 'blocked' && coverage_batch && next.pendingStudyDue === true && !session.toolErrors
+            if (job === 'study' && status === 'blocked' && coverage_batch && next.coverage?.jobs?.study?.pending !== coverage_batch) throw new Error('Study coverage changed before blocked report; retry')
+            if (dueReviewBlock) next = acknowledgeStudyReads(next, coverage_batch, studyReadChunks)
+            if ((status === 'ok' || dueReviewBlock) && advanceLegacy && next.pendingActivity[job]) {
               next.watermarks[job] = Math.max(next.watermarks[job] || 0, next.pendingActivity[job])
               delete next.pendingActivity[job]
               // Which chats at the watermark's edge this run already read
@@ -237,13 +239,14 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
             let studyBlocked = false
             if (advanceLegacy && next.pendingJobInputs?.[job]) {
               if (status === 'ok') next.jobInputs = { ...next.jobInputs, [job]: next.pendingJobInputs[job] }
-              if (job === 'study' && ['ok', 'blocked'].includes(status)) {
+              if (job === 'study' && ['ok', 'blocked'].includes(status) && (status !== 'blocked' || !session.toolErrors)) {
                 const current = studyInputs(home, env, now)
                 studyBlocked = current.due
                 next.studyDueChecked = { fingerprint: current.dueFingerprint, goalFingerprint: next.pendingJobInputs[job], blocked: studyBlocked }
               }
               next.pendingJobInputs = { ...next.pendingJobInputs }
               delete next.pendingJobInputs[job]
+              if (job === 'study') delete next.pendingStudyDue
             }
             const key = healthKey(job, goal)
             const metrics = { ...(next.health?.[key]?.metrics || {}) }

@@ -227,7 +227,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
     (s) => ({
       ...s,
       pendingActivity: { ...s.pendingActivity, [job]: pending },
-      ...(study ? { pendingJobInputs: { ...s.pendingJobInputs, study: study.fingerprint } } : {}),
+      ...(study ? { pendingJobInputs: { ...s.pendingJobInputs, study: study.fingerprint }, pendingStudyDue: Boolean(study.due && !dueBlocked) } : {}),
       pendingRead: { ...(s.pendingRead || {}), [job]: pendingRead },
       ...(backfill ? { backfill: { ...(s.backfill || {}), [job]: record } } : {}),
     }),
