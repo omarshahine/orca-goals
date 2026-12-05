@@ -384,7 +384,7 @@ else process.stdout.write(JSON.stringify({ ok: false, error: { code: 'unknown', 
   assert.match(b.stderr, /read 60\/60 chats/)
   const summary = JSON.parse(b.stdout)
   assert.equal(summary.reason, 'backfill')
-  assert.deepEqual(summary.chats, { read: 60, skipped: 0, deferred: 0, automationRuns: 40 })
+  assert.deepEqual(summary.chats, { read: 60, skipped: 0, deferred: 0, automationRuns: 40, cacheHits: 0 })
   writeFileSync(readsLog, '')
   const c = await run([])
   assert.equal(c.code, 0, c.stderr)

@@ -10,6 +10,7 @@ import { publish } from '../projection.mjs'
 import { readState, updateState } from '../state.mjs'
 import { CITATION } from './dream.mjs'
 import { listGoals, slugify } from './goals.mjs'
+import { studyInputs } from '../study-inputs.mjs'
 import { enqueueLead, leadSnapshot } from '../inbox.mjs'
 export { leadSnapshot } from '../inbox.mjs'
 
@@ -154,6 +155,7 @@ export function studyTools({ home, env = process.env, clock = () => new Date(), 
     handler: ({ goals }) => {
       if (!Array.isArray(goals)) throw new Error('goals must be a list')
       const d = today()
+      const priorTopics = studyInputs(home, env, clock()).topics
       const learning = listGoals(home).filter((g) => g.kind === 'learning' && g.status === 'active')
       const bySlug = new Map(learning.map((g) => [g.slug, g]))
       const entries = new Map()
@@ -169,7 +171,10 @@ export function studyTools({ home, env = process.env, clock = () => new Date(), 
             if (!t || typeof t !== 'object') throw new Error(`${where}: bad topic`)
             if (!BANDS.includes(t.band)) throw new Error(`${where}: band must be one of ${BANDS.join(', ')}`)
             if (typeof t.next_review !== 'string' || !DATE.test(t.next_review) || Number.isNaN(Date.parse(t.next_review))) throw new Error(`${where}: next_review must be YYYY-MM-DD`)
-            if (t.next_review < d) throw new Error(`${where}: next_review is in the past`)
+            const prior = priorTopics.get(`${g.slug}:${t.topic?.trim()}`)
+            const unchangedEvidence = prior?.lastEvidence === (typeof t.last_evidence === 'string' ? one(t.last_evidence) : null)
+            if (prior?.nextReview <= d && t.next_review !== prior.nextReview && unchangedEvidence) throw new Error(`${where}: overdue review needs new evidence before rescheduling`)
+            if (t.next_review < d && prior?.nextReview !== t.next_review) throw new Error(`${where}: next_review is in the past`)
             if (!Array.isArray(t.prompts) || t.prompts.length < 2 || t.prompts.length > 3) throw new Error(`${where}: give two or three retrieval prompts`)
             return {
               topic: text(t.topic, `${where} topic`, 200),

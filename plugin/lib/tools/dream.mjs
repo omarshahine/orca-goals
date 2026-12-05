@@ -231,6 +231,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
               next.pendingRead = { ...(s.pendingRead || {}) }
               delete next.pendingRead[job]
             }
+            if (status === 'ok' && advanceLegacy && next.pendingJobInputs?.[job]) next.jobInputs = { ...next.jobInputs, [job]: next.pendingJobInputs[job] }
             const key = healthKey(job, goal)
             const metrics = { ...(next.health?.[key]?.metrics || {}) }
             if (status === 'ok' && coverage_batch && advanceLegacy) {
