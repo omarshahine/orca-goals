@@ -388,3 +388,39 @@ test('restating a superseded claim without an id reports the supersession rather
   assert.throws(() => t.reflection_update({ target: 'user', claims: [fact()] }), /was superseded by replacement/)
   assert.equal(readState(w.home, w.env).reflection.user.rev, revision)
 })
+
+test('first structured upgrade imports every cited pre-PR USER claim and archives the complete portrait', () => {
+  const w = world()
+  const original = '# Existing owner\n\nShared core: `~/.orca-goals/USER-CORE.md`. Only Fixture Owner edits it. This file never contradicts it.\n\n## Preferences\n\n- 2026-12-01 Prefers fixture tables. [chat:legacy-one 2026-12-01]\n- 2026-12-02 Prefers explicit source links. [chat:legacy-two 2026-12-02] [item:7]\n'
+  writeFileSync(join(w.home, 'USER.md'), original)
+  w.tools().reflection_update({ target: 'user', claims: [fact()] })
+  const current = readFileSync(join(w.home, 'USER.md'), 'utf8')
+  for (const text of ['Prefers fixture tables.', 'Prefers explicit source links.', '[chat:legacy-one 2026-12-01]', '[chat:legacy-two 2026-12-02]', '[item:7]']) assert.ok(current.includes(text), text)
+  const ledger = readState(w.home, w.env).reflection.user
+  assert.ok(Object.values(ledger.claims).some(c => c.text === 'Prefers fixture tables.'))
+  assert.equal(readFileSync(join(w.home, `mind/reflection/archive/user-documents/${reflectionHash(original)}.md`), 'utf8'), original)
+})
+
+test('Markdown updates import new claims into an existing structured USER ledger before rendering', () => {
+  const w = world(); const t = w.tools()
+  t.reflection_update({ target: 'user', claims: [fact()] })
+  const markdown = '# Owner\n\nShared core: `~/.orca-goals/USER-CORE.md`. Only the owner edits it. This file never contradicts it.\n\n- 2026-12-03 Needs fixture A. [chat:markdown-a 2026-12-03]\n- 2026-12-04 Needs fixture B. [chat:markdown-b 2026-12-04]\n'
+  t.user_update({ markdown })
+  t.reflection_update({ target: 'user', claims: [] })
+  const current = readFileSync(join(w.home, 'USER.md'), 'utf8')
+  assert.match(current, /Needs fixture A.*\[chat:markdown-a 2026-12-03\]/)
+  assert.match(current, /Needs fixture B.*\[chat:markdown-b 2026-12-04\]/)
+  assert.equal(Object.values(readState(w.home, w.env).reflection.user.claims).filter(c => c.text.startsWith('Needs fixture')).length, 2)
+})
+
+test('a forced USER shrink archives every removed claim with its complete citations', () => {
+  const w = world(); const t = w.tools()
+  t.reflection_update({ target: 'user', claims: Array.from({ length: 12 }, (_, i) => fact({ id: `shrink-${i}`, text: `Fixture ${i}: ${'Detailed evidence. '.repeat(12)}` })) })
+  const before = readFileSync(join(w.home, 'USER.md'), 'utf8')
+  t.reflection_update({ target: 'user', claims: [], max_chars: 1000 })
+  const after = readFileSync(join(w.home, 'USER.md'), 'utf8')
+  assert.ok(after.length < before.length)
+  const archive = readFileSync(join(w.home, `mind/reflection/archive/user-documents/${reflectionHash(before)}.md`), 'utf8')
+  assert.equal(archive, before)
+  for (const line of before.split('\n').filter(line => /\[chat:/.test(line) && !after.includes(line))) assert.ok(archive.includes(line))
+})

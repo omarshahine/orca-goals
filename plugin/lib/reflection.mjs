@@ -2,7 +2,7 @@
 // become upgrade baselines; later owner additions and deletions win.
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
-import { readText, writeInHome } from './files.mjs'
+import { createAtomicExclusiveInHome, readText, writeInHome } from './files.mjs'
 import { readState, updateState } from './state.mjs'
 
 export const REFLECTION_FRAMING = [
@@ -36,7 +36,13 @@ export function writeReflection(home, target, body, env = process.env, revision 
     const current = digest(home, path)
     const intent = slot.intent
     const sourceCurrent = intent.revision === null || readState(home, env).reflection?.[target]?.rev === intent.revision
-    if (current === intent.before && sourceCurrent) writeInHome(home, path, intent.body, env)
+    if (current === intent.before && sourceCurrent) {
+      if (target === 'user') {
+        const previous = readText(join(home, path), null)
+        if (previous !== null) createAtomicExclusiveInHome(home, `mind/reflection/archive/user-documents/${current}.md`, previous, env)
+      }
+      writeInHome(home, path, intent.body, env)
+    }
     updateState(home, s => {
       const r = s.reflectionFiles?.[target]
       if (r?.intent?.after !== intent.after) return s
@@ -72,6 +78,9 @@ export function writeReflection(home, target, body, env = process.env, revision 
     }, env)
     return { unchanged: true, written: path }
   }
+  // Preserve the complete prior portrait, including every original citation,
+  // before any replacement or budget-driven shrink can remove a line.
+  if (target === 'user' && beforeText !== null) createAtomicExclusiveInHome(home, `mind/reflection/archive/user-documents/${before}.md`, beforeText, env)
   let admitted = false
   updateState(home, s => {
     admitted = false

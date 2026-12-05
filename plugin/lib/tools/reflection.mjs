@@ -29,6 +29,28 @@ function claim(value, index, today) {
   if (value.supersedes !== undefined && (!Array.isArray(value.supersedes) || !value.supersedes.every(x => typeof x === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(x)))) throw new Error(`${field}.supersedes must list claim ids`)
   return { id, text: value.text.trim(), date: d, source: value.source.trim(), speaker: value.speaker.trim(), kind, section, valid_until: until, supersedes: value.supersedes || [] }
 }
+// Import complete cited Markdown lines before structured rendering. Preserve
+// original wording and all citations; imported speaker identity is unknown.
+function importUserClaims(markdown, entries) {
+  let section = DREAM_SECTIONS[0]
+  for (const line of (markdown || '').split('\n')) {
+    const heading = /^##\s+(.+?)\s*$/.exec(line)
+    if (heading && DREAM_SECTIONS.includes(heading[1])) section = heading[1]
+    const citations = line.match(new RegExp(CITATION.source, 'g'))
+    if (!citations) continue
+    if (citations.length === 1 && citations[0] === '[memory:mind/reflection/user.md]' && /^- \d{4}-\d{2}-\d{2}: Supporting evidence and history\. /.test(line)) continue
+    const sourceDate = /\b\d{4}-\d{2}-\d{2}\b/.exec(line)?.[0]
+    // An undated local edit remains protected by the file-merge path. Its
+    // complete original is also saved by the pre-replacement archive guard.
+    if (!sourceDate) continue
+    const text = line.replace(new RegExp(CITATION.source, 'g'), '').replace(/^\s*(?:[-*]|\d+\.)\s+/, '').replace(/^\d{4}-\d{2}-\d{2}:?\s*/, '').trim()
+    if (!text || Object.values(entries).some(c => canonical(c.text) === canonical(text))) continue
+    const id = reflectionHash(canonical(text)).slice(0, 24)
+    if (entries[id]) continue
+    entries[id] = { id, text, date: sourceDate, source: citations[0], speaker: 'unknown (imported Markdown)', kind: 'observation', section, valid_until: null, supersedes: [], evidence: citations.map(source => ({ date: sourceDate, source, speaker: 'unknown (imported Markdown)' })), history: [], legacyLine: line }
+  }
+}
+
 function render(ledger, target, max) {
   const pointer = `- ${ledger.created}: Supporting evidence and history. [memory:mind/reflection/${target}.md]`
   const lines = target === 'user' ? ['# The owner', '', USER_FRAMING[0], '', pointer, ''] : ['# Alignment', '', pointer, '']
@@ -38,7 +60,7 @@ function render(ledger, target, max) {
     lines.push(`## ${section}`, '')
     let count = 0
     for (const c of claims.filter(c => c.section === section)) {
-      const line = `- ${c.date}: ${c.text} ${c.source}`
+      const line = c.legacyLine ?? `- ${c.date}: ${c.text} ${c.source}`
       // Reserve space for the remaining mandatory headings and empty markers.
       if (lines.join('\n').length + line.length + 450 > max) { omitted++; continue }
       lines.push(line); count++
@@ -77,6 +99,10 @@ export function reflectionTools({ home, env = process.env, clock = () => new Dat
         const old = s.reflection?.[target] || { rev: 0, created: today, max_chars: 8000, claims: {} }
         if (expected_revision !== undefined && expected_revision !== old.rev) throw new Error('stale reflection revision; read the current detail and retry')
         const entries = structuredClone(old.claims); delta = { added: [], updated: [], expired: [], archived: [] }
+        const userMarkdown = target === 'user' ? readText(join(home, 'USER.md'), null) : null
+        const importHash = userMarkdown === null ? null : reflectionHash(userMarkdown)
+        if (target === 'user' && importHash !== s.reflectionImports?.user) importUserClaims(userMarkdown, entries)
+        const reflectionImports = target === 'user' ? { ...s.reflectionImports, user: importHash } : s.reflectionImports
         const recentArchived = [...(old.recentArchived || [])]
         for (const c of incoming) {
           const equivalent = Object.values(entries).find(x => !x.supersededBy && canonical(x.text) === canonical(c.text))
@@ -112,9 +138,9 @@ export function reflectionTools({ home, env = process.env, clock = () => new Dat
           delete entries[c.id]
         }
         ledger = { ...old, capacityWarning: Object.keys(entries).length > 1000, claims: entries, recentArchived: recentArchived.slice(-20), max_chars: max_chars ?? old.max_chars }
-        if (JSON.stringify(ledger) === JSON.stringify(old)) return s
+        if (JSON.stringify(ledger) === JSON.stringify(old)) return { ...s, reflectionImports }
         ledger.rev++
-        return { ...s, reflection: { ...s.reflection, [target]: ledger } }
+        return { ...s, reflectionImports, reflection: { ...s.reflection, [target]: ledger } }
       }, env)
       const detail = ['# Reflection evidence', '', `Archive: mind/reflection/archive/${target}/ (immutable complete claims; recent entries below).`, '', ...(ledger.recentArchived || []).map(a => `- ${a.id}: ${a.status} [memory:${a.path}]`), '', ...Object.values(ledger.claims).map(c => `## ${c.id}\n\n${c.text}\n\n- Speaker: ${c.speaker}\n- Kind: ${c.kind}\n- Source: ${c.date} ${c.source}\n- Status: ${c.supersededBy ? `superseded by ${c.supersededBy}` : c.expiredAt ? `expired ${c.expiredAt}` : 'active'}\n\n${(c.history || []).map(h => `- Previously ${h.date}: ${h.text} ${h.source}`).join('\n')}\n${c.evidence.map(e => `- ${e.date} ${e.source} (${e.speaker})`).join('\n')}\n`) ].join('\n')
       if (readText(join(home, `mind/reflection/${target}.md`), null) !== detail) writeInHome(home, `mind/reflection/${target}.md`, detail, env)
