@@ -213,7 +213,7 @@ test('check-in jobs: scheduled with approval, created with --item, reconciled, p
   const s = await w.t.goal_checkin_schedule({ slug: SLUG, schedule: 'FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=0' })
   assert.deepEqual(s.done, ['create-automation'])
   const created = w.orca.state.automations.find((a) => a.name === `orca-goals: goal-checkin ${SLUG}`)
-  assert.deepEqual([created.item, created.rrule, created.bot.runsIn, created.bot.resultsTo, created.model, created.effort], [12, 'FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=0', 'new', 'none', 'sonnet', 'medium'])
+  assert.deepEqual([created.item, created.rrule, created.bot.runsIn, created.bot.resultsTo, created.model, created.effort], [12, 'FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=0', 'new', 'none', 'claude-opus-5-5', 'high'])
   assert.match(created.precheck, /--job goal-checkin --goal learn-swift-concurrency$/)
 
   // Reconcile builds the same spec, so it has nothing to do; mirrors appear.
