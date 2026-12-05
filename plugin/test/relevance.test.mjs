@@ -111,7 +111,7 @@ test('future learning skips after success, changed goal files run, and overdue e
 })
 test('quiet scheduled standing check-ins run independently from Study signals', async () => {
  const w = world(); learning(w)
- updateState(w.home, s => ({ ...s, goals: { fixture: { slug: 'fixture', title: 'Fixture', kind: 'learning', status: 'active', item: 7, checkin: 'FREQ=DAILY;BYHOUR=9' } } }), w.env)
+ updateState(w.home, s => ({ ...s, goals: { fixture: { slug: 'fixture', title: 'Fixture', kind: 'learning', status: 'active', item: 7, checkin: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0' } } }), w.env)
  const r = await runPrecheck({ ...w, job: 'goal-checkin', goal: 'fixture', orca: fakeOrca(), now })
  assert.equal(r.run, true)
  assert.equal(r.reason, 'scheduled check-in')

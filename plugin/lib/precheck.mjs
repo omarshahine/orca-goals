@@ -1,13 +1,14 @@
 // Precheck logic (R20, R23, KTD6, KTD7). Exit 0 runs the job, 1 skips it.
 // It refreshes the cron.d mirrors on every call, then skips a quiet day.
 import { join } from 'node:path'
+import { cadenceCompleted, cadenceOccurrence } from './cadence.mjs'
 import { collect, collectFromOrca, readBudget, readConcurrency, prune, automationOf, humanInRun } from './digest.mjs'
 import { appendInHome, botAgentOf, readJson, readText, writeInHome } from './files.mjs'
 import { hasPendingCoverage, maintainCoverage, writeCoverageDigest, cachedSession, acknowledgeStudyContext } from './coverage.mjs'
 import { writeMirrors } from './mirror.mjs'
 import { JOB_PREFIX } from './paths.mjs'
 import { readState, updateState } from './state.mjs'
-import { goalItems, publishAllGoalStatus, readGoal } from './tools/goals.mjs'
+import { goalItems, publishAllGoalStatus, readGoal, recoverCheckin } from './tools/goals.mjs'
 import { leadRecords, publishLeads, renderStudying } from './tools/study.mjs'
 import { trackedPrecheck } from './health.mjs'
 import { deliveryDue } from './inbox.mjs'
@@ -122,6 +123,10 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
     // A scheduled run needs a schedule the owner still wants. An explicit Run now
     // (force) may check in on an open, linked goal without one.
     if (!g.checkin && !force) return { run: false, reason: `goal ${goal} has no check-in schedule`, mirrors }
+    recoverCheckin(home, goal, env)
+    const rec = readState(home, env).goals?.[goal]
+    const occurrence = cadenceOccurrence(rec, now)
+    if (!force && (!occurrence || cadenceCompleted(rec, occurrence))) return { run: false, ...(occurrence && rec.cadenceResult?.result.status === 'blocked' ? { blocked: true } : {}), reason: occurrence ? `cadence already completed${rec.cadenceResult?.result.status === 'blocked' ? `: blocked: ${rec.blocked}` : ''}` : 'no cadence occurrence due', mirrors }
     return { run: true, reason: force ? 'forced' : 'scheduled check-in', mirrors }
   }
 

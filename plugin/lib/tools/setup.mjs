@@ -193,7 +193,7 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
             if (goal && goal.status !== 'active') throw new Error('goal was paused or stopped during setup')
             if (Object.entries(s.goals || {}).some(([slug, g]) => slug !== p.slug && g.item === r.item)) throw new Error('item already belongs to another goal')
             if (!goal && existsSync(join(home, 'goals', p.slug))) throw new Error('goal folder already exists; refusing to overwrite it')
-            return goal ? s : { ...s, goals: { ...(s.goals || {}), [p.slug]: { setupId: id, standingPlan: p, title: p.title, kind: p.kind, status: 'active', files: false, item: r.item, checkin: null, created: localDate(clock()), approvals: { created: current.approval, scheduled: current.approval } } } }
+            return goal ? s : { ...s, goals: { ...(s.goals || {}), [p.slug]: { setupId: id, standingPlan: p, title: p.title, kind: p.kind, status: 'active', cadenceRevision: 1, files: false, item: r.item, checkin: null, created: localDate(clock()), approvals: { created: current.approval, scheduled: current.approval } } } }
           }, env)
           if (!readState(home, env).goals[p.slug].files) {
             for (const dir of GOAL_DIRS) { guard(); ensureDirIn(home, `goals/${p.slug}/${dir}`, env) }
@@ -254,7 +254,7 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
           const result = await gate({ home, env, clock, orca: cli(), item: g.item, verb: action, target: slug, params: { slug, action, cadence: g.checkin }, describe: `${action} the standing goal ${g.title}; saved cadence ${g.checkin}`, commit: (s, evidence) => {
             const current = s.goals?.[slug]
             if (!current || current.status !== g.status || current.checkin !== g.checkin) throw new Error('goal changed before approval')
-            return { ...s, goals: { ...s.goals, [slug]: { ...current, status: wanted, checkpointRevision: (current.checkpointRevision || 0) + 1, approvals: { ...current.approvals, [action]: evidence } } } }
+            return { ...s, goals: { ...s.goals, [slug]: { ...current, status: wanted, quietCadences: 0, retirementEpoch: (current.retirementEpoch || 0) + 1, checkpointRevision: (current.checkpointRevision || 0) + 1, approvals: { ...current.approvals, [action]: evidence } } } }
           } })
           if (!result.approved) return approvalRequest(result)
         }

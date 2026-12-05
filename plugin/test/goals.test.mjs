@@ -225,7 +225,8 @@ test('check-in jobs: scheduled with approval, created with --item, reconciled, p
   assert.deepEqual(w.orca.state.automations.map((a) => a.enabled), [false, false, false, false, false])
   assert.equal((await runPrecheck({ bot: w.bot, job: 'goal-checkin', goal: SLUG, home: w.home, orca: w.orca })).reason, 'paused')
   await setPaused({ bot: w.bot, orca: w.orca, paused: false })
-  assert.equal((await runPrecheck({ bot: w.bot, job: 'goal-checkin', goal: SLUG, home: w.home, orca: w.orca })).run, true)
+  // The next approved weekly occurrence runs even without chat activity.
+  assert.equal((await runPrecheck({ bot: w.bot, job: 'goal-checkin', goal: SLUG, home: w.home, orca: w.orca, now: new Date('2026-12-07T09:00:00') })).run, true)
 
   const c = await withApproval(() => w.t.goal_close({ slug: SLUG, reason: 'Shipped the feature.' }), w.orca, 12, '2026-11-30T10:06:00')
   assert.deepEqual(c.removed, [created.id])

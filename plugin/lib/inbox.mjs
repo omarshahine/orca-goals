@@ -8,11 +8,13 @@ import { readJson, readText, writeInHome } from './files.mjs'
 import { resolveWritable } from './guard.mjs'
 import { localDate } from './paths.mjs'
 import { readState, updateState } from './state.mjs'
+import { parseDoc } from './frontmatter.mjs'
+import { pruneClosedGoalHealth } from './health.mjs'
 import { botShell, psq, shq } from './platform.mjs'
 
 const LEASE_MS = 5 * 60000
 const WEEK_MS = 7 * 86400000
-const PRIORITY = { repair: 4, lead: 3, proposal: 2, forget: 1 }
+const PRIORITY = { repair: 4, lead: 3, proposal: 2, retirement: 2, forget: 1 }
 const byPriority = (a, b) => b.priority - a.priority || a.createdAt - b.createdAt || a.id.localeCompare(b.id)
 const hash = text => createHash('sha256').update(text).digest('hex')
 export const leadSnapshot = lead => JSON.stringify([lead.statement, lead.kind, lead.confidence, lead.evidence, lead.confirmIf, lead.rejectIf, lead.status])
@@ -35,6 +37,11 @@ export function sourceCurrent(home, state, entry, env, now) {
     const text = readText(resolveWritable(home, source.path, env), null)
     if (text === null) return false
     return hash(text) === source.snapshot && (state.proposals?.[source.key]?.status || /^status:\s*(\w+)/m.exec(text)?.[1]) === 'proposed'
+  }
+  if (source.kind === 'retirement') {
+    const goal = state.goals?.[source.slug]
+    const doc = readText(join(home, 'goals', source.slug, 'GOAL.md'), null)
+    return Boolean(goal?.status === 'active' && goal.retirementEpoch === source.epoch && goal.checkin === source.schedule && doc !== null && hash(doc) === source.goalHash && retirementThreshold(doc) === source.threshold && goal.quietCadences >= source.threshold)
   }
   if (source.kind === 'forget') return readText(join(home, 'MEMORY.md'), '').includes(source.fact)
   return false
@@ -71,6 +78,24 @@ export function enqueueProposal(home, path, key, env = process.env, now = new Da
 
 export function seedLeadInbox(home, env = process.env, now = new Date()) {
   for (const lead of Object.values(readState(home, env).leads || {})) enqueueLead(home, lead, env, now)
+}
+
+function retirementThreshold(doc) {
+  const value = parseDoc(doc).data.retire_after_no_change ?? 5
+  const number = Number(value)
+  return Number.isInteger(number) && number >= 1 && number <= 365 ? number : 0
+}
+
+export function seedRetirementInbox(home, env = process.env, now = new Date()) {
+  for (const [slug, goal] of Object.entries(readState(home, env).goals || {})) {
+    if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(slug) || goal.status !== 'active' || !goal.item || !goal.checkin) continue
+    const doc = readText(join(home, 'goals', slug, 'GOAL.md'), null)
+    if (doc === null) continue
+    const threshold = retirementThreshold(doc)
+    if (!threshold || goal.quietCadences < threshold || goal.quietGoalHash !== hash(doc)) continue
+    const source = { kind: 'retirement', slug, epoch: goal.retirementEpoch, threshold, goalHash: hash(doc), schedule: goal.checkin }
+    enqueueDecision(home, { kind: 'retirement', source, identity: `retirement:${JSON.stringify(source)}`, subject: `Stop ${goal.title || slug}?`.slice(0, 200), body: `The last ${goal.quietCadences} scheduled checks found no change. Approve stops this goal and removes its scheduled check-in. Its files stay as a record. Not now keeps it active and snoozes this question for seven days.` }, env, now)
+  }
 }
 
 export function pendingDecisions(home, env = process.env, now = new Date()) {
@@ -114,7 +139,7 @@ export function prepareDelivery(home, env = process.env, now = new Date()) {
 
 function contextFor(entry) { return `${entry.subject}\n\n${entry.body}\n\nDecision ${entry.id}` }
 function askFor(entry, botId) {
-  return { question: `${entry.kind === 'lead' ? 'Explore this standing goal' : 'Review this suggestion'} (${entry.id.slice(0, 8)})?`, context: contextFor(entry), options: entry.kind === 'lead' ? ['Yes', 'No', 'Not now'] : ['Review', 'Dismiss', 'Not now'], botId, sinceMs: entry.createdAt - 1 }
+  return { question: `${entry.kind === 'retirement' ? 'Stop this standing goal' : entry.kind === 'lead' ? 'Explore this standing goal' : 'Review this suggestion'} (${entry.id.slice(0, 8)})?`, context: contextFor(entry), options: entry.kind === 'retirement' ? ['Approve', 'Not now'] : entry.kind === 'lead' ? ['Yes', 'No', 'Not now'] : ['Review', 'Dismiss', 'Not now'], botId, sinceMs: entry.createdAt - 1 }
 }
 
 export async function deliverInbox({ home, bot, orca, env = process.env, now = new Date(), token = null }) {
@@ -129,6 +154,7 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
     }
   }
   seedLeadInbox(home, env, now)
+  seedRetirementInbox(home, env, now)
   const reservation = token ? readState(home, env).deliveryReservation : prepareDelivery(home, env, now)
   if (!reservation || (token && reservation.token !== token) || !inWindow(now)) return { status: 'hold' }
   token = reservation.token
@@ -203,7 +229,15 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
 export async function resolveDecision({ home, id, orca, env = process.env, now = new Date() }) {
   const entry = readState(home, env).inbox?.[id]
   if (!entry) throw new Error('no inbox decision with that id')
-  if (entry.status !== 'delivered') return { id, status: entry.status }
+  if (entry.status !== 'delivered') return { id, status: entry.status, ...(entry.source?.kind === 'retirement' && entry.status === 'confirmed' ? { goal: entry.source.slug, goal_status: 'closed', cleanup: entry.cleanup } : {}) }
+  if (entry.source?.kind === 'retirement' && !sourceCurrent(home, readState(home, env), entry, env, now)) {
+    updateState(home, s => {
+      const current = s.inbox?.[id]
+      if (current?.status !== 'delivered' || current.askEvent !== entry.askEvent || sourceCurrent(home, s, current, env, now)) return s
+      return { ...s, inbox: { ...s.inbox, [id]: { ...current, status: 'stale', staleReason: 'Goal changed after retirement was proposed' } } }
+    }, env)
+    if (readState(home, env).inbox[id].status === 'stale') return { id, status: 'stale' }
+  }
   const botId = readJson(join(home, 'bot.json'), {}).id
   const answer = ownerItemAnswer(await itemEvents(orca, entry.item), { ...askFor(entry, botId), askId: entry.askEvent })
   if (!answer) return { id, status: 'awaiting-owner' }
@@ -213,7 +247,11 @@ export async function resolveDecision({ home, id, orca, env = process.env, now =
     if (current?.status !== 'delivered' || current.askEvent !== entry.askEvent) throw new Error('decision changed while reading its answer')
     const lead = entry.source?.kind === 'lead' && s.leads?.[entry.source.id]
     const identityDecision = lead && lead.status === 'open' && lead.statement === JSON.parse(entry.source.snapshot)[0] && ['No', 'Not now'].includes(answer.answer)
-    if (!identityDecision && !sourceCurrent(home, s, entry, env, now)) throw new Error('the suggestion changed; ask about the current version instead')
+    if (!identityDecision && !sourceCurrent(home, s, entry, env, now)) {
+      if (entry.source?.kind !== 'retirement') throw new Error('the suggestion changed; ask about the current version instead')
+      status = 'stale'
+      return { ...s, inbox: { ...s.inbox, [id]: { ...current, status, staleReason: 'Goal changed after retirement was proposed' } } }
+    }
     const snooze = answer.answer === 'Not now'
     status = snooze ? 'snoozed' : ['No', 'Dismiss'].includes(answer.answer) ? 'rejected' : 'confirmed'
     const next = { ...s, inbox: { ...s.inbox, [id]: { ...current, status: snooze ? 'pending' : status, snoozeUntil: snooze ? now.getTime() + WEEK_MS : null, answer, answerError: null } } }
@@ -221,7 +259,25 @@ export async function resolveDecision({ home, id, orca, env = process.env, now =
       const lead = s.leads[entry.source.id]
       next.leads = { ...s.leads, [lead.id]: { ...lead, ...(snooze ? { snoozeUntil: now.getTime() + WEEK_MS } : { status, decided: localDate(now), ownerSaid: answer.answer, approval: { ...answer, item: entry.item } }) } }
     }
+    if (entry.source?.kind === 'retirement' && !snooze) {
+      next.inbox[id].cleanup = { pending: true, removed: [], error: 'Retirement cleanup pending; retry goal_close if interrupted.' }
+      next.inbox[id].cleanupError = next.inbox[id].cleanup.error
+      const slug = entry.source.slug
+      const goal = s.goals[slug]
+      next.goals = { ...s.goals, [slug]: { ...goal, status: 'closed', checkpointRevision: (goal.checkpointRevision || 0) + 1, closed: localDate(now), closedReason: 'Owner approved retirement after quiet check-ins', checkin: null, approvals: { ...goal.approvals, retired: { ...answer, item: entry.item } } } }
+      return pruneClosedGoalHealth(next)
+    }
     return next
   }, env)
-  return { id, status, answer }
+  let cleanup = null
+  if (entry.source?.kind === 'retirement' && status === 'confirmed') {
+    try {
+      const { publishGoalStatus, removeGoalAutomations } = await import('./tools/goals.mjs')
+      cleanup = await removeGoalAutomations({ home, slug: entry.source.slug, item: readState(home, env).goals[entry.source.slug].item, orca })
+      publishGoalStatus(home, entry.source.slug, env)
+    } catch (err) { cleanup = { ...cleanup, removed: cleanup?.removed || [], error: [cleanup?.error, `Retirement cleanup incomplete: ${err.message}. Retry goal_close.`].filter(Boolean).join('; ') } }
+    try { updateState(home, s => ({ ...s, inbox: { ...s.inbox, [id]: { ...s.inbox[id], cleanup, cleanupError: cleanup.error || null } } }), env) }
+    catch (err) { cleanup = { ...cleanup, error: `Could not record retirement cleanup: ${err.message}. The recorded pending marker remains; retry goal_close.` } }
+  }
+  return { id, status, answer, ...(entry.source?.kind === 'retirement' && status === 'confirmed' ? { goal: entry.source.slug, goal_status: 'closed', cleanup } : {}) }
 }
