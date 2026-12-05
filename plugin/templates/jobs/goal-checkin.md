@@ -9,7 +9,7 @@ Work quietly, write files only through the orca-goals tools, and finish with `ru
 Before your first tool call, discover the orca-goals tools and load their input schemas. Never guess required fields. Finish with `run_report({"job":"goal-checkin","goal":"<slug>","status":"ok","summary":"Checked the approved goal inputs."})`, replacing the slug and summary with this run's facts.
 
 1. `goals/<slug>/STATUS.md`: the goal's live record, kept by the orca-goals tools. It holds the status (run only if it says `active`), the item, the check-in schedule, the current state and the checkpoint. The checkpoint says what the last run already handled.
-2. `goals/<slug>/GOAL.md`: the owner's own file, with the title, the outcome and their working notes. It does not hold the status or the checkpoint.
+2. `goals/<slug>/GOAL.md`: the owner's own file, with the title, the outcome and their working notes. It does not hold the status or the checkpoint. Standing plans also name the recurring action, source scope, outcome and stop condition. Stay within that source scope, gather evidence and prepare the agreed read-only analysis. If a stop condition holds, report blocked and propose stopping in an owner chat; do not silently extend the plan.
 3. `goals/<slug>/notes.md` and anything already in `goals/<slug>/hidden_files/pending/`: inputs a crashed run saved but did not finish.
 4. New input about the goal since the checkpoint in STATUS.md, with the tools you already have (mail, your items, your chats). Read only.
 
@@ -33,3 +33,5 @@ If `goals/<slug>/` is gone, the goal was deleted: write nothing, and finish with
 - Never copy anything from this folder into a repository.
 
 When you are done, reply `NO_REPLY`.
+
+Standing-goal setup and control (`goal_setup`, `goal_setup_cancel`, `goal_control`) require an owner chat and a verified item approval. Never invoke them from this job. `goal_capture` may save a candidate from cited owner signals; it grants no execution authority.

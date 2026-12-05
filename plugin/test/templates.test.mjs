@@ -67,3 +67,12 @@ test('the check-in template saves before it advances (R15)', () => {
   assert.ok(t.indexOf('goal_checkin_save_pending') < t.indexOf('goal_checkin_advance'))
   assert.match(t, /BEFORE you act on it/)
 })
+
+test('standing-goal capture instruction covers recurring chores, safe approval and existing interfaces', () => {
+  const text = read('GOAL-CAPTURE.md')
+  for (const tool of ['goal_capture', 'goal_setup', 'goal_setup_status', 'goal_setup_cancel', 'goal_control', 'goal_close', 'goal_create', 'goal_checkin_schedule']) {
+    assert.ok(serverNames.includes(tool))
+    assert.ok(text.includes(tool))
+  }
+  for (const phrase of ['already-authorized first request', 'scope', 'stop condition', 'read-only', 'Approve and Not now', 'bare chat yes', 'candidate', 'same candidate id']) assert.ok(text.includes(phrase), phrase)
+})

@@ -110,7 +110,7 @@ export function listGoals(home, env = process.env) {
     // checked in on or recreated. A record whose files were never written (a
     // create that stopped half way) is "incomplete" and is not scheduled either.
     const folder = isRealDir(join(home, 'goals', slug))
-    const status = r?.status === 'closed' ? 'closed' : !folder ? (r?.files === false ? 'incomplete' : 'deleted') : 'active'
+    const status = r?.status === 'closed' ? 'closed' : r?.status === 'paused' ? 'paused' : !folder ? (r?.files === false ? 'incomplete' : 'deleted') : 'active'
     const item = Number.isInteger(r?.item) && r.item > 0 ? r.item : null
     const flags = []
     if (!r) flags.push('unregistered')
@@ -156,7 +156,7 @@ function renderStatus(home, slug, state) {
     '<!-- Written by orca-goals from mind/state. Do not edit: ask the bot in chat. GOAL.md is yours to edit. -->',
     `# Status: ${title}`,
     '',
-    `- Status: ${r.status === 'closed' ? `closed ${r.closed}: ${r.closedReason}` : 'active'}`,
+    `- Status: ${r.status === 'closed' ? `closed ${r.closed}: ${r.closedReason}` : r.status === 'paused' ? 'paused' : 'active'}`,
     `- Item: ${r.item ? `#${r.item}` : 'none yet (flagged)'}`,
     `- Check-in schedule: ${r.checkin || 'none'}`,
     `- Last check-in: ${r.lastCheckin || 'never'}`,
@@ -204,6 +204,7 @@ function requireFolder(home, slug) {
 function activeGoal(home, slug, env) {
   const g = readGoal(home, checkSlug(slug), env)
   if (!g || g.flags.includes('unregistered')) throw new Error(`no goal ${slug}; use goal_search`)
+  if (g.status === 'paused') throw new Error(`goal ${slug} is paused; resume it in an owner chat first`)
   if (g.status !== 'active') throw new Error(`goal ${slug} is ${g.status === 'closed' ? 'closed' : `${g.status}: its folder is gone`}`)
   return g
 }
@@ -561,7 +562,8 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       const r = text(reason, 'reason', 2000)
       // Closing an open goal needs the owner's line. A closed, deleted or incomplete
       // goal only gets its leftover jobs removed.
-      if (g.status === 'active') {
+      const setup = goalRecord(readState(home, env), g.slug)?.setupId
+      if (['active', 'paused'].includes(g.status) || (setup && g.status !== 'closed')) {
         if (!g.item) throw new Error(`goal ${g.slug} has no item; link one with goal_link_item so the owner can approve the close there`)
         const ok = await approval(g.item, 'close', g.slug, { slug: g.slug, item: g.item }, `close the goal "${g.title}" and remove its check-in jobs`)
         if (!ok.approved) return needsApproval(ok)

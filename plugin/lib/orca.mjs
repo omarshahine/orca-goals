@@ -75,6 +75,11 @@ export function createOrca(runner = execRunner()) {
 
   return {
     call,
+    async commandSchema() {
+      const res = await runner(['agent-context', '--json'])
+      if (res.code !== 0) throw new OrcaError('discovery_failed', 'could not discover Orca commands')
+      return JSON.parse(res.stdout)
+    },
     async listBots() {
       return (await call(['bot', 'list'])).bots || []
     },

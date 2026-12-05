@@ -157,3 +157,11 @@ test('missing delivery automation has actionable setup warning even with a curre
   assert.ok(panel.find({ type: 'Callout', label: 'Decision delivery needs setup' }))
   assert.ok(panel.find({ text: /Run Enroll or reconcile bots to add/ }))
 })
+
+test('paused goals remain visible with their saved cadence rather than saying check-ins are on', async () => {
+  const view = structuredClone(pendingBot)
+  view.bots[0].goals![0].status = 'paused'
+  panel = await mount(panelModule, { host: mockHost({ requests: { 'mind.overview': () => view } }) })
+  assert.ok(panel.find({ text: /paused, cadence saved/ }))
+  assert.ok(panel.find({ type: 'Table', label: 'Goals' }))
+})

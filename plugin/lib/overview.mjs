@@ -117,7 +117,7 @@ export function botOverview(bot, { env = process.env, now = new Date(), expected
   let goals = []
   try {
     leads = readPanelLeads(home, env, now).filter((l) => l.open)
-    goals = readGoals(home, env).filter((g) => g.status === 'active')
+    goals = readGoals(home, env).filter((g) => ['active', 'paused'].includes(g.status))
   } catch {}
   const proposals = pendingProposals(home)
   const today = localDate(now)

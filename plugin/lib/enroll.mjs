@@ -41,7 +41,7 @@ function walk(dir) {
 // template, as [path in the home, source] pairs in a stable order.
 export function runtimeFiles(pluginRoot) {
   const code = [...walk(join(pluginRoot, 'bin')), ...walk(join(pluginRoot, 'lib'))].map((src) => [join('mind', relative(pluginRoot, src)).replaceAll('\\', '/'), src])
-  return [...code, ['mind/templates/GOAL.md', join(pluginRoot, 'templates/GOAL.md')]]
+  return [...code, ['mind/templates/GOAL.md', join(pluginRoot, 'templates/GOAL.md')], ['mind/GOAL-CAPTURE.md', join(pluginRoot, 'templates/GOAL-CAPTURE.md')]]
 }
 
 // mind/VERSION stamp: '<version>+<sha256 of the runtime>'. A content change with
@@ -185,13 +185,14 @@ export async function plan({ bot, orca, pluginRoot, nodePath = null, settings = 
 
 // Commands with an outside effect, as the owner would type them.
 export function outsideCommands(p, platform = HOST.platform) {
-  return p.steps.filter((s) => s.args).map((s) => commandLine(s.args, platform))
+  return p.steps.filter((s) => s.args && !s.applied).map((s) => commandLine(s.args, platform))
 }
 
 export async function apply(p, { orca, pluginRoot, env = process.env, now = new Date() }) {
   const { bot, home, version } = p
   const done = []
   for (const s of p.steps) {
+    if (s.applied) continue
     switch (s.kind) {
       case 'mkdir':
         ensureDirIn(home, s.rel, env)
@@ -223,7 +224,13 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
         writeInHome(home, `proposals/soul/${d}-enroll-soul-line.md`, render(t, { BOT: bot, DATE: d, SOUL_LINE }), env)
         break
       }
-      case 'create-automation':
+      case 'create-automation': {
+        const name = s.args[s.args.indexOf('--name') + 1]
+        if (findJob(await orca.listAutomations(), p.botId, name).length) break
+        await orca.call(s.args)
+        updateState(home, (st) => ({ ...st, jobSettings: { ...(st.jobSettings || {}), [s.job]: s.spec } }), env)
+        break
+      }
       case 'edit-automation':
         await orca.call(s.args)
         updateState(home, (st) => ({ ...st, jobSettings: { ...(st.jobSettings || {}), [s.job]: s.spec } }), env)
@@ -245,6 +252,7 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
       default:
         throw new Error(`unknown step ${s.kind}`)
     }
+    s.applied = true
     done.push(s.kind)
   }
   return done
@@ -302,6 +310,7 @@ export async function applyUnenroll(p, { orca, env = process.env }) {
     if (s.kind === 'remove-automation' || s.kind === 'remove-mcp') await orca.call(s.args)
     else if (s.kind === 'remove-runtime') removeInHome(p.home, s.rel, env)
     else if (s.kind === 'mirrors') writeMirrors(p.home, p.botId, await orca.listAutomations(), { goalItems: goalItems(p.home, env), env })
+    s.applied = true
     done.push(s.kind)
   }
   return done
