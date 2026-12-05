@@ -374,3 +374,19 @@ test('an expired setup lease does not hide the original operation error', async 
   await assert.rejects(w.t.goal_setup({ id: c.id }), /original item response error/)
   assert.equal(readState(w.home, w.env).goalSetups[c.id].error, 'original item response error')
 })
+
+
+test('setup-created and pre-upgrade setup goals keep the first scheduled period after ad hoc work', async () => {
+  const w = world()
+  const { candidate } = await approved(w)
+  await w.t.goal_setup({ id: candidate.id })
+  const slug = candidate.plan.slug
+  assert.equal(readState(w.home, w.env).goals[slug].cadenceRevision, 1)
+  const begin = w.t.goal_checkin_begin({ slug })
+  w.t.goal_checkin_advance({ slug, status: 'advanced', checkpoint: 'Ad hoc work today', expected_revision: begin.revision, run_id: begin.run_id })
+  assert.equal((await runPrecheck({ ...w, job: 'goal-checkin', goal: slug, now })).run, true)
+  // Already-existing setup records also have setupId, even without the new revision field.
+  updateState(w.home, s => ({ ...s, goals: { ...s.goals, [slug]: { ...s.goals[slug], cadenceRevision: undefined } } }), w.env)
+  assert.equal((await runPrecheck({ ...w, job: 'goal-checkin', goal: slug, now })).run, true)
+  assert.notEqual(w.t.goal_checkin_begin({ slug, cadence: true }).completed, true)
+})

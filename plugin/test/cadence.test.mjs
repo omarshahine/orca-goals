@@ -21,8 +21,8 @@ function world() {
   const tools = (extraEnv = {}) => Object.fromEntries(allTools({ ...w, env: { ...chat.env, ...extraEnv }, orca, clock: () => now }).map(t => [t.name, t.handler]))
   return { ...w, orca, tools, time: () => now, setTime: value => { now = new Date(value) } }
 }
-function finish(w, tools, no_change = false, force_id) {
-  const begin = tools.goal_checkin_begin({ slug: 'fixture', cadence: true, force_id })
+function finish(w, tools, no_change = false) {
+  const begin = tools.goal_checkin_begin({ slug: 'fixture', cadence: true })
   assert.notEqual(begin.completed, true)
   return tools.goal_checkin_advance({ slug: 'fixture', status: 'advanced', checkpoint: 'Checked fixtures', no_change, expected_revision: begin.revision, run_id: begin.run_id })
 }
@@ -80,18 +80,18 @@ test('weekly cadence uses local due days and keeps a high-water mark on clock ro
   assert.equal(w.tools().goal_checkin_begin({ slug: 'fixture', cadence: true }).completed, true)
 })
 
-test('forced and ad hoc results remain available without erasing the scheduled result', async () => {
+test('forced health alone cannot authorize manual mode; ad hoc results preserve scheduled coverage', async () => {
   const w = world()
   finish(w, w.tools())
   const result = await runPrecheck({ ...w, job: 'goal-checkin', goal: 'fixture', orca: w.orca, now: w.time(), force: true })
   assert.equal(result.run, true)
-  finish(w, w.tools(), false, result.precheck.id)
+  assert.throws(() => w.tools().goal_checkin_begin({ slug: 'fixture', cadence: true, force_id: result.precheck.id }), /verified manual invocation/)
   assert.equal(w.tools().goal_checkin_begin({ slug: 'fixture', cadence: true }).completed, true)
   const tools = w.tools()
   const begin = tools.goal_checkin_begin({ slug: 'fixture' })
   tools.goal_checkin_advance({ slug: 'fixture', status: 'advanced', checkpoint: 'Ad hoc result', expected_revision: begin.revision, run_id: begin.run_id })
   assert.equal((await runPrecheck({ ...w, job: 'goal-checkin', goal: 'fixture', orca: w.orca, now: w.time() })).run, false)
-  assert.equal(readState(w.home, w.env).goals.fixture.checkpointRevision, 3)
+  assert.equal(readState(w.home, w.env).goals.fixture.checkpointRevision, 2)
 })
 
 test('precheck repairs a committed interruption without launching another result', async () => {
@@ -256,12 +256,11 @@ test('stale or overlapping forced health cannot relabel an ordinary scheduled re
   const scheduled = w.tools()
   const begin = scheduled.goal_checkin_begin({ slug: 'fixture', cadence: true })
   const newer = await runPrecheck({ ...w, job: 'goal-checkin', goal: 'fixture', now: w.time(), force: true })
-  assert.throws(() => w.tools().goal_checkin_begin({ slug: 'fixture', cadence: true, force_id: forced.precheck.id }), /forced precheck changed/)
+  assert.throws(() => w.tools().goal_checkin_begin({ slug: 'fixture', cadence: true, force_id: forced.precheck.id }), /verified manual invocation/)
   scheduled.goal_checkin_advance({ slug: 'fixture', status: 'advanced', checkpoint: 'Scheduled despite overlap', no_change: true, expected_revision: begin.revision, run_id: begin.run_id })
   assert.equal(readState(w.home, w.env).goals.fixture.quietCadences, 2)
   assert.equal(w.tools().goal_checkin_begin({ slug: 'fixture', cadence: true }).completed, true)
-  finish(w, w.tools(), false, newer.precheck.id)
-  assert.equal(w.tools().goal_checkin_begin({ slug: 'fixture', cadence: true, force_id: newer.precheck.id }).completed, true)
+  assert.throws(() => w.tools().goal_checkin_begin({ slug: 'fixture', cadence: true, force_id: newer.precheck.id }), /verified manual invocation/)
 })
 
 
@@ -277,12 +276,10 @@ test('actual runNow dispatch resolves a forced invocation after a completed cade
     return { run }
   }
   assert.equal(await runNow({ ...w, job: 'goal-checkin', goal: 'fixture' }), 'checkin')
-  const request = readState(w.home, w.env).manualCheckins['manual-run-1']
-  assert.ok(request.precheckId)
+  assert.equal(readState(w.home, w.env).manualCheckins, undefined)
   const manual = w.tools({ ORCA_AGENT_SESSION_ID: 'manual-chat' })
   const context = await manual.goal_checkin_context({ slug: 'fixture' })
   assert.equal(context.force_id, 'manual-run-1')
-  assert.equal(context.precheck_id, request.precheckId)
   const begin = manual.goal_checkin_begin({ slug: 'fixture', ...context })
   assert.notEqual(begin.completed, true)
   manual.goal_checkin_advance({ slug: 'fixture', status: 'advanced', checkpoint: 'Fresh Run now result', expected_revision: begin.revision, run_id: begin.run_id })
@@ -337,4 +334,73 @@ test('the first upgraded scheduled precheck and begin respect the legacy checkpo
   assert.equal((await runPrecheck({ ...w, job: 'goal-checkin', goal: 'fixture', now: w.time() })).run, true)
   finish(w, w.tools())
   assert.equal(readState(w.home, w.env).goals.fixture.checkpointRevision, 2)
+})
+
+
+test('unsupported, empty and event history continue the scheduled cadence', async () => {
+  for (const history of [null, [], [{ id: 'event-run', automationId: 'checkin', trigger: 'event', chatSessionId: 'event-chat' }]]) {
+    const w = world()
+    w.orca.state.automations.push({ id: 'checkin', name: 'orca-goals: goal-checkin fixture', bot: { botId: BOT_ID } })
+    w.orca.automationRuns = async () => history
+    const tools = w.tools({ ORCA_AGENT_SESSION_ID: 'event-chat' })
+    const context = await tools.goal_checkin_context({ slug: 'fixture' })
+    assert.equal(context.cadence, true)
+    assert.equal(context.force_id, undefined)
+    const begin = tools.goal_checkin_begin({ slug: 'fixture', ...context })
+    assert.notEqual(begin.completed, true)
+    tools.goal_checkin_advance({ slug: 'fixture', status: 'advanced', checkpoint: 'Scheduled without manual history', expected_revision: begin.revision, run_id: begin.run_id })
+    assert.equal(tools.goal_checkin_begin({ slug: 'fixture', ...context }).completed, true)
+  }
+})
+
+test('missing Orca MCP session identity visibly explains unresolved Run now', async () => {
+  const w = world()
+  finish(w, w.tools())
+  const context = await w.tools({ ORCA_AGENT_SESSION_ID: undefined }).goal_checkin_context({ slug: 'fixture' })
+  assert.match(context.warning, /Run now cannot be resolved: Orca session id unavailable/)
+  assert.equal(context.force_id, undefined)
+  assert.equal(w.tools().goal_checkin_begin({ slug: 'fixture', ...context }).completed, true)
+})
+
+test('retirement confirm records incomplete cleanup if status publication or final recording throws', async () => {
+  const { fsOps } = await import('../lib/platform.mjs')
+  for (const failure of ['status', 'record']) {
+    const w = world()
+    const { entry, delivered } = await retirement(w)
+    ownerAnswer(w, delivered, 'Approve')
+    const rename = fsOps.rename; const link = fsOps.link
+    if (failure === 'status') w.orca.state.automations.push({ id: 'linked-status', name: 'Goal task', item: 7, bot: { botId: BOT_ID } })
+    if (failure === 'status') fsOps.rename = (from, to) => {
+      if (String(to).replaceAll('\\', '/').endsWith('/STATUS.md')) throw new Error('Status projection unavailable')
+      return rename(from, to)
+    }
+    else w.orca.listAutomations = async () => {
+      fsOps.link = () => { throw new Error('State recording unavailable') }
+      return []
+    }
+    let result
+    try { result = await resolveDecision({ ...w, id: entry.id, now: w.time() }) }
+    finally { fsOps.rename = rename; fsOps.link = link }
+    assert.equal(result.goal_status, 'closed')
+    assert.ok(result.cleanup.error)
+    if (failure === 'status') assert.deepEqual(result.cleanup.removed, ['linked-status'])
+    const persisted = readState(w.home, w.env).inbox[entry.id]
+    assert.ok(persisted.cleanup.error)
+    assert.ok(persisted.cleanupError)
+    const again = await w.tools().decision_resolve({ id: entry.id })
+    assert.match(again.next, /cleanup is incomplete/)
+    assert.equal(readState(w.home, w.env).goals.fixture.status, 'closed')
+  }
+})
+
+
+test('manual work cannot move a legacy goal’s frozen coverage date forward', async () => {
+  const w = world()
+  updateState(w.home, s => ({ ...s, goals: { fixture: { ...s.goals.fixture, lastCheckin: '2026-12-03' } } }), w.env)
+  const tools = w.tools()
+  const begin = tools.goal_checkin_begin({ slug: 'fixture' })
+  tools.goal_checkin_advance({ slug: 'fixture', status: 'advanced', checkpoint: 'Manual work today', expected_revision: begin.revision, run_id: begin.run_id })
+  assert.equal(readState(w.home, w.env).goals.fixture.legacyCadenceThrough, '2026-12-03')
+  assert.equal((await runPrecheck({ ...w, job: 'goal-checkin', goal: 'fixture', now: w.time() })).run, true)
+  assert.notEqual(tools.goal_checkin_begin({ slug: 'fixture', cadence: true }).completed, true)
 })

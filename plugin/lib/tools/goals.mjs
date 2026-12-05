@@ -406,7 +406,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
         (st) => {
           if (goalRecord(st, s)) throw new Error(`goal ${s} already exists`)
           if (n && Object.values(records(st)).some((r) => r.item === n)) throw new Error(`item ${n} already belongs to another goal`)
-          return withGoal(st, s, { title: t, kind, status: 'active', files: false, item: n, checkin: null, checkpoint: null, currentState: null, lastCheckin: null, created: d, approvals: { created: ok.evidence } })
+          return withGoal(st, s, { title: t, kind, status: 'active', cadenceRevision: 1, files: false, item: n, checkin: null, checkpoint: null, currentState: null, lastCheckin: null, created: d, approvals: { created: ok.evidence } })
         },
         env,
       )
@@ -542,31 +542,29 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
     description: 'Resolve this Orca invocation as scheduled or Run now. Call before begin and pass its cadence and force_id unchanged. Retry if dispatch metadata is not ready.',
     inputSchema: { type: 'object', properties: { slug: { type: 'string' } }, required: ['slug'] },
     handler: async ({ slug }) => {
-      const g = activeGoal(home, slug, env)
+      activeGoal(home, slug, env)
       session.manualCheckins.delete(slug)
       const sessionId = env.ORCA_AGENT_SESSION_ID
-      if (!sessionId) return { cadence: true }
+      if (!sessionId) return { cadence: true, warning: 'Run now cannot be resolved: Orca session id unavailable in this MCP server. Continuing only the scheduled cadence; use an ad hoc owner-chat check-in for an additional result.' }
       const botId = botIdOf(home)
       const automation = (await cli().listAutomations()).find(a => a.bot?.botId === botId && a.name === checkinName(slug))
       if (!automation) throw new Error('check-in automation unavailable; retry or use an ad hoc owner-chat check-in')
       const runs = await cli().automationRuns(automation.id)
-      const run = runs?.find(r => r.chatSessionId === sessionId && r.automationId === automation.id)
-      if (!run) throw new Error('Orca run context is not ready; retry goal_checkin_context')
-      if (run.trigger === 'scheduled') return { cadence: true }
-      if (run.trigger !== 'manual') throw new Error('unknown check-in trigger; refusing to infer manual authority')
-      const state = readState(home, env)
-      const request = state.manualCheckins?.[run.id]
+      if (!runs?.length) return { cadence: true, warning: 'Run history unavailable or empty. No manual run is verified; continuing the scheduled cadence.' }
+      const run = runs.find(r => r.chatSessionId === sessionId && r.automationId === automation.id)
+      if (!run) return { cadence: true, warning: 'Run now cannot be resolved: Orca session id does not match this automation history. Continuing only the scheduled cadence.' }
+      if (run.trigger !== 'manual') return { cadence: true }
       // Direct Orca Run now also has a unique, authenticated manual run id.
       const forceId = run.id
       session.manualCheckins.set(slug, { key: forceId, scope: `manual:${forceId}`, at: run.createdAt ?? run.startedAt, manual: true })
-      return { cadence: true, force_id: forceId, ...(request?.goal === g.slug && request.automationId === automation.id ? { precheck_id: request.precheckId } : {}) }
+      return { cadence: true, force_id: forceId }
     },
   }
 
   const goal_checkin_begin = {
     name: 'goal_checkin_begin',
     description: 'Read the current checkpoint and revision before gathering check-in inputs. Repairs files from an interrupted committed result. Scheduled jobs pass cadence: true; a completed occurrence returns completed: true without starting another result. Omit cadence for an ad hoc check-in. Pass its revision and run_id unchanged to goal_checkin_advance.',
-    inputSchema: { type: 'object', properties: { slug: { type: 'string' }, cadence: { type: 'boolean', description: 'Scheduled jobs use true for one result per due occurrence. Omit for an ad hoc check-in.' }, force_id: { type: 'string', description: 'Manual run id returned by goal_checkin_context, or an explicit forced precheck id for this invocation only; never infer it from shared health. Ordinary scheduled jobs omit it.' } }, required: ['slug'] },
+    inputSchema: { type: 'object', properties: { slug: { type: 'string' }, cadence: { type: 'boolean', description: 'Scheduled jobs use true for one result per due occurrence. Omit for an ad hoc check-in.' }, force_id: { type: 'string', description: 'Manual run id returned by goal_checkin_context in this same session; never infer it from shared health. Ordinary scheduled jobs omit it.' } }, required: ['slug'] },
     handler: ({ slug, cadence = false, force_id }) => {
       let g = activeGoal(home, slug, env)
       recoverCheckin(home, g.slug, env)
@@ -577,12 +575,8 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       let occurrence = cadence ? cadenceOccurrence(rec, clock()) : null
       if (force_id !== undefined) {
         const invocation = session.manualCheckins.get(g.slug)
-        const forced = state.health?.[`goal-checkin ${g.slug}`]
-        if (cadence && invocation?.key === force_id) occurrence = invocation
-        else {
-          if (!cadence || typeof force_id !== 'string' || forced?.id !== force_id || forced.status !== 'awaiting_report' || !forced.metrics?.force) throw new Error('forced precheck changed; use its current id explicitly or begin an ad hoc check-in')
-          occurrence = { key: force_id, scope: `manual:${force_id}`, at: forced.started, manual: true }
-        }
+        if (!cadence || typeof force_id !== 'string' || invocation?.key !== force_id) throw new Error('force_id requires this session’s verified manual invocation from goal_checkin_context')
+        occurrence = invocation
       }
       if (cadenceCompleted(rec, occurrence)) return { completed: true, ...((occurrence.manual ? rec.manualCadenceResult : rec.cadenceResult)?.result || { reason: 'Legacy checkpoint already covers this occurrence' }) }
       if (cadence && rec.checkin && !occurrence) return { completed: true, reason: 'No occurrence is due yet' }
@@ -693,7 +687,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
         const closed = ids.filter(input => inputState(home, g.slug, input) === 'pending')
         result = { slug: g.slug, status, checkpoint: cp ?? rec.checkpoint ?? null, ...(status === 'advanced' ? { closed } : {}), run_id: id, revision: revision + 1 }
         const snapshots = { ...rec.checkinSnapshots }; delete snapshots[id]
-        const next = { ...rec, checkinSnapshots: snapshots, checkpointRevision: revision + 1, lastCheckin: localDate(now) }
+        const next = { ...rec, ...(!Object.hasOwn(rec, 'legacyCadenceThrough') ? { legacyCadenceThrough: rec.lastCheckin || null } : {}), checkinSnapshots: snapshots, checkpointRevision: revision + 1, lastCheckin: localDate(now) }
         if (status === 'advanced') { next.checkpoint = cp; if (cs) next.currentState = cs; delete next.blocked; delete next.nextStep }
         else { next.blocked = why; next.nextStep = nextStep }
         if (occurrence) {

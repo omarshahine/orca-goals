@@ -260,6 +260,8 @@ export async function resolveDecision({ home, id, orca, env = process.env, now =
       next.leads = { ...s.leads, [lead.id]: { ...lead, ...(snooze ? { snoozeUntil: now.getTime() + WEEK_MS } : { status, decided: localDate(now), ownerSaid: answer.answer, approval: { ...answer, item: entry.item } }) } }
     }
     if (entry.source?.kind === 'retirement' && !snooze) {
+      next.inbox[id].cleanup = { pending: true, removed: [], error: 'Retirement cleanup pending; retry goal_close if interrupted.' }
+      next.inbox[id].cleanupError = next.inbox[id].cleanup.error
       const slug = entry.source.slug
       const goal = s.goals[slug]
       next.goals = { ...s.goals, [slug]: { ...goal, status: 'closed', checkpointRevision: (goal.checkpointRevision || 0) + 1, closed: localDate(now), closedReason: 'Owner approved retirement after quiet check-ins', checkin: null, approvals: { ...goal.approvals, retired: { ...answer, item: entry.item } } } }
@@ -269,10 +271,13 @@ export async function resolveDecision({ home, id, orca, env = process.env, now =
   }, env)
   let cleanup = null
   if (entry.source?.kind === 'retirement' && status === 'confirmed') {
-    const { publishGoalStatus, removeGoalAutomations } = await import('./tools/goals.mjs')
-    publishGoalStatus(home, entry.source.slug, env)
-    cleanup = await removeGoalAutomations({ home, slug: entry.source.slug, item: readState(home, env).goals[entry.source.slug].item, orca })
-    updateState(home, s => ({ ...s, inbox: { ...s.inbox, [id]: { ...s.inbox[id], cleanup, cleanupError: cleanup.error || null } } }), env)
+    try {
+      const { publishGoalStatus, removeGoalAutomations } = await import('./tools/goals.mjs')
+      cleanup = await removeGoalAutomations({ home, slug: entry.source.slug, item: readState(home, env).goals[entry.source.slug].item, orca })
+      publishGoalStatus(home, entry.source.slug, env)
+    } catch (err) { cleanup = { ...cleanup, removed: cleanup?.removed || [], error: [cleanup?.error, `Retirement cleanup incomplete: ${err.message}. Retry goal_close.`].filter(Boolean).join('; ') } }
+    try { updateState(home, s => ({ ...s, inbox: { ...s.inbox, [id]: { ...s.inbox[id], cleanup, cleanupError: cleanup.error || null } } }), env) }
+    catch (err) { cleanup = { ...cleanup, error: `Could not record retirement cleanup: ${err.message}. The recorded pending marker remains; retry goal_close.` } }
   }
   return { id, status, answer, ...(entry.source?.kind === 'retirement' && status === 'confirmed' ? { goal: entry.source.slug, goal_status: 'closed', cleanup } : {}) }
 }

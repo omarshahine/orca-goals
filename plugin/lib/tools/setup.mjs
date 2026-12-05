@@ -193,7 +193,7 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
             if (goal && goal.status !== 'active') throw new Error('goal was paused or stopped during setup')
             if (Object.entries(s.goals || {}).some(([slug, g]) => slug !== p.slug && g.item === r.item)) throw new Error('item already belongs to another goal')
             if (!goal && existsSync(join(home, 'goals', p.slug))) throw new Error('goal folder already exists; refusing to overwrite it')
-            return goal ? s : { ...s, goals: { ...(s.goals || {}), [p.slug]: { setupId: id, standingPlan: p, title: p.title, kind: p.kind, status: 'active', files: false, item: r.item, checkin: null, created: localDate(clock()), approvals: { created: current.approval, scheduled: current.approval } } } }
+            return goal ? s : { ...s, goals: { ...(s.goals || {}), [p.slug]: { setupId: id, standingPlan: p, title: p.title, kind: p.kind, status: 'active', cadenceRevision: 1, files: false, item: r.item, checkin: null, created: localDate(clock()), approvals: { created: current.approval, scheduled: current.approval } } } }
           }, env)
           if (!readState(home, env).goals[p.slug].files) {
             for (const dir of GOAL_DIRS) { guard(); ensureDirIn(home, `goals/${p.slug}/${dir}`, env) }
