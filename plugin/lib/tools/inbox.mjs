@@ -42,7 +42,7 @@ export function inboxTools({ bot, home, env = process.env, clock = () => new Dat
         await requireChat(home, env, { bot, orca: cli() })
         const result = await resolveDecision({ home, id, env, orca: cli(), now: clock() })
         publishLeads(home, env)
-        return { ...result, next: result.goal_status === 'closed' ? result.cleanup?.error ? 'The goal is closed, but automation cleanup is incomplete. Retry goal_close or run any commands in cleanup.remove_by_hand.' : 'The owner approved retirement. The goal is closed; its files remain.' : 'Discuss confirmed suggestions with the owner. Further actions need their own approval.' }
+        return { ...result, next: result.status === 'stale' ? 'This retirement question is stale because its goal changed. Do not approve the old ask.' : result.goal_status === 'closed' ? result.cleanup?.error ? 'The goal is closed, but automation cleanup is incomplete. Retry goal_close or run any commands in cleanup.remove_by_hand.' : 'The owner approved retirement. The goal is closed; its files remain.' : 'Discuss confirmed suggestions with the owner. Further actions need their own approval.' }
       },
     },
   ]

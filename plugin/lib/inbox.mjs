@@ -230,6 +230,14 @@ export async function resolveDecision({ home, id, orca, env = process.env, now =
   const entry = readState(home, env).inbox?.[id]
   if (!entry) throw new Error('no inbox decision with that id')
   if (entry.status !== 'delivered') return { id, status: entry.status, ...(entry.source?.kind === 'retirement' && entry.status === 'confirmed' ? { goal: entry.source.slug, goal_status: 'closed', cleanup: entry.cleanup } : {}) }
+  if (entry.source?.kind === 'retirement' && !sourceCurrent(home, readState(home, env), entry, env, now)) {
+    updateState(home, s => {
+      const current = s.inbox?.[id]
+      if (current?.status !== 'delivered' || current.askEvent !== entry.askEvent || sourceCurrent(home, s, current, env, now)) return s
+      return { ...s, inbox: { ...s.inbox, [id]: { ...current, status: 'stale', staleReason: 'Goal changed after retirement was proposed' } } }
+    }, env)
+    if (readState(home, env).inbox[id].status === 'stale') return { id, status: 'stale' }
+  }
   const botId = readJson(join(home, 'bot.json'), {}).id
   const answer = ownerItemAnswer(await itemEvents(orca, entry.item), { ...askFor(entry, botId), askId: entry.askEvent })
   if (!answer) return { id, status: 'awaiting-owner' }
@@ -239,7 +247,11 @@ export async function resolveDecision({ home, id, orca, env = process.env, now =
     if (current?.status !== 'delivered' || current.askEvent !== entry.askEvent) throw new Error('decision changed while reading its answer')
     const lead = entry.source?.kind === 'lead' && s.leads?.[entry.source.id]
     const identityDecision = lead && lead.status === 'open' && lead.statement === JSON.parse(entry.source.snapshot)[0] && ['No', 'Not now'].includes(answer.answer)
-    if (!identityDecision && !sourceCurrent(home, s, entry, env, now)) throw new Error('the suggestion changed; ask about the current version instead')
+    if (!identityDecision && !sourceCurrent(home, s, entry, env, now)) {
+      if (entry.source?.kind !== 'retirement') throw new Error('the suggestion changed; ask about the current version instead')
+      status = 'stale'
+      return { ...s, inbox: { ...s.inbox, [id]: { ...current, status, staleReason: 'Goal changed after retirement was proposed' } } }
+    }
     const snooze = answer.answer === 'Not now'
     status = snooze ? 'snoozed' : ['No', 'Dismiss'].includes(answer.answer) ? 'rejected' : 'confirmed'
     const next = { ...s, inbox: { ...s.inbox, [id]: { ...current, status: snooze ? 'pending' : status, snoozeUntil: snooze ? now.getTime() + WEEK_MS : null, answer, answerError: null } } }

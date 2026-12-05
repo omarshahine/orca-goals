@@ -534,10 +534,39 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
     }
     return session.checkins.get(g.slug)
   }
+  // Orca injects its chat id in every agent launch. Match the real run, not
+  // shared health or a model-supplied claim that this is a manual invocation.
+  session.manualCheckins ||= new Map()
+  const goal_checkin_context = {
+    name: 'goal_checkin_context',
+    description: 'Resolve this Orca invocation as scheduled or Run now. Call before begin and pass its cadence and force_id unchanged. Retry if dispatch metadata is not ready.',
+    inputSchema: { type: 'object', properties: { slug: { type: 'string' } }, required: ['slug'] },
+    handler: async ({ slug }) => {
+      const g = activeGoal(home, slug, env)
+      session.manualCheckins.delete(slug)
+      const sessionId = env.ORCA_AGENT_SESSION_ID
+      if (!sessionId) return { cadence: true }
+      const botId = botIdOf(home)
+      const automation = (await cli().listAutomations()).find(a => a.bot?.botId === botId && a.name === checkinName(slug))
+      if (!automation) throw new Error('check-in automation unavailable; retry or use an ad hoc owner-chat check-in')
+      const runs = await cli().automationRuns(automation.id)
+      const run = runs?.find(r => r.chatSessionId === sessionId && r.automationId === automation.id)
+      if (!run) throw new Error('Orca run context is not ready; retry goal_checkin_context')
+      if (run.trigger === 'scheduled') return { cadence: true }
+      if (run.trigger !== 'manual') throw new Error('unknown check-in trigger; refusing to infer manual authority')
+      const state = readState(home, env)
+      const request = state.manualCheckins?.[run.id]
+      // Direct Orca Run now also has a unique, authenticated manual run id.
+      const forceId = run.id
+      session.manualCheckins.set(slug, { key: forceId, scope: `manual:${forceId}`, at: run.createdAt ?? run.startedAt, manual: true })
+      return { cadence: true, force_id: forceId, ...(request?.goal === g.slug && request.automationId === automation.id ? { precheck_id: request.precheckId } : {}) }
+    },
+  }
+
   const goal_checkin_begin = {
     name: 'goal_checkin_begin',
     description: 'Read the current checkpoint and revision before gathering check-in inputs. Repairs files from an interrupted committed result. Scheduled jobs pass cadence: true; a completed occurrence returns completed: true without starting another result. Omit cadence for an ad hoc check-in. Pass its revision and run_id unchanged to goal_checkin_advance.',
-    inputSchema: { type: 'object', properties: { slug: { type: 'string' }, cadence: { type: 'boolean', description: 'Scheduled jobs use true for one result per due occurrence. Omit for an ad hoc check-in.' }, force_id: { type: 'string', description: 'Explicit forced precheck id for this invocation only; never infer it from shared health. Ordinary scheduled jobs omit it.' } }, required: ['slug'] },
+    inputSchema: { type: 'object', properties: { slug: { type: 'string' }, cadence: { type: 'boolean', description: 'Scheduled jobs use true for one result per due occurrence. Omit for an ad hoc check-in.' }, force_id: { type: 'string', description: 'Manual run id returned by goal_checkin_context, or an explicit forced precheck id for this invocation only; never infer it from shared health. Ordinary scheduled jobs omit it.' } }, required: ['slug'] },
     handler: ({ slug, cadence = false, force_id }) => {
       let g = activeGoal(home, slug, env)
       recoverCheckin(home, g.slug, env)
@@ -547,11 +576,15 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       const rec = goalRecord(state, g.slug)
       let occurrence = cadence ? cadenceOccurrence(rec, clock()) : null
       if (force_id !== undefined) {
+        const invocation = session.manualCheckins.get(g.slug)
         const forced = state.health?.[`goal-checkin ${g.slug}`]
-        if (!cadence || typeof force_id !== 'string' || forced?.id !== force_id || forced.status !== 'awaiting_report' || !forced.metrics?.force) throw new Error('forced precheck changed; use its current id explicitly or begin an ad hoc check-in')
-        occurrence = { key: force_id, scope: `manual:${force_id}`, at: forced.started, manual: true }
+        if (cadence && invocation?.key === force_id) occurrence = invocation
+        else {
+          if (!cadence || typeof force_id !== 'string' || forced?.id !== force_id || forced.status !== 'awaiting_report' || !forced.metrics?.force) throw new Error('forced precheck changed; use its current id explicitly or begin an ad hoc check-in')
+          occurrence = { key: force_id, scope: `manual:${force_id}`, at: forced.started, manual: true }
+        }
       }
-      if (cadenceCompleted(rec, occurrence)) return { completed: true, ...(occurrence.manual ? rec.manualCadenceResult : rec.cadenceResult).result }
+      if (cadenceCompleted(rec, occurrence)) return { completed: true, ...((occurrence.manual ? rec.manualCadenceResult : rec.cadenceResult)?.result || { reason: 'Legacy checkpoint already covers this occurrence' }) }
       if (cadence && rec.checkin && !occurrence) return { completed: true, reason: 'No occurrence is due yet' }
       return { slug: g.slug, checkpoint: g.checkpoint, ...bindCheckin(g, occurrence), recovery_warnings: goalRecord(readState(home, env), g.slug)?.checkinRecoveryWarnings || [] }
     },
@@ -610,6 +643,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       required: ['slug', 'status'],
     },
     handler: ({ slug, status, checkpoint, inputs, current_state, note, reason, next_step, expected_revision, run_id, no_change = false }) => {
+      if (typeof no_change !== 'boolean') throw new Error('no_change must be boolean')
       const g = activeGoal(home, slug, env)
       recoverCheckin(home, g.slug, env)
       const bound = run_id === undefined ? bindCheckin(activeGoal(home, slug, env)) : { revision: expected_revision, run_id }
@@ -730,7 +764,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
     },
   }
 
-  return [goal_search, goal_create, goal_link_item, goal_checkin_schedule, goal_checkin_begin, goal_checkin_save_pending, goal_checkin_advance, goal_close]
+  return [goal_search, goal_create, goal_link_item, goal_checkin_schedule, goal_checkin_context, goal_checkin_begin, goal_checkin_save_pending, goal_checkin_advance, goal_close]
 }
 
 export { ApprovalError }

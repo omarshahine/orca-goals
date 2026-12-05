@@ -279,7 +279,14 @@ export async function runNow({ bot, job, goal = null, orca, env = process.env })
   // Run now bypasses Orca's precheck, so write the digest here first.
   const r = await runPrecheck({ bot, job, goal, home, orca, env, force: true })
   if (!r.run) throw new Error(`${name}: ${r.reason}`)
-  await orca.runAutomation(a.id)
+  const dispatched = await orca.runAutomation(a.id)
+  if (job === CHECKIN_JOB) {
+    const runId = dispatched?.run?.id
+    if (typeof runId === 'string' && runId) {
+      try { updateState(home, s => ({ ...s, manualCheckins: Object.fromEntries([...Object.entries(s.manualCheckins || {}).slice(-63), [runId, { automationId: a.id, goal, precheckId: r.precheck.id }]]) }), env) }
+      catch { /* Optional correlation only: the job can always recover its manual run ID from Orca history. Dispatch already succeeded. */ }
+    }
+  }
   return a.id
 }
 
