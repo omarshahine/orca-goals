@@ -34,6 +34,7 @@ export const unhealthyBot: Overview = {
     expectedRuntime: '1.0.0+example',
     runtimeCompatible: false,
     runtimeError: 'Interrupted copy',
+    jobModelWarning: 'Job model update failed: synthetic CLI failure',
     jobs: [{ ...jobs[0], health: { status: 'missing_report', reason: 'Automation finished without run_report' } }]
   }],
   awaiting: 0,

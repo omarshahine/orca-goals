@@ -64,6 +64,7 @@ test('shows actual runtime mismatch and incomplete run instead of an old success
   const host = mockHost({ requests: { 'mind.overview': () => unhealthyBot } })
   panel = await mount(panelModule, { host })
   assert.ok(panel.find({ type: 'Callout', label: 'Runtime upgrade needed' }))
+  assert.ok(panel.find({ type: 'Callout', label: 'Job model update needs attention' }))
   assert.ok(panel.find({ text: /Installed: 0.4.1. Plugin expects: 1.0.0\+example/ }))
   assert.ok(panel.find({ text: /missing_report: Automation finished without run_report/ }))
   assert.deepEqual(panel.errors, [])

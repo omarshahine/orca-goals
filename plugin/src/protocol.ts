@@ -22,6 +22,7 @@ export type BotView = {
   expectedRuntime?: string | null
   runtimeCompatible?: boolean | null
   deliveryJobMissing?: boolean
+  jobModelWarning?: string | null
   memoryUpkeepWarning?: string | null
   relationshipUpkeepWarning?: string | null
   runtimeError?: string

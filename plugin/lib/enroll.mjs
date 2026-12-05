@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node
 import { dirname, join, relative } from 'node:path'
 import { atomicWriteAbs, botAgentOf, ensureDirIn, readJson, readText, removeInHome, writeInHome } from './files.mjs'
 import { writeMirrors } from './mirror.mjs'
-import { CHECKIN_JOB, DEFAULTS, SYSTEM_JOBS, WEEKDAYS, checkinName, checkinSpec, createArgs, findJob, jobSpec, launchFor, parseAgentModels, reconcileJob, rrule, stableNode } from './jobs.mjs'
+import { CHECKIN_JOB, DEFAULTS, LAUNCH_SETTING_KEYS, SYSTEM_JOBS, WEEKDAYS, checkinName, checkinSpec, createArgs, findJob, jobSpec, launchFor, parseAgentModels, reconcileJob, rrule, stableNode } from './jobs.mjs'
 import { commandLine } from './orca.mjs'
 import { HOST, commandString, pathFor } from './platform.mjs'
 import { JOB_PREFIX, MCP_NAME, botHome, jobName, localDate, userCorePath } from './paths.mjs'
@@ -118,7 +118,7 @@ function botIdOf(home) {
 // Goal check-in jobs (R16): one per open goal that has an item and a schedule
 // the owner agreed (GOAL.md `checkin`). A check-in job whose goal is closed, gone or
 // unscheduled is removed.
-function reconcileCheckins({ bot, botId, home, automations, nodePath, settings, applied, paused, env, agent, platform }) {
+function reconcileCheckins({ bot, botId, home, automations, nodePath, settings, applied, paused, env, agent, platform, previousRequest }) {
   const steps = []
   const wanted = new Map()
   for (const g of listGoals(home, env)) {
@@ -129,7 +129,7 @@ function reconcileCheckins({ bot, botId, home, automations, nodePath, settings, 
       steps.push({ kind: 'bad-checkin', slug: g.slug, note: `goal ${g.slug}: ${err.message}` })
     }
   }
-  for (const spec of wanted.values()) steps.push(...reconcileJob({ bot, botId, automations, job: CHECKIN_JOB, spec, applied, paused }))
+  for (const spec of wanted.values()) steps.push(...reconcileJob({ bot, botId, automations, job: CHECKIN_JOB, spec, applied, paused, previousRequest }))
   for (const a of automations) {
     if (a.bot?.botId === botId && typeof a.name === 'string' && a.name.startsWith(CHECKIN_PREFIX) && !wanted.has(a.name)) {
       steps.push({ kind: 'remove-automation', id: a.id, args: ['automations', 'remove', a.id] })
@@ -168,7 +168,7 @@ export async function plan({ bot, orca, pluginRoot, nodePath = null, settings = 
   // The node every job of this bot runs with, recorded so a check-in the bot
   // schedules from chat (goal_checkin_schedule) uses the same one.
   if (state.nodePath !== node) steps.push({ kind: 'record-node', nodePath: node })
-  const upkeepSettings = Object.fromEntries(['model', 'effort', 'agentModels', 'nodePath'].map(key => [key, settings[key] ?? DEFAULTS[key]]))
+  const upkeepSettings = Object.fromEntries(LAUNCH_SETTING_KEYS.map(key => [key, settings[key] ?? DEFAULTS[key]]))
   if (JSON.stringify(state.upkeepSettings) !== JSON.stringify(upkeepSettings)) steps.push({ kind: 'record-upkeep-settings', settings: upkeepSettings })
   const upkeepJobs = [['memory-upkeep', 'memoryUpkeep', 'memory'], ['relationships', 'relationshipUpkeep', 'relationships'], ['ideas', 'ideasUpkeep', 'ideas']]
   for (const [job, key, marker] of upkeepJobs) {
@@ -192,11 +192,11 @@ export async function plan({ bot, orca, pluginRoot, nodePath = null, settings = 
       spec.rrule = existing.rrule
       if (job === 'inbox-delivery' && state.deliveryPolicy?.trigger !== existing.rrule) steps.push({ kind: 'record-delivery-trigger', trigger: existing.rrule })
     }
-    steps.push(...reconcileJob({ bot, botId, automations, job, spec, applied: applied[job], paused }))
+    steps.push(...reconcileJob({ bot, botId, automations, job, spec, applied: applied[job], paused, previousRequest: state.jobLaunchRequests?.[job] }))
     if (job === 'skill-review') steps.push({ kind: 'record-skill-schedule', requestedSchedule })
   }
   for (const [job, key] of upkeepJobs) if (state[key]?.enabled === false) for (const a of findJob(automations, botId, jobName(job))) steps.push({ kind: 'remove-automation', id: a.id, args: ['automations', 'remove', a.id] })
-  steps.push(...reconcileCheckins({ bot, botId, home, automations, nodePath: node, settings, applied: applied[CHECKIN_JOB], paused, env, agent, platform }))
+  steps.push(...reconcileCheckins({ bot, botId, home, automations, nodePath: node, settings, applied: applied[CHECKIN_JOB], paused, env, agent, platform, previousRequest: state.jobLaunchRequests?.[CHECKIN_JOB] }))
 
   // The MCP registration: added once, and replaced when its command moved
   // (a new node after an upgrade, say). Orca lists the command as its
@@ -207,6 +207,7 @@ export async function plan({ bot, orca, pluginRoot, nodePath = null, settings = 
   else if (typeof mine.detail === 'string' && mine.detail !== mcpArgv(node, home, bot, platform).join(' ')) {
     steps.push({ kind: 'remove-mcp', args: ['bot', 'tools', 'rm', MCP_NAME, '--bot', bot] }, add)
   }
+  steps.push({ kind: 'record-launch-requests', requests: Object.fromEntries([...SYSTEM_JOBS, ...upkeepJobs.map(([job]) => job), CHECKIN_JOB].map(job => [job, { agent, ...launchFor(agent, settings, job) }])) })
   steps.push({ kind: 'mirrors' })
   return { bot, botId, home, version, agent, nodePath: node, steps, automations }
 }
@@ -305,6 +306,9 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
       }
       case 'record-delivery-policy':
         updateState(home, st => st.deliveryPolicy ? st : { ...st, deliveryPolicy: { limit: s.limit, start: '08:00', end: '20:00' } }, env)
+        break
+      case 'record-launch-requests':
+        updateState(home, st => ({ ...st, jobLaunchRequests: s.requests, jobModelWarning: null }), env)
         break
       case 'record-upkeep-settings':
         updateState(home, st => ({ ...st, upkeepSettings: s.settings }), env)
@@ -409,7 +413,7 @@ async function reconcileUpkeep(job, key, { bot, orca, settings = {}, env = proce
   if (!existsSync(join(home, 'mind/VERSION'))) return false
   const state = readState(home, env); const botId = botIdOf(home)
   if (!botId) throw new Error('bot.json has no id')
-  const upkeepSettings = Object.fromEntries(['model', 'effort', 'agentModels', 'nodePath'].map(key => [key, settings[key] ?? DEFAULTS[key]]))
+  const upkeepSettings = Object.fromEntries(LAUNCH_SETTING_KEYS.map(key => [key, settings[key] ?? DEFAULTS[key]]))
   updateState(home, s => ({ ...s, upkeepSettings }), env)
   const found = findJob(await orca.listAutomations(), botId, jobName(job))
   if (state[key]?.enabled === false) {
@@ -442,4 +446,34 @@ export async function reconcileDeliveryPreference({ bot, orca, env = process.env
   if (!found.length) throw new Error('Delivery preferences saved; run Enroll or reconcile bots to restore the delivery job')
   for (const job of found) if (job.rrule !== trigger) await orca.call(['automations', 'edit', job.id, '--trigger', trigger])
   rememberDeliveryTrigger(home, trigger, env)
+}
+
+// Activation updates launches for enrolled bots without restoring deleted jobs
+// or changing schedules, prompts, pause state or goal links.
+export async function reconcileLaunches({ bot, orca, settings = {}, env = process.env }) {
+  const home = botHome(bot, env)
+  if (!existsSync(join(home, 'mind/VERSION'))) return false
+  const botId = botIdOf(home)
+  const agent = agentOf(home, await orca.botTools(bot))
+  const state = readState(home, env)
+  const automations = await orca.listAutomations()
+  const requests = {}
+  let changed = false
+  for (const job of [...SYSTEM_JOBS, 'memory-upkeep', 'relationships', 'ideas', CHECKIN_JOB]) {
+    const requested = { agent, ...launchFor(agent, settings, job) }
+    requests[job] = requested
+    const prefix = `${jobName(CHECKIN_JOB)} `
+    const found = automations.filter(a => a.bot?.botId === botId && (job === CHECKIN_JOB ? a.name?.startsWith(prefix) : a.name === jobName(job)))
+    for (const a of found) {
+      const spec = { ...requested, name: a.name, prompt: a.prompt, precheck: typeof a.precheck === 'object' ? a.precheck?.command ?? null : a.precheck ?? null, rrule: a.rrule }
+      const steps = reconcileJob({ bot, botId, automations: [a], job, spec, applied: state.jobSettings?.[job], paused: a.enabled === false, previousRequest: state.jobLaunchRequests?.[job] })
+      for (const step of steps) if (step.kind === 'edit-automation') {
+        await orca.call(step.args)
+        updateState(home, s => ({ ...s, jobSettings: { ...s.jobSettings, [job]: step.spec } }), env)
+        changed = true
+      }
+    }
+  }
+  updateState(home, s => ({ ...s, jobLaunchRequests: requests }), env)
+  return changed
 }

@@ -320,8 +320,11 @@ function botCommand(args) {
 // agent on every run, and without any matching record the agent's defaults
 // apply, so a Copilot bot never gets a Claude alias.
 export function checkinLaunch(home, env = process.env) {
-  const js = readState(home, env).jobSettings || {}
+  const state = readState(home, env)
+  const js = state.jobSettings || {}
   const agent = botAgentOf(home) || 'claude'
+  const requested = state.jobLaunchRequests?.[CHECKIN_JOB]
+  if (requested?.agent === agent) return { agent, launch: { model: requested.model, effort: requested.effort } }
   const rec = [js[CHECKIN_JOB], js.dream].find((r) => r && typeof r === 'object' && (r.agent ?? 'claude') === agent)
   if (!rec) return { agent, launch: launchFor(agent, {}) }
   if (rec.agent === agent) return { agent, launch: { model: rec.model ?? null, effort: rec.effort ?? null } }

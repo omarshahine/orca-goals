@@ -329,7 +329,7 @@ test('an unreadable old version during pruning does not undo or repeat a commit'
 // --- agent-aware job arguments ------------------------------------------------
 
 test('launchFor: Claude takes the Claude settings; Codex and Copilot only what agentModels names', () => {
-  assert.deepEqual(launchFor('claude', {}), { model: 'sonnet', effort: 'medium' })
+  assert.deepEqual(launchFor('claude', {}), { model: 'claude-opus-5-5', effort: 'high' })
   assert.deepEqual(launchFor('claude', { model: 'opus', effort: 'high' }), { model: 'opus', effort: 'high' })
   assert.deepEqual(launchFor('codex', { model: 'opus', effort: 'high' }), { model: null, effort: null })
   assert.deepEqual(launchFor('copilot', {}), { model: null, effort: null })
@@ -342,7 +342,7 @@ test('launchFor: Claude takes the Claude settings; Codex and Copilot only what a
 test('createArgs passes --model and --effort only for an agent with a launch', () => {
   const base = { bot: 'ResearchBot', home: RESEARCH_BOT, nodePath: PF_NODE, platform: 'win32' }
   const claude = createArgs('AlphaBot', jobSpec('dream', { ...base, bot: 'AlphaBot', agent: 'claude', settings: {} }))
-  assert.deepEqual(claude.slice(-4), ['--model', 'sonnet', '--effort', 'medium'])
+  assert.deepEqual(claude.slice(-4), ['--model', 'claude-opus-5-5', '--effort', 'high'])
   const copilot = createArgs('ResearchBot', jobSpec('dream', { ...base, agent: 'copilot', settings: {} }))
   assert.equal(copilot.includes('--model'), false)
   assert.equal(copilot.includes('--effort'), false)
@@ -355,7 +355,7 @@ test('createArgs passes --model and --effort only for an agent with a launch', (
 })
 
 test('reconcile reads Orca\'s listing (precheck object, agentSetup) and makes no edit when nothing drifted', () => {
-  const spec = jobSpec('dream', { bot: 'AlphaBot', home: '/srv/example/.orca/bots/alphabot', nodePath: '/opt/homebrew/bin/node', settings: {}, agent: 'claude', platform: 'darwin' })
+  const spec = jobSpec('dream', { bot: 'AlphaBot', home: '/srv/example/.orca/bots/alphabot', nodePath: '/opt/homebrew/bin/node', settings: { model: 'opus', effort: 'medium' }, agent: 'claude', platform: 'darwin' })
   const listed = {
     id: 'a1',
     name: spec.name,
@@ -363,10 +363,10 @@ test('reconcile reads Orca\'s listing (precheck object, agentSetup) and makes no
     rrule: spec.rrule,
     enabled: true,
     precheck: { command: spec.precheck, timeoutSeconds: 60 },
-    bot: { botId: BOT_ID, runsIn: 'new', resultsTo: 'none', agentSetup: { agent: 'claude', launch: { model: 'sonnet', options: { effort: 'medium' } } } },
+    bot: { botId: BOT_ID, runsIn: 'new', resultsTo: 'none', agentSetup: { agent: 'claude', launch: { model: 'opus', options: { effort: 'medium' } } } },
   }
   assert.equal(precheckOf(listed), spec.precheck)
-  assert.deepEqual(launchOf(listed), { agent: 'claude', model: 'sonnet', effort: 'medium', listed: true })
+  assert.deepEqual(launchOf(listed), { agent: 'claude', model: 'opus', effort: 'medium', listed: true })
   assert.deepEqual(reconcileJob({ bot: 'AlphaBot', botId: BOT_ID, automations: [listed], job: 'dream', spec }), [])
 })
 

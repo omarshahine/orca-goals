@@ -4,10 +4,21 @@
 import { HOST, commandString, pathFor, resolveNode } from './platform.mjs'
 import { jobName } from './paths.mjs'
 
-// model and effort are for Claude bots. agentModels sets other agents, as
-// "copilot=gpt-6.1-sol:high, codex=gpt-6.1-terra:medium"; an agent it does
-// not name runs background jobs on the bot's own model and effort.
-export const DEFAULTS = { model: 'sonnet', effort: 'medium', agentModels: '', nodePath: '', dreamTime: '04:00', studyTime: '04:30', skillReviewDay: 'DAILY', skillReviewTime: '05:00' }
+// Claude reading jobs use the cheaper model; judgment jobs use Opus.
+export const JOB_SETTINGS = {
+  dream: 'dream', study: 'study', 'skill-review': 'skillReview',
+  'memory-upkeep': 'memoryUpkeep', relationships: 'relationships',
+  ideas: 'ideas', 'inbox-delivery': 'inboxDelivery', 'goal-checkin': 'goalCheckin',
+}
+export const JOB_DEFAULTS = Object.fromEntries(Object.entries(JOB_SETTINGS).map(([job, key]) => {
+  const reading = ['memory-upkeep', 'relationships', 'inbox-delivery'].includes(job)
+  return [key, { model: reading ? 'claude-sonnet-5-5' : 'claude-opus-5-5', effort: reading ? 'medium' : 'high' }]
+}))
+export const DEFAULTS = {
+  model: '', effort: '', agentModels: '', nodePath: '', dreamTime: '04:00', studyTime: '04:30', skillReviewDay: 'DAILY', skillReviewTime: '05:00',
+  ...Object.fromEntries(Object.keys(JOB_DEFAULTS).flatMap(key => [[`${key}Model`, 'default'], [`${key}Effort`, 'default']])),
+}
+export const LAUNCH_SETTING_KEYS = ['model', 'effort', 'agentModels', 'nodePath', ...Object.values(JOB_SETTINGS).flatMap(key => [`${key}Model`, `${key}Effort`])]
 
 export const WEEKDAYS = ['MO', 'TU', 'WE', 'TH', 'FR', 'SA', 'SU']
 
@@ -38,18 +49,25 @@ export function parseAgentModels(text) {
   return out
 }
 
-// The model and effort a background job of a bot on this agent passes to
-// `orca automations create`. Claude takes the Background model and effort
-// settings (Claude aliases such as sonnet). Codex, Copilot and every other
-// agent take only what agentModels names for them, because a Claude alias is
-// not a model they know; with no entry the run keeps the bot's own model.
-export function launchFor(agent, settings = {}) {
-  const s = { ...DEFAULTS }
-  for (const [k, v] of Object.entries(settings || {})) if (v !== undefined && v !== null) s[k] = v
-  const named = parseAgentModels(s.agentModels)[agent]
+// "default" survives Orca materializing manifest defaults, so an explicit
+// per-job choice can be distinguished from an untouched setting. Empty uses
+// the global fallback; clearing both model values inherits the bot launch.
+export function launchFor(agent, settings = {}, job = 'dream') {
+  const named = parseAgentModels(settings.agentModels)[agent]
   let launch = { model: null, effort: null }
   if (named) launch = named
-  else if (agent === 'claude') launch = { model: s.model || DEFAULTS.model, effort: s.effort || null }
+  else if (agent === 'claude') {
+    const key = JOB_SETTINGS[job]
+    const defaults = JOB_DEFAULTS[key]
+    const globalModel = settings.model && settings.model !== 'sonnet' ? settings.model : null
+    const globalEffort = settings.effort && !(settings.model === 'sonnet' && settings.effort === 'medium') ? settings.effort : null
+    const modelChoice = settings[`${key}Model`] ?? 'default'
+    const effortChoice = settings[`${key}Effort`] ?? 'default'
+    launch = {
+      model: modelChoice === 'default' ? globalModel || defaults.model : modelChoice || settings.model || null,
+      effort: effortChoice === 'default' ? globalEffort || defaults.effort : effortChoice || settings.effort || null,
+    }
+  }
   if (launch.model && !MODEL_ID.test(launch.model)) throw new Error(`bad model ${launch.model}`)
   if (launch.effort && !EFFORT.test(launch.effort)) throw new Error(`bad effort ${launch.effort}`)
   return { model: launch.model || null, effort: launch.model ? launch.effort || null : null }
@@ -109,7 +127,7 @@ const TRIGGERS = {
 export function jobSpec(job, { bot, home, nodePath, settings, agent = 'claude', launch = null, platform = HOST.platform }) {
   const s = { ...DEFAULTS, ...settings }
   if (!Object.hasOwn(TRIGGERS, job)) throw new Error(`unknown system job: ${job}`)
-  const l = launch || launchFor(agent, s)
+  const l = launch || launchFor(agent, settings, job)
   return {
     job,
     name: jobName(job),
@@ -130,8 +148,7 @@ export function checkinName(slug) {
 export function checkinSpec({ bot, home, nodePath, settings, slug, schedule, item, agent = 'claude', launch = null, platform = HOST.platform }) {
   if (!SLUG.test(slug)) throw new Error(`bad goal slug: ${slug}`)
   if (!Number.isInteger(item) || item < 1) throw new Error('a check-in job needs the goal item number')
-  const s = { ...DEFAULTS, ...settings }
-  const l = launch || launchFor(agent, s)
+  const l = launch || launchFor(agent, settings, CHECKIN_JOB)
   return {
     job: CHECKIN_JOB,
     name: checkinName(slug),
@@ -186,9 +203,19 @@ export function launchOf(a, applied = {}) {
   return { agent: setup?.agent ?? null, model: model ?? null, effort: effort ?? null, listed: true }
 }
 
-export function reconcileJob({ bot, botId, automations, job, spec, applied = {}, paused = false }) {
+export function reconcileJob({ bot, botId, automations, job, spec, applied = {}, paused = false, previousRequest = null }) {
   const steps = []
   const found = findJob(automations, botId, spec.name)
+  const foundLaunch = found[0] && launchOf(found[0], applied)
+  const requested = launchRecord(spec)
+  const changed = previousRequest && JSON.stringify(previousRequest) !== JSON.stringify(requested)
+  // Preserve owner pins, including direct Orca edits, until the setting changes.
+  // Only the old plain sonnet default is automatically upgraded.
+  const knownLaunch = foundLaunch && (foundLaunch.model != null || foundLaunch.effort != null || applied?.agent || previousRequest)
+  const legacyDefault = spec.agent === 'claude' && foundLaunch?.model === 'sonnet'
+  if (knownLaunch && !changed && !legacyDefault && (!foundLaunch.agent || foundLaunch.agent === spec.agent)) {
+    spec = { ...spec, model: foundLaunch.model, effort: foundLaunch.effort }
+  }
   const settingsOf = launchRecord(spec)
   if (found.length === 0) return [{ kind: 'create-automation', job, spec: settingsOf, args: createArgs(bot, spec, { disabled: paused }) }]
   const a = found[0]
@@ -218,7 +245,7 @@ export function reconcileJob({ bot, botId, automations, job, spec, applied = {},
       if (clear || otherAgent || cur.model !== spec.model || effortDrift) {
         args.push(...(otherAgent ? ['--agent', spec.agent] : []), '--model', spec.model, ...(spec.effort ? ['--effort', spec.effort] : []))
       }
-    } else if (otherAgent || cur.model) {
+    } else if (otherAgent || cur.model || changed && cur.effort) {
       // No launch for this agent: drop the pinned model so the run uses the
       // bot's own (`--agent bot` clears it).
       args.push('--agent', 'bot')
