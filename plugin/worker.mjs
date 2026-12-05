@@ -1,8 +1,8 @@
-import { LAUNCH_SETTING_KEYS } from './lib/jobs.mjs'
-import { taskDetails } from './lib/task-details.mjs'
 // orca-goals plugin worker. It never thinks: it runs enrollment, reconcile,
 // pause, resume, run-now and unenroll through the orca CLI (KD7, KTD1), answers the
 // panel through orca.panels.handle and keeps the status bar count (R27, R28).
+import { taskDetails } from './lib/task-details.mjs'
+import { LAUNCH_SETTING_KEYS } from './lib/jobs.mjs'
 import { existsSync, readdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'

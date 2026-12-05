@@ -74,7 +74,7 @@
       {
         "key": "model",
         "title": "Background model",
-        "description": "Fallback model for Claude jobs whose per-job model is empty. Clear both model values to use the bot's own model. Other agents use Other agent models.",
+        "description": "Intentional global model override for Claude jobs whose per-job model is default or empty. The old plain sonnet value is ignored in default mode. Clear both model values to use the bot model. Other agents use Other agent models.",
         "type": "string",
         "default": "",
         "maxLength": 80
@@ -90,23 +90,24 @@
           "medium",
           "high"
         ],
-        "description": "Fallback effort for Claude jobs whose per-job effort is empty. Empty uses the selected model default, or the bot effort when inheriting its model."
+        "description": "Global effort override for Claude jobs whose per-job effort is default or empty. Legacy sonnet/medium is not an override in default mode. Empty uses the job default, or the bot effort when inheriting its model."
       },
       {
         "key": "dreamModel",
         "title": "Dream model",
-        "description": "Claude Dream model. Default claude-opus-5-5. Judgment jobs use Opus. Empty uses Background model; clear both to use the bot model.",
+        "description": "Claude Dream model. `default` = claude-opus-5-5, high effort. Intentional Background overrides apply before this job default. Judgment jobs use Opus. Empty uses Background model; clear both to use the bot model.",
         "type": "string",
-        "default": "claude-opus-5-5",
+        "default": "default",
         "maxLength": 80
       },
       {
         "key": "dreamEffort",
         "title": "Dream effort",
-        "description": "Claude Dream effort. Default high. Empty uses Background effort.",
+        "description": "Claude Dream effort. `default` = high effort for claude-opus-5-5. Intentional Background overrides apply before this job default. Empty uses Background effort.",
         "type": "string",
-        "default": "high",
+        "default": "default",
         "enum": [
+          "default",
           "",
           "low",
           "medium",
@@ -116,18 +117,19 @@
       {
         "key": "studyModel",
         "title": "Study model",
-        "description": "Claude Study model. Default claude-opus-5-5. Judgment jobs use Opus. Empty uses Background model; clear both to use the bot model.",
+        "description": "Claude Study model. `default` = claude-opus-5-5, high effort. Intentional Background overrides apply before this job default. Judgment jobs use Opus. Empty uses Background model; clear both to use the bot model.",
         "type": "string",
-        "default": "claude-opus-5-5",
+        "default": "default",
         "maxLength": 80
       },
       {
         "key": "studyEffort",
         "title": "Study effort",
-        "description": "Claude Study effort. Default high. Empty uses Background effort.",
+        "description": "Claude Study effort. `default` = high effort for claude-opus-5-5. Intentional Background overrides apply before this job default. Empty uses Background effort.",
         "type": "string",
-        "default": "high",
+        "default": "default",
         "enum": [
+          "default",
           "",
           "low",
           "medium",
@@ -137,18 +139,19 @@
       {
         "key": "skillReviewModel",
         "title": "Skill review model",
-        "description": "Claude Skill review model. Default claude-opus-5-5. Judgment jobs use Opus. Empty uses Background model; clear both to use the bot model.",
+        "description": "Claude Skill review model. `default` = claude-opus-5-5, high effort. Intentional Background overrides apply before this job default. Judgment jobs use Opus. Empty uses Background model; clear both to use the bot model.",
         "type": "string",
-        "default": "claude-opus-5-5",
+        "default": "default",
         "maxLength": 80
       },
       {
         "key": "skillReviewEffort",
         "title": "Skill review effort",
-        "description": "Claude Skill review effort. Default high. Empty uses Background effort.",
+        "description": "Claude Skill review effort. `default` = high effort for claude-opus-5-5. Intentional Background overrides apply before this job default. Empty uses Background effort.",
         "type": "string",
-        "default": "high",
+        "default": "default",
         "enum": [
+          "default",
           "",
           "low",
           "medium",
@@ -158,18 +161,19 @@
       {
         "key": "memoryUpkeepModel",
         "title": "Memory upkeep model",
-        "description": "Claude Memory upkeep model. Default claude-sonnet-5-5. Reading and delivery jobs use the cheaper Sonnet model. Empty uses Background model; clear both to use the bot model.",
+        "description": "Claude Memory upkeep model. `default` = claude-sonnet-5-5, medium effort. Intentional Background overrides apply before this job default. Reading and delivery jobs use the cheaper Sonnet model. Empty uses Background model; clear both to use the bot model.",
         "type": "string",
-        "default": "claude-sonnet-5-5",
+        "default": "default",
         "maxLength": 80
       },
       {
         "key": "memoryUpkeepEffort",
         "title": "Memory upkeep effort",
-        "description": "Claude Memory upkeep effort. Default medium. Empty uses Background effort.",
+        "description": "Claude Memory upkeep effort. `default` = medium effort for claude-sonnet-5-5. Intentional Background overrides apply before this job default. Empty uses Background effort.",
         "type": "string",
-        "default": "medium",
+        "default": "default",
         "enum": [
+          "default",
           "",
           "low",
           "medium",
@@ -179,18 +183,19 @@
       {
         "key": "relationshipsModel",
         "title": "Relationships model",
-        "description": "Claude Relationships model. Default claude-sonnet-5-5. Reading and delivery jobs use the cheaper Sonnet model. Empty uses Background model; clear both to use the bot model.",
+        "description": "Claude Relationships model. `default` = claude-sonnet-5-5, medium effort. Intentional Background overrides apply before this job default. Reading and delivery jobs use the cheaper Sonnet model. Empty uses Background model; clear both to use the bot model.",
         "type": "string",
-        "default": "claude-sonnet-5-5",
+        "default": "default",
         "maxLength": 80
       },
       {
         "key": "relationshipsEffort",
         "title": "Relationships effort",
-        "description": "Claude Relationships effort. Default medium. Empty uses Background effort.",
+        "description": "Claude Relationships effort. `default` = medium effort for claude-sonnet-5-5. Intentional Background overrides apply before this job default. Empty uses Background effort.",
         "type": "string",
-        "default": "medium",
+        "default": "default",
         "enum": [
+          "default",
           "",
           "low",
           "medium",
@@ -200,18 +205,19 @@
       {
         "key": "ideasModel",
         "title": "Ideas model",
-        "description": "Claude Ideas model. Default claude-opus-5-5. Judgment jobs use Opus. Empty uses Background model; clear both to use the bot model.",
+        "description": "Claude Ideas model. `default` = claude-opus-5-5, high effort. Intentional Background overrides apply before this job default. Judgment jobs use Opus. Empty uses Background model; clear both to use the bot model.",
         "type": "string",
-        "default": "claude-opus-5-5",
+        "default": "default",
         "maxLength": 80
       },
       {
         "key": "ideasEffort",
         "title": "Ideas effort",
-        "description": "Claude Ideas effort. Default high. Empty uses Background effort.",
+        "description": "Claude Ideas effort. `default` = high effort for claude-opus-5-5. Intentional Background overrides apply before this job default. Empty uses Background effort.",
         "type": "string",
-        "default": "high",
+        "default": "default",
         "enum": [
+          "default",
           "",
           "low",
           "medium",
@@ -221,18 +227,19 @@
       {
         "key": "inboxDeliveryModel",
         "title": "Inbox delivery model",
-        "description": "Claude Inbox delivery model. Default claude-sonnet-5-5. Reading and delivery jobs use the cheaper Sonnet model. Empty uses Background model; clear both to use the bot model.",
+        "description": "Claude Inbox delivery model. `default` = claude-sonnet-5-5, medium effort. Intentional Background overrides apply before this job default. Reading and delivery jobs use the cheaper Sonnet model. Empty uses Background model; clear both to use the bot model.",
         "type": "string",
-        "default": "claude-sonnet-5-5",
+        "default": "default",
         "maxLength": 80
       },
       {
         "key": "inboxDeliveryEffort",
         "title": "Inbox delivery effort",
-        "description": "Claude Inbox delivery effort. Default medium. Empty uses Background effort.",
+        "description": "Claude Inbox delivery effort. `default` = medium effort for claude-sonnet-5-5. Intentional Background overrides apply before this job default. Empty uses Background effort.",
         "type": "string",
-        "default": "medium",
+        "default": "default",
         "enum": [
+          "default",
           "",
           "low",
           "medium",
@@ -242,18 +249,19 @@
       {
         "key": "goalCheckinModel",
         "title": "Goal check-in model",
-        "description": "Claude Goal check-in model. Default claude-opus-5-5. Judgment jobs use Opus. Empty uses Background model; clear both to use the bot model.",
+        "description": "Claude Goal check-in model. `default` = claude-opus-5-5, high effort. Intentional Background overrides apply before this job default. Judgment jobs use Opus. Empty uses Background model; clear both to use the bot model.",
         "type": "string",
-        "default": "claude-opus-5-5",
+        "default": "default",
         "maxLength": 80
       },
       {
         "key": "goalCheckinEffort",
         "title": "Goal check-in effort",
-        "description": "Claude Goal check-in effort. Default high. Empty uses Background effort.",
+        "description": "Claude Goal check-in effort. `default` = high effort for claude-opus-5-5. Intentional Background overrides apply before this job default. Empty uses Background effort.",
         "type": "string",
-        "default": "high",
+        "default": "default",
         "enum": [
+          "default",
           "",
           "low",
           "medium",

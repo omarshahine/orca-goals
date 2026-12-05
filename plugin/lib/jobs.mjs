@@ -16,7 +16,7 @@ export const JOB_DEFAULTS = Object.fromEntries(Object.entries(JOB_SETTINGS).map(
 }))
 export const DEFAULTS = {
   model: '', effort: '', agentModels: '', nodePath: '', dreamTime: '04:00', studyTime: '04:30', skillReviewDay: 'DAILY', skillReviewTime: '05:00',
-  ...Object.fromEntries(Object.entries(JOB_DEFAULTS).flatMap(([key, value]) => [[`${key}Model`, value.model], [`${key}Effort`, value.effort]])),
+  ...Object.fromEntries(Object.keys(JOB_DEFAULTS).flatMap(key => [[`${key}Model`, 'default'], [`${key}Effort`, 'default']])),
 }
 export const LAUNCH_SETTING_KEYS = ['model', 'effort', 'agentModels', 'nodePath', ...Object.values(JOB_SETTINGS).flatMap(key => [`${key}Model`, `${key}Effort`])]
 
@@ -49,9 +49,9 @@ export function parseAgentModels(text) {
   return out
 }
 
-// Per-job Claude choices take precedence over legacy global fallbacks.
-// Missing per-job keys use the documented defaults, except for an existing
-// non-default global override. Explicitly clearing both model values inherits.
+// "default" survives Orca materializing manifest defaults, so an explicit
+// per-job choice can be distinguished from an untouched setting. Empty uses
+// the global fallback; clearing both model values inherits the bot launch.
 export function launchFor(agent, settings = {}, job = 'dream') {
   const named = parseAgentModels(settings.agentModels)[agent]
   let launch = { model: null, effort: null }
@@ -59,10 +59,14 @@ export function launchFor(agent, settings = {}, job = 'dream') {
   else if (agent === 'claude') {
     const key = JOB_SETTINGS[job]
     const defaults = JOB_DEFAULTS[key]
-    const legacyOverride = settings.model && settings.model !== 'sonnet'
-    const model = settings[`${key}Model`] ?? (legacyOverride ? settings.model : defaults.model)
-    const effort = settings[`${key}Effort`] ?? (legacyOverride ? settings.effort : defaults.effort)
-    launch = { model: model || settings.model || null, effort: effort || settings.effort || null }
+    const globalModel = settings.model && settings.model !== 'sonnet' ? settings.model : null
+    const globalEffort = settings.effort && !(settings.model === 'sonnet' && settings.effort === 'medium') ? settings.effort : null
+    const modelChoice = settings[`${key}Model`] ?? 'default'
+    const effortChoice = settings[`${key}Effort`] ?? 'default'
+    launch = {
+      model: modelChoice === 'default' ? globalModel || defaults.model : modelChoice || settings.model || null,
+      effort: effortChoice === 'default' ? globalEffort || defaults.effort : effortChoice || settings.effort || null,
+    }
   }
   if (launch.model && !MODEL_ID.test(launch.model)) throw new Error(`bad model ${launch.model}`)
   if (launch.effort && !EFFORT.test(launch.effort)) throw new Error(`bad effort ${launch.effort}`)
@@ -207,7 +211,9 @@ export function reconcileJob({ bot, botId, automations, job, spec, applied = {},
   const changed = previousRequest && JSON.stringify(previousRequest) !== JSON.stringify(requested)
   // Preserve owner pins, including direct Orca edits, until the setting changes.
   // Only the old plain sonnet default is automatically upgraded.
-  if (spec.agent === 'claude' && foundLaunch && !changed && foundLaunch.model !== 'sonnet' && (!foundLaunch.agent || foundLaunch.agent === spec.agent)) {
+  const knownLaunch = foundLaunch && (foundLaunch.model != null || foundLaunch.effort != null || applied?.agent || previousRequest)
+  const legacyDefault = spec.agent === 'claude' && foundLaunch?.model === 'sonnet'
+  if (knownLaunch && !changed && !legacyDefault && (!foundLaunch.agent || foundLaunch.agent === spec.agent)) {
     spec = { ...spec, model: foundLaunch.model, effort: foundLaunch.effort }
   }
   const settingsOf = launchRecord(spec)

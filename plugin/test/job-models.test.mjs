@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import { apply, plan, reconcileLaunches } from '../lib/enroll.mjs'
@@ -25,8 +26,9 @@ test('all eight Claude jobs have documented defaults in both manifests and creat
       assert.deepEqual(launchFor('claude', {}, job), expected(job))
       for (const field of ['model', 'effort']) {
         const settingKey = `${key}${field[0].toUpperCase()}${field.slice(1)}`
-        assert.equal(DEFAULTS[settingKey], expected(job)[field])
-        assert.equal(settings.find(s => s.key === settingKey).default, expected(job)[field])
+        assert.equal(DEFAULTS[settingKey], 'default')
+        assert.equal(settings.find(s => s.key === settingKey).default, 'default')
+        assert.ok(settings.find(s => s.key === settingKey).description.includes(expected(job)[field]))
       }
     }
   }
@@ -112,4 +114,66 @@ test('activation launch failures are visible without blocking unrelated run cont
   const view = (await requests['mind.overview']({})).bots[0]
   assert.match(view.jobModelWarning, /Synthetic launch failure/)
   assert.equal((await requests['mind.run']({ bot: w.bot, job: 'dream' })).started, cli.state.automations[0].id)
+})
+
+
+test('sentinel settings resolve intentional globals before job defaults and keep explicit choices', () => {
+  for (const [job, key] of Object.entries(JOB_SETTINGS)) {
+    assert.deepEqual(launchFor('claude', DEFAULTS, job), expected(job))
+    assert.deepEqual(launchFor('claude', { ...DEFAULTS, model: 'sonnet', effort: 'medium' }, job), expected(job))
+    assert.deepEqual(launchFor('claude', { ...DEFAULTS, model: 'owner-global', effort: 'low' }, job), { model: 'owner-global', effort: 'low' })
+    assert.deepEqual(launchFor('claude', { ...DEFAULTS, model: 'owner-global', effort: 'low', [`${key}Model`]: expected(job).model, [`${key}Effort`]: 'high' }, job), { model: expected(job).model, effort: 'high' })
+    assert.deepEqual(launchFor('claude', { ...DEFAULTS, [`${key}Model`]: '', [`${key}Effort`]: '' }, job), { model: null, effort: null })
+    assert.deepEqual(launchFor('claude', { ...DEFAULTS, model: 'owner-global', effort: 'low', [`${key}Model`]: '', [`${key}Effort`]: '' }, job), { model: 'owner-global', effort: 'low' })
+  }
+})
+
+test('activation with host-materialized defaults keeps saved global overrides on new jobs and check-ins', async () => {
+  const w = fakeWorld(); const cli = fakeOrca()
+  await enroll(w, cli)
+  cli.state.automations = cli.state.automations.filter(a => a.name !== 'orca-goals: relationships')
+  updateState(w.home, s => ({ ...s, relationshipUpkeep: {} }), w.env)
+  const { host, requests } = fakeHost({ ...DEFAULTS, bots: w.bot, model: 'owner-global', effort: 'low' })
+  activate(host, { cli, env: w.env }); deactivate()
+  await requests['mind.overview']({})
+  const created = cli.state.automations.find(a => a.name === 'orca-goals: relationships')
+  assert.deepEqual([created.model, created.effort], ['owner-global', 'low'])
+  assert.deepEqual(checkinLaunch(w.home, w.env), { agent: 'claude', launch: { model: 'owner-global', effort: 'low' } })
+})
+
+test('Codex and Copilot activation and reconcile preserve owner pins until agentModels changes', async () => {
+  for (const agent of ['codex', 'copilot']) {
+    const w = fakeWorld(); const cli = fakeOrca({ tools: { agent, own: [] } })
+    writeFileSync(join(w.home, 'bot.json'), JSON.stringify({ id: BOT_ID, name: w.bot, agent }))
+    await enroll(w, cli)
+    cli.state.automations[0].model = 'owner-pin'
+    cli.state.automations[0].effort = 'low'
+    cli.state.automations[1].model = 'sonnet'
+    const { host, requests } = fakeHost({ ...DEFAULTS, bots: w.bot })
+    activate(host, { cli, env: w.env }); deactivate()
+    await requests['mind.overview']({})
+    await enroll(w, cli)
+    assert.deepEqual([cli.state.automations[0].model, cli.state.automations[0].effort], ['owner-pin', 'low'])
+    assert.equal(cli.state.automations[1].model, 'sonnet')
+    await reconcileLaunches({ bot: w.bot, orca: cli, env: w.env, settings: { agentModels: `${agent}=new-choice:high` } })
+    assert.deepEqual([cli.state.automations[0].model, cli.state.automations[0].effort], ['new-choice', 'high'])
+    await reconcileLaunches({ bot: w.bot, orca: cli, env: w.env, settings: { agentModels: '' } })
+    assert.deepEqual([cli.state.automations[0].model, cli.state.automations[0].effort], [null, null])
+  }
+})
+
+
+test('older Orca listings without launch data or applied records receive the job defaults', async () => {
+  const w = fakeWorld(); const cli = fakeOrca()
+  await enroll(w, cli)
+  for (const [i, a] of cli.state.automations.entries()) {
+    if (i % 2) { a.model = null; a.effort = null }
+    else { delete a.model; delete a.effort }
+  }
+  updateState(w.home, s => ({ ...s, jobSettings: {}, jobLaunchRequests: undefined }), w.env)
+  assert.equal(await reconcileLaunches({ bot: w.bot, orca: cli, env: w.env }), true)
+  for (const a of cli.state.automations) {
+    const job = a.name.slice('orca-goals: '.length)
+    assert.deepEqual({ model: a.model, effort: a.effort }, expected(job))
+  }
 })

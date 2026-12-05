@@ -54,8 +54,8 @@ node plugin/scripts/enroll.mjs --bot MyBot --apply
 | Setting | Default | Purpose |
 | --- | --- | --- |
 | Bots | `@enrolled` | Already enrolled bots; replace with comma-separated names to enroll more, or empty to select none |
-| Background model | Empty | Fallback for a cleared Claude per-job model |
-| Background effort | Empty | Fallback for cleared per-job effort |
+| Background model | Empty | Intentional global override when the per-job value is `default` or empty |
+| Background effort | Empty | Intentional global override when the per-job effort is `default` or empty |
 | Other agent models | Empty | Overrides as `agent=model:effort`; otherwise uses the bot's model |
 | Node path | Automatic | Absolute Node executable path if detection needs an override |
 | Dream time | `04:00` | Daily, in the host's time zone |
@@ -64,14 +64,14 @@ node plugin/scripts/enroll.mjs --bot MyBot --apply
 | Skill review day | `DAILY` | Daily for new enrollment, or a weekday (`MO`–`SU`); existing schedules stay intact on upgrade |
 | Skill review time | `05:00` | In the host's time zone |
 
-Each Claude job has its own model and effort settings:
+Each Claude job has its own model and effort settings. They start as `default`, which resolves to an intentional Background override first, otherwise to the values below:
 
 | Jobs | Model default | Effort default | Reason |
 | --- | --- | --- | --- |
 | Memory upkeep, Relationships, Inbox delivery | `claude-sonnet-5-5` | `medium` | Frequent reading and delivery jobs use the cheaper model |
 | Dream, Study, Ideas, Skill review, Goal check-ins | `claude-opus-5-5` | `high` | Judgment jobs use Opus |
 
-Clear a per-job value to use the corresponding Background fallback. Clear both model values to run on the bot's own agent, model and effort. Other agents keep their Other agent models behavior; Claude job settings do not apply to them.
+An explicit per-job ID or effort wins over the global override, even when it equals a listed default. The old plain `sonnet` global value and its medium effort are treated as legacy defaults. Clear a per-job value to use the corresponding Background fallback. Clear both model values to run on the bot's own agent, model and effort. Other agents keep their Other agent models behavior; Claude job settings do not apply to them.
 
 On activation or reconcile, the old plain `sonnet` default moves to these per-job defaults. Other existing model choices, including versioned Sonnet IDs and direct automation edits, stay intact until the owner changes that job's settings. Existing schedules stay intact. Use the palette's Pause, Resume and Run now commands as needed.
 
