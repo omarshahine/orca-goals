@@ -113,3 +113,23 @@ test('approval text identifies its capped evidence preview and points to complet
  assert.match(result.context, /capped at 3 citations and 8192 bytes/)
  assert.match(result.context, /page_path/); assert.match(result.context, /complete record/)
 })
+
+test('an update preserves repair pointers through an unavailable supersession chain', async () => {
+ const { updateRelationships } = await import('../lib/relationships.mjs')
+ const w = fakeWorld(); seed(w)
+ const id = relationshipId('person', 'slack:T1:U0')
+ updateState(w.home, s => {
+  s.memoryBank.claims['claim-0-0'].supersededBy = 'claim-0-1'
+  s.memoryBank.claims['claim-0-1'].supersedes = ['claim-0-0']
+  s.relationships.entities[id].claim_ids = ['claim-0-0', 'claim-0-37', 'claim-0-38', 'claim-0-39']
+  return s
+ }, w.env)
+ updateMemory(w.home, { claims: [] }, w.env, now)
+ const slot = readState(w.home, w.env).relationships.entities[id].archived_claims['claim-0-1']
+ assert.ok(slot)
+ const path = join(w.home, slot.path); const saved = readFileSync(path, 'utf8'); unlinkSync(path)
+ updateRelationships(w.home, { entities: [{ kind: 'person', ref: 'slack:T1:U0', label: 'Example person', claim_ids: ['claim-0-39'] }] }, w.env, now)
+ assert.ok(readState(w.home, w.env).relationships.entities[id].archived_claims['claim-0-1'])
+ writeFileSync(path, saved); publishRelationships(w.home, w.env, now)
+ assert.ok(evidence(w, id).some(c => c.id === 'claim-0-1'))
+})

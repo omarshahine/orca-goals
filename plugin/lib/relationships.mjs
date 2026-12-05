@@ -30,15 +30,24 @@ function visiblePerson(bank, ref, lookup) {
 const indexPaths = new Map([['people-index', 'mind/relationships/people.md'], ['groups-index', 'mind/relationships/groups.md']])
 const ownEntity = (bank, id) => typeof id === 'string' && Object.hasOwn(bank.entities, id) ? bank.entities[id] : null
 function evidenceReader(home, state, env, now, onError = () => {}) {
-  const cache = new Map(); const archives = relationshipArchiveIndex(state)
+  const cache = new Map(); const archives = relationshipArchiveIndex(state); const failed = new Set(); const unavailable = new Set()
   const lookup = memoryEvidenceReader(state, now, id => {
-    if (!cache.has(id)) cache.set(id, relationshipArchive(home, state, id, env, archives, onError))
+    if (!cache.has(id)) cache.set(id, relationshipArchive(home, state, id, env, archives, error => { failed.add(error.id); onError(error) }))
     return cache.get(id)
   })
-  return id => {
+  const reader = id => {
     const c = lookup(id); const archive = c && !Object.hasOwn(state.memoryBank?.claims || {}, c.id) && archives.get(c.id)
+    if (!c) {
+      let current = id; const seen = new Set()
+      while (current && !seen.has(current)) {
+        if (failed.has(current)) { unavailable.add(id); break }
+        seen.add(current); current = (state.memoryBank?.claims?.[current] || cache.get(current))?.supersededBy
+      }
+    }
     return c && archive ? { ...c, archive_path: archive.path } : c
   }
+  reader.unavailable = unavailable
+  return reader
 }
 
 function entityView(e, bank, lookup, now) {
@@ -103,11 +112,11 @@ export function readRelationships(home, args = {}, env = process.env, now = new 
 function compactCitations(entity, state, lookup) {
   const entries = [...new Map(entity.claim_ids.map(id => {
     const active = lookup(id); const claim = active || state.memoryBank?.claims?.[id]
-    return [active?.id || id, { id: active?.id || id, claim, active: Boolean(active) }]
+    return [active?.id || id, { id: active?.id || id, claim, active: Boolean(active), unavailable: lookup.unavailable?.has(id) }]
   })).values()]
   const owner = e => e.claim?.kind === 'correction' || e.claim?.approval || e.claim?.speaker === 'owner'
   const inferred = entries.filter(e => e.active && !owner(e)).sort((a, b) => b.claim.date.localeCompare(a.claim.date) || entries.indexOf(b) - entries.indexOf(a))
-  const keep = new Set([...entries.filter(owner), ...entries.filter(e => !e.claim && entity.archived_claims?.[e.id]), ...inferred.slice(0, 40)].map(e => e.id))
+  const keep = new Set([...entries.filter(owner), ...entries.filter(e => e.unavailable), ...entries.filter(e => !e.claim && entity.archived_claims?.[e.id]), ...inferred.slice(0, 40)].map(e => e.id))
   const archives = []
   for (const e of entries) {
     if (keep.has(e.id) || !e.claim) continue
@@ -116,7 +125,7 @@ function compactCitations(entity, state, lookup) {
   }
   entity.claim_ids = entries.filter(e => keep.has(e.id)).map(e => e.id)
   const retained = new Set([...entity.claim_ids, ...(entity.members || []).flatMap(m => m.claim_ids)])
-  entity.archived_claims = Object.fromEntries(Object.entries(entity.archived_claims || {}).filter(([id]) => retained.has(id)))
+  if (!entries.some(e => e.unavailable)) entity.archived_claims = Object.fromEntries(Object.entries(entity.archived_claims || {}).filter(([id]) => retained.has(id)))
   return archives
 }
 export function updateRelationships(home, { entities = [], expected_revision } = {}, env = process.env, now = new Date()) {
