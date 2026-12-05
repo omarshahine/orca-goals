@@ -537,6 +537,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
   // Orca injects its chat id in every agent launch. Match the real run, not
   // shared health or a model-supplied claim that this is a manual invocation.
   session.manualCheckins ||= new Map()
+  session.actionCheckins ||= new Map()
   const goal_checkin_context = {
     name: 'goal_checkin_context',
     description: 'Resolve this Orca invocation as scheduled or Run now. Call before begin and pass its cadence and force_id unchanged. Retry if dispatch metadata is not ready.',
@@ -544,6 +545,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
     handler: async ({ slug }) => {
       activeGoal(home, slug, env)
       session.manualCheckins.delete(slug)
+      session.actionCheckins.delete(slug)
       const sessionId = env.ORCA_AGENT_SESSION_ID
       if (!sessionId) return { cadence: true, warning: 'Run now cannot be resolved: Orca session id unavailable in this MCP server. Continuing only the scheduled cadence; use an ad hoc owner-chat check-in for an additional result.' }
       const botId = botIdOf(home)
@@ -553,6 +555,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       if (!runs?.length) return { cadence: true, warning: 'Run history unavailable or empty. No manual run is verified; continuing the scheduled cadence.' }
       const run = runs.find(r => r.chatSessionId === sessionId && r.automationId === automation.id)
       if (!run) return { cadence: true, warning: 'Run now cannot be resolved: Orca session id does not match this automation history. Continuing only the scheduled cadence.' }
+      if (['scheduled', 'manual', 'event'].includes(run.trigger)) session.actionCheckins.set(slug, { sessionId, runId: run.id, automationId: automation.id })
       if (run.trigger !== 'manual') return { cadence: true }
       // Direct Orca Run now also has a unique, authenticated manual run id.
       const forceId = run.id
@@ -682,6 +685,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
         const occurrence = snapshot.cadence
         if (occurrence && !occurrence.manual && occurrence.scope !== JSON.stringify([rec.checkin, rec.cadenceRevision || 0])) throw new Error('stale cadence; begin again')
         if (cadenceCompleted(rec, occurrence)) throw new Error('stale cadence: this occurrence already has a result')
+        if (status === 'advanced' && snapshot.cadence && Object.values(st.actions || {}).some(a => a.slug === g.slug && a.cadence_key === snapshot.cadence.key && a.status === 'uncertain')) throw new Error('recover or owner-abandon uncertain actions before advancing the checkpoint')
         const unsaved = ids.filter(input => inputState(home, g.slug, input) === 'unsaved')
         if (unsaved.length) throw new Error(`save these inputs with goal_checkin_save_pending before advancing: ${unsaved.join(', ')}`)
         const closed = ids.filter(input => inputState(home, g.slug, input) === 'pending')
