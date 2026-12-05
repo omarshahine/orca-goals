@@ -93,6 +93,7 @@ export function precheckCommand({ nodePath, home, bot, job, goal = null, platfor
 }
 
 const TRIGGERS = {
+  'memory-upkeep': () => 'FREQ=HOURLY;BYMINUTE=15',
   dream: (s) => rrule(s.dreamTime),
   study: (s) => rrule(s.studyTime),
   // Weekly (KD6): Sunday 05:00 by default, after the night's Dream and Study.

@@ -8,7 +8,7 @@ const LOGIN = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/
 const ISSUE = /^([A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9_.][A-Za-z0-9_.-]{0,99})#([1-9]\d*)$/
 
 export function sourceCoverageSession(result, job) {
-  if (!['dream', 'study', 'skill-review'].includes(job)) throw new Error('unsupported source consumer')
+  if (!['dream', 'study', 'skill-review', 'memory-upkeep'].includes(job)) throw new Error('unsupported source consumer')
   if (!['complete', 'partial', 'unknown'].includes(result.status)) throw new Error('source result has no readable evidence')
   return { archiveTime: Math.max(0, ...result.records.map(r => r.fetchedAt)), id: `source-${result.scopeHash}`, title: 'Connected-source evidence (untrusted)', onlyJob: job, reference: `source:${result.scopeHash}`, limited: result.status !== 'complete', gapReason: `Connected source collection is ${result.status}${result.reason ? `: ${result.reason}` : ''}.`, messages: result.records.map(r => ({ id: `${r.id}:${r.contentHash}`, role: 'context', at: r.eventAt, text: JSON.stringify({ completeness: result.status, ...Object.fromEntries(Object.entries(r).filter(([key]) => key !== 'fetchedAt')) }), provenance: 'external-source' })) }
 }
@@ -100,6 +100,7 @@ export function createSourceReader({ bot, orca, authorize, github = githubAction
       return { status: records.length ? 'partial' : 'unavailable', reason: code === 'unsupported' ? 'unsupported continuation' : /rate|429/.test(code) ? 'rate_limited' : ['scope_denied', 'connection_unavailable', 'timeout', 'forbidden', 'not_connected', 'signed_out', 'consent_required'].includes(code) ? code : 'unavailable', records, scopeHash, service: input.service, account, pages: pageCount, characters, nextCursor, omitted }
 
     }
-    return { status: resultStatus, reason, records, scopeHash, service: input.service, account, pages: pageCount, characters, nextCursor, omitted }
+    const resumed = positioned ? continuation.page > 0 || continuation.record > 0 : (continuation || 0) > 0
+    return { status: resumed && resultStatus === 'complete' ? 'partial' : resultStatus, reason: resumed && resultStatus === 'complete' ? 'resumed remainder only' : reason, resumed, startCursor: continuation ?? 0, records, scopeHash, service: input.service, account, pages: pageCount, characters, nextCursor, omitted }
   } }
 }

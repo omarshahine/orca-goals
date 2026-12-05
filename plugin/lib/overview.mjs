@@ -131,6 +131,7 @@ export function botOverview(bot, { env = process.env, now = new Date(), expected
     paused: state.paused === true,
     version: (readText(join(home, 'mind', 'VERSION'), '') || '').trim() || null,
     expectedRuntime,
+    memoryUpkeepWarning: state.memoryUpkeepError || null,
     deliveryJobMissing: enrolled && !jobsWithRuns(home, env).some(j => j.key === 'inbox-delivery'),
     runtimeCompatible: enrolled && expectedRuntime ? readText(join(home, 'mind/VERSION'), '').trim() === expectedRuntime : null,
     dream: latest ? { date: dreamDate, markdown: cap(latest.replace(/^<!--.*-->\n/, '')) } : null,

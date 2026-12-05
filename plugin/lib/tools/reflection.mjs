@@ -12,7 +12,7 @@ function date(value, field, today) {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value) || !Number.isFinite(Date.parse(value)) || new Date(value).toISOString().slice(0, 10) !== value || value > today) throw new Error(`${field} must be a real source date YYYY-MM-DD, not in the future`)
   return value
 }
-function claim(value, index, today) {
+export function parseReflectionClaim(value, index, today) {
   const field = `claims[${index}]`
   for (const [key, max] of [['text', 1000], ['source', 500], ['speaker', 80]]) if (typeof value?.[key] !== 'string' || !value[key].trim() || value[key].length > max || /[\r\n]/.test(value[key])) throw new Error(`${field}.${key} is required, one line, maximum ${max}`)
   if (!new RegExp(`^${CITATION.source}$`).test(value.source)) throw new Error(`${field}.source must be one citation such as [chat:id YYYY-MM-DD]`)
@@ -93,7 +93,7 @@ export function reflectionTools({ home, env = process.env, clock = () => new Dat
       if (!Array.isArray(claims) || claims.length > 100) throw new Error('claims must be a delta of at most 100 entries')
       if (expected_revision !== undefined && (!Number.isInteger(expected_revision) || expected_revision < 0)) throw new Error('expected_revision must be a nonnegative integer')
       if (max_chars !== undefined && (!Number.isInteger(max_chars) || max_chars < 1000 || max_chars > 32000)) throw new Error('max_chars must be 1000–32000')
-      const today = localDate(clock()); const incoming = claims.map((c, i) => claim(c, i, today))
+      const today = localDate(clock()); const incoming = claims.map((c, i) => parseReflectionClaim(c, i, today))
       let ledger; let delta
       updateState(home, s => {
         const old = s.reflection?.[target] || { rev: 0, created: today, max_chars: 8000, claims: {} }

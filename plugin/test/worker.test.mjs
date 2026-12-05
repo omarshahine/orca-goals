@@ -27,9 +27,9 @@ test('concurrent panel requests cap history reads across all job rows', async ()
   activate(host, { cli, env: w.env })
   deactivate()
   const views = await Promise.all([requests['mind.overview']({}), requests['mind.overview']({})])
-  assert.equal(count, 24)
+  assert.equal(count, 26)
   assert.ok(peak <= 3, `history concurrency reached ${peak}`)
-  assert.ok(views.every(view => view.bots[0].jobs.length === 12))
+  assert.ok(views.every(view => view.bots[0].jobs.length === 13))
   assert.ok(views.every(view => view.bots[0].jobs.find(job => job.id === 'test-0').historyError === 'history read failed'))
 })
 
@@ -67,7 +67,7 @@ test('the worker registers its commands and panel requests and reconciles each b
   const out = await handlers.reconcile()
   assert.match(out, /Testbot: \d+ steps/)
   assert.match(out, /Ghost: failed/)
-  assert.deepEqual(cli.state.automations.map((a) => a.name), ['orca-goals: dream', 'orca-goals: study', 'orca-goals: skill-review', 'orca-goals: inbox-delivery'])
+  assert.deepEqual(cli.state.automations.map((a) => a.name), ['orca-goals: dream', 'orca-goals: study', 'orca-goals: skill-review', 'orca-goals: inbox-delivery', 'orca-goals: memory-upkeep'])
 })
 
 test('upgrade defaults restore panel and command controls for enrolled bots only', async () => {
@@ -89,9 +89,9 @@ test('upgrade defaults restore panel and command controls for enrolled bots only
     deactivate()
     const view = await upgraded.requests['mind.overview']({ refreshMirrors: false })
     assert.deepEqual(view.bots.map((b) => b.bot), [w.bot])
-    assert.match(await upgraded.handlers.pause(), /LegacyBot: paused 4 automations/)
+    assert.match(await upgraded.handlers.pause(), /LegacyBot: paused 5 automations/)
     assert.ok(cli.state.automations.every((a) => !a.enabled))
-    assert.match(await upgraded.handlers.resume(), /LegacyBot: resumed 4 automations/)
+    assert.match(await upgraded.handlers.resume(), /LegacyBot: resumed 5 automations/)
     assert.ok(cli.state.automations.every((a) => a.enabled))
     assert.match(await upgraded.handlers['dream-now'](), /LegacyBot: started/)
   }
@@ -108,4 +108,23 @@ test('upgrade defaults restore panel and command controls for enrolled bots only
   deactivate()
   assert.match(await upgraded.handlers.unenroll(), /LegacyBot: removed:/)
   assert.deepEqual(enrolledBots(w.env), [])
+})
+
+test('an activation upkeep CLI failure warns without blocking panel controls', async () => {
+ const { readState, updateState } = await import('../lib/state.mjs')
+ const { jobHealth } = await import('../lib/health.mjs')
+ const w = fakeWorld(); mkdirSync(join(w.home, 'mind'), { recursive: true }); writeFileSync(join(w.home, 'mind/VERSION'), 'legacy-runtime')
+ const cli = fakeOrca({ automations: [{ id: 'existing-dream', name: 'orca-goals: dream', bot: { botId: BOT_ID }, enabled: true }] })
+ const list = cli.listAutomations; let first = true
+ cli.listAutomations = async () => { if (first) { first = false; throw new Error('Synthetic startup CLI failure') } return list() }
+ const { host, requests } = fakeHost({ bots: w.bot })
+ activate(host, { cli, env: w.env }); deactivate()
+ const view = (await requests['mind.overview']({ refreshMirrors: false })).bots[0]
+ assert.equal(view.runtimeCompatible, true); assert.match(view.memoryUpkeepWarning, /Synthetic startup CLI failure/)
+ assert.equal(readState(w.home, w.env).memoryUpkeepError.includes('startup CLI'), true)
+ updateState(w.home, s => ({ ...s, health: { ...s.health, 'memory-upkeep': { status: 'failed', reason: 'A real failed run' } } }), w.env)
+ assert.equal(jobHealth(w.home, 'memory-upkeep', null, w.env).status, 'failed')
+ assert.equal((await requests['mind.pause']({ bot: w.bot, paused: true })).paused, true)
+ assert.equal((await requests['mind.pause']({ bot: w.bot, paused: false })).paused, false)
+ assert.equal((await requests['mind.run']({ bot: w.bot, job: 'dream' })).started, 'existing-dream')
 })

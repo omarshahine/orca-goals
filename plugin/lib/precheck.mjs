@@ -1,6 +1,7 @@
 // Precheck logic (R20, R23, KTD6, KTD7). Exit 0 runs the job, 1 skips it.
 // It refreshes the cron.d mirrors on every call, then skips a quiet day.
 import { join } from 'node:path'
+import { discoverNativeMemory, publishMemory } from './memory.mjs'
 import { collectWork } from './work.mjs'
 import { cadenceCompleted, cadenceOccurrence } from './cadence.mjs'
 import { collect, collectFromOrca, readBudget, readConcurrency, prune, automationOf, humanInRun } from './digest.mjs'
@@ -17,18 +18,18 @@ import { studyInputs } from './study-inputs.mjs'
 import { seedDecisionInbox } from './tools/inbox.mjs'
 
 // Jobs gated on chat activity, each with its own watermark and digest.
-export const ACTIVITY_JOBS = ['dream', 'study', 'skill-review']
+export const ACTIVITY_JOBS = ['dream', 'study', 'skill-review', 'memory-upkeep']
 export const JOBS = [...ACTIVITY_JOBS, 'goal-checkin', 'inbox-delivery']
 
 // The weekly job reads one week of chats at most, even on its first run.
-export const LOOKBACK_MS = { 'skill-review': 7 * 86400000 }
+export const LOOKBACK_MS = { 'skill-review': 7 * 86400000, 'memory-upkeep': 2 * 86400000 }
 // A bot read through Orca (Codex, Copilot) pays one `orca agent read` per
 // chat, so on a first run (watermark 0) or after a long gap the nightly jobs
 // look back two days at most. A Claude bot reads local transcripts and keeps
 // LOOKBACK_MS.
-export const ORCA_LOOKBACK_MS = { dream: 2 * 86400000, study: 2 * 86400000, 'skill-review': 7 * 86400000 }
+export const ORCA_LOOKBACK_MS = { dream: 2 * 86400000, study: 2 * 86400000, 'skill-review': 7 * 86400000, 'memory-upkeep': 2 * 86400000 }
 // Jobs with their own digest file; Dream keeps the plain nightly one.
-const OWN_DIGEST = new Set(['study', 'skill-review'])
+const OWN_DIGEST = new Set(['study', 'skill-review', 'memory-upkeep'])
 
 export function botIdOf(home) {
   const b = readJson(join(home, 'bot.json'), null)
@@ -85,7 +86,14 @@ export async function runPrecheck(opts) {
   if (!JOBS.includes(opts.job)) throw new Error(`unknown job: ${opts.job}`)
   // Backfill prepares input for a later run; it does not start a report contract.
   if (opts.backfill) return collectPrecheck(opts)
-  return trackedPrecheck(opts, () => collectPrecheck(opts))
+  return trackedPrecheck(opts, async () => {
+    const result = await collectPrecheck(opts)
+    if (opts.job === 'memory-upkeep' && result.run) {
+      const native = await discoverNativeMemory(opts.orca)
+      updateState(opts.home, s => ({ ...s, nativeMemory: native }), opts.env)
+    }
+    return result
+  })
 }
 
 async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Date(), env = process.env, force = false, clock = Date.now, backfill = null, onProgress = null }) {
@@ -96,6 +104,14 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   let state = readState(home, env)
   if (state.paused && !force) return { run: false, reason: 'paused' }
 
+  if (job === 'memory-upkeep' && !readText(join(home, 'mind/VERSION'), null)) return { run: false, reason: 'bot is not enrolled' }
+  if (job === 'memory-upkeep' && state.memoryUpkeep?.enabled === false) return { run: false, reason: 'plugin memory upkeep is switched off for this bot' }
+  if (job === 'memory-upkeep') {
+    if (state.memoryBank) {
+      try { publishMemory(home, env, now) }
+      catch (error) { updateState(home, s => ({ ...s, memoryPublicationError: `Memory view refresh failed: ${error.message}` }), env) }
+    }
+  }
   const automations = await orca.listAutomations()
   const mirrors = writeMirrors(home, botId, automations, { goalItems: goalItems(home, env), env })
   if (job === 'inbox-delivery') {
@@ -144,7 +160,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
     updateState(home, s => ({ ...s, coverage: { ...s.coverage, recovery: Object.fromEntries(Object.entries(s.coverage?.recovery || {}).filter(([, g]) => {
       if (g.reference?.startsWith('digest:backfill-')) {
         const name = g.reference.slice('digest:backfill-'.length)
-        return ['dream', 'study', 'skill-review'].includes(name) && Boolean(readText(join(home, backfillRel(name)), null))
+        return ['dream', 'study', 'skill-review', 'memory-upkeep'].includes(name) && Boolean(readText(join(home, backfillRel(name)), null))
       }
       return liveChats.has(g.chat)
     })) } }), env)

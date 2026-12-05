@@ -202,7 +202,7 @@ function newCode() {
 // approval covers (a change in any of them needs a new approval); item is the
 // Orca item the owner answers on. Returns { approved: true, evidence } or
 // { approved: false, phrase, ask }.
-export async function gate({ home, env = process.env, clock = () => new Date(), orca = null, item, verb, target, params, describe, commit = null }) {
+export async function gate({ home, env = process.env, clock = () => new Date(), orca = null, item, verb, target, params, describe, commit = null, pins = [] }) {
   const cli = orca || defaultOrca(env)
   const ctx = await requireChat(home, env, { orca: cli })
   const n = itemNumber(item)
@@ -249,7 +249,7 @@ export async function gate({ home, env = process.env, clock = () => new Date(), 
     (s) => {
       const approvals = {}
       for (const [k, a] of Object.entries(s.approvals || {})) if (a && now - a.requestedAt < TTL_MS) approvals[k] = a
-      approvals[code] = { action, digest: dg, session: ctx.sessionId, item: n, phrase, describe, requestedAt: now }
+      approvals[code] = { action, digest: dg, session: ctx.sessionId, item: n, phrase, describe, requestedAt: now, ...(pins.length ? { pins: [...new Set(pins)] } : {}) }
       return { ...s, approvals }
     },
     env,

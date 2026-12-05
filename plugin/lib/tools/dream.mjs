@@ -23,7 +23,7 @@ const NONE = /^\s*(?:[-*]|\d+\.)\s*(none|none yet|nothing new)\.?\s*$/i
 const HEADING = /^#{1,6}\s+\S/
 const COMMENT = /^\s*<!--.*-->\s*$/
 export const MESSAGE_KINDS = ['lead', 'proposal', 'repair']
-export const JOB_NAMES = ['dream', 'study', 'goal-checkin', 'skill-review', 'inbox-delivery']
+export const JOB_NAMES = ['dream', 'study', 'goal-checkin', 'skill-review', 'inbox-delivery', 'memory-upkeep']
 
 function str(v, name, max = 200000) {
   if (typeof v !== 'string' || !v.trim()) throw new Error(`${name} is required`)

@@ -4,7 +4,7 @@
 import { existsSync, readdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { DEFAULTS, apply, applyUnenroll, plan, planUnenroll, reconcileRuntime, runtimeStamp, runNow, setPaused } from './lib/enroll.mjs'
+import { DEFAULTS, apply, applyUnenroll, plan, planUnenroll, reconcileMemoryUpkeep, reconcileRuntime, runtimeStamp, runNow, setPaused } from './lib/enroll.mjs'
 import { writeMirrors } from './lib/mirror.mjs'
 import { createOrca } from './lib/orca.mjs'
 import { overview, statusFor } from './lib/overview.mjs'
@@ -12,6 +12,7 @@ import { goalItems } from './lib/tools/goals.mjs'
 import { botHome, botsRoot } from './lib/paths.mjs'
 import { readJson, readText } from './lib/files.mjs'
 import { botIdOf } from './lib/precheck.mjs'
+import { updateState } from './lib/state.mjs'
 import { repairProposals } from './lib/tools/proposals.mjs'
 import { jobHealth } from './lib/health.mjs'
 
@@ -101,15 +102,23 @@ export default function activate(orca, deps = {}) {
   }
   const expectedRuntime = runtimeStamp(pluginRoot)
   // Only homes carrying existing enrollment consent are eligible. This
-  // updates plugin-owned files, never enrolls a bot or edits its schedules.
+  // updates plugin-owned files and adds default-on upkeep, preserving existing schedules and explicit off switches.
   const runtimeErrors = {}
   const runtimeReady = (async () => {
     let settings
     try { settings = await readSettings(orca, env, true) }
     catch { return } // Never guess the selected bots for an automatic write.
     for (const bot of parseBots(settings.bots)) {
-      try { reconcileRuntime({ bot, pluginRoot, env }) }
-      catch (err) { runtimeErrors[bot] = err.message; orca.log(`runtime ${bot}: ${err.message}`) }
+      try {
+        reconcileRuntime({ bot, pluginRoot, env })
+      }
+      catch (err) { runtimeErrors[bot] = err.message; orca.log(`runtime ${bot}: ${err.message}`); continue }
+      if (!existsSync(join(botHome(bot, env), 'mind/VERSION'))) continue
+      let upkeepError = null
+      try { await reconcileMemoryUpkeep({ bot, orca: cli, pluginRoot, settings, env }) }
+      catch (err) { upkeepError = `Memory upkeep setup failed: ${err.message}`; orca.log(upkeepError) }
+      try { updateState(botHome(bot, env), s => ({ ...s, memoryUpkeepError: upkeepError }), env) }
+      catch (err) { orca.log(`Could not record upkeep health: ${err.message}`) }
     }
   })()
   function requireRuntime(bot) {
@@ -137,6 +146,7 @@ export default function activate(orca, deps = {}) {
       const p = await plan({ bot, orca: cli, pluginRoot, env, settings: settingsOf(s) })
       const done = await apply(p, { orca: cli, pluginRoot, env })
       delete runtimeErrors[bot]
+      updateState(botHome(bot, env), s => ({ ...s, memoryUpkeepError: null }), env)
       const notes = p.steps.filter((x) => x.note).map((x) => x.note)
       return `${done.length} steps (${[...new Set(done)].join(', ')})${notes.length ? `; ${notes.join('; ')}` : ''}`
     }, env),
