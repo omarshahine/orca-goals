@@ -281,12 +281,32 @@ async function recoverPosts(home, orca, env, now) {
   return recovered
 }
 
+// Background polling is bounded independently of retained owner-answer evidence.
+// Direct decision_resolve calls from item mail remain available without a deadline.
+function claimArchivedAnswerScans(home, env, now) {
+  let claimed = []
+  updateState(home, state => {
+    const time = now.getTime(), day = 86400000
+    const eligible = Object.values(state.inbox || {}).filter(e => {
+      const archived = e.ideaArchivedAt ?? Math.max(e.createdAt || 0, Date.parse(e.answer?.at || '') || 0) + IDEA_RETENTION.unansweredMs
+      return e.kind === 'idea' && e.askEvent && ['expired', 'closed'].includes(e.status) && e.answer?.askEvent !== e.askEvent && time - archived <= 30 * day && (!e.lastAnswerScan || time - e.lastAnswerScan >= day)
+    }).sort((a, b) => (a.lastAnswerScan || 0) - (b.lastAnswerScan || 0) || a.id.localeCompare(b.id)).slice(0, 4)
+    claimed = eligible.map(e => e.id)
+    if (!claimed.length) return state
+    const inbox = { ...state.inbox }
+    for (const e of eligible) inbox[e.id] = { ...e, lastAnswerScan: time }
+    return { ...state, inbox }
+  }, env)
+  return new Set(claimed)
+}
+
 export async function deliverInbox({ home, bot, orca, env = process.env, now = new Date(), token = null }) {
   maintainIdeas(home, env, now)
   const recovered = await recoverPosts(home, orca, env, now)
+  const archivedScans = claimArchivedAnswerScans(home, env, now)
   // Consume authenticated owner decisions before considering refreshed lead snapshots.
   for (const entry of Object.values(readState(home, env).inbox || {})) {
-    if (entry.status === 'delivered' || entry.kind === 'idea' && entry.askEvent && ['expired', 'closed'].includes(entry.status)) {
+    if (entry.status === 'delivered' || archivedScans.has(entry.id)) {
       try { await resolveDecision({ home, id: entry.id, orca, env, now }) }
       catch (err) {
         // One inaccessible or changed suggestion must not block unrelated work.

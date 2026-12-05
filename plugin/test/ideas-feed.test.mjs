@@ -740,3 +740,67 @@ test('a late owner deferral after archive pruning still snoozes the original Ide
   assert.equal((await resolveDecision({ ...w, id: c.decision, now: next })).status, 'rejected')
   assert.deepEqual(readState(w.home, w.env).inbox[c.decision].answerHistory.map(a => a.event), [deferred.id, reply.id])
 })
+
+test('archived Idea answer polling has a per-run cap, daily spacing and a deadline', async () => {
+  const w = world(); const c = write(w, idea('Bounded archived scan')).ideas[0]
+  const posted = await deliverInbox({ ...w, now })
+  const at = new Date(now.getTime() + 31 * 86400000)
+  const { maintainIdeas } = await import('../lib/idea-lifecycle.mjs')
+  maintainIdeas(w.home, w.env, at)
+  const original = readState(w.home, w.env).inbox[c.decision]
+  updateState(w.home, s => ({ ...s, inbox: Object.fromEntries(Array.from({ length: 120 }, (_, i) => { const id = i ? `expired-${String(i).padStart(3, '0')}` : c.decision; return [id, { ...original, id }] })) }), w.env)
+  let reads = 0; const show = w.orca.itemShow.bind(w.orca)
+  w.orca.itemShow = async (...args) => { reads++; return show(...args) }
+  await deliverInbox({ ...w, now: at })
+  assert.ok(reads > 0 && reads <= 4, `read ${reads} archived items`)
+  const scanned = Object.values(readState(w.home, w.env).inbox).filter(e => e.lastAnswerScan).map(e => e.id)
+  assert.equal(scanned.length, 4)
+  reads = 0; await deliverInbox({ ...w, now: at })
+  assert.ok(reads <= 4)
+  assert.equal(Object.values(readState(w.home, w.env).inbox).filter(e => e.lastAnswerScan).length, 8)
+  reads = 0; const late = new Date(at.getTime() + 31 * 86400000)
+  await deliverInbox({ ...w, now: late })
+  assert.equal(reads, 0)
+  const reply = w.orca.comment(posted.item, 'Dismiss', { at: late.toISOString() }); reply.data.answers = posted.askEvent
+  assert.equal((await resolveDecision({ ...w, id: c.decision, now: late })).status, 'rejected')
+})
+
+test('held Ideas do not fill deliverable capacity', () => {
+  const w = world()
+  updateState(w.home, s => ({ ...s, goals: { paused: { status: 'paused' } }, ideas: Object.fromEntries(Array.from({ length: 500 }, (_, i) => [`held-${i}`, { id: `held-${i}`, title: `Held ${i}`, status: 'open', goal: 'paused', createdAt: now.getTime(), snapshot: 'held' }])) }), w.env)
+  assert.equal(write(w, idea('Deliverable despite held bank')).ideas[0].status, 'pending')
+  assert.equal(Object.values(readState(w.home, w.env).ideas).filter(i => i.goal === 'paused').length, 500)
+})
+
+test('retention warnings preserve newer failures and clear after an archive is repaired', async () => {
+  const { maintainIdeas } = await import('../lib/idea-lifecycle.mjs')
+  const w = world(); const c = write(w, idea('Repair archive')).ideas[0]
+  const expired = new Date(now.getTime() + 31 * 86400000)
+  maintainIdeas(w.home, w.env, expired)
+  const path = join(w.home, `mind/ideas/archive/${c.id}.json`), original = readFileSync(path, 'utf8')
+  writeFileSync(path, `${original}\nOwner edit`)
+  const prune = new Date(expired.getTime() + 91 * 86400000)
+  maintainIdeas(w.home, w.env, prune)
+  updateState(w.home, s => ({ ...s, health: { ...s.health, ideas: { status: 'ok', started: now.getTime(), finished: now.getTime() } } }), w.env)
+  const run = { status: 'failed', startedAt: later.toISOString(), error: 'new failure' }
+  assert.equal(jobHealth(w.home, 'ideas', run, w.env, prune.getTime()).status, 'failed_run')
+  assert.match(jobHealth(w.home, 'ideas', run, w.env, prune.getTime()).reason, /new failure/)
+  assert.equal(jobHealth(w.home, 'ideas', { ...run, status: 'completed' }, w.env, prune.getTime()).status, 'missing_report')
+  writeFileSync(path, original); maintainIdeas(w.home, w.env, prune)
+  assert.deepEqual(readState(w.home, w.env).ideaRetentionErrors, [])
+  assert.equal(jobHealth(w.home, 'ideas', null, w.env, prune.getTime()).status, 'ok')
+})
+
+test('recreating delivery retains the last observed custom trigger', async () => {
+  const w = world()
+  await apply(await plan({ ...w, pluginRoot, nodePath: process.execPath }), { ...w, pluginRoot })
+  const delivery = w.orca.state.automations.find(a => a.name.endsWith('inbox-delivery'))
+  assert.ok(delivery)
+  const trigger = 'FREQ=HOURLY;BYMINUTE=37'
+  delivery.rrule = trigger
+  await apply(await plan({ ...w, pluginRoot, nodePath: process.execPath }), { ...w, pluginRoot })
+  assert.equal(readState(w.home, w.env).deliveryPolicy.trigger, trigger)
+  w.orca.state.automations = w.orca.state.automations.filter(a => a.id !== delivery.id)
+  await apply(await plan({ ...w, pluginRoot, nodePath: process.execPath }), { ...w, pluginRoot })
+  assert.equal(w.orca.state.automations.find(a => a.name.endsWith('inbox-delivery')).rrule, trigger)
+})

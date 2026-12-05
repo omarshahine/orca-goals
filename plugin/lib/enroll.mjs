@@ -178,9 +178,12 @@ export async function plan({ bot, orca, pluginRoot, nodePath = null, settings = 
     if (found.length && !state[key]?.automationSeen) steps.push({ kind: `record-${marker}-seen` })
   }
   for (const job of [...SYSTEM_JOBS, ...upkeepJobs.filter(([job, key]) => state[key]?.enabled !== false && !(state[key]?.automationSeen && !state[key]?.creating && !findJob(automations, botId, jobName(job)).length)).map(([job]) => job)]) {
-    const spec = jobSpec(job, { bot, home, nodePath: node, settings: { ...settings, ordinaryDeliveryTrigger: state.deliveryPolicy?.pendingTrigger, ordinaryDeliveryLimit: state.deliveryPolicy?.limit ?? (existsSync(join(home, 'mind/VERSION')) ? 1 : 2) }, agent, platform })
+    const spec = jobSpec(job, { bot, home, nodePath: node, settings: { ...settings, ordinaryDeliveryTrigger: state.deliveryPolicy?.pendingTrigger || state.deliveryPolicy?.trigger, ordinaryDeliveryLimit: state.deliveryPolicy?.limit ?? (existsSync(join(home, 'mind/VERSION')) ? 1 : 2) }, agent, platform })
     const existing = (job === 'inbox-delivery' && !state.deliveryPolicy?.pendingTrigger || upkeepJobs.some(([name]) => name === job)) && findJob(automations, botId, spec.name)[0]
-    if (typeof existing?.rrule === 'string') spec.rrule = existing.rrule
+    if (typeof existing?.rrule === 'string') {
+      spec.rrule = existing.rrule
+      if (job === 'inbox-delivery' && state.deliveryPolicy?.trigger !== existing.rrule) steps.push({ kind: 'record-delivery-trigger', trigger: existing.rrule })
+    }
     steps.push(...reconcileJob({ bot, botId, automations, job, spec, applied: applied[job], paused }))
   }
   for (const [job, key] of upkeepJobs) if (state[key]?.enabled === false) for (const a of findJob(automations, botId, jobName(job))) steps.push({ kind: 'remove-automation', id: a.id, args: ['automations', 'remove', a.id] })
@@ -250,17 +253,23 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
           break
         }
         if (found.length) {
+          if (s.job === 'inbox-delivery') rememberDeliveryTrigger(home, found[0].rrule, env)
           if (key) updateState(home, st => ({ ...st, [key]: { ...st[key], automationSeen: true, creating: false } }), env)
           break
         }
         if (key) updateState(home, st => ({ ...st, [key]: { ...st[key], creating: true } }), env)
         await orca.call(s.args)
+        if (s.job === 'inbox-delivery') rememberDeliveryTrigger(home, s.args[s.args.indexOf('--trigger') + 1], env)
         if (key) updateState(home, st => ({ ...st, [key]: { ...st[key], automationSeen: true, creating: false } }), env)
         updateState(home, (st) => ({ ...st, jobSettings: { ...(st.jobSettings || {}), [s.job]: s.spec } }), env)
         break
       }
+      case 'record-delivery-trigger':
+        rememberDeliveryTrigger(home, s.trigger, env)
+        break
       case 'edit-automation':
         await orca.call(s.args)
+        if (s.job === 'inbox-delivery' && s.args.includes('--trigger')) rememberDeliveryTrigger(home, s.args[s.args.indexOf('--trigger') + 1], env)
         updateState(home, (st) => ({ ...st, jobSettings: { ...(st.jobSettings || {}), [s.job]: s.spec } }), env)
         break
       case 'add-mcp':
@@ -409,6 +418,10 @@ export async function reconcileIdeas(opts) {
   await reconcileDeliveryPreference(opts)
   return changed
 }
+function rememberDeliveryTrigger(home, trigger, env) {
+  if (typeof trigger !== 'string') return
+  updateState(home, s => ({ ...s, deliveryPolicy: { ...s.deliveryPolicy, trigger, pendingTrigger: s.deliveryPolicy?.pendingTrigger === trigger ? null : s.deliveryPolicy?.pendingTrigger } }), env)
+}
 export async function reconcileDeliveryPreference({ bot, orca, env = process.env }) {
   const home = botHome(bot, env)
   const trigger = readState(home, env).deliveryPolicy?.pendingTrigger
@@ -416,5 +429,5 @@ export async function reconcileDeliveryPreference({ bot, orca, env = process.env
   const found = findJob(await orca.listAutomations(), botIdOf(home), jobName('inbox-delivery'))
   if (!found.length) throw new Error('Delivery preferences saved; run Enroll or reconcile bots to restore the delivery job')
   for (const job of found) if (job.rrule !== trigger) await orca.call(['automations', 'edit', job.id, '--trigger', trigger])
-  updateState(home, s => s.deliveryPolicy?.pendingTrigger === trigger ? { ...s, deliveryPolicy: { ...s.deliveryPolicy, pendingTrigger: null } } : s, env)
+  rememberDeliveryTrigger(home, trigger, env)
 }

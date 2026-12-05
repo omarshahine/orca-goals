@@ -55,7 +55,7 @@ function maintainOwnedIdeas(home, env, now, token) {
       if (!status && card?.source?.snapshot !== undefined && card.source.snapshot !== idea.snapshot) status = 'stale'
       if (status) {
         ideas[id] = { ...idea, status, archivedAt: time }; changed = true
-        if (card && !['confirmed', 'rejected', 'unrecoverable'].includes(card.status)) inbox[cardId] = { ...card, status, ideaHeld: false }
+        if (card && !['confirmed', 'rejected', 'unrecoverable'].includes(card.status)) inbox[cardId] = { ...card, status, ideaArchivedAt: card.ideaArchivedAt || time, ideaHeld: false }
       } else if (card && ['pending', 'stale'].includes(card.status)) {
         const held = goal?.status === 'paused'
         if (card.status !== 'pending' || Boolean(card.ideaHeld) !== held) { inbox[cardId] = { ...card, status: 'pending', ideaHeld: held }; changed = true }
@@ -70,7 +70,7 @@ function maintainOwnedIdeas(home, env, now, token) {
       const expired = time - Math.max(card.createdAt, Date.parse(card.answer.at) || 0) >= IDEA_RETENTION.unansweredMs
       const status = closed ? 'closed' : expired ? 'expired' : card.status
       const held = !closed && !expired && goal?.status === 'paused'
-      if (status !== card.status || Boolean(card.ideaHeld) !== held) { inbox[cardId] = { ...card, status, ideaHeld: held }; changed = true }
+      if (status !== card.status || Boolean(card.ideaHeld) !== held) { inbox[cardId] = { ...card, status, ideaArchivedAt: status !== card.status ? time : card.ideaArchivedAt, ideaHeld: held }; changed = true }
     }
     return changed ? { ...state, ideas, inbox } : state
   }

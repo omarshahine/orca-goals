@@ -22,7 +22,7 @@ export function writeIdeas(home, { ideas }, env = process.env, now = new Date())
     if (!current) {
       updateState(home, s => {
         if (s.ideas?.[idea.id]) return s
-        if (Object.values(s.ideas || {}).filter(i => i.status === 'open').length >= 500) throw new Error('idea ledger full; resolve pending ideas before adding more')
+        if (Object.values(s.ideas || {}).filter(i => i.status === 'open' && (!i.goal || s.goals?.[i.goal]?.status === 'active' && !s.goals[i.goal].muted)).length >= 500) throw new Error('idea ledger full; resolve pending ideas before adding more')
         return { ...s, ideas: { ...s.ideas, [idea.id]: idea } }
       }, env)
       current = readState(home, env).ideas[idea.id]
