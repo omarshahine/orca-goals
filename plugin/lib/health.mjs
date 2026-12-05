@@ -72,6 +72,7 @@ export function jobHealth(home, key, run = null, env = process.env, now = Date.n
   const state = readState(home, env)
   const facts = state.health?.[key] || null
   if (key === 'memory-upkeep' && state.memoryUpkeepError && (!facts || ['ok', 'no_change', 'quiet_skip'].includes(facts.status))) return { ...facts, status: 'source_failure', reason: state.memoryUpkeepError }
+  if (key === 'study' && state.studyPublicationError && (!facts || ['ok','no_change','quiet_skip'].includes(facts.status))) return {...facts,status:'blocked',reason:state.studyPublicationError}
   if (key === 'relationships' && (state.relationshipUpkeepError || state.relationshipPublicationError || state.relationshipConflicts?.length) && (!facts || ['ok', 'no_change', 'quiet_skip'].includes(facts.status))) return { ...facts, status: 'source_failure', reason: state.relationshipUpkeepError || state.relationshipPublicationError || 'Relationship pages have local edits; see mind/relationships/proposed/.' }
   if (['memory-upkeep', 'relationships'].includes(key) && Object.keys(state.relationshipArchiveErrors || {}).length && (!facts || ['ok', 'no_change', 'quiet_skip'].includes(facts.status))) return { ...facts, status: 'source_failure', reason: `${state.relationshipArchiveErrorCount || Object.keys(state.relationshipArchiveErrors).length} archived relationship citation(s) are unavailable; other claims remain usable. Repair the archive and retry publication to clear this warning.` }
   // Legacy runtimes wrote reports without structured health records.

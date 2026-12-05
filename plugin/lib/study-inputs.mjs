@@ -2,20 +2,14 @@ import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { readText } from './files.mjs'
 import { localDate } from './paths.mjs'
-import { listGoals } from './tools/goals.mjs'
+import { activeLearning, learningLedger } from './topics.mjs'
 
 export function studyInputs(home, env, now) {
-  const goals = listGoals(home, env).filter(g => g.kind === 'learning' && g.status === 'active')
-  const text = readText(join(home, 'goals/STUDYING.md'), '')
+  const goals = activeLearning(home,env)
+  const ledger = learningLedger(home,env)
   const topics = new Map()
-  let slug = null
-  let topic = null
-  for (const line of text.split('\n')) {
-    if (line.startsWith('## ')) { slug = /`goals\/([a-z0-9-]+)`/.exec(line)?.[1] || null; topic = null }
-    if (slug && line.startsWith('### ')) { topic = { topic: line.slice(4).trim() }; topics.set(`${slug}:${topic.topic}`, topic) }
-    if (topic && line.startsWith('- Next review: ')) topic.nextReview = line.slice(15).trim()
-    if (topic && line.startsWith('- Last evidence: ')) topic.lastEvidence = line.slice(17).trim()
-  }
+  for(const g of goals) for(const t of Object.values(ledger.goals[g.slug]?.topics || {}).filter(t=>t.status==='active')) topics.set(`${g.slug}:${t.id}`,t)
+  const text = JSON.stringify([...topics]) + readText(join(home,'goals/STUDYING.md'),'')
   const due = goals.some(g => {
     const entries = [...topics.entries()].filter(([key]) => key.startsWith(`${g.slug}:`)).map(([, value]) => value)
     return !entries.length || entries.some(t => !t.nextReview || t.nextReview <= localDate(now))

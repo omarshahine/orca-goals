@@ -1,0 +1,180 @@
+// Durable learning evidence. A research result is not evidence of owner mastery.
+import { createHash } from 'node:crypto'
+import { join } from 'node:path'
+import { readText, createAtomicExclusiveInHome, writeInHome } from './files.mjs'
+import { readState, updateState } from './state.mjs'
+import { localDate } from './paths.mjs'
+import { listGoals, slugify } from './tools/goals.mjs'
+export const BANDS = ['new','learning','solid','mastered']
+const ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
+const CITE = /\[(chat|item|memory|digest|journal|run):[^\]\s][^\]]*\]/
+const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+export const topicId = name => { const id=slugify(name); return id.length>120 ? `${id.slice(0,100).replace(/-$/,'')}-${hash(name).slice(0,12)}` : id }
+const rel = 'goals/STUDYING.md'
+const one = (value, name, max = 2000) => { if (typeof value !== 'string' || !value.trim() || value.length > max || value.includes('\0')) throw new Error(`${name} is required and must be bounded text`); return value.trim().replace(/\s*\n+\s*/g,' ') }
+const cited = (value, name) => { const text = one(value,name); if (!CITE.test(text)) throw new Error(`${name} needs its source citation`); return text }
+const validDate = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0,10) === value
+const evidenceDate = value => /\d{4}-\d{2}-\d{2}/.exec(CITE.exec(value)?.[0] || '')?.[0] || null
+export function activeLearning(home, env) { return listGoals(home,env).filter(g => g.kind === 'learning' && g.status === 'active' && readText(join(home,'goals',g.slug,'GOAL.md'),null) !== null) }
+export function parseLearning(text) {
+ const goals = {}; let slug = null; let topic = null
+ for (const line of text.split('\n')) {
+  if (line.startsWith('## ')) { slug = /`goals\/([a-z0-9-]+)`/.exec(line)?.[1] || null; topic = null }
+  if (slug && line.startsWith('### ')) {
+   const name = line.slice(4).trim(); let id = topicId(name)
+   const topics = (goals[slug] ||= {}).topics ||= {}
+   const root=id; let duplicate=1
+   while(Object.hasOwn(topics,id)) id=`${root}-${++duplicate}`
+   topic = { id, topic:name, band:'new', lastEvidence:'', nextReview:'', prompts:[], prerequisites:[], misconceptions:[], evidence:[], revision:1, status:'active', imported:true }; topics[id] = topic
+  }
+  if (!topic) continue
+  if (line.startsWith('- Mastery: ')) topic.band = line.slice(11).trim()
+  if (line.startsWith('- Last evidence: ')) { topic.lastEvidence = line.slice(17).trim(); topic.evidence = [{ id:hash(topic.lastEvidence).slice(0,20), source:topic.lastEvidence, kind:'legacy', date:evidenceDate(topic.lastEvidence) }] }
+  if (line.startsWith('- Next review: ')) topic.nextReview = line.slice(15).trim()
+  const prompt = /^\s+\d+\. (.+)$/.exec(line); if (prompt) topic.prompts.push(prompt[1])
+ }
+ return { schema:1, revision:0, goals }
+}
+export function learningLedger(home, env, state = readState(home,env)) {
+ if (!state.learningTopics) { const original=readText(join(home,rel),null); return {...parseLearning(original || ''),baselineHash:hash(original)} }
+ if (state.learningTopics.schema !== 1) throw new Error('unsupported learning topic schema')
+ return state.learningTopics
+}
+function archiveText(home, text, suffix, env) {
+ const path = `goals/hidden_files/learning/${hash(text)}.${suffix}`
+ createAtomicExclusiveInHome(home,path,text,env)
+ if (readText(join(home,path),null) !== text) throw new Error('learning archive could not be verified')
+ return path
+}
+export function topicIssues(topics) {
+ const issues = []
+ for (const t of Object.values(topics).filter(t=>t.status==='active')) for (const id of t.prerequisites) {
+  if (!Object.hasOwn(topics,id)) issues.push(`${t.id}: missing prerequisite ${id}`)
+  else if (topics[id].status !== 'active') issues.push(`${t.id}: archived prerequisite ${id}`)
+ }
+ return issues
+}
+function graph(topics) {
+ const visiting = new Set(); const done = new Set()
+ const visit = id => { if (visiting.has(id)) throw new Error('prerequisite cycle'); if(done.has(id)) return; visiting.add(id); for(const other of topics[id]?.prerequisites || []) { if(!Object.hasOwn(topics,other)) throw new Error(`missing prerequisite ${other}`); visit(other) } visiting.delete(id); done.add(id) }
+ for(const id of Object.keys(topics)) visit(id)
+}
+function updateTopic(prior, args, today, legacy) {
+ const name = args.topic === undefined ? prior?.topic : one(args.topic,'topic',200)
+ if (!name) throw new Error('topic is required')
+ const id = args.id ?? prior?.id ?? topicId(name)
+ if (typeof id !== 'string' || !ID.test(id) || id.length > 120) throw new Error('topic id must be kebab-case')
+ if (prior?.status === 'archived') { if(legacy) return prior; throw new Error('topic is archived; create a distinct topic instead') }
+ if (!legacy && (!Number.isInteger(args.revision) || args.revision !== (prior?.revision || 0))) throw new Error('stale topic revision; read the topic again')
+ const band = args.band ?? prior?.band
+ if (!BANDS.includes(band)) throw new Error(`band must be one of ${BANDS.join(', ')}`)
+ const source = args.last_evidence === undefined ? prior?.lastEvidence : cited(args.last_evidence,'last_evidence')
+ if (!source) throw new Error('last_evidence needs its source citation')
+ const kind = args.evidence_type || (legacy ? /\b(paper|article|research|brief|reading)\b/i.test(source) ? 'research' : 'owner-report' : 'owner-report')
+ if (!['research','owner-report','owner-performance'].includes(kind)) throw new Error('invalid evidence_type')
+ if (prior && band !== prior.band && BANDS.indexOf(band) >= 2 && source === prior.lastEvidence) throw new Error('mastery promotion needs new owner-performance evidence')
+ if (BANDS.indexOf(band) > BANDS.indexOf(prior?.band || 'new') && BANDS.indexOf(band) >= 2 && (kind === 'research' || !legacy && kind !== 'owner-performance')) throw new Error('mastery promotion requires cited owner performance, not research')
+ const evidence = [...(prior?.evidence || [])]; const evidenceId = hash(source).slice(0,20)
+ if (!evidence.some(e=>e.id === evidenceId)) evidence.push({id:evidenceId,source,kind,date:evidenceDate(source)})
+ // A legacy full snapshot cannot erase a later dated observation.
+ const older = legacy && evidenceDate(source) && evidenceDate(prior?.lastEvidence || '') && evidenceDate(source) < evidenceDate(prior.lastEvidence)
+ const lastEvidence = older ? prior.lastEvidence : source
+ const nextReview = older ? prior.nextReview : args.next_review ?? prior?.nextReview
+ if (!validDate(nextReview)) throw new Error('next_review must be YYYY-MM-DD')
+ if (prior?.nextReview <= today && nextReview !== prior.nextReview && (lastEvidence === prior.lastEvidence || prior.evidence.some(e=>e.source === lastEvidence))) throw new Error('overdue review needs new evidence before rescheduling')
+ if (nextReview < today && nextReview !== prior?.nextReview) throw new Error('next_review is in the past')
+ const prompts = args.prompts === undefined ? prior?.prompts : args.prompts
+ if (!Array.isArray(prompts) || prompts.length < 2 || prompts.length > 3) throw new Error('give two or three retrieval prompts')
+ const prerequisites = args.prerequisites ?? prior?.prerequisites ?? []
+ if (!Array.isArray(prerequisites) || prerequisites.length > 20 || prerequisites.some(p=>typeof p !== 'string' || !ID.test(p))) throw new Error('prerequisites must be at most 20 topic ids in this goal')
+ const misconceptions = structuredClone(prior?.misconceptions || [])
+ if(args.misconceptions !== undefined) {
+  if(!Array.isArray(args.misconceptions) || args.misconceptions.length > 20) throw new Error('misconceptions must be a bounded list')
+  for(const m of args.misconceptions) {
+   if(!m || typeof m.id !== 'string' || !ID.test(m.id)) throw new Error('misconception needs a stable id')
+   const old = misconceptions.find(x=>x.id === m.id)
+   if(m.status === 'resolved') {
+    const resolution = cited(m.resolution_evidence,'resolution_evidence')
+    const oldCitations=new Set(old?.evidence.match(new RegExp(CITE.source,'g')) || [])
+    const newCitation=resolution.match(new RegExp(CITE.source,'g')).some(c=>!oldCitations.has(c))
+    if(!old || !newCitation || kind !== 'owner-performance') throw new Error('resolution requires new cited owner-performance evidence')
+    if(old.status === 'resolved') { if(old.resolutionEvidence === resolution) continue; throw new Error('misconception already resolved') }
+    Object.assign(old,{status:'resolved',resolutionEvidence:resolution,resolved:today})
+   } else {
+    if(m.status !== undefined && m.status !== 'open') throw new Error('invalid misconception status')
+    if(old) { if(m.text !== undefined && old.text !== m.text || m.evidence !== undefined && old.evidence !== m.evidence) throw new Error('misconception identity already exists; retain its history'); continue }
+    misconceptions.push({id:m.id,text:one(m.text,'misconception',1000),evidence:cited(m.evidence,'misconception evidence'),status:'open',created:today})
+   }
+  }
+ }
+ return { ...prior,id,topic:name,band:older ? prior.band : band,lastEvidence,nextReview,prompts:prompts.map(p=>one(p,'prompt',500)),prerequisites:[...new Set(prerequisites)],misconceptions,evidence,revision:(prior?.revision || 0)+1,status:'active' }
+}
+export function changeTopics(home, requests, env, now, { legacy = false, hooks = {} } = {}) {
+ let changed = []
+ updateState(home,s=>{
+  const ledger = learningLedger(home,env,s); const goals = structuredClone(ledger.goals)
+  const active = new Set(activeLearning(home,env).map(g=>g.slug))
+  changed = []
+  for(const args of requests) {
+   if(!active.has(args.slug)) throw new Error(`${args.slug} is not an active learning goal; Studying covers learning goals only`)
+   const bucket = (goals[args.slug] ||= {topics:{}}).topics
+   const id = args.id ?? topicId(args.topic || '')
+   if(typeof id !== 'string' || !ID.test(id) || id.length>120) throw new Error('topic id must be kebab-case')
+   const prior = Object.hasOwn(bucket,id) ? bucket[id] : null
+   if(prior && !args.id && prior.topic !== args.topic) throw new Error('topic name collides; supply its stable id or a unique id')
+   let next
+   if(args.archive) {
+    if(!prior || args.revision !== prior.revision) throw new Error('stale topic revision; read the topic again')
+    next = {...prior,status:'archived',archiveReason:one(args.reason,'archive reason'),archived:localDate(now),revision:prior.revision+1}
+   } else next = updateTopic(prior,args,localDate(now),legacy)
+   bucket[id] = next; changed.push({id:next.id,slug:args.slug,revision:next.revision,status:next.status})
+  }
+  for(const group of Object.values(goals)) graph(group.topics)
+  if(!s.learningTopics) {
+   const original = readText(join(home,rel),null)
+   if(original !== null) archiveText(home,original,'legacy.md',env)
+  }
+  return {...s,learningTopics:{...ledger,goals,revision:ledger.revision+1}}
+ },env,hooks)
+ return changed
+}
+export function renderStudying(goals, entries, date) {
+ const out = ['<!-- Written by orca-goals (study_write, topic_upsert). Learning topics are durable; use topic tools to edit. -->','# Studying','',`The owner's learning state, updated ${date}. Retrieval prompts stay in this file. Quizzing in chat happens only for a goal whose GOAL.md says \`quiz: on\`, and only the owner turns it on.`,'']
+ if(!goals.length) out.push('No active learning goals.','')
+ for(const g of goals) {
+  out.push(`## ${g.title} (\`goals/${g.slug}\`)`,'',g.quiz === 'on' ? '- Quiz in chat: on (the owner turned it on in GOAL.md).' : '- Quiz in chat: off. Prompts stay in this file.','')
+  for(const issue of g.topicIssues || []) out.push(`- Learning warning: ${issue}`)
+  const topics = entries.get(g.slug) || []
+  if(!topics.length) out.push('No topics yet.','')
+  for(const t of topics) {
+   out.push(`### ${t.topic}`,'',`- Topic id: ${t.id || slugify(t.topic)}; revision: ${t.revision || 1}`,`- Mastery: ${t.band}`,`- Last evidence: ${t.lastEvidence}`,`- Next review: ${t.nextReview}`)
+   if(g.quiz === 'on') out.push(`- Quiz due: ${t.nextReview}`)
+   if(t.prerequisites?.length) out.push(`- Prerequisites: ${t.prerequisites.join(', ')}`)
+   for(const m of t.misconceptions || []) out.push(`- Misconception (${m.status}): ${m.text} ${m.evidence}${m.resolutionEvidence ? `; resolved: ${m.resolutionEvidence}` : ''}`)
+   out.push('- Retrieval prompts:',...t.prompts.map((p,i)=>`  ${i+1}. ${p}`),'')
+  }
+ }
+ return out.join('\n')
+}
+export function publishLearning(home, env, now) {
+ const written = new Set()
+ for(let attempt=0;attempt<25;attempt++) {
+  const state=readState(home,env); const r=learningLedger(home,env,state)
+  const goals=activeLearning(home,env).map(g=>({...g,topicIssues:topicIssues(r.goals[g.slug]?.topics || {})})); const entries=new Map(goals.map(g=>[g.slug,Object.values(r.goals[g.slug]?.topics || {}).filter(t=>t.status==='active')]))
+  const body=renderStudying(goals,entries,goals.length ? localDate(now) : '').replace(', updated .','.'); const current=readText(join(home,rel),null); const currentHash=hash(current); const nextHash=hash(body)
+  const owned = r.projection?.hash === currentHash || r.projection?.pending === currentHash || written.has(currentHash) || !r.projection && r.baselineHash === currentHash
+  if(!owned) {
+   const proposed=archiveText(home,body,'proposed.md',env)
+   updateState(home,s=>({...s,studyPublicationError:'STUDYING.md was owner-edited or deleted; updated topics are retained in state and a separate proposal.',learningTopics:{...s.learningTopics,proposed}}),env)
+   return {proposed}
+  }
+  if(!r.projection && current !== null) archiveText(home,current,'legacy.md',env)
+  updateState(home,s=>s.learningTopics?.revision !== r.revision ? s : {...s,learningTopics:{...s.learningTopics,projection:{hash:currentHash,pending:nextHash}}},env)
+  if(readState(home,env).learningTopics?.revision !== r.revision) continue
+  if(current !== body) writeInHome(home,rel,body,env)
+  written.add(nextHash)
+  updateState(home,s=>s.learningTopics?.revision !== r.revision ? s : {...s,studyPublicationError:null,learningTopics:{...s.learningTopics,projection:{hash:nextHash}}},env)
+  if(readState(home,env).learningTopics?.revision === r.revision) return {written:rel}
+ }
+ throw new Error('learning topics kept changing during publication; retry')
+}
