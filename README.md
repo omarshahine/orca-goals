@@ -97,7 +97,7 @@ Source labels distinguish human-request user messages, agent mail, automation pr
 
 Consumed identities survive text expiry in compact markers, capped at 8,192 per digest job for 90 days. Reobserved identities refresh their retention, so a live chat window does not replay solely because its first capture is old. Only digest jobs receive history-gap health; retention gaps identify the affected jobs. Precheck drops recovery entries whose chat or legacy source file no longer exists.
 
-Digest chunks pack multiple message ranges into a 4,000-character text budget, preserving each message’s provenance in `digest_read.messages`. A batch holds up to 64,000 characters. After processing and reporting a batch, use `digest_read` with `next: true` and that batch id to continue within the same run, up to 256,000 characters per MCP session. Process and report each new batch before requesting another; stop when no backlog remains or the tool reports the session budget exhausted.
+Digest chunks pack multiple message ranges into a 4,000-character text budget, preserving each message’s provenance in `digest_read.messages`. A batch holds up to 64,000 characters. After processing and reporting a batch, use `digest_read` with `next: true` and that batch id to continue within the same run, up to 256,000 characters per MCP session. Process and report each new batch before requesting another; stop when no backlog remains or the tool reports the session budget exhausted. Continuation reports skip message and memory-removal identities already recorded in that MCP run. A lost coverage commit releases its own delivery reservation.
 
 ## Operations and recovery
 

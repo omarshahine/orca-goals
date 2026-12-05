@@ -1,6 +1,7 @@
 // Dreaming tools (R3, R5, R6, R7, R22, R29): user_update, dream_write and
 // run_report. Each tool enforces its own rule. proposal_write lives in
 // proposals.mjs.
+import { createHash } from 'node:crypto'
 import { existsSync, readdirSync } from 'node:fs'
 import { basename, dirname } from 'node:path'
 import { writeInHome } from '../files.mjs'
@@ -151,6 +152,21 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       }
       const now = clock()
       const d = today(now)
+      session.reportEffects ||= new Set()
+      const effectId = value => `${job}:${goal || ''}:${createHash('sha256').update(JSON.stringify(value)).digest('hex')}`
+      const effects = []
+      forget = (Array.isArray(forget) ? forget : []).filter(f => typeof f === 'string' && f.trim()).map(f => f.trim()).filter((fact, index, facts) => {
+        if (!coverage_batch) return true
+        const id = effectId(['forget', fact])
+        if (facts.indexOf(fact) !== index || (coverage_batch && session.reportEffects.has(id))) return false
+        effects.push(id)
+        return true
+      })
+      if (message) {
+        const id = effectId(['message', message.kind, message.lead_id || null, message.subject, message.body])
+        if (coverage_batch && session.reportEffects.has(id)) message = null
+        else effects.push(id)
+      }
       const forgets = (Array.isArray(forget) ? forget : []).filter((f) => typeof f === 'string' && f.trim()).map((f) => displayCommand(['bot', 'memory', 'forget', '--fact', f.trim(), '--bot', bot]))
       seedLeadInbox(home, env, now)
       for (const fact of (Array.isArray(forget) ? forget : []).filter(f => typeof f === 'string' && f.trim())) {
@@ -227,10 +243,14 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
           env,
         )
       } catch (err) {
+        if (reservation) {
+          try { updateState(home, s => s.deliveryReservation?.token === reservation.token ? { ...s, deliveryReservation: null } : s, env) } catch {}
+        }
         try { writeInHome(home, rel, lines.join('\n').replace('- status: ok', '- status: failed').replace('## Processed source coverage', '## Uncommitted source coverage') + `\n\nCoverage commit failed: ${err.message}\n`, env) } catch {}
         throw err
       }
 
+      if (coverage_batch) for (const id of effects) session.reportEffects.add(id)
       return { report: rel, message: decision, ...(send ? { ...send, deliveryToken: reservation.token } : {}), forget: forgets }
     },
   }

@@ -389,6 +389,7 @@ test('unreferenced old snapshots are pruned without removing live message blobs'
 })
 
 test('a report that loses its coverage commit is labeled failed instead of processed', async () => {
+  const { readState } = await import('../lib/state.mjs')
   const { allTools } = await import('../lib/tools/index.mjs')
   const { fsOps } = await import('../lib/platform.mjs')
   const { readFileSync, readdirSync } = await import('node:fs')
@@ -396,7 +397,7 @@ test('a report that loses its coverage commit is labeled failed instead of proce
   const w = fakeWorld()
   archiveSources(w.home, [sources()[1]], w.env)
   const batch = prepareCoverage(w.home, 'dream', { sinceMs: 0, env: w.env })
-  const tools = Object.fromEntries(allTools({ ...w }).map(t => [t.name, t.handler]))
+  const tools = Object.fromEntries(allTools({ ...w, clock: () => new Date('2026-12-04T12:00:00') }).map(t => [t.name, t.handler]))
   for (const c of batch.chunks) { tools.digest_read({ job: 'dream', batch: batch.id, chunk: c.id }); tools.digest_consume({ job: 'dream', batch: batch.id, chunk: c.id }) }
   const rename = fsOps.rename
   let once = true
@@ -404,12 +405,14 @@ test('a report that loses its coverage commit is labeled failed instead of proce
     const result = rename(from, to)
     if (once && String(to).replaceAll('\\', '/').includes('/mind/reports/')) {
       once = false
+      assert.ok(readState(w.home, w.env).deliveryReservation?.token, 'the report reserved delivery before losing its commit')
       prepareCoverage(w.home, 'dream', { sinceMs: 0, env: w.env })
     }
     return result
   }
-  try { assert.throws(() => tools.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Lost commit', coverage_batch: batch.id }), /superseded/) }
+  try { assert.throws(() => tools.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Lost commit', message: { kind: 'repair', subject: 'Fixture suggestion', body: 'Review this fixture.' }, coverage_batch: batch.id }), /superseded/) }
   finally { fsOps.rename = rename }
+  assert.equal(readState(w.home, w.env).deliveryReservation, null)
   const reports = readdirSync(join(w.home, 'mind/reports'))
   const text = readFileSync(join(w.home, 'mind/reports', reports[0]), 'utf8')
   assert.match(text, /status: failed/)
@@ -565,4 +568,38 @@ test('deleted chat and missing legacy file recovery entries cannot force empty p
     assert.equal(result.reason, 'no new activity')
     assert.deepEqual(readState(w.home, w.env).coverage.recovery, {})
   }
+})
+
+
+test('continuation reports emit each message and memory-removal identity only once per run', async () => {
+  const { allTools } = await import('../lib/tools/index.mjs')
+  const { readState, updateState } = await import('../lib/state.mjs')
+  const { readFileSync } = await import('node:fs')
+  const { join } = await import('node:path')
+  const w = fakeWorld()
+  archiveSources(w.home, [{ id: 'continuation', lastActivityAt: fresh, messages: [{ role: 'user', text: 'x'.repeat(90000) }] }], w.env)
+  let batch = prepareCoverage(w.home, 'dream', { env: w.env })
+  const tools = Object.fromEntries(allTools({ ...w, clock: () => new Date('2026-12-04T12:00:00') }).map(t => [t.name, t.handler]))
+  const args = { job: 'dream', status: 'ok', no_change: true, summary: 'Processed this batch', forget: ['Fixture fact'], message: { kind: 'repair', subject: 'Fixture follow-up', body: 'Review this fixture suggestion.' } }
+  function process() {
+    tools.digest_read({ job: 'dream', batch: batch.id })
+    for (const c of batch.chunks) {
+      tools.digest_read({ job: 'dream', batch: batch.id, chunk: c.id })
+      tools.digest_consume({ job: 'dream', batch: batch.id, chunk: c.id })
+    }
+    return tools.run_report({ ...args, coverage_batch: batch.id })
+  }
+  const first = process()
+  assert.equal(first.forget.length, 1)
+  assert.ok(first.deliveryToken)
+  const ids = Object.keys(readState(w.home, w.env).inbox).sort()
+  updateState(w.home, s => ({ ...s, deliveryReservation: null }), w.env)
+  batch = tools.digest_read({ job: 'dream', batch: batch.id, next: true })
+  const second = process()
+  assert.deepEqual(second.forget, [])
+  assert.equal(second.deliveryToken, undefined)
+  assert.equal(second.command, undefined)
+  assert.equal(readState(w.home, w.env).deliveryReservation, null)
+  assert.deepEqual(Object.keys(readState(w.home, w.env).inbox).sort(), ids)
+  assert.doesNotMatch(readFileSync(join(w.home, second.report), 'utf8'), /Proposed MEMORY.md removals|Fixture fact/)
 })
