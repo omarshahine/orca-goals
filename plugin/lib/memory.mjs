@@ -30,7 +30,13 @@ function checkedLedger(state) {
   return { ...bank, excludedTexts, correctionFences }
 }
 const validId = id => typeof id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(id) && !['__proto__', 'constructor', 'prototype'].includes(id)
-const visibleClaim = (c, bank) => ({ ...c, history: (c.history || []).filter(prior => !bank.excludedTexts?.[textKey(prior)]) })
+const excludedClaim = (c, bank) => Boolean(bank.excludedIds?.[c.id] || bank.excludedTexts?.[textKey(c)] || bank.exclusions?.[key(c)])
+const visibleClaim = (c, bank) => ({ ...c, history: (c.history || []).filter(prior => !excludedClaim({ ...c, ...prior }, bank)) })
+// Secondary copies must obey every owner exclusion, including historical text.
+export function archivalClaimFilter(state) {
+  const bank = checkedLedger(state)
+  return c => c && !excludedClaim(c, bank) ? visibleClaim(c, bank) : null
+}
 const active = (c, bank, day) => !c.supersededBy && !bank.excludedTexts?.[textKey(c)] && !bank.exclusions[key(c)] && !bank.excludedIds?.[c.id] && (!c.valid_until || c.valid_until >= day)
 // State-bound evidence lookup for projections, with the same exclusion rules as retrieval.
 export function memoryEvidenceReader(state, now = new Date(), archived = () => null) {
@@ -85,16 +91,16 @@ export function relationshipArchive(home, state, id, env = process.env, index = 
     reason = 'damaged'
     const claim = JSON.parse(saved).claim
     if (claim?.id !== id || reflectionHash(JSON.stringify(claim)) !== slot.hash) throw new Error('invalid claim')
-    return claim
+    return archivalClaimFilter(state)(claim)
   } catch {
     onError({ id, path, reason })
     return null
   }
 }
 
-const claimToken = (bank, id, archived = null) => {
+const claimToken = (bank, id, archived = null, slot = null) => {
   const claim = Object.hasOwn(bank.claims, id) ? bank.claims[id] : archived
-  return reflectionHash(JSON.stringify({ claim, excluded: Boolean(claim && (bank.excludedTexts?.[textKey(claim)] || bank.exclusions[key(claim)] || bank.excludedIds?.[id])) }))
+  return reflectionHash(JSON.stringify({ claim: claim || slot || null, excluded: Boolean(bank.excludedIds?.[id] || claim && excludedClaim(claim, bank)) }))
 }
 export function explainMemory(home, id, env = process.env, now = new Date()) {
   if (!validId(id)) throw new Error('invalid memory claim id')
@@ -102,11 +108,13 @@ export function explainMemory(home, id, env = process.env, now = new Date()) {
   let archiveError = null
   const retained = Object.hasOwn(bank.claims, id) ? null : relationshipArchive(home, state, id, env, relationshipArchiveIndex(state), error => { archiveError = error })
   const c = Object.hasOwn(bank.claims, id) ? bank.claims[id] : retained
-  const token = claimToken(bank, id, retained)
+  const slot = relationshipArchiveIndex(state, { includeDeleted: true }).get(id)
+  const token = claimToken(bank, id, retained, slot)
+  if (bank.excludedIds?.[id]) return { revision: bank.revision, excluded: true, claim: null, id, claimToken: token }
   if (!c) {
     let archives = []
     try { archives = readdirSync(join(home, 'mind/memory/archive/claims')).filter(file => file.startsWith(`${id}-`) && file.endsWith('.json')).map(file => `mind/memory/archive/claims/${file}`) } catch (error) { if (error.code !== 'ENOENT') throw error }
-    return { revision: bank.revision, claim: null, claimToken: token, archived: archives.length > 0 || Boolean(archiveError), archives, ...(archiveError ? { unavailable: true, archiveError } : {}) }
+    return { revision: bank.revision, claim: null, claimToken: token, archived: archives.length > 0 || Boolean(slot), archiveDescriptor: slot || null, archives, ...(archiveError ? { unavailable: true, archiveError } : {}) }
   }
   if (bank.excludedTexts?.[textKey(c)] || bank.exclusions[key(c)] || bank.excludedIds?.[c.id]) return { revision: bank.revision, excluded: true, claim: null, id, claimToken: token }
   return { revision: bank.revision, claimToken: token, ...(retained ? { archived: true, archives: [relationshipArchiveIndex(state).get(id).path] } : {}), claim: visibleClaim(c, bank), active: active(c, bank, localDate(now)), excluded: false }
@@ -148,8 +156,9 @@ function compactMemory(home, bank, state, env, now, previewPins = [], preview = 
   for (let round = 0; round < 2; round++) for (const family of choices) if (family[round] && relationshipPins.size < 1200) relationshipPins.add(family[round].id)
   for (const id of relationshipPins) protectedIds.add(id)
   const rank = c => c.valid_until && c.valid_until < localDate(now) ? 0 : c.supersededBy ? 1 : 2
-  const candidates = Object.values(bank.claims).filter(c => c.kind !== 'correction' && !bank.excludedIds?.[c.id] && !bank.excludedTexts?.[textKey(c)] && !protectedIds.has(c.id)).sort((a, b) => rank(a) - rank(b) || a.date.localeCompare(b.date) || a.id.localeCompare(b.id))
-  for (const c of candidates) {
+  const candidates = Object.values(bank.claims).filter(c => c.kind !== 'correction' && !excludedClaim(c, bank) && !protectedIds.has(c.id)).sort((a, b) => rank(a) - rank(b) || a.date.localeCompare(b.date) || a.id.localeCompare(b.id))
+  for (const raw of candidates) {
+    const c = visibleClaim(raw, bank)
     if (Object.keys(bank.claims).length <= 1900 && JSON.stringify(bank).length <= 3500000) break
     const path = `mind/memory/archive/claims/${c.id}-${reflectionHash(JSON.stringify(c))}.json`
     const body = JSON.stringify({ claim: c, reason: rank(c) === 0 ? 'expired' : rank(c) === 1 ? 'superseded' : 'oldest inference', copiedAt: now.toISOString() }, null, 2) + '\n'
@@ -162,7 +171,7 @@ function compactMemory(home, bank, state, env, now, previewPins = [], preview = 
     const savedText = readText(absolute, null)
     if (!preview && savedText === null || savedText !== null && reflectionHash(JSON.stringify(JSON.parse(savedText).claim)) !== reflectionHash(JSON.stringify(c))) throw new Error('memory archive is damaged; no claim was removed')
     for (const entity of references.get(c.id) || []) {
-      entity.archived_claims = { ...entity.archived_claims, [c.id]: { path, hash: reflectionHash(JSON.stringify(c)) } }
+      entity.archived_claims = { ...entity.archived_claims, [c.id]: { path, hash: reflectionHash(JSON.stringify(c)), textHashes: [...new Set([c, ...(c.history || [])].map(textKey))] } }
       if (state.relationships) state.relationships.revision++
     }
     bank.archiveRecent = [...(bank.archiveRecent || []), { id: c.id, path }].slice(-64)
@@ -183,22 +192,32 @@ export function updateMemory(home, { claims = [], expected_revision, expected_cl
   const transform = s => {
     const old = checkedLedger(s)
     if (expected_revision !== undefined && old.revision !== expected_revision) throw new Error('stale memory revision')
-    for (const [id, token] of Object.entries(expected_claims || {})) if (claimToken(old, id, Object.hasOwn(old.claims, id) ? null : relationshipArchive(home, s, id, env)) !== token) throw new Error('target memory claim changed; ask again with its current text')
+    for (const [id, token] of Object.entries(expected_claims || {})) if (claimToken(old, id, Object.hasOwn(old.claims, id) ? null : relationshipArchive(home, s, id, env), relationshipArchiveIndex(s, { includeDeleted: true }).get(id)) !== token) throw new Error('target memory claim changed; ask again with its current text')
     const next = structuredClone(old)
+    const archivedIds = new Set()
+    if (!ownerEvidence && incoming.length) {
+      try { for (const name of readdirSync(join(home, 'mind/memory/archive/claims'))) { const match = /^([A-Za-z0-9_-]{1,64})-[a-f0-9]{64}\.json$/.exec(name); if (match) archivedIds.add(match[1]) } } catch (error) { if (error.code !== 'ENOENT') throw error }
+    }
     if (ownerEvidence?.event && ownerEvidence?.item) for (const id of new Set([exclude, ...Object.keys(expected_claims || {}), ...incoming.flatMap(c => [c.id, ...c.supersedes, ...c.contradicts])].filter(Boolean))) {
       if (!Object.hasOwn(next.claims, id)) { const retained = relationshipArchive(home, s, id, env); if (retained) next.claims[id] = retained }
     }
     if (exclude) {
       const c = Object.hasOwn(next.claims, exclude) ? next.claims[exclude] : null
-      if (!c) throw new Error('unknown memory claim')
-      for (const version of [c, ...(c.history || [])]) next.excludedTexts[textKey(version)] = true
-      next.excludedIds = { ...next.excludedIds, [c.id]: true }
-      for (const old of c.history || []) next.exclusions[key({ ...c, ...old })] = { id: c.id, at: now.toISOString(), approval: ownerEvidence }
-      next.exclusions[key(c)] = { id: c.id, at: now.toISOString(), approval: ownerEvidence }
+      const slot = relationshipArchiveIndex(s, { includeDeleted: true }).get(exclude)
+      if (!c && !slot) throw new Error('unknown memory claim')
+      next.excludedIds = { ...next.excludedIds, [exclude]: true }
+      for (const hash of slot?.textHashes || []) next.excludedTexts[hash] = true
+      if (!c) next.exclusions[`id:${exclude}`] = { id: exclude, at: now.toISOString(), approval: ownerEvidence }
+      if (c) {
+        for (const version of [c, ...(c.history || [])]) next.excludedTexts[textKey(version)] = true
+        for (const old of c.history || []) next.exclusions[key({ ...c, ...old })] = { id: c.id, at: now.toISOString(), approval: ownerEvidence }
+        next.exclusions[key(c)] = { id: c.id, at: now.toISOString(), approval: ownerEvidence }
+      }
     }
     for (const c of incoming) {
       if (next.excludedTexts?.[textKey(c)] || next.exclusions[key(c)] || next.excludedIds?.[c.id]) throw new Error('claim was excluded; resurrection is blocked')
       if (c.kind !== 'correction' && next.correctionFences?.[key(c)]) throw new Error('owner correction prevents restating this corrected-away claim')
+      if (!ownerEvidence && !Object.hasOwn(next.claims, c.id) && (archivedIds.has(c.id) || relationshipArchiveIndex(s, { includeDeleted: true }).has(c.id))) throw new Error('archived claim ID cannot be reused; use a new cited ID or owner correction')
       const prior = next.claims[c.id]
       if (prior?.supersededBy) throw new Error('claim was superseded; use a new cited correction rather than reviving it')
       if (prior && (prior.scope !== c.scope || prior.bank !== c.bank)) throw new Error('claim identity cannot change scope or bank')

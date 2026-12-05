@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { readState, updateState } from './state.mjs'
-import { memoryEvidenceReader, relationshipArchive, relationshipArchiveIndex } from './memory.mjs'
+import { archivalClaimFilter, memoryEvidenceReader, relationshipArchive, relationshipArchiveIndex } from './memory.mjs'
 import { reflectionHash as hash } from './reflection.mjs'
 import { createAtomicExclusiveInHome, readText, writeInHome } from './files.mjs'
 import { localDate } from './paths.mjs'
@@ -110,8 +110,9 @@ export function readRelationships(home, args = {}, env = process.env, now = new 
   return result
 }
 function compactCitations(entity, state, lookup) {
+  const filter = archivalClaimFilter(state)
   const entries = [...new Map(entity.claim_ids.map(id => {
-    const active = lookup(id); const claim = active || state.memoryBank?.claims?.[id]
+    const active = lookup(id); const claim = filter(active || state.memoryBank?.claims?.[id])
     return [active?.id || id, { id: active?.id || id, claim, active: Boolean(active), unavailable: lookup.unavailable?.has(id) }]
   })).values()]
   const owner = e => e.claim?.kind === 'correction' || e.claim?.approval || e.claim?.speaker === 'owner'

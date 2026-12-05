@@ -60,7 +60,7 @@ export function memoryTools({ bot, home, env = process.env, clock = () => new Da
    }
    if (scheduling && (readState(home, env).memoryUpkeep?.enabled !== false) === (operation === 'enable')) return syncUpkeep(operation)
    const current = scheduling ? null : explainMemory(home, id, env, clock())
-   if (current && (!current.claim || current.excluded)) throw new Error('claim is missing or excluded')
+   if (current && (current.excluded || !current.claim && !(operation === 'exclude' && current.archiveDescriptor))) throw new Error('claim is missing or excluded')
    if (operation === 'correct' && (!claim || claim.bank !== current.claim.bank || claim.scope !== current.claim.scope)) throw new Error('correction must preserve the source scope and bank')
    if (operation === 'correct') claim = parseMemoryClaim({ ...claim, id: claim.id ?? id, kind: 'correction', speaker: 'owner' }, 0, localDate(clock()))
    const related = scheduling ? [] : [...new Set([id, ...(operation === 'correct' ? [claim.id, ...claim.supersedes, ...claim.contradicts] : [])])]
@@ -68,7 +68,7 @@ export function memoryTools({ bot, home, env = process.env, clock = () => new Da
    const params = { operation, id: id || null, claim: claim || null, bindings }
    const change = operation === 'exclude' ? { exclude: id, expected_claims: bindings } : { claims: [{ ...claim, kind: 'correction', speaker: 'owner', supersedes: [...new Set([...(claim?.supersedes || []), id])].filter(x => x !== claim?.id) }], expected_claims: bindings }
    if (!scheduling) previewMemoryUpdate(home, change, env, clock())
-   const approval = await gate({ home, env, clock, orca: cli(), item, verb: 'memory', target: scheduling ? 'hourly-upkeep' : id, params, pins: Object.keys(bindings), describe: scheduling ? `${operation} hourly upkeep at minute 15 for this bot, using bounded bot-chat evidence for the separate plugin memory bank. Existing core memory remains untouched.` : `${operation} plugin memory claim ${id}. Current target text (data): ${JSON.stringify(current.claim.text)}. Exact cited payload (data): ${JSON.stringify(claim || current.claim)}`, commit: scheduling ? (s, evidence) => ({ ...s, memoryUpkeep: { ...s.memoryUpkeep, enabled: operation === 'enable', ownerEnabled: operation === 'enable', reason: null, approval: evidence } }) : null })
+   const approval = await gate({ home, env, clock, orca: cli(), item, verb: 'memory', target: scheduling ? 'hourly-upkeep' : id, params, pins: Object.keys(bindings), describe: scheduling ? `${operation} hourly upkeep at minute 15 for this bot, using bounded bot-chat evidence for the separate plugin memory bank. Existing core memory remains untouched.` : `${operation} plugin memory claim ${id}. Current target text (data): ${JSON.stringify(current.claim?.text ?? 'unavailable: exclude the archived claim ID and its known text hashes')}. Exact cited payload (data): ${JSON.stringify(claim || current.claim)}`, commit: scheduling ? (s, evidence) => ({ ...s, memoryUpkeep: { ...s.memoryUpkeep, enabled: operation === 'enable', ownerEnabled: operation === 'enable', reason: null, approval: evidence } }) : null })
    if (!approval.approved) return { needs_approval: true, ...approval }
    if (!scheduling) return applyMemory(change, approval.evidence)
    return syncUpkeep(operation)
