@@ -35,10 +35,10 @@ test('agent mail and automation prompts are never labeled owner speech', () => {
   archiveSources(w.home, [{ id: 'home', title: 'Home', automationPrompt: 'Run a scheduled fixture.', lastActivityAt: fresh, messages: [{ at: fresh, role: 'user', text: '──── From: RUN:EXAMPLE (status) ────\nAgent mail, not an owner request.' }, { at: fresh, role: 'user', text: 'Please review the next issue.' }, { at: fresh, role: 'user', text: 'Run a scheduled fixture.' }, { at: fresh, role: 'user', text: '<system-reminder>Runtime context</system-reminder>' }] }], w.env)
   const batch = prepareCoverage(w.home, 'dream', { sinceMs: 0, env: w.env })
   const expanded = batch.chunks.flatMap(c => readCoverageChunk(w.home, 'dream', batch.id, c.id, w.env).messages)
-  assert.equal(expanded.find(c => c.text.includes('Agent mail')).provenance, 'agent-mail')
+  assert.equal(expanded.some(c => c.text.includes('Agent mail')), false)
   assert.equal(expanded.find(c => c.text.includes('Please review')).provenance, 'human-request')
-  assert.equal(expanded.find(c => c.text.includes('scheduled fixture')).provenance, 'automation-prompt')
-  assert.equal(expanded.find(c => c.text.includes('Runtime context')).provenance, 'system-context')
+  assert.equal(expanded.some(c => c.text.includes('scheduled fixture')), false)
+  assert.equal(expanded.some(c => c.text.includes('Runtime context')), false)
 })
 
 test('partial consumption and failed reports retain exact pending ranges; all ranges eventually drain', () => {
@@ -602,7 +602,8 @@ test('continuation reports emit each message and memory-removal identity only on
   assert.equal(second.command, undefined)
   assert.equal(readState(w.home, w.env).deliveryReservation, null)
   assert.deepEqual(Object.keys(readState(w.home, w.env).inbox).sort(), ids)
-  assert.doesNotMatch(readFileSync(join(w.home, second.report), 'utf8'), /Proposed MEMORY.md removals|Fixture fact/)
+  assert.equal(second.report, first.report)
+  assert.equal((readFileSync(join(w.home, second.report), 'utf8').match(/Proposed MEMORY.md removals/g) || []).length, 1)
 })
 
 

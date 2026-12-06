@@ -1,3 +1,4 @@
+import { redact, redactHashes, scrubHash, scrubDigests, maskRanges, scrubContext } from './privacy.mjs'
 import { validationError } from './validation.mjs'
 // Available source text and per-job consumption are separate durable records.
 import { readdirSync, statSync } from 'node:fs'
@@ -13,6 +14,7 @@ function jobName(job) { if (!JOBS.has(job)) throw validationError('unknown cover
 const ranges = chunk => chunk.ranges || [chunk]
 const sourcePath = id => `mind/coverage/sources/${id}.json`
 export function provenance(message, session) {
+  if (/^\s*(?:NO_REPLY\b|(?:#\s*)?(?:Look[ -]around|Tidy[ -]up)\s*(?::|$)|(?:#\s*)?(?:Repeated|Contents of|Current|Loaded) MEMORY\.md\b|Agent Tincan item waiting|You have .*agent mail)/i.test(message.text)) return 'automation-prompt'
   if (message.provenance) return message.provenance
   if (session.kind === 'legacy-digest') return 'legacy-context'
   if (message.role === 'assistant') return 'bot-response'
@@ -23,7 +25,9 @@ export function provenance(message, session) {
   return message.role === 'user' ? 'human-request' : 'unknown-context'
 }
 
+function readable(source) { return !['automation-prompt', 'system-context', 'agent-mail'].includes(source.provenance) }
 function inScope(source, job, progress) {
+  if (!readable(source)) return false
   return source.onlyJob ? source.onlyJob === job : source.at > (progress?.since ?? 0)
 }
 function affectedJobsFor(sources, coverage) {
@@ -37,10 +41,14 @@ function boundedCoverage(coverage, now, limits) {
   let evictedBytes = 0
   const affectedJobs = new Set()
   let count = 0
-  const ordered = Object.values(coverage.sources || {}).sort((a, b) => b.at - a.at || b.order - a.order || a.id.localeCompare(b.id))
+  const pinned = new Set(Object.values(coverage.batches || {}).filter(b => !b.finished && now - b.createdAt <= limits.keepMs).flatMap(b => b.chunks.flatMap(ranges).map(r => r.source)))
+  // Reserve the existing live readers' budget before admitting fresh input.
+  // Otherwise new input plus pinned ranges could grow beyond the cache cap.
+  const ordered = Object.values(coverage.sources || {}).sort((a, b) => Number(pinned.has(b.id)) - Number(pinned.has(a.id)) || b.at - a.at || b.order - a.order || a.id.localeCompare(b.id))
   for (const source of ordered) {
+    if (!readable(source) && !pinned.has(source.id)) continue
     const size = archives.has(source.archive) ? 0 : source.bytes || source.length * 4 + 64
-    if (now - (source.retainedAt ?? now) > limits.keepMs || count >= limits.maxSources || bytes + size > limits.maxBytes) {
+    if (!pinned.has(source.id) && (now - (source.retainedAt ?? now) > limits.keepMs || count >= limits.maxSources || bytes + size > limits.maxBytes)) {
       const jobs = Object.entries(coverage.jobs || {})
       for (const name of JOBS) if (inScope(source, name, coverage.jobs?.[name]) && (coverage.jobs?.[name]?.offsets?.[source.id] || 0) < source.length) affectedJobs.add(name)
       if (!jobs.length || (source.capturedFor && !coverage.jobs?.[source.capturedFor]) || jobs.some(([job, progress]) => inScope(source, job, progress) && (progress.offsets[source.id] || 0) < source.length)) { evictedMessages++; evictedBytes += size }
@@ -65,7 +73,7 @@ function boundedCoverage(coverage, now, limits) {
   const collections = Object.fromEntries(Object.entries(coverage.collections || {}).map(([job, values]) => [job, Object.fromEntries(Object.entries(values).sort((a, b) => b[1] - a[1]).slice(0, limits.maxCollections))]))
   const gaps = Object.fromEntries(Object.entries(coverage.gaps || {}).filter(([, gap]) => now - (gap.observedAt ?? gap.at ?? 0) <= limits.keepMs).sort((a, b) => b[1].observedAt - a[1].observedAt).slice(0, limits.maxCollections))
   const recovery = Object.fromEntries(Object.entries(coverage.recovery || {}).filter(([, g]) => now - (g.observedAt ?? g.at ?? 0) <= limits.keepMs).slice(-limits.maxCollections))
-  const retention = evictedMessages ? { evictedMessages: (coverage.retention?.evictedMessages || 0) + evictedMessages, evictedBytes: (coverage.retention?.evictedBytes || 0) + evictedBytes, at: now, jobs: [...new Set([...(coverage.retention?.jobs || []), ...affectedJobs])] } : coverage.retention
+  const retention = evictedMessages ? { evictedMessages: (coverage.retention?.evictedMessages || 0) + evictedMessages, evictedBytes: (coverage.retention?.evictedBytes || 0) + evictedBytes, at: now, reported: [], jobs: [...new Set([...(coverage.retention?.jobs || []), ...affectedJobs])] } : coverage.retention
   const transport = Object.fromEntries(Object.entries(coverage.transport || {}).filter(([, t]) => t.sources.every(id => sources[id])).sort((a, b) => b[1].at - a[1].at).slice(0, limits.maxCollections))
   return { ...coverage, sources, jobs, batches, receipts, runReceipts: Object.fromEntries(Object.entries(coverage.runReceipts || {}).filter(([id]) => batches[id] && !batches[id].finished)), collections, gaps, recovery, retention, transport, archiveBytes: bytes }
 }
@@ -87,6 +95,7 @@ function collectGarbage(home, env, previouslyReferenced = new Set()) {
   }
 }
 export function maintainCoverage(home, env = process.env, { now = Date.now(), limits = COVERAGE_LIMITS } = {}) {
+  scrubCoverage(home, [], env)
   const previouslyReferenced = new Set(Object.values(readState(home, env).coverage?.sources || {}).map(s => s.archive))
   updateState(home, s => {
     const coverage = s.coverage || {}
@@ -105,6 +114,7 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
   if (job !== null) jobName(job)
   collectGarbage(home, env)
   const previous = readState(home, env).coverage || {}
+  const privacy = scrubContext(home, previous.scrubHashes || [], env)
   const entries = {}
   const bodies = new Map()
   const gaps = {}
@@ -118,6 +128,7 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
       // Tool-return metadata belongs only in the bounded work ledger. It
       // must never spend the shared source budget or evict unread owner input.
       if (message.provenance === 'tool-outcome' || typeof message.text !== 'string' || !message.text) continue
+      if (!readable({ provenance: provenance(message, session) })) continue
       const onlyJob = message.onlyJob || session.onlyJob || (message.provenance === 'tool-outcome' || session.title?.startsWith(JOB_PREFIX) && (firstHuman < 0 || order < firstHuman) ? 'skill-review' : null)
       const identity = digest(JSON.stringify([...(onlyJob ? [onlyJob] : []), session.id, message.id ?? null, message.role, message.at ?? null, message.text]))
       const occurrence = occurrences.get(identity) || 0
@@ -127,10 +138,11 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
       const activityAt = Number.isFinite(session.lastActivityAt) ? session.lastActivityAt : null
       const archiveAt = Number.isFinite(session.archiveTime) ? session.archiveTime : null
       const timeBasis = eventAt !== null ? 'message-time' : activityAt !== null ? 'chat-activity' : 'archive-time'
-      const body = JSON.stringify({ text: message.text }) + '\n'
-      const archive = digest(JSON.stringify(message.text))
+      const safeText = redactHashes(message.text, privacy.rules, true, privacy.fingerprint)
+      const body = JSON.stringify({ text: safeText }) + '\n'
+      const archive = digest(JSON.stringify(safeText))
       bodies.set(archive, body)
-      entries[id] = { id, title: typeof session.title === 'string' ? session.title.slice(0, 240) : null, role: message.role, chat: session.kind === 'legacy-digest' ? null : session.id, reference: session.reference || `chat:${session.id}`, onlyJob, ...(session.sourceSignal ? { sourceSignal: true, signalBotId: session.signalBotId } : {}), capturedFor: job, at: eventAt ?? activityAt ?? archiveAt ?? 0, eventAt, activityAt, archiveAt, timeBasis, order, length: message.text.length, provenance: provenance(message, session), hash: archive, hashEncoding: 'json-string', archive, bytes: Buffer.byteLength(body), retainedAt: now }
+      entries[id] = { id, title: typeof session.title === 'string' ? redactHashes(session.title, privacy.rules, false, privacy.fingerprint).slice(0, 240) : null, role: message.role, chat: session.kind === 'legacy-digest' ? null : session.id, reference: session.reference || `chat:${session.id}`, onlyJob, ...(session.sourceSignal ? { sourceSignal: true, signalBotId: session.signalBotId } : {}), capturedFor: job, at: eventAt ?? activityAt ?? archiveAt ?? 0, eventAt, activityAt, archiveAt, timeBasis, order, length: safeText.length, provenance: provenance(message, session), hash: archive, hashEncoding: 'json-string', archive, bytes: Buffer.byteLength(body), retainedAt: now }
     }
   }
   const collected = sessions.collected || sessions.map(s => ({ chat: s.id, activity: s.lastActivityAt || s.messages.reduce((at, m) => Math.max(at, m.at || 0), 0), limited: s.limited === true, gapReason: s.gapReason }))
@@ -144,6 +156,7 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
   updateState(home, s => {
     if (admit && !admit(s, entries)) throw new Error('source signal publication fenced or cache capacity reached')
     const coverage = s.coverage || {}
+    const currentPrivacy = scrubContext(home, coverage.scrubHashes || [], env)
     const collections = { ...(coverage.collections || {}) }
     if (job) collections[job] = { ...(collections[job] || {}), ...Object.fromEntries(collected.map(c => [c.chat, c.activity])) }
     const nextGaps = { ...(coverage.gaps || {}), ...gaps }
@@ -154,25 +167,112 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
     const transport = { ...(coverage.transport || {}) }
     for (const c of collected) {
       const session = sessions.find(s => s.id === c.chat)
-      transport[c.chat] = { version: session?.transportVersion || `orca:${c.activity}`, since: session?.collectionSince ?? 0, at: now, title: session?.title || null, activity: c.activity, limited: c.limited, sources: Object.values(entries).filter(e => e.chat === c.chat).map(e => e.id) }
+      transport[c.chat] = { version: session?.transportVersion || `orca:${c.activity}`, since: session?.collectionSince ?? 0, at: now, title: session?.title ? redactHashes(session.title, currentPrivacy.rules, false, currentPrivacy.fingerprint) : null, activity: c.activity, limited: c.limited, sources: Object.values(entries).filter(e => e.chat === c.chat).map(e => e.id) }
     }
     const retained = Object.fromEntries(Object.entries(entries).filter(([id]) => accepted.sources[id]))
     const result = boundedCoverage({ ...coverage, sources: { ...(coverage.sources || {}), ...retained }, gaps: nextGaps, collections, recovery, transport }, now, limits)
     const discarded = Object.values(entries).filter(source => !accepted.sources[source.id])
     if (job) for (const source of discarded) delete result.collections[job][source.chat]
-    if (discarded.length) result.retention = { evictedMessages: (result.retention?.evictedMessages || 0) + discarded.length, evictedBytes: (result.retention?.evictedBytes || 0) + discarded.reduce((n, source) => n + source.bytes, 0), at: now, jobs: [...new Set([...(result.retention?.jobs || []), ...affectedJobsFor(discarded, coverage)])] }
-    return { ...s, coverage: result }
+    if (discarded.length) result.retention = { evictedMessages: (result.retention?.evictedMessages || 0) + discarded.length, evictedBytes: (result.retention?.evictedBytes || 0) + discarded.reduce((n, source) => n + source.bytes, 0), at: now, reported: [], jobs: [...new Set([...(result.retention?.jobs || []), ...affectedJobsFor(discarded, coverage)])] }
+    return { ...s, coverage: { ...result, ...(coverage.scrubHashes?.length ? { scrubHashes: currentPrivacy.rules } : {}) } }
   }, env)
   collectGarbage(home, env, new Set(Object.values(previous.sources || {}).map(s => s.archive)))
 }
 
-function sourceText(home, metadata) {
+function verifiedSource(home, metadata) {
   if (metadata?.sourceSignal && metadata.signalBotId !== readJson(join(home,'bot.json'),{})?.id) throw new Error('connected source belongs to another bot identity')
   if (!metadata || !/^[a-f0-9]{64}$/.test(metadata.archive)) throw new Error('coverage source is missing or changed')
   const blob = readJson(join(home, sourcePath(metadata.archive)), null)
   const source = typeof blob?.text === 'string' ? { ...metadata, text: blob.text } : blob?.messages?.[metadata.index]
   if (!source || typeof source.text !== 'string' || (metadata.hashEncoding === 'json-string' ? digest(JSON.stringify(source.text)) : digest(source.text)) !== metadata.hash) throw new Error('coverage source is missing or changed')
-  return { ...source, title: metadata.title || blob?.title }
+  return { blob, source }
+}
+function sourceText(home, metadata) {
+  const { blob, source } = verifiedSource(home, metadata)
+  // Legacy cache is protected on reads before the next maintenance pass too.
+  return { ...source, text: redact(source.text, [], true), title: redact(metadata.title || blob?.title || '') }
+}
+
+// Explicit command preview. Only hashes, file locations and UTF-16 ranges
+// leave this function; the supplied values are never persisted or echoed.
+export function previewCoverageScrub(home, values = [], env = process.env, requestedHashes = []) {
+  const coverage = readState(home, env).coverage || {}
+  const privacy = scrubContext(home, [...(coverage.scrubHashes || []), ...requestedHashes], env, values)
+  const hashes = privacy.rules
+  const changes = []
+  const owned = Object.fromEntries(Object.values(coverage.batches || {}).filter(b => b.digest).map(b => [b.digest.rel, b.digest.hash]))
+  scrubDigests(home, env, values, hashes, owned, { preview: true, explicit: true, changes })
+  const skipped = []
+  const seen = new Set()
+  for (const metadata of Object.values(coverage.sources || {})) {
+    let verified
+    try { verified = verifiedSource(home, metadata) } catch { skipped.push(metadata.id); continue }
+    const { blob } = verified
+    const fields = typeof blob.text === 'string' ? [['text', blob.text]] : blob.messages.map((m, index) => [`messages[${index}].text`, m.text])
+    fields.push(['title', blob.title || ''])
+    for (const [field, before] of fields) {
+      if (typeof before !== 'string') continue
+      const after = redactHashes(redact(before, values, true), hashes, true, privacy.fingerprint)
+      const key = `${metadata.archive}:${field}`
+      if (before === after || seen.has(key)) continue
+      seen.add(key)
+      changes.push({ rel: sourcePath(metadata.archive), field, beforeHash: scrubHash(before), hash: scrubHash(after), ranges: maskRanges(before, after) })
+    }
+  }
+  for (const [section, records] of [['sources', coverage.sources], ['transport', coverage.transport]]) {
+    for (const [id, record] of Object.entries(records || {})) {
+      if (section === 'sources' && skipped.includes(record.id)) continue
+      const before = record.title || ''
+      const after = redactHashes(redact(before, values, true), hashes, true, privacy.fingerprint)
+      if (before !== after) changes.push({ rel: 'mind/coverage/state', field: `${section}.${id}.title`, beforeHash: scrubHash(before), hash: scrubHash(after), ranges: maskRanges(before, after) })
+    }
+  }
+  changes.sort((a, b) => a.rel.localeCompare(b.rel) || (a.field || '').localeCompare(b.field || ''))
+  const plan = { hashes, changes, skipped: skipped.sort(), coverage: scrubHash(JSON.stringify(coverage)) }
+  return { preview: scrubHash(JSON.stringify(plan)), hashes, changes, skipped: plan.skipped }
+}
+
+// Rewrite only the plugin's source cache, retaining offsets by masking each
+// removed value to its original UTF-16 length. Receipts and pending ranges
+// stay valid. Missing or corrupt legacy blobs fail closed on subsequent reads.
+export function scrubCoverage(home, values = [], env = process.env, { hashes: requestedHashes = [], explicit = values.length > 0, preview: expectedPreview = null } = {}) {
+  if (expectedPreview && previewCoverageScrub(home, values, env, requestedHashes).preview !== expectedPreview) throw new Error('Scrub preview changed; preview again before applying')
+  const previouslyReferenced = new Set(Object.values(readState(home, env).coverage?.sources || {}).map(s => s.archive))
+  const privacy = scrubContext(home, [...(readState(home, env).coverage?.scrubHashes || []), ...requestedHashes], env, values)
+  const hashes = privacy.rules
+  const owned = Object.fromEntries(Object.values(readState(home, env).coverage?.batches || {}).filter(b => b.digest).map(b => [b.digest.rel, b.digest.hash]))
+  const digestChanges = []
+  scrubDigests(home, env, values, hashes, owned, { explicit, changes: digestChanges })
+  updateState(home, s => {
+    const coverage = s.coverage || {}
+    const currentPrivacy = scrubContext(home, [...(coverage.scrubHashes || []), ...hashes], env)
+    const allHashes = currentPrivacy.rules
+    const sources = { ...coverage.sources }
+    for (const [id, metadata] of Object.entries(sources)) {
+      let verified
+      try { verified = verifiedSource(home, metadata) } catch { continue }
+      const { blob, source } = verified
+      const original = source.text
+      const mask = text => redactHashes(redact(text, values, true), allHashes, true, currentPrivacy.fingerprint)
+      const safe = mask(original)
+      const title = redactHashes(redact(metadata.title || '', values, true), allHashes, true, currentPrivacy.fingerprint)
+      sources[id] = { ...metadata, provenance: provenance({ role: metadata.role, text: original, provenance: metadata.provenance }, {}) }
+      const nextBlob = typeof blob.text === 'string' ? { ...blob, ...(typeof blob.title === 'string' ? { title: mask(blob.title) } : {}), text: safe } : { ...blob, title: mask(blob.title || ''), messages: blob.messages.map(m => typeof m.text === 'string' ? { ...m, text: mask(m.text) } : m) }
+      if (JSON.stringify(nextBlob) === JSON.stringify(blob) && title === (metadata.title || '')) continue
+      const body = JSON.stringify(nextBlob) + '\n'
+      const archive = digest(body)
+      writeInHome(home, sourcePath(archive), body, env)
+      sources[id] = { ...sources[id], title, archive, hash: metadata.hashEncoding === 'json-string' ? digest(JSON.stringify(safe)) : digest(safe), bytes: Buffer.byteLength(body) }
+    }
+    const transport = Object.fromEntries(Object.entries(coverage.transport || {}).map(([id, record]) => [id, { ...record, title: redactHashes(redact(record.title || '', values, true), allHashes, true, currentPrivacy.fingerprint) }]))
+    const batches = { ...coverage.batches }
+    for (const [id, batch] of Object.entries(batches)) {
+      const change = digestChanges.find(c => c.rel === batch.digest?.rel && c.beforeHash === batch.digest.hash)
+      if (change && scrubHash(readText(join(home, change.rel), '')) === change.hash) batches[id] = { ...batch, digest: { ...batch.digest, hash: change.hash } }
+    }
+    return { ...s, coverage: { ...coverage, sources, transport, batches, scrubHashes: allHashes } }
+  }, env)
+  collectGarbage(home, env, previouslyReferenced)
 }
 
 // A chat citation alone also covers assistant replies and external records.
@@ -210,7 +310,7 @@ export function activeCoverageGaps(state, job, now = Date.now()) {
   const sources = Object.values(coverage.sources || {})
   const gaps = Object.values(coverage.gaps || {}).filter(g => (!g.onlyJob || g.onlyJob === job) && now - (g.observedAt ?? g.at ?? 0) <= COVERAGE_LIMITS.keepMs && sources.some(source => (source.chat === g.chat || source.reference === g.reference) && inScope(source, job, progress) && (progress?.offsets?.[source.id] || 0) < source.length))
   for (const gap of Object.values(coverage.recovery || {})) if ((!gap.onlyJob || gap.onlyJob === job) && now - (gap.observedAt ?? gap.at ?? 0) <= COVERAGE_LIMITS.keepMs) gaps.push(gap)
-  if (coverage.retention?.at && (!coverage.retention.jobs || coverage.retention.jobs.includes(job)) && now - coverage.retention.at <= COVERAGE_LIMITS.keepMs) gaps.push({ reference: 'coverage:retention', reason: `${coverage.retention.evictedMessages} source record(s) expired or exceeded the cache retention limits; unavailable ranges were not marked processed.` })
+  if (!coverage.retention?.reported?.includes(job) && coverage.retention?.at && (!coverage.retention.jobs || coverage.retention.jobs.includes(job)) && now - coverage.retention.at <= COVERAGE_LIMITS.keepMs) gaps.push({ reference: 'coverage:retention', retentionAt: coverage.retention.at, evictedMessages: coverage.retention.evictedMessages, reason: `${coverage.retention.evictedMessages} source record(s) expired or exceeded the cache retention limits; unavailable ranges were not marked processed.` })
   return gaps
 }
 
@@ -245,7 +345,7 @@ export function prepareCoverage(home, job, { sinceMs = 0, env = process.env, max
     const coverage = { ...(s.coverage || {}), sources: { ...(s.coverage?.sources || {}) }, collections: { ...(s.coverage?.collections || {}) }, recovery: { ...(s.coverage?.recovery || {}) } }
     const previous = { ...(coverage.jobs?.[job] || { since: sinceMs, revision: 0, offsets: {} }) }
     if (extendHistory) previous.since = Math.min(previous.since, sinceMs)
-    const sources = Object.values(coverage.sources || {}).filter(source => (source.onlyJob ? source.onlyJob === job : source.at > previous.since) && (previous.offsets[source.id] || 0) < source.length)
+    const sources = Object.values(coverage.sources || {}).filter(source => readable(source) && (source.onlyJob ? source.onlyJob === job : source.at > previous.since) && (previous.offsets[source.id] || 0) < source.length)
     const offsets = { ...previous.offsets }
     const oldest = fairSources(sources, false)
     const newest = fairSources(sources, true)
@@ -346,6 +446,7 @@ export function finishCoverageState(s, job, batchId, owner = 'library', allowSup
   // A bound older run may advance overlapping ranges while a legacy live
   // reader is still working. Keep that live batch on the merged revision;
   // its own receipts still prove the full ranges and offsets never retreat.
+  if (batch.gaps?.some(g => g.reference === 'coverage:retention' && g.retentionAt === coverage.retention?.at && g.evictedMessages === coverage.retention?.evictedMessages) && coverage.retention) coverage.retention = { ...coverage.retention, reported: [...new Set([...(coverage.retention.reported || []), job])] }
   const revision = current.revision + 1
   const live = current.pending !== batchId && coverage.batches[current.pending]
   const batches = { ...coverage.batches, ...(live ? { [live.id]: { ...live, revision } } : {}), [batchId]: { ...batch, finished: true } }
@@ -457,5 +558,5 @@ export function pendingCoverageState(state, job) {
   const progress = coverage?.jobs?.[job]
   if (!progress) return Object.values(coverage?.sources || {}).some(source => source.sourceSignal && source.onlyJob === job)
   if (Object.values(coverage.recovery || {}).some(g => !g.onlyJob || g.onlyJob === job)) return true
-  return Object.values(coverage.sources || {}).some(source => (source.onlyJob ? source.onlyJob === job : source.at > progress.since) && (progress.offsets[source.id] || 0) < source.length)
+  return Object.values(coverage.sources || {}).some(source => readable(source) && (source.onlyJob ? source.onlyJob === job : source.at > progress.since) && (progress.offsets[source.id] || 0) < source.length)
 }
