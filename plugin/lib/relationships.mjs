@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { readState, updateState } from './state.mjs'
+import { hasOwnerChatMention } from './coverage.mjs'
 import { archivalClaimFilter, memoryEvidenceReader, relationshipArchive, relationshipArchiveIndex } from './memory.mjs'
 import { reflectionHash as hash } from './reflection.mjs'
 import { createAtomicExclusiveInHome, readText, writeInHome } from './files.mjs'
@@ -159,8 +160,9 @@ export function updateRelationships(home, { entities = [], expected_revision } =
         if (!c && knownCitation(cid)) { skipped.push({ ref: input.ref, claim_id: cid, reason: 'inactive or unavailable evidence' }); continue }
         if (!c || !entity.refs.includes(c.scope)) throw new Error('relationship evidence must be active and scoped to its source identity')
         if (input.ref.startsWith('owner-chat:')) {
-          const chat = /^owner-chat:([^:]+):[^:]+$/.exec(input.ref)?.[1]
+          const chat = /^owner-chat:(.+):[^:]+$/.exec(input.ref)?.[1]
           if (!chat || !c.uncertain || chat !== /^\[chat:([^\s\]]+)(?: [^\]]+)?\]$/.exec(c.source)?.[1]) throw new Error('owner-chat identity needs uncertain evidence citing the same chat')
+          if (c.speaker.toLowerCase() !== 'owner' || !hasOwnerChatMention(home, s, chat, input.label)) throw new Error('owner-chat identity requires owner-declared speech and a human-request message naming this identity')
         }
         accepted.push(cid)
       }

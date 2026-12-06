@@ -265,11 +265,23 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   prune(home, now, env)
   // New activity metadata can outlive the actual readable input. Keep forced
   // manual review available; scheduled jobs need evidence or due source work.
-  if (!force && !backfill && !sourceSignalDue && !digest.chunks && !digest.gaps && !sessions?.skipped && !sessions?.deferred && !dueWork && !work.some(e => !(state.workReviewed || []).includes(e.id)) && ['memory-upkeep', 'relationships', 'ideas'].includes(job)) return { run: false, reason: 'no job input', mirrors, sessions: sessionMetrics }
+  const advanceQuiet = () => updateState(home, s => ({ ...s, watermarks: { ...s.watermarks, [job]: Math.max(s.watermarks[job] || 0, activity) } }), env)
+  if (!force && !backfill && !sourceSignalDue && !digest.chunks && !digest.gaps && !sessions?.skipped && !sessions?.deferred && !dueWork && !work.some(e => !(state.workReviewed || []).includes(e.id)) && ['memory-upkeep', 'relationships', 'ideas'].includes(job)) {
+    acknowledgeStudyContext(home, digest.coverage, env, job, () => false)
+    advanceQuiet()
+    return { run: false, reason: 'no job input', mirrors, sessions: sessionMetrics }
+  }
   if (job === 'relationships' && !force && !backfill && !sourceSignalDue && !sessions?.skipped && !sessions?.deferred) {
     const batch = coverageBatch(home, job, digest.coverage, env)
     const messages = batch.chunks.flatMap(c => readCoverageChunk(home, job, batch.id, c.id, env).messages)
-    if (!batch.gaps.length && !relationshipInput(messages)) return { run: false, reason: 'no identity-bearing relationship input', mirrors, sessions: sessionMetrics }
+    const sources = readState(home, env).coverage.sources
+    const wholeOrClassified = messages.every(m => m.from === 0 && m.to === sources[m.source]?.length || !relationshipInput([{ provenance: m.provenance, text: 'unread source' }]))
+    if (!batch.gaps.length && wholeOrClassified && !relationshipInput(messages)) {
+      const wholeQuiet = new Set(messages.filter(m => m.from === 0 && m.to === sources[m.source]?.length).map(m => m.source))
+      acknowledgeStudyContext(home, batch.id, env, job, source => wholeQuiet.has(source.id) || !relationshipInput([{ provenance: source.provenance, text: 'unread source' }]))
+      advanceQuiet()
+      return { run: false, reason: 'no identity-bearing relationship input', mirrors, sessions: sessionMetrics }
+    }
   }
   if (job === 'ideas' && !force && !backfill && !sourceSignalDue) {
     const coverage = readState(home, env).coverage

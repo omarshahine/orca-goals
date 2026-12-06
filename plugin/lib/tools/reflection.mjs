@@ -48,14 +48,15 @@ function importMarkdownClaims(markdown, entries, fallbackDate = null) {
     if (!text || Object.values(entries).some(c => canonical(c.text) === canonical(text))) continue
     const id = reflectionHash(canonical(text)).slice(0, 24)
     if (entries[id]) continue
-    entries[id] = { id, text, date: sourceDate, source: citations[0], speaker: 'unknown (imported Markdown)', kind: 'observation', section, valid_until: null, supersedes: [], evidence: citations.map(source => ({ date: sourceDate, source, speaker: 'unknown (imported Markdown)' })), history: [], legacyLine: line }
+    const until = fallbackDate ? new Date(Date.parse(fallbackDate) + 14 * 86400000).toISOString().slice(0, 10) : null
+    entries[id] = { id, text, date: sourceDate, source: citations[0], speaker: 'unknown (imported Markdown)', kind: 'observation', section, valid_until: until, ...(fallbackDate ? { importedAt: fallbackDate } : {}), supersedes: [], evidence: citations.map(source => ({ date: sourceDate, source, speaker: 'unknown (imported Markdown)' })), history: [], legacyLine: line }
   }
 }
 
 function render(ledger, target, max) {
   const pointer = `- ${ledger.created}: Supporting evidence and history. [memory:mind/reflection/${target}.md]`
   const lines = target === 'user' ? ['# The owner', '', USER_FRAMING[0], '', pointer, ''] : ['# Alignment', '', pointer, '']
-  const claims = Object.values(ledger.claims).filter(c => !c.supersededBy && !c.expiredAt).sort((a, b) => Number(b.kind === 'correction') - Number(a.kind === 'correction') || a.id.localeCompare(b.id))
+  const claims = Object.values(ledger.claims).filter(c => !c.supersededBy && !c.expiredAt).sort((a, b) => Number(b.kind === 'correction') - Number(a.kind === 'correction') || (target === 'dream' ? (b.importedAt || b.date).localeCompare(a.importedAt || a.date) : 0) || a.id.localeCompare(b.id))
   let omitted = 0
   for (const section of DREAM_SECTIONS) {
     lines.push(`## ${section}`, '')
@@ -63,7 +64,7 @@ function render(ledger, target, max) {
     for (const c of claims.filter(c => c.section === section)) {
       const line = c.legacyLine ?? `- ${c.date}: ${c.text} ${c.source}`
       // Reserve space for the remaining mandatory headings and empty markers.
-      if (!(target === 'dream' && c.legacyLine) && lines.join('\n').length + line.length + 450 > max) { omitted++; continue }
+      if (lines.join('\n').length + line.length + 450 > max) { omitted++; continue }
       lines.push(line); count++
     }
     if (!count) lines.push('- None.')
@@ -102,7 +103,11 @@ export function reflectionTools({ home, env = process.env, clock = () => new Dat
         const entries = structuredClone(old.claims); delta = { added: [], updated: [], expired: [], archived: [] }
         const markdown = readText(join(home, reflectionPath(target)), null)
         const importHash = markdown === null ? null : reflectionHash(markdown)
+        if (target === 'dream' && markdown !== null && importHash !== s.reflectionImports?.dream) createAtomicExclusiveInHome(home, `mind/reflection/archive/dream-documents/${importHash}.md`, markdown, env)
         if (importHash !== s.reflectionImports?.[target]) importMarkdownClaims(markdown, entries, target === 'dream' ? /copy of (\d{4}-\d{2}-\d{2})/.exec(markdown || '')?.[1] || today : null)
+        // Migrate imports created before the bounded Dream projection. Their
+        // complete original lines remain in detail and immutable archives.
+        if (target === 'dream') for (const c of Object.values(entries)) if (c.legacyLine && !c.valid_until) c.valid_until = new Date(Date.parse(c.date) + 14 * 86400000).toISOString().slice(0, 10)
         const reflectionImports = { ...s.reflectionImports, [target]: importHash }
         const recentArchived = [...(old.recentArchived || [])]
         for (const c of incoming) {
@@ -150,7 +155,7 @@ export function reflectionTools({ home, env = process.env, clock = () => new Dat
       const rendered = render(ledger, target, ledger.max_chars)
       if (target === 'user') validateUser(rendered.body); else validateDream(rendered.body)
       const result = writeReflection(home, target, rendered.body, env, ledger.rev)
-      if (target === 'dream' && !result.superseded) updateState(home, s => s.reflection?.dream?.rev !== ledger.rev ? s : ({ ...s, reflectionImports: { ...s.reflectionImports, dream: reflectionHash(readText(join(home, reflectionPath(target)), '')) } }), env)
+      if (target === 'dream' && !result.superseded && !result.conflict && result.written) updateState(home, s => s.reflection?.dream?.rev !== ledger.rev ? s : ({ ...s, reflectionImports: { ...s.reflectionImports, dream: reflectionHash(rendered.body) } }), env)
       if (target === 'dream' && !result.conflict && !result.superseded && !result.unchanged) writeInHome(home, `dreams/alignment/${today}.md`, readText(join(home, 'dreams/alignment/latest.md'), ''), env)
       return { ...result, ...(ledger.capacityWarning ? { warning: 'Owner corrections exceed the claim budget; retained in full. Review them with the owner.' } : {}), revision: ledger.rev, delta, omitted: rendered.omitted, detail: `mind/reflection/${target}.md` }
     },

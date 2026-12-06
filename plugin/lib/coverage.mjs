@@ -174,6 +174,19 @@ function sourceText(home, metadata) {
   if (!source || typeof source.text !== 'string' || (metadata.hashEncoding === 'json-string' ? digest(JSON.stringify(source.text)) : digest(source.text)) !== metadata.hash) throw new Error('coverage source is missing or changed')
   return { ...source, title: metadata.title || blob?.title }
 }
+
+// A chat citation alone also covers assistant replies and external records.
+// Require a retained human message naming this person, not just the chat id.
+export function hasOwnerChatMention(home, state, chat, label) {
+  const normalize = text => text.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim()
+  const name = normalize(label)
+  if (!name) return false
+  const pattern = new RegExp(`(?<![\\p{L}\\p{N}_])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}_])`, 'u')
+  return Object.values(state.coverage?.sources || {}).some(source => {
+    if (source.chat !== chat || source.role !== 'user' || source.provenance !== 'human-request' || source.sourceSignal) return false
+    return pattern.test(normalize(sourceText(home, source).text))
+  })
+}
 // Reuse transport only while every referenced message is still available.
 export function cachedSession(home, id, version, sinceMs, env = process.env, job = null) {
   const coverage = readState(home, env).coverage
@@ -420,14 +433,14 @@ export function acknowledgeStudyReads(state, batchId, readChunks, allowSupersede
 }
 
 // A relevance skip acknowledges classified context, not model processing.
-export function acknowledgeStudyContext(home, batchId, env = process.env, job = 'study') {
+export function acknowledgeStudyContext(home, batchId, env = process.env, job = 'study', skipSource = source => !['human-request', 'bot-response', 'legacy-context'].includes(source.provenance)) {
   updateState(home, s => {
     const coverage = s.coverage
     const progress = coverage?.jobs?.[job]
     const batch = coverage?.batches?.[batchId]
     if (!batch || progress?.pending !== batchId || batch.revision !== progress.revision) throw new Error(`${job} coverage changed during relevance check; retry`)
     const offsets = { ...progress.offsets }
-    for (const source of Object.values(coverage.sources)) if (inScope(source, job, progress) && !['human-request', 'bot-response', 'legacy-context'].includes(source.provenance)) offsets[source.id] = source.length
+    for (const source of Object.values(coverage.sources)) if (inScope(source, job, progress) && skipSource(source)) offsets[source.id] = source.length
     const batches = { ...coverage.batches }
     delete batches[batchId]
     return { ...s, coverage: { ...coverage, jobs: { ...coverage.jobs, [job]: { ...progress, offsets, pending: null, revision: progress.revision + 1 } }, batches, receipts: { ...coverage.receipts, [job]: {} } } }

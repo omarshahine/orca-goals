@@ -21,7 +21,9 @@ test('first structured dream delta imports the complete prior dream, including u
   tools.dream_write({ markdown: '# Original dream\n\n' + lines.join('\n\n') })
   tools.reflection_update({ target: 'dream', max_chars: 1000, claims: [{ text: 'A new observation.', date: '2026-12-04', source: '[chat:new 2026-12-04]', speaker: 'unknown' }] })
   const body = readFileSync(join(w.home, 'dreams/alignment/latest.md'), 'utf8')
-  for (const section of lines) for (const line of section.split('\n').filter(l => l.startsWith('- '))) assert.ok(body.includes(line), 'prior claim retained verbatim')
+  assert.ok(body.length <= 1000)
+  const detail = readFileSync(join(w.home, 'mind/reflection/dream.md'), 'utf8')
+  for (const section of lines) for (const line of section.split('\n').filter(l => l.startsWith('- '))) assert.ok(detail.includes(line.replace(/^- /, '').replace(/ \[(?:item|chat):.*$/, '').trim()), 'prior claim retained in detail')
   const ledger = readState(w.home, w.env).reflection.dream
   assert.equal(Object.keys(ledger.claims).length, 11)
   tools.reflection_update({ target: 'dream', claims: [] })
@@ -30,7 +32,8 @@ test('first structured dream delta imports the complete prior dream, including u
 
 test('owner-chat names produce low-confidence cited pages without joining provider identities', () => {
   const w = fakeWorld(); const refs = ['owner-chat:fixture:example-person', 'owner-chat:other:example-person', 'slack:workspace:example']
-  updateMemory(w.home, { claims: refs.map((r, i) => ({ ...claim(r, `claim-${i}`), source: `[chat:${i === 1 ? 'other' : 'fixture'} 2026-12-04]` })) }, w.env, now)
+  archiveSources(w.home, ['fixture', 'other'].map(id => ({ id, messages: [{ role: 'user', at: now.getTime(), text: 'I met Example Person.', provenance: 'human-request' }] })), w.env)
+  updateMemory(w.home, { claims: refs.map((r, i) => ({ ...claim(r, `claim-${i}`), speaker: 'owner', source: `[chat:${i === 1 ? 'other' : 'fixture'} 2026-12-04]` })) }, w.env, now)
   updateRelationships(w.home, { entities: refs.map((ref, i) => ({ kind: 'person', ref, label: 'Example Person', claim_ids: [`claim-${i}`] })) }, w.env, now)
   const entries = readRelationships(w.home, {}, w.env, now).entities
   assert.equal(entries.length, 3)
