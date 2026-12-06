@@ -67,3 +67,5 @@ Synthetic tests cover item-button approval, source-due bot turns for all three j
 ## Field issue 39
 
 Current-main regressions already cover meaningful no-goal lead discovery versus quiet skips, unread Dream coverage/status/continuation, and no-change hourly upkeep report suppression plus protected retention. The final proof includes those existing regression tests plus an integrated quiet Study run covering all three goal kinds, research briefs/progress notes, learning projection, inferred leads and owner-file/checkpoint preservation. Retained digest duplication remains separately tracked in issue 40; issue 43 and the other follow-up issues are not part of this alignment work.
+
+Quiet research probes read at most 20 calls within 15 seconds. Larger source chains remain due, which can run research every night; an unchanged prefix never attests to its unread tail. Durable cross-night probe state is tracked in [issue 64](https://github.com/omarshahine/orca-goals/issues/64).

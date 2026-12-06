@@ -27,7 +27,7 @@ test('Study without goals skips quiet input but preserves lead discovery and unr
  orca.state.chats[0].lastActivityAt++
  orca.state.reads['aaaaaaaa-0000-4000-8000-000000000001'] = { entries: [{ kind: 'message', role: 'user', text: 'Please help me practice design every morning.' }] }
  const result = await runPrecheck({ ...w, orca, job: 'study', now })
- assert.equal(result.run, true); assert.equal(result.leadsOnly, true)
+ assert.equal(result.run, true)
  assert.ok(result.digest.chunks > 0)
  assert.equal((await runPrecheck({ ...w, orca, job: 'study', now })).run, true)
 })
@@ -36,7 +36,7 @@ test('a due open lead runs Study once without active goals or fresh chats', asyn
  const w = fakeWorld(), orca = fakeOrca()
  updateState(w.home, s => ({ ...s, leads: { open: { id: 'open', status: 'open', statement: 'Check recurring fixtures', updated: '2026-12-05', evidence: ['[chat:fixture]'] } } }), w.env)
  const result = await runPrecheck({ ...w, orca, job: 'study', now })
- assert.equal(result.run, true); assert.equal(result.leadsOnly, true); assert.match(result.reason, /leads due/)
+ assert.equal(result.run, true); assert.match(result.reason, /leads due/)
  tools(w).run_report({ job: 'study', status: 'ok', no_change: true, summary: 'Reviewed the due lead without changing it.' })
  assert.equal((await runPrecheck({ ...w, orca, job: 'study', now })).run, false)
  updateState(w.home, s => ({ ...s, leads: { open: { ...s.leads.open, updated: '2026-12-06' } } }), w.env)
@@ -140,10 +140,11 @@ test('daily digest retention is bounded across 30 days; consumed text is retaine
  assert.ok(files.length <= 15); assert.ok(files.reduce((n, f) => n + statSync(join(w.home, 'mind/digest', f)).size, 0) <= 15 * 64000)
 })
 
-test('actual 2ddca86 installer and tools upgrade losslessly from a temp legacy home', async () => {
+test('actual 2ddca86 installer and tools upgrade losslessly from a temp legacy home', async t => {
  const { execFileSync } = await import('node:child_process')
  const { pathToFileURL } = await import('node:url')
  const w = fakeWorld(), orca = fakeOrca()
+ try {execFileSync('git',['cat-file','-e','2ddca86^{commit}'],{cwd:join(pluginRoot,'..'),stdio:'ignore'})} catch {t.skip('Real upgrade snapshot needs full Git history; fetch the complete history before running this proof.');return}
  const snapshot = join(w.root, 'source-2ddca86'); mkdirSync(snapshot)
  const tar = execFileSync('git', ['archive', '2ddca86', 'plugin'], { cwd: join(pluginRoot, '..') })
  execFileSync('tar', ['-x', '-C', snapshot], { input: tar })

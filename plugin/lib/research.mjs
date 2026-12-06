@@ -189,13 +189,14 @@ export function normalizeResearchSource(result, prior = null) {
   observations.set(identity, record.contentHash)
  }
  const omitted = (prior?.omitted || 0) + (result.omitted?.length || 0)
- const complete = (result.status === 'complete' || result.reason === 'resumed remainder only') && !denied && !changed && !omitted
- const status = complete ? 'complete' : denied ? 'unavailable' : result.status === 'complete' ? 'partial' : result.status
- const reason = denied ? result.reason || 'source scope changed' : changed ? 'source changed during collection; restart the selected read' : omitted ? 'collection omitted source records' : complete ? null : result.reason
+ const unknownCompleteness=!denied && Boolean(prior?.unknownCompleteness || result.unknownCompleteness || result.status==='unknown')
+ const complete = !unknownCompleteness && (result.status === 'complete' || result.reason === 'resumed remainder only') && !denied && !changed && !omitted
+ const status = complete ? 'complete' : denied ? 'unavailable' : unknownCompleteness && result.nextCursor==null ? 'unknown' : result.status === 'complete' ? 'partial' : result.status
+ const reason = denied ? result.reason || 'source scope changed' : changed ? 'source changed during collection; restart the selected read' : omitted ? 'collection omitted source records' : complete ? null : unknownCompleteness && result.nextCursor==null ? 'provider cannot attest complete coverage' : result.reason
  const retryable = ['timeout', 'rate_limited'].includes(result.reason)
  const nextCursor = denied || changed ? null : result.nextCursor ?? (retryable ? prior?.nextCursor : null) ?? null
  const citations = denied ? [] : [...new Set([...(prior?.citations || []), ...result.records.map(r => r.citation).filter(Boolean)])]
- return { status, reason, scopeHash: result.scopeHash ?? prior?.scopeHash ?? null, observations: [...observations], omitted, changed, nextCursor, citations, fingerprint: sourceFingerprint({ status, reason, records: [...observations].map(([id, contentHash]) => ({ id, contentHash })) }) }
+ return { status, reason, unknownCompleteness, scopeHash: result.scopeHash ?? prior?.scopeHash ?? null, observations: [...observations], omitted, changed, nextCursor, citations, fingerprint: sourceFingerprint({ status, reason, records: [...observations].map(([id, contentHash]) => ({ id, contentHash })) }) }
 }
 export async function reuseResearch(home, env, now, { bot, orca } = {}) {
  const goals = researchGoals(home, env); const day = localDate(now); const initial = ledger(readState(home, env)); const probes = {}; const deadline = Date.now() + 15000; let reads = 0

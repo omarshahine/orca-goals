@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { readFileSync, existsSync } from 'node:fs'
+import { readFileSync, existsSync, lstatSync, readlinkSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -11,7 +11,7 @@ export function scanText(text, denylist = []) {
   const findings = []
   const add = (rule, offset) => findings.push({ rule, line: text.slice(0, offset).split('\n').length })
   for (const match of text.matchAll(/[A-Z0-9][A-Z0-9.!#$%&'*+/=?^_`{|}~-]*@([A-Z0-9-]+(?:\.[A-Z0-9-]+)+)/gi)) {
-    if (/^no-?reply$/i.test(match[0].split('@')[0])) continue
+    if (/^\d+(?:\.\d+)+$/.test(match[1])) continue
     if (!/^(example\.(com|org|net)|(?:users\.)?noreply\.github\.com)$/i.test(match[1])) add('email', match.index)
   }
   for (const match of text.matchAll(/\/(?:Users|home)\/[\w.-]+/g)) add('home-path', match.index)
@@ -47,7 +47,7 @@ export function collectPrText(event, git = args => execFileSync('git', args, { e
   const pr = event.pull_request
   const sha = /^[a-f0-9]{40,64}$/i
   if (!sha.test(pr.base?.sha ?? '') || !sha.test(pr.head?.sha ?? '')) throw new Error('Invalid PR range')
-  return [pr.title ?? '', pr.body ?? '', git(['log', '--format=%B', `${pr.base.sha}..${pr.head.sha}`, '--'])]
+  return [pr.title ?? '', pr.body ?? '', git(['log', '--format=%B%n%an <%ae>%n%cn <%ce>', `${pr.base.sha}..${pr.head.sha}`, '--'])]
 }
 
 export function collectPushText(event, git = args => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })) {
@@ -68,40 +68,46 @@ export function collectPushText(event, git = args => execFileSync('git', args, {
     base = git(['rev-parse', '--verify', `refs/remotes/origin/${branch}^{commit}`]).trim()
     if (!sha.test(base)) throw new Error('Invalid default branch revision')
   }
-  const range = `${base}..${event.after}`
-  return [git(['log', '--format=%B', range, '--'])]
+  const range = !available && base === event.after ? event.after : `${base}..${event.after}`
+  return [git(['log', '--format=%B%n%an <%ae>%n%cn <%ce>', range, '--'])]
 }
 
-export function main() {
-  const denylist = loadDenylist()
-  if (!denylist.length) console.log('::notice::PERSONAL_DATA_DENYLIST is absent or empty; running pattern checks only.')
-  const paths = execFileSync('git', ['ls-files', '-z'], { encoding: 'utf8' }).split('\0').filter(Boolean)
+export function main({cwd=process.cwd(),env=process.env,log=console.log,error=console.error}={}) {
+  const root=execFileSync('git',['rev-parse','--show-toplevel'],{cwd,encoding:'utf8'}).trim()
+  const git=args=>execFileSync('git',args,{cwd:root,encoding:'utf8',stdio:['ignore','pipe','pipe']})
+  const denylist = loadDenylist(env,root)
+  if (!denylist.length) log('::notice::PERSONAL_DATA_DENYLIST is absent or empty; running pattern checks only.')
+  const paths = git(['ls-files', '-z']).split('\0').filter(Boolean)
   let count = 0
   const check = (text, label) => {
     for (const finding of scanText(text, denylist)) {
-      console.error(`${label}:${finding.line}: ${finding.rule}`)
+      error(`${label}:${finding.line}: ${finding.rule}`)
       count++
     }
   }
   paths.forEach((path, index) => {
     if (path === 'LICENSE') return
     check(path, `tracked filename #${index + 1}`)
-    check(readFileSync(path, 'utf8'), `tracked file #${index + 1}`)
+    const full=resolve(root,path)
+    let stat
+    try { stat=lstatSync(full) } catch(e) { if(e.code==='ENOENT')return;throw e }
+    if(stat.isSymbolicLink())check(readlinkSync(full),`tracked link #${index + 1}`)
+    else if(stat.isFile())check(readFileSync(full, 'utf8'), `tracked file #${index + 1}`)
   })
-  if (process.env.GITHUB_ACTIONS === 'true') {
-    if (!process.env.GITHUB_EVENT_PATH) throw new Error('Missing Actions event payload')
-    const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'))
-    if (process.env.GITHUB_EVENT_NAME === 'push') {
-      collectPushText(event).forEach(text => check(text, 'Push commit messages'))
+  if (env.GITHUB_ACTIONS === 'true') {
+    if (!env.GITHUB_EVENT_PATH) throw new Error('Missing Actions event payload')
+    const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, 'utf8'))
+    if (env.GITHUB_EVENT_NAME === 'push') {
+      collectPushText(event,git).forEach(text => check(text, 'Push commit messages'))
     } else {
-      collectPrText(event).forEach((text, index) => check(text, ['PR title', 'PR body', 'PR commit messages'][index]))
+      collectPrText(event,git).forEach((text, index) => check(text, ['PR title', 'PR body', 'PR commit messages'][index]))
     }
   }
   if (count) {
-    console.error(`Personal data check failed: ${count} finding(s). Values are omitted for privacy.`)
-    process.exitCode = 1
-  } else console.log('Personal data check passed.')
+    error(`Personal data check failed: ${count} finding(s). Values are omitted for privacy.`)
+  } else log('Personal data check passed.')
+  return count ? 1 : 0
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  try { main() } catch { console.error('Personal data check could not complete. Check repository and PR range availability.'); process.exitCode = 1 }
+  try { process.exitCode=main() } catch { console.error('Personal data check could not complete. Check repository and PR range availability.'); process.exitCode = 1 }
 }

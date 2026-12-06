@@ -184,3 +184,13 @@ test('Task details handler enforces bot scope and exposes real history or explic
  await assert.rejects(requests['mind.task.details']({ bot: 'Not enrolled', id: 'detail-job' }), /not a bot/)
  await assert.rejects(requests['mind.task.details']({ bot: w.bot, id: 'other-job' }), /no plugin task/)
 })
+
+test('an upkeep automation-list failure is visible without disabling runtime controls',async()=>{
+ const w=fakeWorld();mkdirSync(join(w.home,'mind'),{recursive:true});writeFileSync(join(w.home,'mind/VERSION'),'fixture-runtime')
+ const cli=fakeOrca(),list=cli.listAutomations;let calls=0
+ cli.listAutomations=async()=>{if(++calls===2)throw new Error('Synthetic upkeep listing failure');return list()}
+ const {host,requests}=fakeHost({bots:w.bot});activate(host,{cli,env:w.env});deactivate()
+ const view=(await requests['mind.overview']({refreshMirrors:false})).bots[0]
+ assert.equal(view.runtimeCompatible,true);assert.match(view.memoryUpkeepWarning,/Synthetic upkeep listing failure/)
+ await requests['mind.pause']({bot:w.bot})
+})

@@ -67,12 +67,16 @@ function humanChats(orca, n, { from = 1, step = 60000 } = {}) {
 test('600 slow chats: the precheck stops at its read budget, keeps what it read, and holds the watermark below the rest', async () => {
   const w = copilotWorld()
   const env = { ...w.env, ORCA_GOALS_READ_BUDGET_MS: '300' }
-  const orca = slowOrca({}, 15)
+  const orca = fakeOrca(); let elapsed=0
+  const original=orca.agentRead;orca.inFlight=0;orca.maxInFlight=0;orca.reads=[]
+  orca.agentRead=async(chat,limit)=>{
+    orca.inFlight++;orca.maxInFlight=Math.max(orca.maxInFlight,orca.inFlight);orca.reads.push(chat)
+    try{return await original(chat,limit)}finally{orca.inFlight--;elapsed+=10}
+  }
+  const clock=()=>elapsed
   orca.state.chats = humanChats(orca, 600)
-  const t0 = Date.now()
-  const r = await runPrecheck({ bot: 'ResearchBot', job: 'dream', home: w.home, orca, now: NOW, env })
-  const took = Date.now() - t0
-  assert.ok(took < 1500, `precheck took ${took} ms`)
+  const r = await runPrecheck({ bot: 'ResearchBot', job: 'dream', home: w.home, orca, now: NOW, env, clock })
+  assert.ok(elapsed>=300 && elapsed<=330,'the logical read budget bounds completed reads')
   assert.equal(r.run, true)
   assert.equal(orca.maxInFlight, 4)
   const read = r.sessions.read
@@ -90,7 +94,7 @@ test('600 slow chats: the precheck stops at its read budget, keeps what it read,
   assert.equal(readState(w.home, w.env).watermarks.dream, firstLeft - 1)
   // The next run starts where this one stopped.
   orca.reads.length = 0
-  const r2 = await runPrecheck({ bot: 'ResearchBot', job: 'dream', home: w.home, orca, now: new Date(NOW.getTime() + HOUR), env })
+  const r2 = await runPrecheck({ bot: 'ResearchBot', job: 'dream', home: w.home, orca, now: new Date(NOW.getTime() + HOUR), env, clock })
   assert.equal(r2.run, true)
   assert.ok(!orca.reads.some(id => cached.has(id)), 'available snapshots must not be fetched again while other chats wait')
   assert.ok(orca.reads.includes(orca.state.chats.find(c => !cached.has(c.id)).id))

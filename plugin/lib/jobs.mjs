@@ -200,7 +200,7 @@ export function launchOf(a, applied = {}) {
   const model = a?.model ?? a?.bot?.model ?? setup?.launch?.model
   const effort = a?.effort ?? a?.bot?.effort ?? setup?.launch?.options?.effort
   if (model === undefined && effort === undefined && !setup) return { agent: applied?.agent ?? null, model: applied?.model ?? null, effort: applied?.effort ?? null, listed: false }
-  return { agent: setup?.agent ?? null, model: model ?? null, effort: effort ?? null, listed: true }
+  return { agent: setup?.agent ?? applied?.agent ?? (applied?.model ? 'claude' : null), model: model ?? null, effort: effort ?? null, listed: true }
 }
 
 export function reconcileJob({ bot, botId, automations, job, spec, applied = {}, paused = false, previousRequest = null }) {
@@ -212,7 +212,7 @@ export function reconcileJob({ bot, botId, automations, job, spec, applied = {},
   // Preserve owner pins, including direct Orca edits, until the setting changes.
   // Only the old plain sonnet default is automatically upgraded.
   const knownLaunch = foundLaunch && (foundLaunch.model != null || foundLaunch.effort != null || applied?.agent || previousRequest)
-  const legacyDefault = spec.agent === 'claude' && foundLaunch?.model === 'sonnet'
+  const legacyDefault = spec.agent === 'claude' && foundLaunch?.model === 'sonnet' && (applied?.model==='sonnet' || previousRequest?.model==='sonnet')
   if (knownLaunch && !changed && !legacyDefault && (!foundLaunch.agent || foundLaunch.agent === spec.agent)) {
     spec = { ...spec, model: foundLaunch.model, effort: foundLaunch.effort }
   }

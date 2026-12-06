@@ -23,7 +23,7 @@ export function createSourceReader({ bot, orca, authorize, github = githubAction
     if (continuation !== undefined && !positioned && (!Number.isSafeInteger(continuation) || continuation < 0)) return { status: 'unavailable', reason: 'invalid cursor', records: [] }
     if (request.cursor && !supportsOffset(request.service)) return { status: 'unavailable', reason: 'unsupported continuation', records: [], nextCursor: null }
     const input = Object.freeze({ service: request.service, resource: request.resource }); const started = clock(); const records = []; const omitted = []; const seen = new Set()
-    let pageCount = 0; let characters = 0; let cursor = positioned ? continuation.page : continuation || 0; let recordOffset = positioned ? continuation.record : 0; let scopeHash = null; let account = null; let resultStatus = 'unknown'; let reason = null; let nextCursor = null
+    let unknownCompleteness=false; let pageCount = 0; let characters = 0; let cursor = positioned ? continuation.page : continuation || 0; let recordOffset = positioned ? continuation.record : 0; let scopeHash = null; let account = null; let resultStatus = 'unknown'; let reason = null; let nextCursor = null
     const within = promise => new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(Object.assign(new Error('source time budget'), { code: 'timeout' })), Math.max(1, deadlineMs - (clock() - started)))
       Promise.resolve(promise).then(resolve, reject).finally(() => clearTimeout(timer))
@@ -63,7 +63,7 @@ export function createSourceReader({ bot, orca, authorize, github = githubAction
         const stillAllowed = await policy()
         if (!Array.isArray(stillAllowed?.resources) || !stillAllowed.resources.includes(input.resource) || hash([bot, stillAllowed.service, stillAllowed.account ?? null, input.resource]) !== scopeHash) throw Object.assign(new Error('source scope changed during read'), { code: 'scope_denied' })
         if (clock() - started >= deadlineMs) { resultStatus = 'partial'; reason = 'time budget'; nextCursor = position(); break }
-        const page = normalizePage(input.service, input.resource, raw, cursor); pageCount++
+        const page = normalizePage(input.service, input.resource, raw, cursor); pageCount++; unknownCompleteness ||= page.completeness==='unknown'
         for (const [recordIndex, record] of page.records.entries()) {
           if (recordIndex < recordOffset) continue
           const contentHash = hash(record.text); const identity = hash([record.id, contentHash])
@@ -97,10 +97,10 @@ export function createSourceReader({ bot, orca, authorize, github = githubAction
       const revoked = ['scope_denied', 'connection_unavailable', 'forbidden', 'not_connected', 'signed_out', 'consent_required'].includes(code)
       if (revoked) { records.length = 0; omitted.length = 0; characters = 0 }
       nextCursor = !revoked && supportsOffset(input.service) && (/rate|429/.test(code) || code === 'timeout') ? position() : null
-      return { status: records.length || omitted.length ? 'partial' : 'unavailable', reason: code === 'unsupported' ? 'unsupported continuation' : /rate|429/.test(code) ? 'rate_limited' : ['scope_denied', 'connection_unavailable', 'timeout', 'forbidden', 'not_connected', 'signed_out', 'consent_required'].includes(code) ? code : 'unavailable', records, scopeHash, service: input.service, account, pages: pageCount, characters, nextCursor, omitted }
+      return { status: records.length || omitted.length ? 'partial' : 'unavailable', reason: code === 'unsupported' ? 'unsupported continuation' : /rate|429/.test(code) ? 'rate_limited' : ['scope_denied', 'connection_unavailable', 'timeout', 'forbidden', 'not_connected', 'signed_out', 'consent_required'].includes(code) ? code : 'unavailable', records, unknownCompleteness, scopeHash, service: input.service, account, pages: pageCount, characters, nextCursor, omitted }
 
     }
     const resumed = positioned ? continuation.page > 0 || continuation.record > 0 : (continuation || 0) > 0
-    return { status: resumed && resultStatus === 'complete' ? 'partial' : resultStatus, reason: resumed && resultStatus === 'complete' ? 'resumed remainder only' : reason, resumed, startCursor: continuation ?? 0, records, scopeHash, service: input.service, account, pages: pageCount, characters, nextCursor, omitted }
+    return { status: unknownCompleteness && resultStatus==='complete' ? 'unknown' : resumed && resultStatus === 'complete' ? 'partial' : resultStatus, reason: resumed && resultStatus === 'complete' ? 'resumed remainder only' : reason, resumed, startCursor: continuation ?? 0, records, unknownCompleteness, scopeHash, service: input.service, account, pages: pageCount, characters, nextCursor, omitted }
   } }
 }

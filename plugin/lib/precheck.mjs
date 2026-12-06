@@ -296,7 +296,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
     env,
   )
   const reason = sourceSignalDue ? 'approved source polling due in bot turn' : leadsDue ? 'open leads due for review' : research.length ? `${research.length} active goal(s) due for research` : study?.due ? 'due learning review' : changedGoals ? 'changed learning goal files' : backfill ? 'backfill' : bf ? 'after backfill' : activity <= watermark ? pendingCoverage ? 'unconsumed coverage' : 'forced' : 'new activity'
-  return { run: true, sourceSignalDue, reason, ...(study && !listGoals(home, env).some(g => g.status === 'active') ? { leadsOnly: true } : {}), mirrors, digest, activity, pending, pendingRead, sessions: sessionMetrics }
+  return { run: true, sourceSignalDue, reason, mirrors, digest, activity, pending, pendingRead, sessions: sessionMetrics }
 }
 
 // A backfill window: "30d", "48h" or an ISO date. Returns the start in ms.

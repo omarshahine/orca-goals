@@ -128,7 +128,7 @@ export async function collectSignals({ home, env = process.env, bot, orca, now =
    const result = await reader.read({ service: scope.service, resource: scope.resource, ...(previous.cursor != null ? { cursor: previous.cursor } : {}) }); reads++
    if (!live(readState(home,env))) break
    const omitted = (previous.cursor != null ? previous.omitted || 0 : 0) + (result.omitted?.length || 0)
-   const unknown = Boolean(previous.cursor != null && previous.unknown) || result.status === 'unknown' || result.status === 'partial' && !result.reason && result.nextCursor == null
+   const unknown = Boolean(previous.cursor != null && previous.unknown) || result.unknownCompleteness === true || result.status === 'unknown' || result.status === 'partial' && !result.reason && result.nextCursor == null
    const complete = !omitted && !unknown && (result.status === 'complete' || result.reason === 'resumed remainder only')
    const status = complete ? 'complete' : result.status === 'complete' ? 'partial' : result.status
    const reason = omitted ? 'Source records omitted by the bounded reader' : complete ? null : result.reason || (unknown ? 'Provider cannot attest complete coverage' : 'Collection continuation pending')

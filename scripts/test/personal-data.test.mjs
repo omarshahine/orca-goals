@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, renameSync, symlinkSync, readFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
 import { test } from 'node:test'
-import { scanText, collectPrText, collectPushText, loadDenylist } from '../check-personal-data.mjs'
+import { scanText, collectPrText, collectPushText, loadDenylist, main } from '../check-personal-data.mjs'
 
 test('reserved examples and ordinary references pass', () => {
   assert.deepEqual(scanText('alex@example.com alex@example.org alex@example.net 123+alex@users.noreply.github.com @AGENTS.md 10.0.0.1'), [])
@@ -29,7 +32,7 @@ test('denylist is newline separated and findings omit values', () => {
 test('PR title, body and full commit messages are collected using validated SHAs', () => {
   const base = 'a'.repeat(40), head = 'b'.repeat(40)
   const event = { pull_request: { title: 'Synthetic title', body: 'Synthetic body', base: { sha: base }, head: { sha: head } } }
-  assert.deepEqual(collectPrText(event, args => { assert.deepEqual(args, ['log', '--format=%B', `${base}..${head}`, '--']); return 'Subject\n\nCommit body' }), ['Synthetic title', 'Synthetic body', 'Subject\n\nCommit body'])
+  assert.deepEqual(collectPrText(event, args => { assert.deepEqual(args, ['log', '--format=%B%n%an <%ae>%n%cn <%ce>', `${base}..${head}`, '--']); return 'Subject\n\nCommit body' }), ['Synthetic title', 'Synthetic body', 'Subject\n\nCommit body'])
   assert.deepEqual(collectPrText({}), [])
   assert.throws(() => collectPrText({ pull_request: { base: { sha: '--invalid' } } }), /Invalid PR range/)
 })
@@ -56,7 +59,7 @@ test('push commits use the previous tip when available', () => {
     calls.push(args)
     return args[0] === 'log' ? 'Synthetic subject\n\nAlex Example' : ''
   })
-  assert.deepEqual(calls, [['cat-file', '-e', `${before}^{commit}`], ['log', '--format=%B', `${before}..${after}`, '--']])
+  assert.deepEqual(calls, [['cat-file', '-e', `${before}^{commit}`], ['log', '--format=%B%n%an <%ae>%n%cn <%ce>', `${before}..${after}`, '--']])
   assert.equal(scanText(messages[0], ['Alex Example']).length, 1)
 })
 test('new refs and unavailable force-push tips exclude default-branch history', () => {
@@ -73,7 +76,7 @@ test('new refs and unavailable force-push tips exclude default-branch history', 
     assert.deepEqual(calls.filter(args => args[0] !== 'cat-file'), [
       ['check-ref-format', 'refs/heads/stable'],
       ['rev-parse', '--verify', 'refs/remotes/origin/stable^{commit}'],
-      ['log', '--format=%B', `${base}..${after}`, '--'],
+      ['log', '--format=%B%n%an <%ae>%n%cn <%ce>', `${base}..${after}`, '--'],
     ])
     assert.deepEqual(messages, ['Synthetic subject'])
   }
@@ -85,11 +88,52 @@ test('deleted refs do not read commits and invalid push ranges fail closed', () 
   assert.throws(() => collectPushText({ before: '0'.repeat(40), after }), /Missing default branch/)
   assert.throws(() => collectPushText({ before: '0'.repeat(40), after, repository: { default_branch: 'stable' } }, () => 'invalid'), /Invalid default branch revision/)
 })
-test('standard noreply mailboxes pass while personal mailboxes remain blocked', () => {
+test('noreply mailboxes on unapproved domains stay blocked', () => {
   for (const mailbox of ['noreply', 'no-reply', 'NOREPLY']) {
-    assert.deepEqual(scanText(`Co-authored-by: Example Agent <${mailbox + '@' + 'notifications.test'}>`), [])
+    assert.equal(scanText(`Co-authored-by: Example Agent <${mailbox + '@' + 'notifications.test'}>`)[0].rule, 'email')
   }
   for (const mailbox of ['alex', 'alex-noreply', 'noreply-alex']) {
     assert.equal(scanText(mailbox + '@notifications.test')[0].rule, 'email')
   }
+})
+
+test('numeric dependency versions are not email addresses',()=>{
+ assert.deepEqual(scanText('package@1.2.3 tool@26.12.5'),[])
+})
+test('an unavailable default-branch old tip scans reachable replacement history',()=>{
+ const head='b'.repeat(40), calls=[]
+ collectPushText({before:'a'.repeat(40),after:head,ref:'refs/heads/main',repository:{default_branch:'main'}},args=>{
+  calls.push(args);if(args[0]==='cat-file')throw new Error('missing');if(args[0]==='rev-parse')return head;return ''
+ })
+ assert.ok(calls.some(a=>a[0]==='log' && a.at(-2)===head),'must not scan head..head')
+})
+
+test('main resolves the repository root and handles deleted and non-regular tracked paths',()=>{
+ const root=mkdtempSync(join(tmpdir(),'public-guard-')), logs=[]
+ execFileSync('git',['init','-q'],{cwd:root})
+ mkdirSync(join(root,'nested'));writeFileSync(join(root,'ordinary.txt'),'safe text')
+ execFileSync('git',['add','ordinary.txt'],{cwd:root})
+ const options={cwd:join(root,'nested'),env:{GITHUB_ACTIONS:'false'},log:s=>logs.push(s),error:s=>logs.push(s)}
+ assert.equal(main(options),0)
+ renameSync(join(root,'ordinary.txt'),join(root,'untracked.txt'))
+ assert.equal(main(options),0,'a tracked deletion is valid')
+ if(process.platform!=='win32'){
+  symlinkSync('untracked.txt',join(root,'link'));execFileSync('git',['add','link'],{cwd:root})
+  assert.equal(main(options),0,'a symlink is scanned as a target name, never opened')
+ }
+ const denied='Synthetic Forbidden';writeFileSync(join(root,'ordinary.txt'),denied)
+ assert.equal(main({...options,env:{...options.env,PERSONAL_DATA_DENYLIST:denied}}),1)
+ assert.ok(logs.every(line=>!line.includes(denied)),'diagnostics must omit private values')
+})
+
+test('main scans author and committer identities in Actions commit ranges',()=>{
+ const root=mkdtempSync(join(tmpdir(),'public-guard-')),logs=[],denied='Synthetic Forbidden'
+ const git=args=>execFileSync('git',args,{cwd:root,encoding:'utf8',stdio:['ignore','pipe','pipe']})
+ git(['init','-q','-b','main']);writeFileSync(join(root,'safe.txt'),'safe');git(['add','safe.txt'])
+ git(['-c',`user.name=${denied}`,'-c','user.email=author@example.com','commit','-qm','Synthetic commit'])
+ const head=git(['rev-parse','HEAD']).trim();git(['update-ref','refs/remotes/origin/main',head])
+ const payload=join(root,'event.json');writeFileSync(payload,JSON.stringify({before:'0'.repeat(40),after:head,ref:'refs/heads/main',repository:{default_branch:'main'}}))
+ const count=main({cwd:root,env:{PERSONAL_DATA_DENYLIST:denied,GITHUB_ACTIONS:'true',GITHUB_EVENT_NAME:'push',GITHUB_EVENT_PATH:payload},log:s=>logs.push(s),error:s=>logs.push(s)})
+ assert.equal(count,1);assert.ok(logs.some(l=>l.includes('Push commit messages')))
+ assert.ok(logs.every(l=>!l.includes(denied)))
 })
