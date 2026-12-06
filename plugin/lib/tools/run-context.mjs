@@ -51,11 +51,16 @@ export function runContextTools({ bot, home, env = process.env, session = {}, or
         id = Object.entries(state.healthRuns || {}).find(([, facts]) => facts.key === key && facts.automationRun === run.id)?.[0]
         if (!id) {
           let receipt = readJson(join(home, runCorrelationPath(run.id)))
-          for (let attempt = 0; !receipt && readJson(join(home, runCorrelationPath(`pending:${automationId}`))) && attempt < 50; attempt++) {
+          const pending = () => {
+            const marker = readJson(join(home, runCorrelationPath(`pending:${automationId}`)))
+            const age = Date.now() - marker?.at
+            return age >= 0 && age < 60000
+          }
+          for (let attempt = 0; !receipt && pending() && attempt < 50; attempt++) {
             await new Promise(resolve => setTimeout(resolve, 100))
             receipt = readJson(join(home, runCorrelationPath(run.id)))
           }
-          if (!receipt && readJson(join(home, runCorrelationPath(`pending:${automationId}`)))) return warning('Panel dispatch correlation is still pending; retry run_context')
+          if (!receipt && pending()) return warning('Panel dispatch correlation is still pending; retry run_context')
           const original = state.healthRuns?.[receipt?.precheck] || receipt?.facts
           if (receipt?.run === run.id && receipt.key === key && original?.key === key && original.metrics?.force === true) {
             id = receipt.precheck

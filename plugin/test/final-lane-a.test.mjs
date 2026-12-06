@@ -47,6 +47,33 @@ test('a newer blocked Study report without coverage wins over an older committed
   } }), blocked)
 })
 
+test('a failed Study report neither records nor selects a copied due checkpoint', () => {
+  const w = fakeWorld()
+  const cleared = { blocked: false, fingerprint: 'current', goalFingerprint: 'goal' }
+  const stale = { ...cleared, blocked: true }
+  updateState(w.home, s => ({ ...s, studyDueChecked: stale, health: { study: { id: 'failed', started: 3, status: 'awaiting_report' } }, healthRuns: {
+    cleared: { key: 'study', id: 'cleared', started: 2, status: 'ok', inputProgress: { committed: true, studyDueChecked: cleared } },
+    failed: { key: 'study', id: 'failed', started: 3, status: 'awaiting_report' },
+  } }), w.env)
+  tools(w).run_report({ job: 'study', status: 'failed', summary: 'Fixture failure before due review.' })
+  const state = readState(w.home, w.env)
+  assert.equal(state.healthRuns.failed.inputProgress.studyDueChecked, undefined)
+  assert.deepEqual(latestStudyCheckpoint(state), cleared)
+  state.healthRuns.failed.inputProgress.studyDueChecked = stale
+  assert.deepEqual(latestStudyCheckpoint(state), cleared, 'legacy failed reports with copied checkpoints must also be ignored')
+})
+
+test('a crashed dispatch marker expires so direct manual runs can bind their fallback', async () => {
+  const w = fakeWorld()
+  const orca = fakeOrca({ automations: [{ id: 'automation', name: 'orca-goals: dream', bot: { botId: BOT_ID } }] })
+  writeInHome(w.home, runCorrelationPath('pending:automation'), JSON.stringify({ at: Date.now() - 61000, precheck: 'crashed' }), w.env)
+  orca.automationRuns = async () => [{ id: 'direct', automationId: 'automation', trigger: 'manual', status: 'running', chatSessionId: 'fixture-session' }]
+  const result = await tools({ ...w, orca }, {}, { env: { ...w.env, ORCA_AGENT_SESSION_ID: 'fixture-session' } }).run_context({ job: 'dream' })
+  assert.ok(result.precheck_id)
+  assert.equal(result.warning, undefined)
+  assert.equal(readState(w.home, w.env).healthRuns[result.precheck_id].automationRun, 'direct')
+})
+
 test('relationship memory writes bind the invocation snapshot after live health changes', () => {
   const w = fakeWorld(); const session = { reportContracts: new Map([['relationships', 'older']]) }
   recordPrecheck(w.home, 'relationships', null, { id: 'older', status: 'awaiting_report', started: 1 }, w.env)
@@ -58,7 +85,7 @@ test('relationship memory writes bind the invocation snapshot after live health 
 test('run context waits for dispatch correlation and recovers an evicted snapshot', async () => {
   const w = fakeWorld(); const orca = fakeOrca({ automations: [{ id: 'automation', name: 'orca-goals: dream', bot: { botId: BOT_ID } }] })
   const facts = { id: 'panel', key: 'dream', status: 'awaiting_report', started: now.getTime(), metrics: { force: true }, inputs: { activity: 42 } }
-  writeInHome(w.home, runCorrelationPath('pending:automation'), JSON.stringify({ precheck: facts.id, at: now.getTime() }), w.env)
+  writeInHome(w.home, runCorrelationPath('pending:automation'), JSON.stringify({ precheck: facts.id, at: Date.now() }), w.env)
   orca.automationRuns = async () => [{ id: 'run', automationId: 'automation', trigger: 'manual', status: 'running', chatSessionId: 'fixture-session' }]
   const binding = tools({ ...w, orca }, {}, { env: { ...w.env, ORCA_AGENT_SESSION_ID: 'fixture-session' } }).run_context({ job: 'dream' })
   await new Promise(resolve => setImmediate(resolve))
