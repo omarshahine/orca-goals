@@ -139,7 +139,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
     await recordInboxAnswers({ home, orca, env, now, budgetMs: answerBudgetMs })
     seedDecisionInbox(home, env, now)
     const run = deliveryDue(home, env, now)
-    return { run, reason: run ? 'owner decisions ready for delivery' : 'no deliverable owner decisions in this window', mirrors }
+    return { run, reason: run ? 'owner decisions ready for delivery' : 'no deliverable owner decisions in this window', ...(run ? {} : { nothingToDeliver: true }), mirrors }
   }
   // Re-render the projections from the newest state, so a copy left stale by
   // a crashed writer is repaired at the next run.

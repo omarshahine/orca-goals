@@ -388,10 +388,11 @@ export async function runNow({ bot, job, goal = null, orca, env = process.env, o
     try { runs = await orca.automationRuns?.(a.id) } catch { /* Older or unavailable history must not disable manual runs. */ }
     if (!Array.isArray(runs)) onWarning(`${name}: automation history unavailable; in-flight runs could not be checked. Run now will proceed and may overlap an existing run.`)
     const active = runs?.find(isLiveRun)
-    if (active) throw new Error(`${name}: run ${active.id} is already in flight`)
+    if (active) throw new Error(`${name}: ${typeof active.trigger === 'string' && /^[a-z_-]{1,32}$/.test(active.trigger) ? `${active.trigger} ` : ''}run ${active.id} is already in flight`)
     // Run now bypasses Orca's precheck, so write the digest here first.
     const r = await runPrecheck({ bot, job, goal, home, orca, env, force: true })
-    if (!r.run) throw new Error(`${name}: ${r.reason}`)
+    // An empty delivery window is an expected outcome, not a failure.
+    if (!r.run) throw Object.assign(new Error(`${name}: ${r.reason}`), r.nothingToDeliver ? { code: 'nothing_to_deliver', reason: r.reason } : {})
     pruneRunCorrelations(home, env)
     const pendingPath = runCorrelationPath(`pending:${a.id}:${r.precheck.id}`)
     const facts = readState(home, env).healthRuns?.[r.precheck.id] || { ...r.precheck, key: goal ? `${job} ${goal}` : job, inputs: r.inputs || runInputs(readState(home, env), job) }

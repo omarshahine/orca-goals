@@ -8,10 +8,11 @@
 // never contain it) and "~" the counter, so a slug with digits (learn-swift-6)
 // is never mistaken for a counter.
 import { readState, updateState } from './state.mjs'
-import { createHash } from 'node:crypto'
-import { existsSync, readdirSync } from 'node:fs'
-import { join } from 'node:path'
-import { readText, removeInHome } from './files.mjs'
+import { createHash, randomUUID } from 'node:crypto'
+import { existsSync, readdirSync, statSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
+import { createExclusiveInHome, readText, removeInHome, writeInHome } from './files.mjs'
+import { resolveWritable } from './guard.mjs'
 import { localDate } from './paths.mjs'
 import { JOB_PREFIX } from './paths.mjs'
 
@@ -57,6 +58,107 @@ export function parseReportName(file) {
 // have a verifiable content marker so retention never removes an owner edit.
 export function markedUpkeepReport(text) {
   return `<!-- orca-goals upkeep sha256:${createHash('sha256').update(text).digest('hex')} -->\n${text}`
+}
+
+// Every generated report carries a content hash, so the day's report for a job
+// can be extended by later runs while an owner edit is never overwritten.
+// Memory upkeep keeps its own marker, which retention also checks.
+export function markedReport(job, text) {
+  return job === 'memory-upkeep' ? markedUpkeepReport(text) : `<!-- orca-goals report sha256:${createHash('sha256').update(text).digest('hex')} -->\n${text}`
+}
+
+// The generated body of a marked report, or null when the file is unmarked
+// (older or owner-written) or its content no longer matches the hash.
+export function generatedReportBody(text) {
+  const match = /^<!-- orca-goals (?:upkeep|report) sha256:([a-f0-9]{64}) -->\n([\s\S]*)$/.exec(text ?? '')
+  return match && createHash('sha256').update(match[2]).digest('hex') === match[1] ? match[2] : null
+}
+
+export const GENERATED_REPORT_MARKER = /^<!-- orca-goals (?:upkeep|report) sha256:/
+
+// Run sections of a day report, newest first. Each section starts with a
+// "<!-- orca-goals run <id> -->" line. Run content cannot forge that line:
+// saveDayReport rewrites any copy of it in the content, so Markdown such as
+// "---" or "# " inside a summary never splits a section.
+export const REPORT_SECTION_SEPARATOR = '\n---\n\n'
+const RUN_MARKER = /<!-- orca-goals run ([a-f0-9-]{36}) -->\n/
+const RUN_BOUNDARY = /(?:^|\n---\n\n)(?=<!-- orca-goals run [a-f0-9-]{36} -->\n)/
+const escapeRunMarker = text => text.replace(/<!-- orca-goals run /g, '<!-- orca-goals: run ')
+function parseSections(body) {
+  return body.split(RUN_BOUNDARY).filter((piece, i) => i > 0 || piece).map(piece => {
+    const m = new RegExp(`^${RUN_MARKER.source}`).exec(piece)
+    return m ? { id: m[1], text: piece.slice(m[0].length) } : { id: null, text: piece }
+  })
+}
+const joinSections = sections => sections.map(s => s.id ? `<!-- orca-goals run ${s.id} -->\n${s.text}` : s.text).join(REPORT_SECTION_SEPARATOR)
+export function reportSections(text) {
+  return parseSections(String(text ?? '').replace(/^<!-- orca-goals (?:upkeep|report) sha256:[a-f0-9]{64} -->\n/, '')).map(s => s.text)
+}
+
+const SLEEP = new Int32Array(new SharedArrayBuffer(4))
+// One writer at a time per job and day, across processes. A lock older than
+// 30 seconds is from a crashed writer and is cleared.
+function withDayLock(home, base, env, fn, { waitMs = 5000, staleMs = 30000 } = {}) {
+  const rel = `mind/locks/report-${basename(base)}.lock`
+  const deadline = Date.now() + waitMs
+  for (let first = true; ; first = false) {
+    if (!first && Date.now() > deadline) throw Object.assign(new Error('another run is writing this report; retry run_report'), { code: 'report_locked' })
+    if (createExclusiveInHome(home, rel, String(process.pid), env)) break
+    try {
+      if (Date.now() - statSync(resolveWritable(home, rel, env)).mtimeMs > staleMs) { removeInHome(home, rel, env); continue }
+    } catch (err) { if (err.code === 'ENOENT') continue; throw err }
+    Atomics.wait(SLEEP, 0, 0, 20)
+  }
+  try { return fn() } finally { try { removeInHome(home, rel, env) } catch { /* Stale-lock expiry recovers. */ } }
+}
+
+// Write one run's section into the job's day report under the day lock.
+// prior is this run's earlier save ({ rel, section }); its section is replaced
+// in place only while the file is still generated and still holds it. A new
+// section goes on top of the day's newest generated report. An owner-edited
+// or unmarked file is never changed: the section starts a new "~<n>" file.
+// Returns the save for the next call.
+export function saveDayReport(home, { base, job, section, prior = null, env = process.env, lockWaitMs = Number(env.ORCA_GOALS_REPORT_LOCK_MS) || 5000 }) {
+  const id = prior?.id || randomUUID()
+  const text = escapeRunMarker(section)
+  return withDayLock(home, base, env, () => {
+    const read = rel => readText(resolveWritable(home, rel, env), null)
+    if (prior) {
+      const body = generatedReportBody(read(prior.rel))
+      const sections = body === null ? [] : parseSections(body)
+      const own = sections.find(s => s.id === id)
+      if (own) {
+        own.text = text
+        writeInHome(home, prior.rel, markedReport(job, joinSections(sections)), env)
+        return { rel: prior.rel, id }
+      }
+    }
+    const folder = dirname(base)
+    const want = parseReportName(`${basename(base)}.md`)
+    let top = 0
+    let latest = null
+    let names = []
+    try { names = readdirSync(resolveWritable(home, folder, env)) } catch {}
+    for (const f of names) {
+      const r = parseReportName(f)
+      if (!r || r.date !== want.date || r.key !== want.key) continue
+      // On a tie the current "~n" name wins over the legacy "-n" one.
+      const rank = r.n * 2 + (/~\d+\.md$/.test(f) ? 1 : 0)
+      if (!latest || rank > latest.rank) latest = { file: f, rank }
+      top = Math.max(top, r.n)
+    }
+    const previous = latest && !(prior && `${folder}/${latest.file}` === prior.rel) ? generatedReportBody(read(`${folder}/${latest.file}`)) : null
+    const mine = { id, text }
+    if (previous !== null) {
+      const rel = `${folder}/${latest.file}`
+      writeInHome(home, rel, markedReport(job, joinSections([mine, ...parseSections(previous)])), env)
+      return { rel, id }
+    }
+    let rel = top > 0 ? `${base}~${top + 1}.md` : `${base}.md`
+    for (let i = top + 2; existsSync(resolveWritable(home, rel, env)); i++) rel = `${base}~${i}.md`
+    writeInHome(home, rel, markedReport(job, joinSections([mine])), env)
+    return { rel, id }
+  }, { waitMs: lockWaitMs })
 }
 export function pruneUpkeepReports(home, env, now = new Date()) {
   let warning = null

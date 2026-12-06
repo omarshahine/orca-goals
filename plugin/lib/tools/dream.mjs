@@ -3,14 +3,12 @@ import { validationError } from '../validation.mjs'
 // run_report. Each tool enforces its own rule. proposal_write lives in
 // proposals.mjs.
 import { createHash } from 'node:crypto'
-import { existsSync, readdirSync } from 'node:fs'
-import { basename, dirname, join } from 'node:path'
 import { readText, writeInHome } from '../files.mjs'
 import { resolveWritable } from '../guard.mjs'
 import { displayCommand } from '../platform.mjs'
 import { localDate } from '../paths.mjs'
 import { REFLECTION_FRAMING, normalizeUserFraming, ownerReflectionLines, writeReflection } from '../reflection.mjs'
-import { parseReportName, reportBase, markedUpkeepReport, pruneUpkeepReports } from '../reports.mjs'
+import { reportBase, saveDayReport, pruneUpkeepReports } from '../reports.mjs'
 import { readState, updateState } from '../state.mjs'
 import { finishCoverageState, acknowledgeStudyReads, compactConsumedDigest, pendingCoverageState } from '../coverage.mjs'
 import { studyInputs } from '../study-inputs.mjs'
@@ -161,7 +159,14 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       const inputId = binding || session.reportInputContracts?.get(key) || state.health?.[key]?.id
       const identified = binding || session.reportInputContracts?.has(key)
       const facts = identified ? state.healthRuns?.[inputId] || session.reportInputSnapshots?.get(key) : state.health?.[key]
-      const unverifiedContext = session.reportContracts?.has(key) && !binding || binding && !['awaiting_report', 'superseded'].includes(state.healthRuns?.[binding]?.status)
+      // A continuation report (a batch from digest_read next:true in the same
+      // invocation) finds the binding closed by this session's own earlier
+      // report. It stays verified only while that closed record is still the
+      // one this session wrote; any other report on a closed binding remains
+      // unverified.
+      const closedHere = binding && session.closedContracts?.get(key)
+      const continuation = Boolean(closedHere) && closedHere.id === binding && state.healthRuns?.[binding]?.finished === closedHere.finished && typeof coverage_batch === 'string' && session.continuationBatches?.has(`${job}:${coverage_batch}`) === true
+      const unverifiedContext = session.reportContracts?.has(key) && !binding || binding && !continuation && !['awaiting_report', 'superseded'].includes(state.healthRuns?.[binding]?.status)
       const reportFacts = facts
       const inputs = facts?.inputs || state.healthRuns?.[inputId]?.inputs || runInputs(state, job)
       const reportId = inputId
@@ -240,38 +245,18 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       if (forgets.length) lines.push('## Proposed MEMORY.md removals (the owner runs these, or says no)', '', ...forgets.map((f) => `- \`${f}\``), '')
       if (message && (decision === 'hold' || muted)) lines.push(muted ? '## Muted message (pending; delivery resumes on unmute)' : '## Held message', '', `${message.subject}: ${message.body}`, '')
       const base = reportBase(d, job, job === 'goal-checkin' ? goal : null)
-      let rel = `${base}.md`
-      // Continue the day's counter across both name formats: the old
-      // "<base>-<n>.md" and the current "<base>~<n>.md". Starting at ~2 next to
-      // an existing dream-2.md would tie with it in the panel.
-      const dir = resolveWritable(home, dirname(rel), env)
-      const want = parseReportName(basename(rel))
-      let top = 0
-      let names = []
-      try {
-        names = readdirSync(dir)
-      } catch {}
-      for (const f of names) {
-        const r = parseReportName(f)
-        if (r && r.date === want.date && r.key === want.key) top = Math.max(top, r.n)
-      }
-      if (top > 0) rel = `${base}~${top + 1}.md`
-      for (let i = top + 2; existsSync(resolveWritable(home, rel, env)); i++) rel = `${base}~${i}.md`
-      session.runReports ||= new Map()
-      const priorReport = session.runReports.get(key)
-      if (priorReport && readText(join(home, priorReport.rel), null) === priorReport.text) rel = priorReport.rel
-      const previousText = rel === priorReport?.rel ? priorReport.text : ''
+      // One report per job per day (saveDayReport): each run's section goes on
+      // top of the day's newest generated report, and this run's later
+      // rewrites replace only its own section.
       const manual = reportFacts?.automationRun && reportFacts.metrics?.force === true
       const silent = !manual && job === 'memory-upkeep' && status === 'ok' && no_change && (!verified || verified === 'no_change') && !message && !forgets.length
-      if (silent) rel = null
+      let saved = null
       const saveReport = text => {
-        if (!rel) return
-        const combined = previousText ? `${text}\n---\n\n${previousText}` : text
-        const saved = job === 'memory-upkeep' ? markedUpkeepReport(combined) : combined
-        writeInHome(home, rel, saved, env)
-        session.runReports.set(key, { rel, text: saved })
+        if (silent) return
+        saved = saveDayReport(home, { base, job, section: text, prior: saved, env })
       }
       saveReport(lines.join('\n'))
+      let closedRun = null
       try {
         updateState(
           home,
@@ -331,7 +316,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
             if (unreadBacklog) metrics.unreadBacklog = true
             else delete metrics.unreadBacklog
             const healthStatus = status !== 'ok' ? status : unverifiedContext ? 'unverified' : reportFacts?.inputGap ? 'history_gap' : reportFacts?.sourceSignalDeferred ? 'history_gap' : research?.expected && research.remaining ? research.blocked ? 'blocked' : budgetDeferred === research.remaining ? 'unread_backlog' : 'unverified' : research?.expected && research.blocked ? 'blocked' : !verified && !no_change ? 'unverified' : studyBlocked ? 'blocked' : unreadBacklog ? 'unread_backlog' : !verified ? 'no_change' : verified
-            const completed = { ...(reportFacts || next.health?.[key] || { started: now.getTime() }), finished: now.getTime(), status: healthStatus, reason: research?.expected && (research.remaining || research.blocked) ? `${research.reason} ${summary.trim()}` : summary.trim(), report: rel, metrics, inputProgress: { committed: status === 'ok' || Boolean(dueReviewBlock), watermark: inputs.activity, studyDueChecked, jobInputs: next.jobInputs?.[job] }, retries: session.toolRetries || session.toolErrors || 0 }
+            const completed = { ...(reportFacts || next.health?.[key] || { started: now.getTime() }), finished: now.getTime(), status: healthStatus, reason: research?.expected && (research.remaining || research.blocked) ? `${research.reason} ${summary.trim()}` : summary.trim(), report: saved?.rel ?? null, metrics, inputProgress: { committed: status === 'ok' || Boolean(dueReviewBlock), watermark: inputs.activity, studyDueChecked, jobInputs: next.jobInputs?.[job] }, retries: session.toolRetries || session.toolErrors || 0 }
             if (!live) {
               // Only the run's completed input progress is shared. A newer run
               // retains its pending work and live health.
@@ -350,6 +335,9 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
               }
               ownOutcome = healthStatus
             }
+            // Only the report that really closed an open binding, or a valid
+            // continuation of it, owns the closure for later batches.
+            closedRun = binding && completed.id === binding && !unverifiedContext && (continuation || ['awaiting_report', 'superseded'].includes(s.healthRuns?.[binding]?.status)) ? { id: binding, finished: completed.finished } : null
             return pruneClosedGoalHealth({ ...next, ...(completed.id ? { healthRuns: retainHealthRuns({ ...next.healthRuns, [completed.id]: { ...completed, key } }) } : {}), health: live ? { ...(next.health || {}), [key]: completed } : s.health })
           },
           env,
@@ -362,8 +350,19 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
         throw err
       }
 
+      session.closedContracts ||= new Map()
+      if (closedRun) session.closedContracts.set(key, closedRun)
+      else session.closedContracts.delete(key)
+      // A continuation batch authorizes one committed report.
+      if (coverage_batch) session.continuationBatches?.delete(`${job}:${coverage_batch}`)
       const outcome = ownOutcome || jobHealth(home, key, null, env, now.getTime())?.status
-      if (status === 'ok' && pendingCoverageState(readState(home, env), job)) saveReport(lines.join('\n').replace('- status: ok', `- status: ${outcome}`) + '\nUnread digest input remains for continuation.\n')
+      // The run is committed: a report rewrite problem is only a warning and
+      // never asks for a retry.
+      let reportWarning = null
+      if (status === 'ok' && pendingCoverageState(readState(home, env), job)) {
+        try { saveReport(lines.join('\n').replace('- status: ok', `- status: ${outcome}`) + '\nUnread digest input remains for continuation.\n') }
+        catch (err) { reportWarning = `Run committed; its report status line was not updated: ${String(err.message).slice(0, 300)}` }
+      }
       if (status === 'ok' && coverage_batch) {
         try { compactConsumedDigest(home, job, coverage_batch, env) } catch { /* Retention is best effort after the committed report. */ }
       }
@@ -371,7 +370,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       if (coverage_batch) for (const id of effects) session.reportEffects.add(id)
       session.toolErrors = 0
       session.toolRetries = 0
-      return { report: rel, status: outcome, ...(retention.warning ? { health_note: retention.warning } : {}), message: decision, ...(suggestionWarnings.length ? { suggestion_warnings: suggestionWarnings } : {}), ...(muted ? { delivery_muted: true } : {}), ...(send ? { ...send, deliveryToken: reservation.token } : {}), forget: forgets }
+      return { report: saved?.rel ?? null, status: outcome, ...(retention.warning ? { health_note: retention.warning } : {}), ...(reportWarning ? { report_warning: reportWarning } : {}), message: decision, ...(suggestionWarnings.length ? { suggestion_warnings: suggestionWarnings } : {}), ...(muted ? { delivery_muted: true } : {}), ...(send ? { ...send, deliveryToken: reservation.token } : {}), forget: forgets }
     },
   }
 
