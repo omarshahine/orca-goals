@@ -21,4 +21,4 @@ if (!existsSync(join(home, 'bot.json')) || !existsSync(join(home, 'mind'))) {
   process.exit(2)
 }
 const version = (readText(join(home, 'mind', 'VERSION'), '0.0.0') || '0.0.0').trim()
-createServer({ name: 'orca-goals', version, instructions: readText(join(home, 'mind/GOAL-CAPTURE.md'), CAPTURE_INSTRUCTIONS), tools: allTools({ bot: values.bot, home }) }).listen()
+createServer({ name: 'orca-goals', version, instructions: readText(join(home, 'mind/GOAL-CAPTURE.md'), CAPTURE_INSTRUCTIONS), tools: allTools({ bot: values.bot, home, env: process.env }) }).listen()
