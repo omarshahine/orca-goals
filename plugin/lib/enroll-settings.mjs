@@ -14,7 +14,7 @@ export function savedSettingsPath({ env = process.env, platform = process.platfo
 export function enrollmentSettings(file, overrides = {}) {
   let saved
   try { saved = JSON.parse(readFileSync(file, 'utf8')) }
-  catch { throw new Error('Cannot read saved plugin settings; use --settings <file> with an exported settings object ({} for a new install)') }
+  catch { throw new Error(`Cannot read saved plugin settings at ${file}; use --settings <file> with an exported settings object (a host using only defaults can pass a file containing {})`) }
   if (!saved || typeof saved !== 'object' || Array.isArray(saved)) throw new Error('Saved plugin settings must be a JSON object')
   const keys = [...Object.keys(DEFAULTS), 'skillReviewDaily']
   const baseline = Object.fromEntries(keys.filter(key => Object.hasOwn(saved, key)).map(key => [key, saved[key]]))

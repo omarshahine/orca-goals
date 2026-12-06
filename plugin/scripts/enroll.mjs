@@ -29,7 +29,7 @@ const { values } = parseArgs({
   },
 })
 if (values.help) {
-  console.log('usage: enroll.mjs --bot <Name> [--bot <Name>] [--apply] [--unenroll]\nReads saved plugin settings. --settings <file> selects an exported settings object ({} for a new install).\nOverrides: --model, --effort, --agent-models, --node, --dream-time, --study-time. Preview shows the settings diff and all planned record values. Saved settings are never written.')
+  console.log('usage: enroll.mjs --bot <Name> [--bot <Name>] [--apply] [--unenroll]\nReads saved plugin settings. --settings <file> selects an exported settings object ({} for a host using only defaults).\nOverrides: --model, --effort, --agent-models, --node, --dream-time, --study-time. Preview shows the settings diff and all planned record values. Saved settings are never written.')
   process.exit(0)
 }
 if (!values.bot?.length) {

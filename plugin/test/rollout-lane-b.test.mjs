@@ -9,9 +9,10 @@ import { apply, plan, reconcileLaunches } from '../lib/enroll.mjs'
 import { jobHealth } from '../lib/health.mjs'
 import { resolveNode } from '../lib/platform.mjs'
 import { readState, updateState } from '../lib/state.mjs'
+import { allTools } from '../lib/tools/index.mjs'
 import { launchFor } from '../lib/jobs.mjs'
 import activate, { deactivate } from '../worker.mjs'
-import { fakeHost, fakeOrca, fakeWorld } from './helpers.mjs'
+import { fakeHost, fakeOrca, fakeWorld, fakeSession, withApproval } from './helpers.mjs'
 const pluginRoot = fileURLToPath(new URL('..', import.meta.url))
 async function enrolled(agent = 'claude', settings = {}) {
   const w = fakeWorld(), orca = fakeOrca({ tools: { agent, own: [] } })
@@ -29,7 +30,7 @@ test('enrollment loads owner settings and reports only explicit overrides withou
   assert.equal(result.settings.agentModels, saved.agentModels)
   assert.deepEqual(result.diff.model, { before: 'owner-model', after: '' })
   assert.deepEqual(JSON.parse(readFileSync(file)), saved)
-  assert.throws(() => enrollmentSettings(join(w.root, 'missing')), /Cannot read saved/)
+  assert.throws(() => enrollmentSettings(join(w.root, 'missing')), error => error.message.includes(join(w.root, 'missing')) && error.message.includes('host using only defaults'))
   writeFileSync(file, '{bad'); assert.throws(() => enrollmentSettings(file), /Cannot read saved/)
   assert.equal(savedSettingsPath({ env: { ORCA_USER_DATA_PATH: '/profile' }, platform: 'darwin' }), '/profile/plugins-data/omarshahine.goals/settings.json')
   assert.equal(savedSettingsPath({ env: { APPDATA: 'C:\\Data' }, platform: 'win32' }), 'C:\\Data\\orca\\plugins-data\\omarshahine.goals\\settings.json')
@@ -137,4 +138,79 @@ test('activation and reconcile each log one summary and warn that agent model ID
   assert.match(logs.find(line => line.startsWith('activation:')), /agentModels.*available models/)
   await handlers.reconcile()
   assert.equal(logs.filter(line => line.startsWith('reconcile:')).length, 1)
+})
+
+
+test('round 1: check-ins preserve owner pins and clears and apply pending requests in either order', async () => {
+  for (const reversed of [false, true]) for (const scenario of ['cleared', 'pending']) {
+    const w = await enrolled('copilot')
+    const desired = { agent: 'copilot', model: 'requested-model', effort: 'high' }
+    const old = scenario === 'pending' ? { agent: 'copilot', model: 'previous-model', effort: 'medium' } : desired
+    const baseline = w.orca.state.automations[0]
+    const checks = [
+      { ...structuredClone(baseline), id: 'owner-check', name: 'orca-goals: goal-checkin owner', model: 'owner-pin', effort: 'low' },
+      { ...structuredClone(baseline), id: 'other-check', name: 'orca-goals: goal-checkin other', model: scenario === 'pending' ? old.model : null, effort: scenario === 'pending' ? old.effort : null },
+    ].map(a => ({ ...a, bot: { ...a.bot, agentSetup: { agent: 'copilot' } } }))
+    w.orca.state.automations.push(...(reversed ? checks.reverse() : checks))
+    updateState(w.home, s => ({ ...s, jobSettings: { ...s.jobSettings, 'goal-checkin': old }, jobLaunchRequests: { ...s.jobLaunchRequests, 'goal-checkin': desired } }), w.env)
+    const settings = { agentModels: 'copilot=requested-model:high' }
+    await reconcileLaunches({ ...w, settings })
+    const records = readState(w.home, w.env).jobSettings
+    assert.equal(records['goal-checkin owner'].model, 'owner-pin')
+    assert.equal(w.orca.state.automations.find(a => a.id === 'owner-check').model, 'owner-pin')
+    const expected = scenario === 'pending' ? desired.model : null
+    assert.equal(w.orca.state.automations.find(a => a.id === 'other-check').model, expected)
+    assert.equal(records['goal-checkin other'].model, expected)
+    const edits = w.orca.calls.length
+    await reconcileLaunches({ ...w, settings })
+    assert.deepEqual(readState(w.home, w.env).jobSettings, records)
+    assert.equal(w.orca.calls.length, edits, 'a second activation neither resets owner edits nor changes sibling records')
+  }
+})
+
+test('round 1: a rejected agent model is held with first-error health and preview warnings', async () => {
+  const w = await enrolled('copilot')
+  const failing = w.orca.state.automations[0]
+  failing.model = 'rejected-model'
+  const error = "Invalid modelId 'rejected-model': not one of this session models"
+  w.orca.automationRuns = async id => id === failing.id ? [{ status: 'dispatch_failed', startedAt: 5000, error }] : []
+  const settings = { agentModels: 'copilot=rejected-model:high' }
+  const before = readState(w.home, w.env)
+  const preview = await plan({ ...w, pluginRoot, nodePath: process.execPath, settings })
+  assert.deepEqual(readState(w.home, w.env), before, 'preview stays read-only')
+  assert.match(preview.steps.find(step => step.kind === 'model-warning').note, /rejected-model.*already failed dispatch/)
+  assert.ok(preview.steps.filter(step => step.args).every(step => !step.args.includes('rejected-model')))
+  const unpinned = w.orca.state.automations.filter(a => a.id !== failing.id).map(a => a.id)
+  await apply(preview, { orca: w.orca, pluginRoot, env: w.env })
+  assert.match(readState(w.home, w.env).jobModelWarning, /Invalid modelId/)
+  await assert.rejects(reconcileLaunches({ ...w, settings }), /Launch updates are held/)
+  assert.equal(readState(w.home, w.env).health.dream.status, 'failed_run')
+  assert.equal(readState(w.home, w.env).health.dream.reason, error)
+  assert.ok(w.orca.state.automations.filter(a => unpinned.includes(a.id)).every(a => a.model == null))
+  await reconcileLaunches({ ...w, settings: { agentModels: 'copilot=accepted-model:high' } })
+  assert.ok(w.orca.state.automations.every(a => a.model === 'accepted-model'))
+})
+
+test('round 1: persisted model rejection still warns when history is unavailable', async () => {
+  const w = await enrolled('copilot')
+  updateState(w.home, s => ({ ...s, health: { dream: { status: 'failed_run', dispatchFailed: true, reason: 'Invalid modelId rejected-model', started: 5000 } } }), w.env)
+  const preview = await plan({ ...w, pluginRoot, nodePath: process.execPath, settings: { agentModels: 'copilot=rejected-model' } })
+  assert.match(preview.steps.find(step => step.kind === 'model-warning').note, /Invalid modelId/)
+  await assert.rejects(reconcileLaunches({ ...w, settings: { agentModels: 'copilot=rejected-model' } }), /already failed dispatch/)
+})
+
+
+test('round 1: goal scheduling immediately records a direct owner launch edit for that goal', async () => {
+  const w = await enrolled()
+  const chat = fakeSession(w)
+  const tools = Object.fromEntries(allTools({ ...w, env: chat.env, clock: () => new Date('2026-11-30T10:00:00') }).map(tool => [tool.name, tool.handler]))
+  tools.goal_search({ query: 'example' })
+  await withApproval(() => tools.goal_create({ title: 'Example goal', kind: 'learning', outcome: 'Learn a topic', item: 7 }), w.orca, 7)
+  const schedule = () => tools.goal_checkin_schedule({ slug: 'example-goal', schedule: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0' })
+  await withApproval(schedule, w.orca, 7)
+  const automation = w.orca.state.automations.find(a => a.name === 'orca-goals: goal-checkin example-goal')
+  automation.model = 'owner-pin'
+  await withApproval(schedule, w.orca, 7)
+  assert.equal(readState(w.home, w.env).jobSettings['goal-checkin example-goal'].model, 'owner-pin')
+  assert.equal(readState(w.home, w.env).jobSettings['goal-checkin example-goal'].ownerOverride, true)
 })
