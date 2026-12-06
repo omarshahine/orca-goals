@@ -27,12 +27,14 @@ export function collectWork(home, sessions = [], env = process.env, now = new Da
   for (const file of files) {
     const parsed = parseReportName(file)
     if (!parsed || isMaintenanceJob(parsed.job) || parsed.date > localDate(now) || now.getTime() - Date.parse(parsed.date) > 8 * 86400000) continue
-    const text = readText(join(home, 'mind/reports', file), '')
-    const body = /## Summary\s*\n([\s\S]*?)(?=\n## |$)/.exec(text)?.[1]?.trim()
-    if (!body || /- no_change: true/.test(text) || /^(?:no (?:new|repeated|change)|nothing|quiet)\b/i.test(body)) continue
-    const brief = summary(body)
-    const id = hash([parsed.date, parsed.key, brief])
-    entries.push({ id, date: parsed.date, basis: 'run-report', source: `[report:mind/reports/${file} ${parsed.date}]`, summary: brief, provenance: 'reported-outcome', job: parsed.job, observedAt: now.getTime() })
+    // A day's report holds one section per run, newest first.
+    for (const text of readText(join(home, 'mind/reports', file), '').split(/\n---\n\n(?=# )/)) {
+      const body = /## Summary\s*\n([\s\S]*?)(?=\n## |$)/.exec(text)?.[1]?.trim()
+      if (!body || /- no_change: true/.test(text) || /^(?:no (?:new|repeated|change)|nothing|quiet)\b/i.test(body)) continue
+      const brief = summary(body)
+      const id = hash([parsed.date, parsed.key, brief])
+      entries.push({ id, date: parsed.date, basis: 'run-report', source: `[report:mind/reports/${file} ${parsed.date}]`, summary: brief, provenance: 'reported-outcome', job: parsed.job, observedAt: now.getTime() })
+    }
   }
   updateState(home, s => {
     const merged = { ...s.workEvidence }

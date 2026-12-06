@@ -58,6 +58,22 @@ export function parseReportName(file) {
 export function markedUpkeepReport(text) {
   return `<!-- orca-goals upkeep sha256:${createHash('sha256').update(text).digest('hex')} -->\n${text}`
 }
+
+// Every generated report carries a content hash, so the day's report for a job
+// can be extended by later runs while an owner edit is never overwritten.
+// Memory upkeep keeps its own marker, which retention also checks.
+export function markedReport(job, text) {
+  return job === 'memory-upkeep' ? markedUpkeepReport(text) : `<!-- orca-goals report sha256:${createHash('sha256').update(text).digest('hex')} -->\n${text}`
+}
+
+// The generated body of a marked report, or null when the file is unmarked
+// (older or owner-written) or its content no longer matches the hash.
+export function generatedReportBody(text) {
+  const match = /^<!-- orca-goals (?:upkeep|report) sha256:([a-f0-9]{64}) -->\n([\s\S]*)$/.exec(text ?? '')
+  return match && createHash('sha256').update(match[2]).digest('hex') === match[1] ? match[2] : null
+}
+
+export const GENERATED_REPORT_MARKER = /^<!-- orca-goals (?:upkeep|report) sha256:/
 export function pruneUpkeepReports(home, env, now = new Date()) {
   let warning = null
   try { pruneReports(home, env, now) }

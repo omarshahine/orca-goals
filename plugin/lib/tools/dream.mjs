@@ -4,13 +4,13 @@ import { validationError } from '../validation.mjs'
 // proposals.mjs.
 import { createHash } from 'node:crypto'
 import { existsSync, readdirSync } from 'node:fs'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname } from 'node:path'
 import { readText, writeInHome } from '../files.mjs'
 import { resolveWritable } from '../guard.mjs'
 import { displayCommand } from '../platform.mjs'
 import { localDate } from '../paths.mjs'
 import { REFLECTION_FRAMING, normalizeUserFraming, ownerReflectionLines, writeReflection } from '../reflection.mjs'
-import { parseReportName, reportBase, markedUpkeepReport, pruneUpkeepReports } from '../reports.mjs'
+import { parseReportName, reportBase, markedReport, generatedReportBody, pruneUpkeepReports } from '../reports.mjs'
 import { readState, updateState } from '../state.mjs'
 import { finishCoverageState, acknowledgeStudyReads, compactConsumedDigest, pendingCoverageState } from '../coverage.mjs'
 import { studyInputs } from '../study-inputs.mjs'
@@ -161,7 +161,14 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       const inputId = binding || session.reportInputContracts?.get(key) || state.health?.[key]?.id
       const identified = binding || session.reportInputContracts?.has(key)
       const facts = identified ? state.healthRuns?.[inputId] || session.reportInputSnapshots?.get(key) : state.health?.[key]
-      const unverifiedContext = session.reportContracts?.has(key) && !binding || binding && !['awaiting_report', 'superseded'].includes(state.healthRuns?.[binding]?.status)
+      // A continuation report (a batch from digest_read next:true in the same
+      // invocation) finds the binding closed by this session's own earlier
+      // report. It stays verified only while that closed record is still the
+      // one this session wrote; any other report on a closed binding remains
+      // unverified.
+      const closedHere = binding && session.closedContracts?.get(key)
+      const continuation = Boolean(closedHere) && closedHere.id === binding && state.healthRuns?.[binding]?.finished === closedHere.finished && typeof coverage_batch === 'string' && session.continuationBatches?.has(`${job}:${coverage_batch}`) === true
+      const unverifiedContext = session.reportContracts?.has(key) && !binding || binding && !continuation && !['awaiting_report', 'superseded'].includes(state.healthRuns?.[binding]?.status)
       const reportFacts = facts
       const inputs = facts?.inputs || state.healthRuns?.[inputId]?.inputs || runInputs(state, job)
       const reportId = inputId
@@ -240,38 +247,44 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       if (forgets.length) lines.push('## Proposed MEMORY.md removals (the owner runs these, or says no)', '', ...forgets.map((f) => `- \`${f}\``), '')
       if (message && (decision === 'hold' || muted)) lines.push(muted ? '## Muted message (pending; delivery resumes on unmute)' : '## Held message', '', `${message.subject}: ${message.body}`, '')
       const base = reportBase(d, job, job === 'goal-checkin' ? goal : null)
-      let rel = `${base}.md`
-      // Continue the day's counter across both name formats: the old
-      // "<base>-<n>.md" and the current "<base>~<n>.md". Starting at ~2 next to
-      // an existing dream-2.md would tie with it in the panel.
-      const dir = resolveWritable(home, dirname(rel), env)
-      const want = parseReportName(basename(rel))
+      // One report per job per day: each run puts its section on top of the
+      // day's newest generated report. Counters continue across both name
+      // formats, the old "<base>-<n>.md" and the current "<base>~<n>.md". An
+      // owner-edited or unmarked file is kept and a new "~<n>" file started.
+      const dir = resolveWritable(home, dirname(`${base}.md`), env)
+      const want = parseReportName(basename(`${base}.md`))
       let top = 0
+      let latest = null
       let names = []
       try {
         names = readdirSync(dir)
       } catch {}
       for (const f of names) {
         const r = parseReportName(f)
-        if (r && r.date === want.date && r.key === want.key) top = Math.max(top, r.n)
+        if (!r || r.date !== want.date || r.key !== want.key) continue
+        const rank = r.n * 2 + (/~\d+\.md$/.test(f) ? 1 : 0)
+        if (!latest || rank > latest.rank) latest = { file: f, rank }
+        top = Math.max(top, r.n)
       }
-      if (top > 0) rel = `${base}~${top + 1}.md`
-      for (let i = top + 2; existsSync(resolveWritable(home, rel, env)); i++) rel = `${base}~${i}.md`
-      session.runReports ||= new Map()
-      const priorReport = session.runReports.get(key)
-      if (priorReport && readText(join(home, priorReport.rel), null) === priorReport.text) rel = priorReport.rel
-      const previousText = rel === priorReport?.rel ? priorReport.text : ''
+      let rel = null
+      let previousText = ''
+      const latestBody = latest ? generatedReportBody(readText(resolveWritable(home, `${dirname(base)}/${latest.file}`, env), null)) : null
+      if (latestBody !== null) {
+        rel = `${dirname(base)}/${latest.file}`
+        previousText = latestBody
+      } else {
+        rel = top > 0 ? `${base}~${top + 1}.md` : `${base}.md`
+        for (let i = top + 2; existsSync(resolveWritable(home, rel, env)); i++) rel = `${base}~${i}.md`
+      }
       const manual = reportFacts?.automationRun && reportFacts.metrics?.force === true
       const silent = !manual && job === 'memory-upkeep' && status === 'ok' && no_change && (!verified || verified === 'no_change') && !message && !forgets.length
       if (silent) rel = null
       const saveReport = text => {
         if (!rel) return
-        const combined = previousText ? `${text}\n---\n\n${previousText}` : text
-        const saved = job === 'memory-upkeep' ? markedUpkeepReport(combined) : combined
-        writeInHome(home, rel, saved, env)
-        session.runReports.set(key, { rel, text: saved })
+        writeInHome(home, rel, markedReport(job, previousText ? `${text}\n---\n\n${previousText}` : text), env)
       }
       saveReport(lines.join('\n'))
+      let closedRun = null
       try {
         updateState(
           home,
@@ -350,6 +363,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
               }
               ownOutcome = healthStatus
             }
+            closedRun = binding && completed.id === binding ? { id: binding, finished: completed.finished } : null
             return pruneClosedGoalHealth({ ...next, ...(completed.id ? { healthRuns: retainHealthRuns({ ...next.healthRuns, [completed.id]: { ...completed, key } }) } : {}), health: live ? { ...(next.health || {}), [key]: completed } : s.health })
           },
           env,
@@ -362,6 +376,8 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
         throw err
       }
 
+      session.closedContracts ||= new Map()
+      if (closedRun) session.closedContracts.set(key, closedRun)
       const outcome = ownOutcome || jobHealth(home, key, null, env, now.getTime())?.status
       if (status === 'ok' && pendingCoverageState(readState(home, env), job)) saveReport(lines.join('\n').replace('- status: ok', `- status: ${outcome}`) + '\nUnread digest input remains for continuation.\n')
       if (status === 'ok' && coverage_batch) {

@@ -20,6 +20,10 @@ export function coverageTools({ home, env = process.env, session = {} }) {
           const detached = session.detachedCoverageJobs?.has(job) === true || session.sourceSignalResult?.job === job
           batch = prepareCoverage(home, job, { env, detached }).id
           session.selectedCoverage.set(job, batch)
+          // run_report accepts this batch as a continuation of the run whose
+          // report this session already committed.
+          session.continuationBatches ||= new Set()
+          session.continuationBatches.add(`${job}:${batch}`)
           if (detached) { session.ownedCoverage ||= new Set(); session.ownedCoverage.add(batch) }
         }
         const current = coverageBatch(home, job, batch, env)

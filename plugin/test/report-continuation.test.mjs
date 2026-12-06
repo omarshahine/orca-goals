@@ -1,0 +1,158 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { allTools } from '../lib/tools/index.mjs'
+import { runPrecheck } from '../lib/precheck.mjs'
+import { readState } from '../lib/state.mjs'
+import { fakeWorld, fakeOrca, BOT_ID } from './helpers.mjs'
+
+const now = new Date('2026-12-05T12:00:00Z')
+function world(text = 'Please remember the fixture decision.') {
+ const w = fakeWorld()
+ writeFileSync(join(w.home, 'bot.json'), JSON.stringify({ id: BOT_ID, name: w.bot, agent: 'copilot' }))
+ const chat = { id: 'fixture-chat', title: 'Home', lastActivityAt: now.getTime() - 1000 }
+ const automation = { id: 'dream-job', name: 'orca-goals: dream', bot: { botId: BOT_ID } }
+ const orca = fakeOrca({ chats: [chat], automations: [automation] })
+ orca.state.reads[chat.id] = { entries: [{ kind: 'message', role: 'user', text }] }
+ const tools = (env = {}, session = {}, clock = () => now) => Object.fromEntries(allTools({ ...w, orca, env: { ...w.env, ...env }, session, clock }).map(t => [t.name, t.handler]))
+ return { ...w, orca, automation, tools }
+}
+function consume(t, batch) {
+ for (const c of batch.chunks) { t.digest_read({ job: 'dream', batch: batch.id, chunk: c.id }); t.digest_consume({ job: 'dream', batch: batch.id, chunk: c.id }) }
+}
+async function scheduledRun(w, session = 'fixture-session') {
+ const checked = await runPrecheck({ ...w, job: 'dream', now })
+ w.orca.automationRuns = async () => [{ id: 'scheduled', automationId: w.automation.id, trigger: 'scheduled', status: 'dispatched', chatSessionId: session, precheckResult: { stdout: JSON.stringify({ precheck: checked.precheck }) } }]
+ const t = w.tools({ ORCA_AGENT_SESSION_ID: session })
+ const context = await t.run_context({ job: 'dream' })
+ assert.equal(context.warning, undefined)
+ return { t, id: context.precheck_id }
+}
+const reports = w => readdirSync(join(w.home, 'mind/reports')).filter(f => f.includes('-dream')).sort()
+
+test('a bound multi-batch run keeps verified health on its continuation report', async () => {
+ const w = world('A synthetic decision with context. '.repeat(4000))
+ const { t, id } = await scheduledRun(w)
+ const first = t.digest_read({ job: 'dream' })
+ consume(t, first)
+ const one = t.run_report({ job: 'dream', status: 'ok', no_change: true, coverage_batch: first.id, summary: 'Processed the first batch.' })
+ assert.equal(one.status, 'unread_backlog')
+ const next = t.digest_read({ job: 'dream', batch: first.id, next: true })
+ assert.ok(next.chunks.length)
+ consume(t, next)
+ const two = t.run_report({ job: 'dream', status: 'ok', no_change: true, coverage_batch: next.id, summary: 'Processed the continuation batch.' })
+ assert.notEqual(two.status, 'unverified')
+ const state = readState(w.home, w.env)
+ assert.notEqual(state.healthRuns[id].status, 'unverified')
+ assert.equal(state.health.dream.id, id)
+ assert.equal(two.report, one.report, 'continuation shares the run report')
+})
+
+test('a session that did not close a binding still reports unverified', async () => {
+ const w = world()
+ const { t, id } = await scheduledRun(w)
+ const batch = t.digest_read({ job: 'dream' })
+ consume(t, batch)
+ t.run_report({ job: 'dream', status: 'ok', no_change: true, coverage_batch: batch.id, summary: 'Processed the batch.' })
+ // A second session bound to the same invocation never reported it.
+ const other = w.tools({ ORCA_AGENT_SESSION_ID: 'fixture-session' }, { reportContracts: new Map([['dream', id]]) })
+ assert.equal(other.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Late duplicate.' }).status, 'unverified')
+})
+
+const unbound = (w, clock = () => now) => w.tools({}, {}, clock)
+const read = (w, rel) => readFileSync(join(w.home, rel), 'utf8')
+
+test('separate runs on one day share the day report, newest run first', () => {
+ const w = world()
+ const first = unbound(w).run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'First run of the day.' })
+ const second = unbound(w, () => new Date(now.getTime() + 3600000)).run_report({ job: 'dream', status: 'failed', summary: 'Second run of the day.' })
+ assert.equal(first.report, 'mind/reports/2026-12-05-dream.md')
+ assert.equal(second.report, first.report)
+ assert.deepEqual(reports(w), ['2026-12-05-dream.md'])
+ const text = read(w, first.report)
+ assert.ok(text.indexOf('Second run of the day.') < text.indexOf('First run of the day.'))
+ assert.equal(text.match(/<!-- orca-goals /g).length, 1, 'one generated marker at the top')
+ assert.match(text, /^<!-- orca-goals report sha256:[a-f0-9]{64} -->\n# dream run 2026-12-05\n\n- status: failed/)
+})
+
+test('an owner-edited or unmarked day report is kept and a new file started', () => {
+ const w = world()
+ const { report } = unbound(w).run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Generated run.' })
+ writeFileSync(join(w.home, report), read(w, report) + '\nOwner note.\n')
+ const next = unbound(w).run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Later run.' })
+ assert.equal(next.report, 'mind/reports/2026-12-05-dream~2.md')
+ assert.match(read(w, report), /Owner note\./)
+ assert.doesNotMatch(read(w, next.report), /Generated run\.|Owner note/)
+ // A legacy report written before markers is never extended either.
+ writeFileSync(join(w.home, 'mind/reports/2026-12-05-dream~3.md'), '# dream run 2026-12-05\n\n- status: ok\n')
+ assert.equal(unbound(w).run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'After legacy.' }).report, 'mind/reports/2026-12-05-dream~4.md')
+ assert.equal(read(w, 'mind/reports/2026-12-05-dream~3.md'), '# dream run 2026-12-05\n\n- status: ok\n')
+})
+
+test('a long session that crosses midnight starts the next day report', () => {
+ const w = world()
+ let clock = now
+ const t = w.tools({}, {}, () => clock)
+ assert.equal(t.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Before midnight.' }).report, 'mind/reports/2026-12-05-dream.md')
+ clock = new Date(now.getTime() + 86400000)
+ const next = t.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'After midnight.' })
+ assert.equal(next.report, 'mind/reports/2026-12-06-dream.md')
+ assert.doesNotMatch(read(w, next.report), /Before midnight/)
+})
+
+test('memory upkeep keeps one verifiable upkeep marker across the day', async () => {
+ const { generatedReportBody } = await import('../lib/reports.mjs')
+ const w = world()
+ const first = unbound(w).run_report({ job: 'memory-upkeep', status: 'failed', summary: 'Upkeep failed once.' })
+ const second = unbound(w).run_report({ job: 'memory-upkeep', status: 'failed', summary: 'Upkeep failed again.' })
+ assert.equal(second.report, first.report)
+ const text = read(w, first.report)
+ assert.equal(text.match(/<!-- orca-goals /g).length, 1)
+ assert.match(text, /^<!-- orca-goals upkeep sha256:/)
+ assert.ok(generatedReportBody(text))
+})
+
+test('generated reports are not offered as legacy upkeep reports', async () => {
+ const { legacyUpkeep } = await import('../scripts/legacy-upkeep.mjs')
+ const w = world()
+ unbound(w).run_report({ job: 'relationships', status: 'failed', summary: 'Relationships failed.' })
+ writeFileSync(join(w.home, 'mind/reports/2026-12-01-relationships.md'), '# relationships run\n')
+ assert.deepEqual(legacyUpkeep(w.home, null, w.env).map(c => c.rel), ['mind/reports/2026-12-01-relationships.md'])
+})
+
+test('the work ledger reads every run section of a day report', async () => {
+ const { collectWork } = await import('../lib/work.mjs')
+ const w = world()
+ const section = (summary, finished) => `# goal-checkin fixture-goal run 2026-12-05\n\n- status: ok\n- no_change: false\n- finished: ${finished}\n- message: none\n\n## Summary\n\n${summary}\n`
+ mkdirSync(join(w.home, 'mind/reports'), { recursive: true })
+ writeFileSync(join(w.home, 'mind/reports/2026-12-05-goal-checkin--fixture-goal.md'), `${section('Published the second chapter.', '2026-12-05T11:00:00.000Z')}\n---\n\n${section('Drafted the first outline.', '2026-12-05T10:00:00.000Z')}`)
+ collectWork(w.home, [], w.env, now)
+ const summaries = Object.values(readState(w.home, w.env).workEvidence).map(e => e.summary).join(' | ')
+ assert.match(summaries, /first outline/)
+ assert.match(summaries, /second chapter/)
+})
+
+test('guarded Run now for inbox delivery with nothing due holds and succeeds', async () => {
+ const { main } = await import('../scripts/run-now.mjs')
+ const w = world()
+ const orca = fakeOrca({ automations: [{ id: 'delivery', name: 'orca-goals: inbox-delivery', bot: { botId: BOT_ID } }] })
+ orca.automationRuns = async () => []
+ let dispatched = false
+ orca.runAutomation = async () => { dispatched = true; return {} }
+ let output
+ await main(['--bot', w.bot, '--job', 'inbox-delivery'], { orca, env: w.env, output: value => { output = JSON.parse(value) } })
+ assert.deepEqual(output, { started: null, result: 'nothing_to_deliver', reason: 'no deliverable owner decisions in this window' })
+ assert.equal(dispatched, false)
+ assert.deepEqual(readState(w.home, w.env).manualDispatches, {})
+ // Other refusals still fail.
+ await assert.rejects(main(['--bot', w.bot, '--job', 'dream'], { orca, env: w.env, output: () => {} }), /no orca-goals: dream automation/)
+})
+
+test('guarded Run now names the trigger of the run already in flight', async () => {
+ const { main } = await import('../scripts/run-now.mjs')
+ const w = world()
+ const orca = fakeOrca({ automations: [{ id: 'job', name: 'orca-goals: dream', bot: { botId: BOT_ID } }] })
+ orca.automationRuns = async () => [{ id: 'active', trigger: 'scheduled', status: 'dispatched' }]
+ await assert.rejects(main(['--bot', w.bot, '--job', 'dream'], { orca, env: w.env }), /scheduled run active is already in flight/)
+})
