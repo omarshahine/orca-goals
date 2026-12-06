@@ -2,6 +2,15 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { githubActions } from '../lib/github-actions.mjs'
 
+test('refused redirects are definitive and never reach a redirected target', async () => {
+  const previous = globalThis.fetch; const calls = []
+  globalThis.fetch = async (url, options) => { calls.push({ url, options }); return new Response(null, { status: 301, headers: { location: 'https://api.github.com/repos/example/renamed/issues/1/comments' } }) }
+  try {
+    await assert.rejects(githubActions({ GH_TOKEN: 'synthetic-token' }).request('POST', 'repos/example/project/issues/1/comments', { body: 'Example' }), err => err.definitive === true && err.status === 301)
+    assert.equal(calls.length, 1); assert.equal(calls[0].options.redirect, 'manual')
+  } finally { globalThis.fetch = previous }
+})
+
 test('GitHub transport pins its credential snapshot, refuses redirects and paginates only its endpoint', async () => {
   const previous = globalThis.fetch
   const environment = { GH_TOKEN: 'synthetic-token' }
@@ -16,7 +25,7 @@ test('GitHub transport pins its credential snapshot, refuses redirects and pagin
   try {
     const client = await provider.forAccount('fixture-owner')
     assert.deepEqual(await client.request('GET', 'repos/example/project/issues/12/comments', null, true), [{ id: 1 }, { id: 2 }])
-    assert.ok(calls.every(call => call.headers.Authorization === 'Bearer synthetic-token' && call.redirect === 'error'))
+    assert.ok(calls.every(call => call.headers.Authorization === 'Bearer synthetic-token' && call.redirect === 'manual'))
     globalThis.fetch = async () => new Response('[]', { headers: { link: '<https://other.example/collect>; rel="next"' } })
     await assert.rejects(client.request('GET', 'repos/example/project/issues/12/comments', null, true), /approved endpoint/)
   } finally { globalThis.fetch = previous }

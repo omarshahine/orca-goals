@@ -22,6 +22,13 @@ function lead(w) {
  return enqueueLead(w.home, value, w.env, now)
 }
 function report(w, goal, message) { return w.t.run_report({ job: 'goal-checkin', goal, status: 'blocked', summary: 'Waiting for cited evidence.', message }) }
+test('legacy global leads do not get a muted heading from an old goal reference', async () => {
+ const w = await world(); const entry = lead(w)
+ updateState(w.home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], goal: 'first' } }, goals: { ...s.goals, first: { ...s.goals.first, muted: true } } }), w.env)
+ const result = report(w, 'first', { kind: 'lead', lead_id: 'example', subject: 'Global lead', body: 'Shared evidence.' })
+ assert.equal(result.delivery_muted, undefined)
+ assert.doesNotMatch(readFileSync(join(w.home, result.report), 'utf8'), /Muted message|own suggestion muted/)
+})
 for (const kind of ['lead', 'proposal']) test(`a shared ${kind} citation saves both goal reports without retargeting its ask`, async () => {
  const w = await world()
  if (kind === 'lead') lead(w)
@@ -78,7 +85,7 @@ test('closing a goal never changes its referenced global lead or posted ask', as
  report(w, 'first', { kind: 'lead', lead_id: 'example', subject: 'A lead', body: 'Evidence.' })
  const delivered = await deliverInbox({ ...w, now, token: readState(w.home, w.env).deliveryReservation.token })
  await withApproval(() => w.t.goal_close({ slug: 'first', reason: 'Stopped.' }), w.orca, 1, '2026-12-05T10:01:00')
- assert.equal(readPanelLeads(w.home, w.env, now)[0].closedGoal, null)
+ assert.equal(readPanelLeads(w.home, w.env, now)[0].closedGoal, undefined)
  assert.equal(readState(w.home, w.env).inbox[entry.id].goal, undefined)
  const answer = w.orca.comment(delivered.item, 'Yes', { at: '2026-12-05T10:02:00' }); answer.data.answers = delivered.askEvent
  assert.equal((await resolveDecision({ ...w, id: entry.id, now })).status, 'confirmed')
@@ -90,6 +97,6 @@ test('mute does not allow an old Yes to approve a changed lead', async () => {
  await withApproval(() => w.t.goal_control({ slug: 'first', action: 'mute' }), w.orca, 1, '2026-12-05T10:01:00')
  updateState(w.home, s => ({ ...s, leads: { ...s.leads, example: { ...s.leads.example, statement: 'Changed suggestion.' } } }), w.env)
  const answer = w.orca.comment(delivered.item, 'Yes', { at: '2026-12-05T10:02:00' }); answer.data.answers = delivered.askEvent
- await assert.rejects(resolveDecision({ ...w, id: entry.id, now }), /suggestion changed/)
+ assert.equal((await resolveDecision({ ...w, id: entry.id, now })).status, 'stale')
  assert.equal(readState(w.home, w.env).leads.example.status, 'open')
 })

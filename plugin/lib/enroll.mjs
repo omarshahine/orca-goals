@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node
 import { dirname, join, relative } from 'node:path'
 import { atomicWriteAbs, botAgentOf, ensureDirIn, readJson, readText, removeInHome, writeInHome } from './files.mjs'
 import { writeMirrors } from './mirror.mjs'
-import { CHECKIN_JOB, DEFAULTS, LAUNCH_SETTING_KEYS, SYSTEM_JOBS, WEEKDAYS, checkinName, checkinSpec, createArgs, findJob, jobSpec, launchFor, parseAgentModels, reconcileJob, rrule, stableNode } from './jobs.mjs'
+import { CHECKIN_JOB, DEFAULTS, LAUNCH_SETTING_KEYS, SYSTEM_JOBS, WEEKDAYS, checkinName, checkinSpec, createArgs, findJob, jobSpec, launchFor, launchOf, parseAgentModels, reconcileJob, rrule, stableNode } from './jobs.mjs'
 import { commandLine } from './orca.mjs'
 import { HOST, commandString, pathFor } from './platform.mjs'
 import { JOB_PREFIX, MCP_NAME, botHome, jobName, localDate, userCorePath } from './paths.mjs'
@@ -13,7 +13,7 @@ import { emptyState, readState, updateState, writeState } from './state.mjs'
 import { runPrecheck } from './precheck.mjs'
 import { goalItems, listGoals } from './tools/goals.mjs'
 
-export { DEFAULTS, WEEKDAYS, createArgs, launchFor, parseAgentModels, rrule, stableNode }
+export { DEFAULTS, WEEKDAYS, createArgs, launchFor, launchOf, parseAgentModels, rrule, stableNode }
 
 export const DIRS = ['dreams/alignment', 'goals', 'cron.d', 'proposals/soul', 'proposals/skills', 'proposals/user-core', 'mind/bin', 'mind/lib', 'mind/jobs', 'mind/digest', 'mind/logs', 'mind/reports']
 
@@ -263,7 +263,15 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
           break
         }
         if (found.length) {
-          if (s.job === 'inbox-delivery') rememberDeliveryTrigger(home, found[0].rrule, env)
+          const value = flag => s.args.includes(flag) ? s.args[s.args.indexOf(flag) + 1] : null
+          const spec = { ...s.spec, name, rrule: value('--trigger'), prompt: value('--prompt'), precheck: value('--precheck'), item: value('--item') ? Number(value('--item')) : null }
+          const steps = reconcileJob({ bot, botId: p.botId, automations: found, job: s.job, spec, applied: readState(home, env).jobSettings?.[s.job], paused: readState(home, env).paused, previousRequest: readState(home, env).jobLaunchRequests?.[s.job] })
+          if (steps.some(step => step.kind === 'duplicate-automation')) throw new Error('duplicate automations need reconciliation')
+          for (const step of steps) if (step.args) await orca.call(step.args)
+          const live = launchOf(found[0], readState(home, env).jobSettings?.[s.job])
+          const reconciled = steps.findLast(step => step.spec)?.spec || { agent: live.agent || spec.agent || null, model: live.model, effort: live.effort }
+          updateState(home, st => ({ ...st, jobSettings: { ...st.jobSettings, [s.job]: reconciled }, jobLaunchRequests: { ...st.jobLaunchRequests, [s.job]: s.spec } }), env)
+          if (s.job === 'inbox-delivery') rememberDeliveryTrigger(home, spec.rrule, env)
           if (key) updateState(home, st => ({ ...st, [key]: { ...st[key], automationSeen: true, creating: false } }), env)
           break
         }
@@ -287,8 +295,10 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
         break
       case 'add-mcp':
       case 'remove-mcp':
-      case 'remove-automation':
         await orca.call(s.args)
+        break
+      case 'remove-automation':
+        if ((await orca.listAutomations()).some(a => a.id === s.args[2])) await orca.call(s.args)
         break
       case 'record-memory-seen':
       case 'record-relationships-seen':

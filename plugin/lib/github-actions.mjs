@@ -41,8 +41,12 @@ export function githubActions(environment = process.env) {
           if (url.pathname !== `/repositories/${repositoryId}${repository[2]}`) throw new Error('GitHub pagination left the approved repository endpoint')
         }
         let response
-        try { response = await fetch(url, { method, redirect: 'error', signal: deadline, headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'User-Agent': 'orca-goals', 'X-GitHub-Api-Version': '2022-11-28', ...(body ? { 'Content-Type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) }) }
+        try { response = await fetch(url, { method, redirect: 'manual', signal: deadline, headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'User-Agent': 'orca-goals', 'X-GitHub-Api-Version': '2022-11-28', ...(body ? { 'Content-Type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) }) }
         catch { throw new Error(`GitHub ${method} request failed; verify the approved account and inspect uncertain writes`) }
+        if ([301, 302, 303, 307, 308].includes(response.status)) {
+          await response.body?.cancel().catch(() => {})
+          throw Object.assign(new Error('GitHub redirect refused; no request reached the redirected target'), { status: response.status, definitive: true })
+        }
         let text = ''; const decoder = new TextDecoder()
         if (response.body) for await (const part of response.body) {
           bytes += part.byteLength

@@ -13,6 +13,37 @@ import { HOST, fsOps } from '../lib/platform.mjs'
 import { BOT_ID, fakeWorld, fakeOrca, fakeSession } from './helpers.mjs'
 const now = new Date('2026-12-04T10:00:00')
 const plan = () => ({ title: 'Review example issues', kind: 'project', request: 'Check my assigned issues every day and figure out the next steps.', action: 'Read assigned issues and prepare a short next-action plan.', scope: 'Assigned issues in example/project; do not post comments or change assignments.', cadence: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0', done_means: 'A concise triage summary with an actionable next step for each issue.', stop_condition: 'Stop when the owner cancels or the project is archived.', evidence: ['[chat:example 2026-12-04] The owner requested daily triage.'] })
+
+test('closed objectives can restart under a fresh identity and duplicate candidates are marked', async () => {
+  const w = world(); const first = w.t.goal_capture(plan())
+  assert.equal(w.t.goal_capture(plan()).existing, true)
+  updateState(w.home, s => ({ ...s, goals: { ...s.goals, [first.plan.slug]: { title: first.plan.title, status: 'closed', item: 1 } }, goalSetups: { ...s.goalSetups, [first.id]: { ...s.goalSetups[first.id], status: 'approved' } } }), w.env)
+  const second = w.t.goal_capture(plan())
+  assert.notEqual(second.id, first.id); assert.notEqual(second.plan.slug, first.plan.slug)
+  assert.equal((await w.t.goal_setup_status()).setups.find(r => r.id === first.id).status, 'stopped')
+})
+
+test('a missing folder cannot consume resume approval or lose the paused state', async () => {
+  const w = world()
+  updateState(w.home, s => ({ ...s, goals: { missing: { status: 'paused', title: 'Missing goal', files: true, item: 1, checkin: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0' } } }), w.env)
+  await assert.rejects(w.t.goal_control({ slug: 'missing', action: 'resume' }), /folder is missing/)
+  assert.equal(readState(w.home, w.env).goals.missing.status, 'paused')
+})
+
+test('resuming file setup cleans old staging files but keeps fresh and unrelated files', async () => {
+  const { writeFileSync, utimesSync } = await import('node:fs')
+  const w = world(); const { candidate } = await approved(w)
+  const link = fsOps.link
+  fsOps.link = (from, to) => { if (String(to).endsWith('GOAL.md')) throw new Error('Synthetic file interruption'); return link(from, to) }
+  try { await assert.rejects(w.t.goal_setup({ id: candidate.id }), /Synthetic file interruption/) } finally { fsOps.link = link }
+  const dir = join(w.home, 'goals', candidate.plan.slug)
+  for (const name of ['GOAL.md.staging-999-0', 'GOAL.md.staging-999-1', 'owner-staging-notes']) writeFileSync(join(dir, name), 'Synthetic staging data')
+  utimesSync(join(dir, 'GOAL.md.staging-999-0'), new Date('2026-12-01'), new Date('2026-12-01'))
+  await w.t.goal_setup({ id: candidate.id })
+  assert.equal(existsSync(join(dir, 'GOAL.md.staging-999-0')), false)
+  assert.equal(existsSync(join(dir, 'GOAL.md.staging-999-1')), true)
+  assert.equal(existsSync(join(dir, 'owner-staging-notes')), true)
+})
 function world() {
   const w = fakeWorld()
   const chat = fakeSession(w)

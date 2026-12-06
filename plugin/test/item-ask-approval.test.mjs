@@ -20,6 +20,25 @@ function postAsk(w) {
   return ask
 }
 
+test('the latest bound owner answer supersedes Not now, regardless of event order', async () => {
+  const w = await setup(); const ask = postAsk(w)
+  const deferred = w.orca.comment(12, 'Not now', { at: '2026-12-04T10:02:00' }); deferred.data.answers = ask.id
+  assert.equal((await w.tools.goal_create(w.args)).needs_approval, true)
+  const approved = w.orca.comment(12, 'Approve', { at: '2026-12-04T10:03:00' }); approved.data.answers = ask.id
+  assert.ok((await w.tools.goal_create(w.args)).created)
+})
+
+test('approval scans more than fifty event pages, but refuses repeated cursors', async () => {
+  const { itemEvents } = await import('../lib/approval.mjs')
+  const cli = { itemShow: async (_item, after) => {
+    const page = after ? Number(after) : 0
+    return { item: { number: 1 }, events: [{ id: String(page) }], nextCursor: page < 60 ? String(page + 1) : null }
+  } }
+  assert.equal((await itemEvents(cli, 1)).length, 61)
+  cli.itemShow = async () => ({ item: {}, events: [], nextCursor: 'same' })
+  await assert.rejects(itemEvents(cli, 1), /pagination repeated/)
+})
+
 test('gated tools return an item ask with buttons and accept its owner-bound answer', async () => {
   const w = await setup()
   assert.match(w.first.command, /bot item set 12 --status needs-you/)

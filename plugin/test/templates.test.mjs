@@ -8,6 +8,14 @@ const read = (p) => readFileSync(new URL(`../templates/${p}`, import.meta.url), 
 const dreamNames = dreamTools({ bot: 'X', home: '/nonexistent' }).map((t) => t.name)
 const serverNames = allTools({ bot: 'X', home: '/nonexistent' }).map((t) => t.name)
 
+test('standing-goal guardrails precede the terminal NO_REPLY instruction in every applicable job', () => {
+  for (const job of ['dream', 'study', 'goal-checkin', 'skill-review', 'inbox-delivery']) {
+    const text = read(`jobs/${job}.md`)
+    const guard = text.indexOf('Standing-goal setup and control')
+    assert.ok(guard >= 0 && guard < text.indexOf('NO_REPLY'), job)
+  }
+})
+
 test('every job requires schema discovery and provides a minimal argument example', () => {
   for (const job of ['dream', 'study', 'goal-checkin', 'skill-review', 'inbox-delivery']) {
     const text = read(`jobs/${job}.md`)
