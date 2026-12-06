@@ -75,7 +75,7 @@ export function isOwnRun(title) {
   return typeof title === 'string' && title.startsWith(JOB_PREFIX)
 }
 
-// Recovery only needs existence, never transcript contents.
+// Inventory filenames first; collectors inspect only their selected candidates.
 export function transcriptIds(home, env = process.env) {
   try { return readdirSync(claudeProjectDir(home, env)).filter(f => f.endsWith('.jsonl')).map(f => f.slice(0, -6)) } catch { return [] }
 }
@@ -84,7 +84,7 @@ export function collect(home, sinceMs, env = process.env, options = {}) {
   const dir = claudeProjectDir(home, env)
   let files = []
   try {
-    files = readdirSync(dir).filter((f) => f.endsWith('.jsonl'))
+    files = transcriptIds(home, env).filter(id => !options.sessionIds || options.sessionIds.has(id)).map(id => `${id}.jsonl`)
   } catch {
     return []
   }

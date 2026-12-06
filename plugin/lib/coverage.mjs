@@ -385,6 +385,8 @@ export function compactConsumedDigest(home, job, batchId, env = process.env) {
   if (batch.backlog.characters) lines.push(`At collection: ${batch.backlog.characters} unread characters remained for continuation.`)
   const compact = lines.join('\n') + '\n'
   if (Buffer.byteLength(compact) >= Buffer.byteLength(text)) return false
+  const current = readText(join(home, rel), null)
+  if (current === null || digest(current) !== hash) return false
   writeInHome(home, rel, compact, env)
   return true
 }

@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { discoverNativeMemory, publishMemory } from './memory.mjs'
 import { collectWork } from './work.mjs'
 import { cadenceCompleted, cadenceOccurrence } from './cadence.mjs'
-import { collect, transcriptIds, collectFromOrca, readBudget, readConcurrency, prune, automationOf, humanInRun } from './digest.mjs'
+import { collect, collectFromOrca, readBudget, readConcurrency, prune, automationOf, humanInRun } from './digest.mjs'
 import { appendInHome, botAgentOf, readJson, readText, writeInHome } from './files.mjs'
 import { hasPendingCoverage, maintainCoverage, writeCoverageDigest, cachedSession, acknowledgeStudyContext } from './coverage.mjs'
 import { writeMirrors } from './mirror.mjs'
@@ -175,10 +175,12 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   const agent = botAgentOf(home) || 'claude'
   // Recovery can force a reread only while its source still exists.
   if (Object.keys(state.coverage?.recovery || {}).length) {
-    const liveChats = new Set(agent === 'claude' ? transcriptIds(home, env) : chats.map(c => c.id))
+    const candidates = new Set(Object.values(state.coverage.recovery).filter(g => !g.onlyJob || g.onlyJob === job).map(g => g.chat))
+    const liveChats = new Set(agent === 'claude' ? collect(home, 0, env, { sessionIds: candidates, includeHumanFollowups: true, includeWorkOutcomes: job === 'skill-review', includeToolOutcomes: job === 'skill-review', automations }).map(c => c.id) : chats.map(c => c.id))
     updateState(home, s => {
      const lost = []
      const recovery = Object.fromEntries(Object.entries(s.coverage?.recovery || {}).filter(([, g]) => {
+      if (g.onlyJob && g.onlyJob !== job) return true
       let exists
       if (g.reference?.startsWith('digest:backfill-')) {
        const name = g.reference.slice('digest:backfill-'.length)

@@ -160,7 +160,7 @@ test('Study cannot report healthy success while active research goals remain unr
  const batch = w.t.research_begin({}); w.t.research_write(result(batch.batch, 'goal-0'))
  w.t.run_report({ job: 'study', status: 'ok', no_change: true, summary: 'One goal reviewed.' })
  assert.equal(readState(w.home, w.env).health.study.metrics.researchRemaining, 0)
- assert.notEqual(readState(w.home, w.env).health.study.status, 'unread_backlog')
+ assert.equal(readState(w.home, w.env).health.study.status, 'no_change')
  await runPrecheck({ ...w, orca: w.orca, job: 'study', now, force: true })
  w.t.study_write({ goals: [] })
  assert.doesNotThrow(() => w.t.run_report({ job: 'study', status: 'ok', summary: 'Manual learning update; research was already reviewed today.' }))
@@ -234,8 +234,28 @@ test('a large queue records explicit deferrals and a new session starts with uns
  const report = w.t.run_report({ job: 'study', status: 'ok', no_change: true, summary: 'Bounded review finished; later goals deferred.' })
  assert.equal(readState(w.home, w.env).health.study.status, 'unread_backlog')
  assert.equal(readState(w.home, w.env).health.study.metrics.researchRemaining, 5)
+ assert.equal(readState(w.home, w.env).health.study.metrics.researchBudgetDeferred, 5)
  assert.equal((readFileSync(join(w.home, report.report), 'utf8').match(/: deferred:/g) || []).length, 5)
  assert.ok(w.tools().research_begin({}).goals.every(g => !seen.has(g.slug)))
+})
+test('earlier sessions and quiet reuse cannot spend this session research budget', async () => {
+ const { reuseResearch } = await import('../lib/research.mjs')
+ for (const reused of [false,true]) {
+  const w=world(25)
+  for(let round=0;round<4;round++) {
+   const b=w.t.research_begin({})
+   for(const g of b.goals)w.t.research_write({batch:b.batch,slug:g.slug,status:'no_change',summary:'Reviewed local evidence.'})
+  }
+  const time=reused ? new Date('2026-12-06T03:00:00') : now
+  if(reused)await reuseResearch(w.home,w.env,time)
+  const t=w.tools(()=>time)
+  t.run_report({job:'study',status:'ok',no_change:true,summary:'Skipped the remaining due goals.'})
+  const health=readState(w.home,w.env).health.study
+  assert.equal(health.metrics.researchReviewed,20)
+  assert.equal(health.metrics.researchRemaining,5)
+  assert.equal(health.metrics.researchBudgetDeferred,0)
+  assert.equal(health.status,'unverified')
+ }
 })
 test('overlapping research writers and expired sessions cannot replace a later outcome', () => {
  const w = world(1); const first = w.t.research_begin({})
