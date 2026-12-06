@@ -519,3 +519,35 @@ test('disabling research cancels durable probes without another provider read',a
  await reuseResearch(w.home,w.env,now,{bot:w.bot,orca:{call:async()=>{throw new Error('disabled probe read')}}})
  assert.deepEqual(readState(w.home,w.env).research.probes,{})
 })
+
+test('a nightly rate-limited probe expires from admission and exposes its source gap',async()=>{
+ const {runPrecheck}=await import('../lib/precheck.mjs');const {jobHealth}=await import('../lib/health.mjs')
+ const {researchProgress,RESEARCH_PROBE_MAX_AGE}=await import('../lib/research.mjs')
+ const w=world(1);const file=join(w.home,'goals/goal-0/GOAL.md')
+ writeFileSync(file,readFileSync(file,'utf8').replace('kind: learning','kind: project'))
+ scope(w,'gmail','gmail:thread:fixture','fixture@example.com')
+ const b=w.t.research_begin({});w.t.research_write({batch:b.batch,slug:'goal-0',status:'blocked',summary:'Source is not available yet.'})
+ let reads=0
+ w.orca.call=async args=>{
+  if(args.join(' ')==='bot connectors')return {bot:w.bot,services:[{source:'google',signedIn:true,actsAs:'owner'}]}
+  reads++;throw Object.assign(new Error('Synthetic provider limit'),{code:'rate_limited'})
+ }
+ const start=new Date('2026-12-06T03:00:00')
+ for(let night=0;night<30;night++){
+  const time=new Date(start.getTime()+night*86400000)
+  assert.equal((await runPrecheck({...w,job:'study',now:time})).run,false)
+  const probe=readState(w.home,w.env).research.probes['goal-0']
+  assert.equal(probe.at,start.getTime(),'nightly visits cannot renew admission')
+  assert.equal(probe.chains[0].nextCursor,0)
+ }
+ const before=reads;const expired=new Date(start.getTime()+RESEARCH_PROBE_MAX_AGE)
+ const result=await runPrecheck({...w,job:'study',now:expired})
+ assert.equal(result.run,true,'an expired cursor must stop suppressing scheduled research')
+ assert.equal(reads,before,'expiry does not start another provider read')
+ const state=readState(w.home,w.env)
+ assert.equal(state.research.probes['goal-0'].expired,true)
+ assert.notEqual(state.research.records['goal-0'].day,'2027-01-05','expiry is not coverage')
+ assert.match(jobHealth(w.home,'study',null,w.env,expired.getTime()).reason,/probe expired.*coverage/)
+ assert.equal(researchProgress(w.home,w.env,expired).blocked,1)
+ assert.match(researchProgress(w.home,w.env,expired).outcomes[0].reason,/probe expired/)
+})

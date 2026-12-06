@@ -12,6 +12,9 @@ import { archiveProjection } from './projection.mjs'
 import { createSourceReader } from './sources.mjs'
 import { listGoals } from './tools/goals.mjs'
 export const researchHash = value => createHash('sha256').update(JSON.stringify(value) ?? 'undefined').digest('hex')
+export const RESEARCH_PROBE_MAX_AGE = 30 * 86400000
+const probeExpired = (probe, now) => probe?.expired || now - probe?.at >= RESEARCH_PROBE_MAX_AGE
+const probeGap = 'Connected research source probe expired after 30 days without complete coverage; research remains due. Report the source gap or retry the selected source.'
 const ledger = s => { const r = s.research || { schema: 1, records: {} }; if (r.schema !== 1) throw new Error('unsupported research schema'); return r }
 export function researchSources(doc) {
  try {
@@ -182,8 +185,8 @@ export function researchProgress(home, env = process.env, now = new Date(), stat
  const r = ledger(state); const day = localDate(now); const goals = researchGoals(home, env)
  const current = goals.map(g => r.records[g.slug]).filter((record, index) => record?.day === day && record.inputHash === goals[index].inputHash && record.notesHash === goals[index].notesHash && record.status !== 'deferred' && !record.pending)
  const due = goals.length - current.length
- const blocked = goals.filter(g => { const record = r.records[g.slug]; return record?.recoveryError || record?.day === day && (record.status === 'blocked' || record.result?.warnings?.length) }).length
- const outcomes = goals.map(g => { const old = r.records[g.slug]; const covered = old?.day === day && old.inputHash === g.inputHash && old.notesHash === g.notesHash && !old.pending && old.status !== 'deferred'; return { slug: g.slug, status: covered ? old.status : 'deferred', reason: old?.recoveryError || (covered || old?.day === day && old.status === 'deferred' ? old.summary : 'Awaiting a fair bounded research batch.') } })
+ const blocked = goals.filter(g => { const record = r.records[g.slug]; return r.probes?.[g.slug]?.expired || record?.recoveryError || record?.day === day && (record.status === 'blocked' || record.result?.warnings?.length) }).length
+ const outcomes = goals.map(g => { const old = r.records[g.slug]; const covered = old?.day === day && old.inputHash === g.inputHash && old.notesHash === g.notesHash && !old.pending && old.status !== 'deferred'; return { slug: g.slug, status: covered ? old.status : 'deferred', reason: r.probes?.[g.slug]?.expired ? r.probes[g.slug].reason : old?.recoveryError || (covered || old?.day === day && old.status === 'deferred' ? old.summary : 'Awaiting a fair bounded research batch.') } })
  return { outcomes, expected: r.expectedDay === day && goals.length > 0, active: goals.length, reviewed: current.length, remaining: due, blocked, reason: `${current.length}/${goals.length} active goals researched; ${due} still due; ${blocked} blocked or publication-conflicted.` }
 }
 
@@ -229,7 +232,11 @@ export async function reuseResearch(home, env, now, { bot, orca, clock = Date.no
     const binding = researchHash([bot, g.inputHash, g.notesHash, g.sources, old.id, old.sourceFingerprints])
     const saved = initial.probes?.[g.slug]
     let chain = saved?.binding === binding ? saved.chains?.[index] || null : null, characters = 0, records = 0
-    pending[g.slug] ||= { binding, inputHash: g.inputHash, notesHash: g.notesHash, chains: {}, at: now.getTime() }
+    pending[g.slug] ||= { binding, inputHash: g.inputHash, notesHash: g.notesHash, chains: {}, at: saved?.binding === binding ? saved.at : now.getTime() }
+    if (saved?.binding === binding && probeExpired(saved, now.getTime())) {
+     pending[g.slug] = { ...pending[g.slug], expired: true, reason: probeGap }
+     break
+    }
     if (chain?.done) { probes[g.slug][index] = chain.fingerprint; pending[g.slug].chains[index] = chain; continue }
     if (chain?.nextCursor == null) chain = null
     do {
@@ -270,7 +277,7 @@ export async function reuseResearch(home, env, now, { bot, orca, clock = Date.no
   const retained = { ...r.probes, ...pending }
   for (const [slug, probe] of Object.entries(retained)) {
    const g = currentGoals.find(g => g.slug === slug), old = records[slug]
-   if (!g || probe.binding !== researchHash([bot, g.inputHash, g.notesHash, g.sources, old?.id, old?.sourceFingerprints]) || Object.keys(probes[slug] || {}).length === g.sources.length || now.getTime() - probe.at > 30 * 86400000) delete retained[slug]
+   if (!g || probe.binding !== researchHash([bot, g.inputHash, g.notesHash, g.sources, old?.id, old?.sourceFingerprints]) || Object.keys(probes[slug] || {}).length === g.sources.length) delete retained[slug]
   }
   const boundedProbes = Object.fromEntries(Object.entries(retained).sort((a,b) => b[1].at-a[1].at).slice(0,32))
   return { ...s, research: { ...r, probes: boundedProbes, expectedDay: goals.length ? day : r.expectedDay, probeCursor: (start + visited) % Math.max(1, goals.length), records } }

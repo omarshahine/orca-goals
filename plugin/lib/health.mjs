@@ -103,7 +103,8 @@ export function jobHealth(home, key, run = null, env = process.env, now = Date.n
   const backlog = !inProgress && (facts?.status === 'unread_backlog' || state.health?.[key]?.status === 'unread_backlog' || state.health?.[key]?.metrics?.unreadBacklog || hasPendingCoverage(home, key, env))
   const deferred=state.sourceSignals?.deferred?.[key]
   const sourceGap=['memory-upkeep','relationships','ideas'].includes(key) && state.sourceSignals?.enabled && deferred?.revision===state.sourceSignals.revision && deferred?.precheckId===(state.health?.[key]?.id || null) ? deferred : null
-  const notes = []
+  const probeGaps = key === 'study' ? Object.values(state.research?.probes || {}).filter(probe => probe.expired).map(probe => probe.reason) : []
+  const notes = [...new Set(probeGaps)]
   if (sourceGap) notes.push(sourceGap.reason)
   if (backlog && facts?.status !== 'unread_backlog') notes.push('Unread digest backlog remains')
   if (backlog && activeCoverageGaps(state, key, now).length) notes.push('Source history or retained cache coverage is incomplete')
@@ -112,7 +113,7 @@ export function jobHealth(home, key, run = null, env = process.env, now = Date.n
     if (warning) notes.push(warning)
   }
   if (state.reportRetentionWarning) notes.push(state.reportRetentionWarning)
-  return notes.length ? { ...facts, status: ['memory-upkeep','relationships','ideas'].includes(key) && signalFailure(state) && (!facts || ['ok','no_change','quiet_skip'].includes(facts.status)) ? 'source_failure' : sourceGap && (!facts || ['ok','no_change','quiet_skip'].includes(facts.status)) ? 'history_gap' : facts?.status || (backlog ? 'unread_backlog' : ['memory-upkeep','relationships','ideas'].includes(key) && signalWarning(state) && !signalFailure(state) ? 'history_gap' : 'source_failure'), reason: [facts?.reason, ...notes].filter(Boolean).join('; '), ...(backlog ? { unreadBacklog: true } : {}) } : facts
+  return notes.length ? { ...facts, status: probeGaps.length && (!facts || ['ok','no_change','quiet_skip'].includes(facts.status)) ? 'history_gap' : ['memory-upkeep','relationships','ideas'].includes(key) && signalFailure(state) && (!facts || ['ok','no_change','quiet_skip'].includes(facts.status)) ? 'source_failure' : sourceGap && (!facts || ['ok','no_change','quiet_skip'].includes(facts.status)) ? 'history_gap' : facts?.status || (backlog ? 'unread_backlog' : ['memory-upkeep','relationships','ideas'].includes(key) && signalWarning(state) && !signalFailure(state) ? 'history_gap' : 'source_failure'), reason: [facts?.reason, ...notes].filter(Boolean).join('; '), ...(backlog ? { unreadBacklog: true } : {}) } : facts
 }
 
 function warningHealth(home, key, run, env, now) {
