@@ -218,7 +218,7 @@ export function reconcileJob({ bot, botId, automations, job, spec, applied = {},
   const differsFromApplied = (applied?.model ?? null) !== requested.model || (applied?.effort ?? null) !== requested.effort
   const stillApplied = foundLaunch?.model === (applied?.model ?? null) && foundLaunch?.effort === (applied?.effort ?? null)
   const unpinned = foundLaunch?.listed && foundLaunch.model === null && foundLaunch.effort === null
-  const unapplied = previousRequest && !applied?.ownerOverride && requested.model && differsFromApplied && (stillApplied || unpinned)
+  const unapplied = previousRequest && (!applied?.ownerOverride || !stillApplied) && requested.model && differsFromApplied && (stillApplied || unpinned)
   if (knownLaunch && !changed && !legacyDefault && !unapplied && (!foundLaunch.agent || foundLaunch.agent === spec.agent)) {
     spec = { ...spec, model: foundLaunch.model, effort: foundLaunch.effort }
   }

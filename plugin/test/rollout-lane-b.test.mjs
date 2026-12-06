@@ -82,6 +82,21 @@ test('an earlier recorded request is applied to every job still on its recorded 
   assert.equal(w.orca.state.automations[1].model, null)
 })
 
+test('one goal check-in owner pin does not suppress another pending check-in request', async () => {
+  const w = await enrolled('copilot')
+  const baseline = w.orca.state.automations[0]
+  w.orca.state.automations.push(
+    { ...structuredClone(baseline), id: 'check-owner', name: 'orca-goals: goal-checkin owner', model: 'owner-model', effort: 'low' },
+    { ...structuredClone(baseline), id: 'check-pending', name: 'orca-goals: goal-checkin pending', model: null, effort: null, bot: { ...baseline.bot, agentSetup: { agent: 'copilot' } } },
+  )
+  const settings = { agentModels: 'copilot=custom-model:high' }
+  updateState(w.home, s => ({ ...s, jobSettings: { ...s.jobSettings, 'goal-checkin': { agent: 'copilot', model: null, effort: null } }, jobLaunchRequests: { ...s.jobLaunchRequests, 'goal-checkin': { agent: 'copilot', ...launchFor('copilot', settings, 'goal-checkin') } } }), w.env)
+  await reconcileLaunches({ ...w, settings })
+  await reconcileLaunches({ ...w, settings })
+  assert.equal(w.orca.state.automations.find(a => a.id === 'check-owner').model, 'owner-model')
+  assert.equal(w.orca.state.automations.find(a => a.id === 'check-pending').model, 'custom-model')
+})
+
 test('plain legacy default migrates despite an already recorded modern request (7)', async () => {
   const w = await enrolled()
   const a = w.orca.state.automations.find(a => a.name === 'orca-goals: memory-upkeep')
