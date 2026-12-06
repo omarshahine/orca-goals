@@ -42,7 +42,11 @@ export function artifactSnapshot(home, job, env = process.env) {
 
 export function recordPrecheck(home, job, goal, facts, env = process.env) {
   const key = healthKey(job, goal)
-  updateState(home, s => pruneClosedGoalHealth({ ...s, health: { ...(s.health || {}), [key]: facts } }), env)
+  updateState(home, s => {
+    const runs = { ...(s.healthRuns || {}), ...(facts.id ? { [facts.id]: { ...facts, key } } : {}) }
+    const healthRuns = Object.fromEntries(Object.entries(runs).sort(([, a], [, b]) => a.started - b.started).slice(-128))
+    return pruneClosedGoalHealth({ ...s, healthRuns, health: { ...(s.health || {}), [key]: facts } })
+  }, env)
   return facts
 }
 
@@ -62,8 +66,7 @@ export async function trackedPrecheck(opts, run) {
   }
 }
 
-export function completionCheck(home, job, goal, noChange, env = process.env) {
-  const facts = readState(home, env).health?.[healthKey(job, goal)]
+export function completionCheck(home, job, goal, noChange, env = process.env, facts = readState(home, env).health?.[healthKey(job, goal)]) {
   if (!facts || facts.status !== 'awaiting_report') return false
   const signals = readState(home,env).sourceSignals
   const deferred=signals?.deferred?.[job]

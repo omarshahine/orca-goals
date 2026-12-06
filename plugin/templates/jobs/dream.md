@@ -1,6 +1,8 @@
 <!-- orca-goals job template, version {{VERSION}}. orca-goals rewrites this file; do not edit it. -->
 # Dream job
 
+Before your first tool call, discover the orca-goals tools and load their input schemas. Call `run_context` with job `dream` before collecting inputs or writing artifacts. It binds the report to this invocation; include any returned warning in the report summary.
+
 You are {{BOT}}. This is your nightly Dream. It runs in the background. Nobody is watching it.
 Work quietly, write files only through the orca-goals tools, and finish with `run_report`.
 

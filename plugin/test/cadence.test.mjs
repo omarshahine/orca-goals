@@ -474,3 +474,76 @@ test('legacy mutations rebind after another session advances or the owner edits 
   const result = tools.goal_checkin_advance({ slug: 'fixture', status: 'advanced', checkpoint: 'Rebound legacy result' })
   assert.equal(result.revision, 2)
 })
+
+
+test('close reports completed cleanup with a retry warning if receipt reconciliation fails', async () => {
+ const { fsOps } = await import('../lib/platform.mjs')
+ const w = world()
+ const { entry, delivered } = await retirement(w)
+ const list = w.orca.listAutomations
+ w.orca.listAutomations = async () => { throw new Error('Initial cleanup unavailable') }
+ ownerAnswer(w, delivered, 'Approve')
+ await w.tools().decision_resolve({ id: entry.id })
+ const link = fsOps.link
+ w.orca.listAutomations = async () => {
+  fsOps.link = () => { throw new Error('Receipt persistence unavailable') }
+  return []
+ }
+ let result
+ try { result = await w.tools().goal_close({ slug: 'fixture', reason: 'Retry cleanup' }) }
+ finally { fsOps.link = link; w.orca.listAutomations = list }
+ assert.equal(result.status, 'closed')
+ assert.deepEqual(result.removed, [])
+ assert.match(result.cleanup_warning, /cleanup succeeded.*receipt/i)
+ assert.ok(readState(w.home, w.env).inbox[entry.id].cleanupError)
+ await w.tools().goal_close({ slug: 'fixture', reason: 'Retry receipt persistence' })
+ assert.equal(readState(w.home, w.env).inbox[entry.id].cleanupError, null)
+})
+
+
+test('receipt recovery migrates once, bounds later reads, and keeps old exact retries', async t => {
+ const fs = (await import('node:fs')).default
+ const { syncBuiltinESMExports } = await import('node:module')
+ const { recoverCheckin } = await import('../lib/tools/goals.mjs')
+ const w = world()
+ const first = finish(w, w.tools())
+ const original = readState(w.home, w.env).goals.fixture.checkinCommit
+ let latest
+ for (let i = 2; i <= 3000; i++) {
+  latest = { ...original, id: i.toString(16).padStart(32, '0'), result: { ...original.result, revision: i } }
+  writeFileSync(join(w.home, 'goals/fixture/hidden_files/checkins', `${latest.id}.json`), JSON.stringify(latest))
+ }
+ updateState(w.home, st => {
+  const rec = { ...st.goals.fixture, checkpointRevision: 3000, checkinCommit: { ...latest, complete: false } }
+  delete rec.checkinReceiptIndex
+  return { ...st, goals: { fixture: rec } }
+ }, w.env)
+ recoverCheckin(w.home, 'fixture', w.env)
+ assert.equal(readState(w.home, w.env).goals.fixture.checkinReceiptIndex?.length, 3000)
+ updateState(w.home, st => ({ ...st, goals: { fixture: { ...st.goals.fixture, checkinCommit: { ...st.goals.fixture.checkinCommit, complete: false } } } }), w.env)
+ let reads = 0
+ const read = fs.readFileSync
+ fs.readFileSync = (path, ...args) => {
+  if (String(path).replaceAll('\\', '/').includes('/hidden_files/checkins/') && String(path).endsWith('.json')) reads++
+  return read(path, ...args)
+ }
+ syncBuiltinESMExports()
+ try { recoverCheckin(w.home, 'fixture', w.env) }
+ finally { fs.readFileSync = read; syncBuiltinESMExports() }
+ t.diagnostic(`Receipt reads after migration: ${reads} for 3000 retained receipts`)
+ assert.ok(reads <= 1502, `receipt reads: ${reads}`)
+ const retry = w.tools().goal_checkin_advance({ slug: 'fixture', status: 'advanced', checkpoint: 'Checked fixtures', run_id: first.run_id, expected_revision: 0 })
+ assert.deepEqual(retry, first)
+ assert.equal(readState(w.home, w.env).goals.fixture.checkpointRevision, 3000)
+ const directory = join(w.home, 'goals/fixture/hidden_files/checkins')
+ const page = fs.opendirSync(directory); const visible = new Set()
+ try { for (let n = 0; n < 500; n++) { const entry = page.readSync(); if (!entry) break; visible.add(entry.name) } }
+ finally { page.closeSync() }
+ const index = readState(w.home, w.env).goals.fixture.checkinReceiptIndex
+ const historical = index.slice(1000, 2000).find(id => !visible.has(`${id}.json`))
+ assert.ok(historical)
+ writeFileSync(join(directory, `${historical}.json`), '{damaged historical receipt')
+ updateState(w.home, st => ({ ...st, goals: { fixture: { ...st.goals.fixture, checkinReceiptAuditCursor: index.indexOf(historical), checkinCommit: { ...st.goals.fixture.checkinCommit, complete: false } } } }), w.env)
+ recoverCheckin(w.home, 'fixture', w.env)
+ assert.ok(readState(w.home, w.env).goals.fixture.checkinRecoveryWarnings.some(warning => warning.includes(historical)), 'the rotating audit must detect damage outside both the recent window and directory page')
+})

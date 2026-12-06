@@ -88,7 +88,7 @@ If chat-to-goal setup is interrupted, `goal_setup_status` lists saved candidates
 
 ## Panel and delivery
 
-The **Background mind on this host** panel shows goals, learning state, pending decisions, Feed and job health for selected bots. Task details show the saved schedule/next run, up to 20 real available run-history rows, local contract health, delivery decisions and existing goal grants. Unsupported history stays labeled unavailable. Controls pause/resume the background mind and run supported jobs now.
+The **Background mind on this host** panel shows goals, learning state, pending decisions, Feed and job health for selected bots. Task details show the saved schedule/next run, up to 20 real available run-history rows, local contract health, delivery decisions and existing goal grants. Unsupported history stays labeled unavailable. Overview history can be cached for up to five seconds; opening task details always fetches fresh available history. Controls pause/resume the background mind and run supported jobs now.
 
 Feed includes Ideas, research, reflections and outcomes. Opening details or marking helpfulness is feedback, not acceptance. The panel is scoped to this host; it does not infer which bot owns an open chat. Separate installations keep separate data and delivery allowances.
 
@@ -186,7 +186,7 @@ research_sources: [{"service":"gmail","resource":"gmail:thread:fixture","account
 
 An adapter that cannot attest full source coverage adds an incomplete-coverage warning; a successful read is not labeled a failed source read. Actual unavailable reads and cache failures still show as `source_failure`.
 
-Job health distinguishes quiet skips, unread backlog, `history_gap`, failed source reads, consent failures, timeouts, blocked work and missing reports. A report without a matching precheck is unverified. Check the panel's runtime stamp and reconcile after an incomplete upgrade. Reports and saved receipts help distinguish a failed run from a publication or cleanup warning.
+Job health distinguishes quiet skips, unread backlog, `history_gap`, failed source reads, consent failures, timeouts, blocked work and missing reports. Artifact-producing job turns call `run_context` before reading inputs or writing artifacts. It joins the Orca launch session to its actual automation invocation and immutable precheck baseline; an overlapping Run now cannot replace another report’s baseline. Up to 128 invocation records are retained. Missing or ambiguous invocation context produces an unverified report, while local work can continue with the returned warning. Existing report calls remain supported when there is one unambiguous pending contract. A late bound report does not overwrite newer run health. Check the panel's runtime stamp and reconcile after an incomplete upgrade. Reports and saved receipts help distinguish a failed run from a publication or cleanup warning.
 
 Prechecks catch up within a read budget. For Codex and Copilot bots, the first Dream/Study window is 48 hours; Skill review uses seven days. To prepare older conversation context from a source checkout on the bot's host:
 

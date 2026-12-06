@@ -16,7 +16,7 @@ import { refreshGoalIdeas } from '../idea-lifecycle.mjs'
 // - goal_create, goal_checkin_schedule and goal_close need the owner's own comment
 //   on the goal's Orca item (lib/approval.mjs) and work only in a chat with them.
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, lstatSync, readdirSync } from 'node:fs'
+import { existsSync, lstatSync, opendirSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { ApprovalError, gate, requireChat } from '../approval.mjs'
 import { botAgentOf, appendAtomicInHome, moveExclusiveInHome, createAtomicExclusiveInHome, createExclusiveInHome, ensureDirIn, readJson, readText, removeInHome, writeInHome } from '../files.mjs'
@@ -226,8 +226,20 @@ function activeGoal(home, slug, env) {
 function checkinEvents(home, slug, state, warnings) {
   const dir = join(home, 'goals', slug, 'hidden_files/checkins')
   const events = new Map()
-  for (const file of readdirSync(dir)) {
+  const index = goalRecord(state, slug)?.checkinReceiptIndex
+  const cursor = goalRecord(state, slug)?.checkinReceiptAuditCursor || 0
+  const selected = Array.isArray(index) ? [...index.slice(-500), ...index.slice(cursor, cursor + 500)] : null
+  const files = new Set(selected ? selected.map(id => `${id}.json`) : readdirSync(dir))
+  if (Array.isArray(index)) {
+    // Audit a bounded directory page too, retaining stray/damaged-receipt warnings
+    // in small homes without parsing the entire historical journal each time.
+    const page = opendirSync(dir)
+    try { for (let n = 0; n < 500; n++) { const entry = page.readSync(); if (!entry) break; files.add(entry.name) } }
+    finally { page.closeSync() }
+  }
+  for (const file of files) {
     if (!/^[A-Za-z0-9_-]{1,80}\.json$/.test(file)) continue
+    if (!existsSync(join(dir, file))) continue // Preserve owner removal/move-aside of historical receipts.
     const event = readJson(join(dir, file), null)
     if (!event || `${event.id}.json` !== file || !Array.isArray(event.inputs) || !event.inputs.every(id => typeof id === 'string') || !['advanced', 'blocked'].includes(event.result?.status) || !Number.isSafeInteger(event.result?.revision)) { warnings.add(`Damaged check-in receipt: ${file}`); continue }
     events.set(event.id, event)
@@ -261,18 +273,22 @@ export function recoverCheckin(home, slug, env) {
     // An existing claim is never replayed: an absent line may be an owner deletion.
     if (!(readText(join(home, rel), '') || '').includes(marker)) warnings.add(`Run ${commit.id}: note retained only in ${receipt}; notes.md left unchanged`)
   }
+  let receiptIndex
   const stamp = /^<!-- orca-goals state version \d+ -->\n/
   publish(home, `goals/${slug}/hidden_files/log.md`, state => {
     const before = (readText(join(home, 'goals', slug, 'hidden_files/log.md'), '# Check-in log\n\n') || '').replace(stamp, '')
     const lines = before.split('\n').filter(line => !/<!-- checkin:[A-Za-z0-9_-]+ -->/.test(line))
-    for (const event of checkinEvents(home, slug, state, warnings)) lines.push(`- ${event.at} ${event.result.status}: ${event.result.status === 'blocked' ? `${event.reason} Next: ${event.nextStep}` : `${event.result.checkpoint} (inputs: ${event.inputs.length})`} <!-- checkin:${event.id} -->`.replace(/[\r\n]+/g, ' '))
+    const events = checkinEvents(home, slug, state, warnings)
+    const previous = goalRecord(state, slug)?.checkinReceiptIndex
+    receiptIndex = [...new Set([...(Array.isArray(previous) ? previous : []), ...events.map(event => event.id)])]
+    for (const event of events) lines.push(`- ${event.at} ${event.result.status}: ${event.result.status === 'blocked' ? `${event.reason} Next: ${event.nextStep}` : `${event.result.checkpoint} (inputs: ${event.inputs.length})`} <!-- checkin:${event.id} -->`.replace(/[\r\n]+/g, ' '))
     return (lines.length > 520 ? [lines[0], '', ...lines.slice(-500)] : lines).join('\n')
   }, env)
   publishGoalStatus(home, slug, env)
   updateState(home, s => {
     const r = goalRecord(s, slug)
     if (r?.checkinCommit?.id !== commit.id) return s
-    let next = withGoal(s, slug, { ...r, checkinRecoveryWarnings: [...warnings].slice(0, 10), checkinCommit: { ...r.checkinCommit, complete: true } })
+    let next = withGoal(s, slug, { ...r, checkinReceiptIndex: receiptIndex, checkinReceiptAuditCursor: ((r.checkinReceiptAuditCursor || 0) + 500) % Math.max(1, receiptIndex.length), checkinRecoveryWarnings: [...warnings].slice(0, 10), checkinCommit: { ...r.checkinCommit, complete: true } })
     if (warnings.size && r.status !== 'closed') next = { ...next, health: { ...next.health, [`goal-checkin ${slug}`]: { ...next.health?.[`goal-checkin ${slug}`], started: next.health?.[`goal-checkin ${slug}`]?.started ?? Date.now(), status: 'source_failure', reason: [...warnings].join('; ') } } }
     return next
   }, env)
@@ -736,6 +752,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
           next.quietCadences = 0
           next.retirementEpoch = (rec.retirementEpoch || 0) + 1
         }
+        if (Array.isArray(rec.checkinReceiptIndex)) next.checkinReceiptIndex = [...rec.checkinReceiptIndex.filter(previous => previous !== id), id]
         next.checkinCommit = { id, signature, inputs: ids, note: memo, reason: why, nextStep, at: now.toISOString(), date: localDate(now), result, complete: false }
         return withGoal(st, g.slug, next)
       }, env, { ...stateHooks, beforeCommit: attempt => {
@@ -783,15 +800,17 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       )
       publishGoalStatus(home, g.slug, env)
     } else updateState(home, pruneClosedGoalHealth, env)
+    const related = { ...refreshGoalIdeas(home, env, clock()), ...hierarchyView(readState(home, env), g.slug) }
     const cleanup = await removeGoalAutomations({ home, slug: g.slug, item: g.item, orca: cli() })
-    if (!cleanup.error) updateState(home, st => {
+    let cleanupWarning
+    try { if (!cleanup.error) updateState(home, st => {
       const inbox = { ...st.inbox }
       for (const [id, entry] of Object.entries(inbox)) {
         if (entry.status === 'confirmed' && entry.source?.kind === 'retirement' && entry.source.slug === g.slug) inbox[id] = { ...entry, cleanup, cleanupError: null }
       }
       return { ...st, inbox }
-    }, env)
-    return { slug: g.slug, status: 'closed', ...refreshGoalIdeas(home, env, clock()), ...hierarchyView(readState(home, env), g.slug), ...cleanup }
+    }, env) } catch { cleanupWarning = 'Automation cleanup succeeded, but retirement receipt reconciliation could not be saved. Retry goal_close to reconcile the receipt; the recorded cleanup warning remains.' }
+    return { slug: g.slug, status: 'closed', ...related, ...cleanup, ...(cleanupWarning ? { cleanup_warning: cleanupWarning } : {}) }
   }
 
   const goal_close = {

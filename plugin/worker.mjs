@@ -252,7 +252,7 @@ export default function activate(orca, deps = {}) {
     await runtimeReady
     const bot = await settingsBot(orca, input?.bot, env)
     requireRuntime(bot)
-    return taskDetails(botHome(bot, env), input?.id, { env, history: cli.automationRuns ? historyFor : null })
+    return taskDetails(botHome(bot, env), input?.id, { env, history: cli.automationRuns ? readHistory : null })
   })
 
   orca.panels.handle('mind.feed.read', async input => { await runtimeReady; const bot = await settingsBot(orca, input?.bot, env); requireRuntime(bot); return feedPage(botHome(bot, env), input, env) })

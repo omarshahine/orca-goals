@@ -155,7 +155,15 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
         message = null
         messageGoal = null
       }
-      const verified = status === 'ok' && completionCheck(home, job, goal, no_change, env)
+      const key = healthKey(job, goal)
+      const state = readState(home, env)
+      const binding = session.reportContracts?.get(key)
+      const facts = binding ? state.healthRuns?.[binding] : state.health?.[key]
+      const ambiguous = binding ? !facts : (session.reportContracts?.has(key) || new Set(Object.values(state.healthRuns || {}).filter(r => r.key === key && r.status === 'awaiting_report').map(r => JSON.stringify(r.artifacts))).size > 1)
+      const reportFacts = ambiguous ? null : facts
+      const verified = status === 'ok' && completionCheck(home, job, goal, no_change, env, reportFacts ?? null)
+      let ownOutcome
+
       if (status === 'ok' && coverage_batch && !finishCoverageState(readState(home, env), job, coverage_batch, session.coverageOwner).complete) throw new Error('read and consume every selected digest chunk before reporting this coverage batch complete')
       const studyReadChunks = new Set(session.readChunks || [])
       if (status !== 'ok') {
@@ -250,6 +258,12 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
         updateState(
           home,
           (s) => {
+            if (job === 'study' && status === 'blocked' && coverage_batch && s.coverage?.jobs?.study?.pending !== coverage_batch) throw new Error('Study coverage changed before blocked report; retry')
+            if (ambiguous) { ownOutcome = status === 'ok' ? 'unverified' : status; return s }
+            if (binding && s.health?.[key]?.id !== binding) {
+              ownOutcome = status !== 'ok' ? status : coverage_batch || !verified ? 'unverified' : verified
+              return { ...s, healthRuns: { ...s.healthRuns, [binding]: { ...reportFacts, finished: now.getTime(), status: ownOutcome, report: rel, reason: summary.trim() } } }
+            }
             let next = { ...s, watermarks: { ...s.watermarks }, pendingActivity: { ...s.pendingActivity } }
             let advanceLegacy = true
             if (status === 'ok' && coverage_batch) {
@@ -259,7 +273,6 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
               advanceLegacy = result.advanced
             }
             const dueReviewBlock = job === 'study' && status === 'blocked' && coverage_batch && next.pendingStudyDue === true && !session.toolErrors
-            if (job === 'study' && status === 'blocked' && coverage_batch && next.coverage?.jobs?.study?.pending !== coverage_batch) throw new Error('Study coverage changed before blocked report; retry')
             if (dueReviewBlock) next = acknowledgeStudyReads(next, coverage_batch, studyReadChunks)
             if ((status === 'ok' || dueReviewBlock) && advanceLegacy && next.pendingActivity[job]) {
               next.watermarks[job] = Math.max(next.watermarks[job] || 0, next.pendingActivity[job])
@@ -288,7 +301,6 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
               if (job === 'study') delete next.pendingStudyDue
             }
             if (job === 'skill-review' && status === 'ok') next.workReviewed = [...new Set([...(next.workReviewed || []), ...(session.workReadIds || [])])].filter(id => next.workEvidence?.[id]).slice(-512)
-            const key = healthKey(job, goal)
             const metrics = { ...(next.health?.[key]?.metrics || {}) }
             if (status === 'ok' && coverage_batch && advanceLegacy) {
               const batch = next.coverage.batches[coverage_batch]
@@ -300,7 +312,8 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
             if (unreadBacklog) metrics.unreadBacklog = true
             else delete metrics.unreadBacklog
             const healthStatus = status !== 'ok' ? status : research?.expected && research.remaining ? 'unverified' : research?.expected && research.blocked ? 'blocked' : !verified && !no_change ? 'unverified' : studyBlocked ? 'blocked' : unreadBacklog ? 'unread_backlog' : !verified ? 'no_change' : verified
-            return pruneClosedGoalHealth({ ...next, health: { ...(next.health || {}), [key]: { ...(next.health?.[key] || { started: now.getTime() }), finished: now.getTime(), status: healthStatus, reason: research?.expected && (research.remaining || research.blocked) ? `${research.reason} ${summary.trim()}` : summary.trim(), report: rel, metrics, retries: session.toolRetries || session.toolErrors || 0 } } })
+            const completed = { ...(reportFacts || next.health?.[key] || { started: now.getTime() }), finished: now.getTime(), status: healthStatus, reason: research?.expected && (research.remaining || research.blocked) ? `${research.reason} ${summary.trim()}` : summary.trim(), report: rel, metrics, retries: session.toolRetries || session.toolErrors || 0 }
+            return pruneClosedGoalHealth({ ...next, ...(completed.id ? { healthRuns: { ...next.healthRuns, [completed.id]: { ...completed, key } } } : {}), health: { ...(next.health || {}), [key]: completed } })
           },
           env,
         )
@@ -312,7 +325,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
         throw err
       }
 
-      const outcome = jobHealth(home, healthKey(job, goal), null, env, now.getTime())?.status
+      const outcome = ownOutcome || jobHealth(home, key, null, env, now.getTime())?.status
       if (status === 'ok' && pendingCoverageState(readState(home, env), job)) saveReport(lines.join('\n').replace('- status: ok', `- status: ${outcome}`) + '\nUnread digest input remains for continuation.\n')
       const retention = pruneUpkeepReports(home, env, now)
       if (coverage_batch) for (const id of effects) session.reportEffects.add(id)

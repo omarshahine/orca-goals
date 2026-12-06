@@ -281,3 +281,119 @@ test('the precheck watchdog records timeout and exits without waiting for a hung
   assert.equal(output.precheck.status, 'timeout')
   assert.equal(readState(w.home, w.env).health.dream.status, 'timeout')
 })
+
+
+test('a successful read of another input cannot clear an unresolved read failure', async () => {
+ const w = fakeWorld()
+ const session = {}
+ const tools = Object.fromEntries(allTools({ ...w, session }).map(t => [t.name, t.handler]))
+ assert.throws(() => tools.digest_read({ job: 'study' }))
+ assert.equal(session.toolErrors, 1)
+ await runPrecheck({ ...w, job: 'dream', orca: fakeOrca(), force: true })
+ tools.digest_read({ job: 'dream' })
+ assert.equal(session.toolErrors, 1)
+ await runPrecheck({ ...w, job: 'study', orca: fakeOrca(), force: true })
+ tools.digest_read({ job: 'study' })
+ assert.equal(session.toolErrors, 0)
+ assert.throws(() => tools.digest_read({ job: 'study', batch: 'unavailable-batch' }))
+ tools.run_report({ job: 'study', status: 'blocked', summary: 'Another input is still unavailable' })
+ assert.equal(session.toolErrors, 0)
+ assert.equal(session.toolRetries, 0)
+})
+
+
+for (const manualFirst of [false, true]) test(`overlapping reports use authenticated invocation snapshots (manual first: ${manualFirst})`, async () => {
+ const { runNow } = await import('../lib/enroll.mjs')
+ const w = fakeWorld()
+ mkdirSync(join(w.home, 'dreams/alignment'), { recursive: true })
+ const artifacts = ['dreams/alignment/latest.md', 'USER.md']
+ for (const file of artifacts) writeFileSync(join(w.home, file), '# Baseline A\n')
+ const scheduled = await trackedPrecheck({ ...w, job: 'dream' }, async () => ({ run: true, reason: 'scheduled' }))
+ for (const file of artifacts) writeFileSync(join(w.home, file), '# Scheduled update B\n')
+ const orca = fakeOrca({ automations: [{ id: 'dream-job', name: 'orca-goals: dream', bot: { botId: BOT_ID } }] })
+ const runs = [{ id: 'scheduled-run', automationId: 'dream-job', chatSessionId: 'scheduled-session', trigger: 'scheduled', status: 'running', precheckResult: { stdout: JSON.stringify({ precheck: scheduled.precheck }) } }]
+ orca.automationRuns = async () => runs
+ orca.runAutomation = async () => {
+  const run = { id: 'manual-run', automationId: 'dream-job', chatSessionId: 'manual-session', trigger: 'manual', status: 'running' }
+  runs.push(run)
+  return { run }
+ }
+ await runNow({ ...w, job: 'dream', orca })
+ const manual = readState(w.home, w.env).health.dream
+ const make = id => Object.fromEntries(allTools({ ...w, orca, env: { ...w.env, ORCA_AGENT_SESSION_ID: id } }).map(t => [t.name, t.handler]))
+ const a = make('scheduled-session'); const b = make('manual-session')
+ assert.equal((await a.run_context({ job: 'dream' })).precheck_id, scheduled.precheck.id)
+ assert.equal((await b.run_context({ job: 'dream' })).precheck_id, manual.id)
+ assert.throws(() => b.run_report({ job: 'dream', status: 'ok', summary: 'Manual has not changed its baseline' }), /required writes/)
+ const scheduledReport = () => a.run_report({ job: 'dream', status: 'ok', summary: 'Scheduled wrote B' })
+ const manualReport = () => b.run_report({ job: 'dream', status: 'ok', summary: 'Manual checked B', no_change: true })
+ if (manualFirst) { assert.equal(manualReport().status, 'no_change'); assert.equal(scheduledReport().status, 'ok') }
+ else { assert.equal(scheduledReport().status, 'ok'); assert.equal(readState(w.home, w.env).health.dream.id, manual.id); assert.equal(manualReport().status, 'no_change') }
+ assert.equal(readState(w.home, w.env).health.dream.id, manual.id)
+ assert.equal(readState(w.home, w.env).healthRuns[scheduled.precheck.id].status, 'ok')
+ assert.equal(readState(w.home, w.env).health.dream.status, 'no_change')
+ const later = await trackedPrecheck({ ...w, job: 'dream' }, async () => ({ run: true }))
+ assert.equal(manualReport().status, 'unverified', 'a later report in the old session must not borrow the new run')
+ assert.equal(readState(w.home, w.env).health.dream.id, later.precheck.id)
+ assert.equal(readState(w.home, w.env).health.dream.status, 'awaiting_report')
+})
+
+test('unmatched invocation context cannot borrow a forced shared snapshot', async () => {
+ const w = fakeWorld()
+ const precheck = await trackedPrecheck({ ...w, job: 'study', force: true }, async () => ({ run: true }))
+ const orca = fakeOrca({ automations: [{ id: 'study-job', name: 'orca-goals: study', bot: { botId: BOT_ID } }] })
+ orca.automationRuns = async () => [{ id: 'other-run', automationId: 'study-job', chatSessionId: 'another-session', status: 'running', trigger: 'manual' }]
+ const tools = Object.fromEntries(allTools({ ...w, orca, env: { ...w.env, ORCA_AGENT_SESSION_ID: 'unmatched-session' } }).map(t => [t.name, t.handler]))
+ const context = await tools.run_context({ job: 'study' })
+ assert.match(context.warning, /No matching live/)
+ assert.equal(context.precheck_id, undefined)
+ const result = tools.run_report({ job: 'study', status: 'ok', no_change: true, summary: context.warning })
+ assert.equal(result.status, 'unverified')
+ assert.equal(readState(w.home, w.env).health.study.id, precheck.precheck.id)
+ assert.equal(readState(w.home, w.env).health.study.status, 'awaiting_report')
+})
+
+
+test('legacy reporting refuses ambiguous overlapping baselines without replacing live health', async () => {
+ const w = fakeWorld()
+ mkdirSync(join(w.home, 'goals'), { recursive: true })
+ writeFileSync(join(w.home, 'goals/STUDYING.md'), '# First baseline\n')
+ await trackedPrecheck({ ...w, job: 'study' }, async () => ({ run: true }))
+ writeFileSync(join(w.home, 'goals/STUDYING.md'), '# Second baseline\n')
+ const current = await trackedPrecheck({ ...w, job: 'study', force: true }, async () => ({ run: true }))
+ const tools = Object.fromEntries(allTools(w).map(t => [t.name, t.handler]))
+ assert.equal(tools.run_report({ job: 'study', status: 'ok', summary: 'Cannot attribute this report', no_change: true }).status, 'unverified')
+ assert.equal(readState(w.home, w.env).health.study.status, 'awaiting_report')
+ assert.equal(readState(w.home, w.env).health.study.id, current.precheck.id)
+})
+
+
+test('a direct manual invocation prepares one fresh baseline after dispatch visibility catches up', async () => {
+ const w = fakeWorld()
+ const scheduled = await trackedPrecheck({ ...w, job: 'study' }, async () => ({ run: true }))
+ const orca = fakeOrca({ automations: [{ id: 'study-job', name: 'orca-goals: study', bot: { botId: BOT_ID } }] })
+ let reads = 0
+ orca.automationRuns = async () => ++reads < 2 ? [] : [{ id: 'direct-run', automationId: 'study-job', chatSessionId: 'direct-session', status: 'running', trigger: 'manual' }]
+ const tools = Object.fromEntries(allTools({ ...w, orca, env: { ...w.env, ORCA_AGENT_SESSION_ID: 'direct-session' } }).map(t => [t.name, t.handler]))
+ const first = await tools.run_context({ job: 'study' })
+ assert.equal(reads, 2)
+ assert.ok(first.precheck_id)
+ assert.notEqual(first.precheck_id, scheduled.precheck.id)
+ assert.deepEqual(await tools.run_context({ job: 'study' }), first)
+ assert.equal(readState(w.home, w.env).health.study.id, first.precheck_id)
+})
+
+
+test('an evicted invocation binding never falls back to the latest shared snapshot', async () => {
+ const w = fakeWorld()
+ const first = await trackedPrecheck({ ...w, job: 'study' }, async () => ({ run: true }))
+ const orca = fakeOrca({ automations: [{ id: 'study-job', name: 'orca-goals: study', bot: { botId: BOT_ID } }] })
+ orca.automationRuns = async () => [{ id: 'scheduled-run', automationId: 'study-job', chatSessionId: 'scheduled-session', status: 'running', trigger: 'scheduled', precheckResult: { stdout: JSON.stringify({ precheck: first.precheck }) } }]
+ const tools = Object.fromEntries(allTools({ ...w, orca, env: { ...w.env, ORCA_AGENT_SESSION_ID: 'scheduled-session' } }).map(t => [t.name, t.handler]))
+ await tools.run_context({ job: 'study' })
+ const current = await trackedPrecheck({ ...w, job: 'study' }, async () => ({ run: true }))
+ updateState(w.home, st => { const runs = { ...st.healthRuns }; delete runs[first.precheck.id]; return { ...st, healthRuns: runs } }, w.env)
+ assert.equal(tools.run_report({ job: 'study', status: 'ok', no_change: true, summary: 'Evicted baseline is unavailable' }).status, 'unverified')
+ assert.equal(readState(w.home, w.env).health.study.id, current.precheck.id)
+ assert.equal(readState(w.home, w.env).health.study.status, 'awaiting_report')
+})

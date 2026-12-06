@@ -76,3 +76,12 @@ test('standing-goal capture instruction covers recurring chores, safe approval a
   }
   for (const phrase of ['already-authorized first request', 'scope', 'stop condition', 'read-only', 'Approve and Not now', 'bare chat yes', 'candidate', 'same candidate id']) assert.ok(text.includes(phrase), phrase)
 })
+
+
+test('background job templates bind report context before collecting inputs', () => {
+ for (const job of ['dream', 'study', 'memory-upkeep', 'relationships', 'ideas']) {
+  const text = read(`jobs/${job}.md`)
+  assert.match(text, /Call `run_context`/)
+  assert.ok(text.indexOf('Call `run_context`') < text.indexOf('Call `digest_read`') || !text.includes('Call `digest_read`'))
+ }
+})

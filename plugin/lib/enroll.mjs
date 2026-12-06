@@ -352,7 +352,8 @@ export async function runNow({ bot, job, goal = null, orca, env = process.env })
   // Run now bypasses Orca's precheck, so write the digest here first.
   const r = await runPrecheck({ bot, job, goal, home, orca, env, force: true })
   if (!r.run) throw new Error(`${name}: ${r.reason}`)
-  await orca.runAutomation(a.id)
+  const dispatched = await orca.runAutomation(a.id)
+  if (dispatched?.run?.id) updateState(home, s => s.healthRuns?.[r.precheck.id] ? { ...s, healthRuns: { ...s.healthRuns, [r.precheck.id]: { ...s.healthRuns[r.precheck.id], automationRun: dispatched.run.id } } } : s, env)
   return a.id
 }
 

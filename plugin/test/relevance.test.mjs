@@ -325,3 +325,15 @@ test('recovered validation errors do not repeat a blocked due review', async () 
  assert.equal(retry.run, false)
  assert.doesNotMatch(retry.reason, /^due learning review$/)
 })
+
+
+test('a forced run with blocked due learning uses its actual trigger reason', async () => {
+ const w = world(); learning(w)
+ const orca = fakeOrca()
+ await runPrecheck({ ...w, job: 'study', orca, now })
+ const tools = Object.fromEntries(allTools({ ...w, clock: () => now }).map(t => [t.name, t.handler]))
+ tools.run_report({ job: 'study', status: 'blocked', summary: 'Waiting for new evidence' })
+ const forced = await runPrecheck({ ...w, job: 'study', orca, now, force: true })
+ assert.equal(forced.run, true)
+ assert.equal(forced.reason, 'forced')
+})
