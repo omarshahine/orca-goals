@@ -234,8 +234,10 @@ export async function collectFromOrca(
     const late = new Promise((resolve) => {
       timer = setTimeout(() => { deadlineReached = true; resolve({ late: true }) }, Math.min(left, 2147483647))
     })
+    // This chat's own read times bound when its new messages were written.
+    const readStartedAt = clock()
     try {
-      return await Promise.race([orca.agentRead(c.id, limit).then((r) => ({ r }), (err) => ({ err })), late])
+      return await Promise.race([orca.agentRead(c.id, limit).then((r) => ({ r, readStartedAt, readEndedAt: clock() }), (err) => ({ err })), late])
     } finally {
       clearTimeout(timer)
     }
@@ -270,12 +272,12 @@ export async function collectFromOrca(
     readCount++
     const r = res.r
     const entries = r && Array.isArray(r.entries) ? r.entries : []
-    collected.push({ chat: c.id, activity: c.lastActivityAt, limited: r?.limited === true })
+    collected.push({ chat: c.id, activity: c.lastActivityAt, limited: r?.limited === true, ...(res.cached ? { cached: true } : { readStartedAt: res.readStartedAt, readEndedAt: res.readEndedAt }) })
     const messages = entries
       .filter((e) => e && e.kind === 'message' && (e.role === 'user' || e.role === 'assistant') && typeof e.text === 'string' && e.text.trim())
       .map((e) => ({ at: null, role: e.role, text: fullText ? e.text : cut(e.text.trim()), ...(res.cached ? { provenance: e.provenance, onlyJob: e.onlyJob, order: e.order } : {}) }))
     if (messages.length === 0) continue
-    sessions.push({ id: c.id, title: typeof c.title === 'string' ? c.title : null, lastActivityAt: c.lastActivityAt, messages, limited: r?.limited === true, automationPrompt: automationOf(c.title, automations)?.prompt || null })
+    sessions.push({ id: c.id, title: typeof c.title === 'string' ? c.title : null, lastActivityAt: c.lastActivityAt, messages, limited: r?.limited === true, automationPrompt: automationOf(c.title, automations)?.prompt || null, ...(res.cached ? { transportCached: true } : { readStartedAt: res.readStartedAt, readEndedAt: res.readEndedAt }) })
   }
   // Oldest first; chats with the same last activity in id order, so a cut
   // falls at the same place in a group every time and skip moves past it.
