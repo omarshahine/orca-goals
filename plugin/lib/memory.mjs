@@ -188,7 +188,7 @@ export function updateMemory(home, { claims = [], expected_revision, expected_cl
   if (exclude !== null && !validId(exclude)) throw new Error('invalid excluded claim id')
   const incoming = claims.map((c, i) => parseMemoryClaim(c, i, localDate(now)))
   if ((exclude || incoming.some(c => c.kind === 'correction')) && (!ownerEvidence?.event || !ownerEvidence?.item)) throw new Error('owner approval required for corrections or exclusion')
-  let result; let changed = false
+  let result; let semanticChanged = false; let changed = false
   const transform = s => {
     const old = checkedLedger(s)
     const archiveIndex = relationshipArchiveIndex(s, { includeDeleted: true })
@@ -236,19 +236,20 @@ export function updateMemory(home, { claims = [], expected_revision, expected_cl
           other.uncertain = true; next.claims[c.id].uncertain = true }
       }
     }
+    semanticChanged = JSON.stringify(next) !== JSON.stringify(old)
     compactMemory(home, next, s, env, now, [...Object.keys(expected_claims || {}), ...incoming.flatMap(c => [c.id, ...c.supersedes, ...c.contradicts]), exclude].filter(Boolean), preview)
     changed = JSON.stringify(next) !== JSON.stringify(old)
     if (changed) next.revision++
     result = next
     return { ...s, memoryBank: next }
   }
-  if (preview) { transform(readState(home, env)); return { revision: result.revision, changed, capacityWarning: result.capacityWarning } }
+  if (preview) { transform(readState(home, env)); return { revision: result.revision, changed, semanticChanged, capacityWarning: result.capacityWarning } }
   updateState(home, transform, env)
-  try { return { revision: result.revision, changed, capacityWarning: Boolean(result.capacityWarning), recentArchives: result.archiveRecent || [], ...publishMemory(home, env, now) } }
+  try { return { revision: result.revision, changed, semanticChanged, capacityWarning: Boolean(result.capacityWarning), recentArchives: result.archiveRecent || [], ...publishMemory(home, env, now) } }
   catch (error) {
     const warning = `Memory view refresh failed after committed revision ${result.revision}: ${error.message}`
     updateState(home, s => ({ ...s, memoryPublicationError: warning }), env)
-    return { revision: result.revision, changed, capacityWarning: Boolean(result.capacityWarning), recentArchives: result.archiveRecent || [], warning, pending: true }
+    return { revision: result.revision, changed, semanticChanged, capacityWarning: Boolean(result.capacityWarning), recentArchives: result.archiveRecent || [], warning, pending: true }
   }
 }
 export function publishMemory(home, env = process.env, now = new Date(), attempt = 0) {

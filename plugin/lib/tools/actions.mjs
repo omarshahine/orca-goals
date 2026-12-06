@@ -1,3 +1,4 @@
+import { isLiveRun } from '../run-status.mjs'
 // Explicit, expiring per-kind grants. Defaults never enable an outward action.
 // An intent is committed before dispatch. Uncertain writes are verified, never
 // blindly repeated; a checkpoint is not evidence that a provider write happened.
@@ -149,7 +150,7 @@ export function actionTools({ bot, home, env = process.env, clock = () => new Da
         if (prior) { if (prior.signature !== signature) throw new Error('this cadence action already has a different payload'); return prior }
         const context = session.actionCheckins.get(args.slug)
         const runs = await cli().automationRuns(context.automationId)
-        if (!runs?.some(r => r.id === context.runId && r.chatSessionId === context.sessionId && r.automationId === context.automationId && ['dispatching', 'dispatched'].includes(r.status))) throw new Error('goal-checkin run is no longer active; no action was dispatched')
+        if (!runs?.some(r => r.id === context.runId && r.chatSessionId === context.sessionId && r.automationId === context.automationId && isLiveRun(r))) throw new Error('goal-checkin run is no longer active; no action was dispatched')
         const client = await account(grant.account)
         let claimed = false; let action
         updateState(home, s => {

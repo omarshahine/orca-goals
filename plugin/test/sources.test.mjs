@@ -346,3 +346,15 @@ test('null Gmail and chat records are rejected explicitly without accepting evid
   assert.equal(result.status,'unavailable');assert.deepEqual(result.records,[])
  }
 })
+
+test('unknown completeness remains explicit on a budget-truncated opaque source',async()=>{
+ const w=world({service:'docs',maxCharacters:10,response:()=>({account,body:'X'.repeat(100)})})
+ const result=await w.reader.read(w.request)
+ assert.equal(result.status,'partial');assert.equal(result.unknownCompleteness,true)
+ assert.ok(result.omitted.length)
+})
+test('provider revision changes within a source read revoke the earlier pages',async()=>{
+ const w=world({response:(_args,n)=>({account,revision:n===1?'first':'second',messages:[{ref:`gmail:msg:${n}`,body:'Evidence'}],nextOffset:n===1?1:null})})
+ const result=await w.reader.read(w.request)
+ assert.equal(result.reason,'provider_changed');assert.deepEqual(result.records,[]);assert.equal(result.nextCursor,null)
+})

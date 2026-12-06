@@ -1,3 +1,4 @@
+import { readState } from '../lib/state.mjs'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { archiveSources, prepareCoverage, readCoverageChunk, consumeCoverageChunk, finishCoverage } from '../lib/coverage.mjs'
@@ -624,4 +625,22 @@ for (const status of ['failed', 'blocked']) test(`${status} reports never label 
   assert.doesNotMatch(text, /## Processed source coverage/)
   assert.deepEqual(readState(w.home, w.env).coverage.jobs.dream.offsets, {})
   assert.equal(readState(w.home, w.env).coverage.batches[batch.id].finished, undefined)
+})
+
+test('null-job collection does not invent a collection marker and candidate scope stays isolated', async () => {
+ const { cachedSession }=await import('../lib/coverage.mjs')
+ const w=fakeWorld(); const sessions=[{id:'scoped',lastActivityAt:fresh,onlyJob:'relationships',messages:[{at:fresh,role:'context',text:'Selected evidence.'}]}]
+ sessions.collected=[{chat:'scoped',activity:fresh}]
+ archiveSources(w.home,sessions,w.env,null,{now:fresh})
+ assert.deepEqual(readState(w.home,w.env).coverage.collections,{})
+ assert.equal(cachedSession(w.home,'scoped',`orca:${fresh}`,0,w.env,'dream').messages.length,0)
+ assert.equal(cachedSession(w.home,'scoped',`orca:${fresh}`,0,w.env,'relationships').messages.length,1)
+})
+
+test('candidate-side onlyJob filtering excludes foreign evidence even when retention keeps it',()=>{
+ const w=fakeWorld()
+ archiveSources(w.home,[{id:'foreign',onlyJob:'relationships',archiveTime:fresh,messages:[{at:fresh,role:'context',text:'Relationship-only evidence.'}]}],w.env)
+ const batch=prepareCoverage(w.home,'dream',{sinceMs:0,env:w.env,now:fresh})
+ assert.equal(batch.chunks.length,0)
+ assert.ok(Object.values(readState(w.home,w.env).coverage.sources).some(s=>s.onlyJob==='relationships'))
 })

@@ -32,7 +32,7 @@ function bindRun(w,job,{manual=false}={}) {
  const id='fixture-job-session', automationId=`fixture-${job}`, facts=readState(w.home,w.env).health?.[job]
  w.orca.state.automations=w.orca.state.automations.filter(a=>a.id!==automationId)
  w.orca.state.automations.push({id:automationId,name:`orca-goals: ${job}`,bot:{botId:BOT_ID}})
- w.orca.automationRuns=async key=>key===automationId?[{id:'fixture-run',automationId,chatSessionId:id,status:'running',trigger:manual?'manual':'scheduled',...(!manual?{precheckResult:{stdout:JSON.stringify({precheck:{id:facts.id}})}}:{})}]:[]
+ w.orca.automationRuns=async key=>key===automationId?[{id:'fixture-run',automationId,chatSessionId:id,status:'dispatched',trigger:manual?'manual':'scheduled',...(!manual?{precheckResult:{stdout:JSON.stringify({precheck:{id:facts.id}})}}:{})}]:[]
  return {...w,env:{...w.env,ORCA_AGENT_SESSION_ID:id}}
 }
 async function finish(w,job,time=now,manual=false) {
@@ -397,7 +397,7 @@ test('manual source collection rejects another automation and scheduled rows wit
  const w=world();w.enable()
  await runPrecheck({...w,job:'memory-upkeep',now,force:true})
  const bound=bindRun(w,'memory-upkeep',{manual:true}), original=w.orca.automationRuns
- for(const patch of [{automationId:'another-automation'},{trigger:'scheduled'},{trigger:'manual',status:'completed'}]){
+ for(const patch of [{automationId:'another-automation'},{trigger:'scheduled'},{trigger:'manual',status:'completed'},{trigger:'manual',status:'running'}]){
   w.orca.automationRuns=async id=>(await original(id)).map(r=>({...r,...patch}))
   const tools=Object.fromEntries(allTools({...bound,clock:()=>now}).map(t=>[t.name,t.handler]))
   await assert.rejects(tools.source_signal_collect({job:'memory-upkeep'}),/automation session/)
@@ -469,4 +469,38 @@ test('missing caller metadata skips app reads, preserves local work and retries 
   assert.equal(w.reads.length,1)
   assert.doesNotMatch(jobHealth(w.home,'memory-upkeep',null,w.env,later.getTime()).reason,/source collection skipped/i)
  }
+})
+
+test('an incomplete warning with no job facts never claims a failed read',()=>{
+ const w=world();w.enable()
+ const health=jobHealth(w.home,'memory-upkeep',null,w.env,now.getTime())
+ assert.equal(health.status,'history_gap');assert.match(health.reason,/incomplete/)
+})
+test('ordinary chat cannot mark a completed source precheck deferred and a non-due precheck avoids history',async()=>{
+ const w=world();w.enable()
+ updateState(w.home,s=>({...s,health:{'memory-upkeep':{id:'completed',status:'no_change',metrics:{sourceSignalDue:true}}}}),w.env)
+ let calls=0;w.orca.automationRuns=async()=>{calls++;throw new Error('must not query history')}
+ let tools=Object.fromEntries(allTools({...w,clock:()=>now}).map(t=>[t.name,t.handler]))
+ await tools.source_signal_collect({job:'memory-upkeep'})
+ assert.equal(readState(w.home,w.env).sourceSignals.deferred,undefined)
+ updateState(w.home,s=>({...s,health:{'memory-upkeep':{id:'not-due',status:'awaiting_report',metrics:{sourceSignalDue:false}}}}),w.env)
+ tools=Object.fromEntries(allTools({...w,clock:()=>now}).map(t=>[t.name,t.handler]))
+ await tools.source_signal_collect({job:'memory-upkeep'})
+ assert.equal(calls,0);assert.equal(w.reads.length,0)
+})
+test('a missing or renamed source automation returns a reconcile hint without app reads',async()=>{
+ const w=world();w.enable();await runPrecheck({...w,job:'memory-upkeep',now})
+ const tools=Object.fromEntries(allTools({...w,env:{...w.env,ORCA_AGENT_SESSION_ID:'scheduled-session'},clock:()=>now}).map(t=>[t.name,t.handler]))
+ const result=await tools.source_signal_collect({job:'memory-upkeep'})
+ assert.equal(result.skipped,true);assert.match(result.warning,/missing or renamed.*reconcile/i);assert.equal(w.reads.length,0)
+ assert.equal(readState(w.home,w.env).sourceSignals.deferred['memory-upkeep'].precheckId,readState(w.home,w.env).health['memory-upkeep'].id)
+})
+
+test('polling retains an explicit unknown flag on an omitted opaque source',async()=>{
+ const w=world();w.enable([{service:'docs',resource:'fixture_doc',account:scope.account}])
+ const original=w.orca.call
+ w.orca.call=async args=>args[0]==='docs'?{account:scope.account,body:'X'.repeat(33000)}:original(args)
+ await collectSignals({...w,now})
+ const progress=Object.values(readState(w.home,w.env).sourceSignals.progress)[0]
+ assert.equal(progress.status,'partial');assert.equal(progress.unknown,true);assert.ok(progress.omitted>0)
 })

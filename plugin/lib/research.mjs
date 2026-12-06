@@ -187,15 +187,18 @@ export function researchProgress(home, env = process.env, now = new Date(), stat
 }
 
 // Source probes are read-only and bounded; unchanged evidence needs no model.
-export const sourceFingerprint = result => researchHash([result.status, result.reason || null, result.records.map(r => [r.id, r.contentHash])])
+const observationHash = records => records.reduce((stamp, r) => researchHash([stamp, [r.id, r.contentHash]]), researchHash([]))
+export const sourceFingerprint = result => researchHash([result.status, result.reason || null, observationHash(result.records)])
 // Both model reads and quiet probes use this observation-chain contract.
 export function normalizeResearchSource(result, prior = null) {
- const denied = ['scope_denied', 'forbidden', 'not_connected', 'signed_out', 'consent_required', 'connection_unavailable'].includes(result.reason) || Boolean(prior?.scopeHash && result.scopeHash != null && prior.scopeHash !== result.scopeHash)
+ const denied = ['provider_changed', 'scope_denied', 'forbidden', 'not_connected', 'signed_out', 'consent_required', 'connection_unavailable'].includes(result.reason) || Boolean(prior?.scopeHash && result.scopeHash != null && prior.scopeHash !== result.scopeHash)
  const observations = new Map(denied ? [] : prior?.observations || [])
- let changed = Boolean(prior?.changed)
+ let digest = denied ? researchHash([]) : prior?.observationHash || observationHash((prior?.observations || []).map(([id, contentHash]) => ({ id, contentHash })))
+ let changed = Boolean(prior?.changed) || Boolean(prior?.providerRevision && result.providerRevision && prior.providerRevision !== result.providerRevision)
  for (const record of result.records) {
-  const identity = record.range ? `${record.id}:${researchHash(record.range)}` : record.id
+  const identity = researchHash([record.id, record.range || null])
   if (observations.has(identity) && observations.get(identity) !== record.contentHash) changed = true
+  if (!observations.has(identity)) digest = researchHash([digest, [identity, record.contentHash]])
   observations.set(identity, record.contentHash)
  }
  const omitted = (prior?.omitted || 0) + (result.omitted?.length || 0)
@@ -206,36 +209,46 @@ export function normalizeResearchSource(result, prior = null) {
  const retryable = ['timeout', 'rate_limited'].includes(result.reason)
  const nextCursor = denied || changed ? null : result.nextCursor ?? (retryable ? prior?.nextCursor : null) ?? null
  const citations = denied ? [] : [...new Set([...(prior?.citations || []), ...result.records.map(r => r.citation).filter(Boolean)])]
- return { status, reason, unknownCompleteness, scopeHash: result.scopeHash ?? prior?.scopeHash ?? null, observations: [...observations], omitted, changed, nextCursor, citations, fingerprint: sourceFingerprint({ status, reason, records: [...observations].map(([id, contentHash]) => ({ id, contentHash })) }) }
+ return { providerRevision: result.providerRevision ?? prior?.providerRevision ?? null, status, reason, unknownCompleteness, scopeHash: result.scopeHash ?? prior?.scopeHash ?? null, observationHash: digest, observations: [...observations], omitted, changed, nextCursor, citations, fingerprint: researchHash([status, reason || null, digest]) }
 }
-export async function reuseResearch(home, env, now, { bot, orca } = {}) {
- const goals = researchGoals(home, env); const day = localDate(now); const initial = ledger(readState(home, env)); const probes = {}; const deadline = Date.now() + 15000; let reads = 0
+export async function reuseResearch(home, env, now, { bot, orca, clock = Date.now } = {}) {
+ const goals = researchGoals(home, env); const day = localDate(now); const initial = ledger(readState(home, env)); const probes = {}; const pending = {}; const deadline = clock() + 15000; let reads = 0
  const start = (initial.probeCursor || 0) % Math.max(1, goals.length)
  const probeGoals = [...goals.slice(start), ...goals.slice(0, start)]; let visited = 0
  for (const g of probeGoals) {
-  if (reads >= 20 || Date.now() >= deadline) break
+  if (reads >= 20 || clock() >= deadline) break
   visited++
   const old = initial.records[g.slug]
   if (!old || old.pending || old.inputHash !== g.inputHash || old.notesHash !== g.notesHash || old.status === 'deferred') continue
   if (g.sources.length && orca) {
+   // Finish an admitted probe before admitting more than the retained ceiling.
+   if (!initial.probes?.[g.slug] && new Set([...Object.keys(initial.probes || {}), ...Object.keys(pending)]).size >= 32) continue
    probes[g.slug] = {}
    for (const [index, scope] of g.sources.entries()) {
-    let chain = null, characters = 0, records = 0
+    const binding = researchHash([bot, g.inputHash, g.notesHash, g.sources, old.id, old.sourceFingerprints])
+    const saved = initial.probes?.[g.slug]
+    let chain = saved?.binding === binding ? saved.chains?.[index] || null : null, characters = 0, records = 0
+    pending[g.slug] ||= { binding, inputHash: g.inputHash, notesHash: g.notesHash, chains: {}, at: now.getTime() }
+    if (chain?.done) { probes[g.slug][index] = chain.fingerprint; pending[g.slug].chains[index] = chain; continue }
+    if (chain?.nextCursor == null) chain = null
     do {
-     if (reads >= 20 || Date.now() >= deadline || 256000 - characters < 64000 || records >= 1000) break
+     if (reads >= 20 || clock() >= deadline || 256000 - characters < 64000 || records >= 1000) break
      reads++
-     const scoped = createSourceReader({ bot, orca, maxCharacters: Math.min(64000, 256000 - characters), maxRecords: Math.min(100, 1000 - records), deadlineMs: Math.max(1, Math.min(5000, deadline - Date.now())), authorize: () => researchGoals(home, env).find(x => x.slug === g.slug)?.inputHash === g.inputHash ? { service: scope.service, account: scope.account ?? null, resources: [scope.resource] } : null })
+     const scoped = createSourceReader({ bot, orca, maxCharacters: Math.min(64000, 256000 - characters), maxRecords: Math.min(100, 1000 - records), clock, deadlineMs: Math.max(1, Math.min(5000, deadline - clock())), authorize: () => researchGoals(home, env).find(x => x.slug === g.slug)?.inputHash === g.inputHash ? { service: scope.service, account: scope.account ?? null, resources: [scope.resource] } : null })
      const result = await scoped.read({ service: scope.service, resource: scope.resource, ...(chain ? { cursor: chain.nextCursor } : {}) })
      characters += result.characters || 0; records += result.records.length
      chain = normalizeResearchSource(result, chain)
+     // Keep a constant-size overlap window plus the hash of every observation.
+     // Old duplicate records can cause a conservative mismatch, never a false match.
+     pending[g.slug].chains[index] = { ...chain, observations: chain.observations.slice(-100), citations: [] }
      // A terminal partial outcome can be unchanged too, but a budget-limited
      // probe with a continuation cannot attest to its unread tail.
-     if (chain.nextCursor == null) { probes[g.slug][index] = chain.fingerprint; break }
+     if (chain.nextCursor == null) { probes[g.slug][index] = chain.fingerprint; pending[g.slug].chains[index] = { done: true, fingerprint: chain.fingerprint }; break }
      if (['timeout', 'rate_limited'].includes(result.reason)) break
     } while (true)
    }
    // Retry with a fresh budget, but never pin a goal that was already first.
-   if ((reads >= 20 || Date.now() >= deadline) && g.sources.some((_, index) => typeof probes[g.slug][index] !== 'string')) {
+   if ((reads >= 20 || clock() >= deadline) && g.sources.some((_, index) => typeof probes[g.slug][index] !== 'string')) {
     if (visited > 1) visited--
     break
    }
@@ -243,6 +256,7 @@ export async function reuseResearch(home, env, now, { bot, orca } = {}) {
  }
  updateState(home, s => {
   const r = ledger(s); const records = { ...r.records }
+  if (r.enabled === false) return { ...s, research: { ...r, probes: {} } }
   if (r.batch?.until > now.getTime() && r.batch.selected.some(g => !r.batch.done[g.slug])) return s
   for (const g of goals) {
    const old = records[g.slug]
@@ -251,6 +265,13 @@ export async function reuseResearch(home, env, now, { bot, orca } = {}) {
    const due = old?.generatedHash && old.status !== 'blocked' && old.valid_until < day
    if (old && !old.pending && old.inputHash === g.inputHash && old.notesHash === g.notesHash && old.status !== 'deferred' && unchangedSources && !due && (!old.generatedHash || old.generatedHash === g.briefHash) && !old.result?.warnings?.length) records[g.slug] = { ...old, day, sourceFingerprints: fingerprints || {}, attemptedAt: now.getTime() }
   }
-  return { ...s, research: { ...r, expectedDay: goals.length ? day : r.expectedDay, probeCursor: (start + visited) % Math.max(1, goals.length), records } }
+  const currentGoals = researchGoals(home, env)
+  const retained = { ...r.probes, ...pending }
+  for (const [slug, probe] of Object.entries(retained)) {
+   const g = currentGoals.find(g => g.slug === slug), old = records[slug]
+   if (!g || probe.binding !== researchHash([bot, g.inputHash, g.notesHash, g.sources, old?.id, old?.sourceFingerprints]) || Object.keys(probes[slug] || {}).length === g.sources.length || now.getTime() - probe.at > 30 * 86400000) delete retained[slug]
+  }
+  const boundedProbes = Object.fromEntries(Object.entries(retained).sort((a,b) => b[1].at-a[1].at).slice(0,32))
+  return { ...s, research: { ...r, probes: boundedProbes, expectedDay: goals.length ? day : r.expectedDay, probeCursor: (start + visited) % Math.max(1, goals.length), records } }
  }, env)
 }

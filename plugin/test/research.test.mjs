@@ -461,3 +461,61 @@ test('receipt pruning retains proposed briefs and missing-file hashes cannot equ
  for(let i=1;i<36;i++) { const t=w.tools(()=>new Date(now.getTime()+i*6*60000)); const c=t.research_begin({refresh:true}); t.research_write({batch:c.batch,slug:'goal-0',status:'no_change',summary:`Review ${i}`}) }
  assert.equal(readFileSync(proposed,'utf8'),'# Retain this proposal\n')
 })
+
+// A chain longer than one precheck resumes without acknowledging its unread tail.
+test('quiet probes resume across nights, detect tail changes and eventually complete', async () => {
+ const { reuseResearch, normalizeResearchSource } = await import('../lib/research.mjs')
+ const { createSourceReader } = await import('../lib/sources.mjs')
+ for (const changed of [false, true]) {
+  const w=world(1); scope(w,'gmail','gmail:thread:fixture','fixture@example.com')
+  let tail='Stable tail'; const offsets=[]
+  w.orca.call=async args=> {
+   if(args.join(' ')==='bot connectors')return {bot:w.bot,services:[{source:'google',signedIn:true,actsAs:'owner'}]}
+   const offset=(args.includes('--offset') ? Number(args[args.indexOf('--offset')+1]) : 0); offsets.push(offset)
+   return {account:'fixture@example.com',messages:[{ref:`gmail:msg:record${offset}`,body:offset===164?tail:'Stable record'}],nextOffset:offset<164?offset+1:null}
+  }
+  const reader=createSourceReader({bot:w.bot,orca:w.orca,maxPages:10,authorize:()=>({service:'gmail',account:'fixture@example.com',resources:['gmail:thread:fixture']})})
+  let chain=null
+  do { chain=normalizeResearchSource(await reader.read({service:'gmail',resource:'gmail:thread:fixture',...(chain?{cursor:chain.nextCursor}:{})}),chain) }while(chain.nextCursor!==null)
+  const b=w.t.research_begin({}); w.t.research_write({batch:b.batch,slug:'goal-0',status:'blocked',summary:'Previously checked synthetic evidence.'})
+  updateState(w.home,s=>({...s,research:{...s.research,records:{...s.research.records,'goal-0':{...s.research.records['goal-0'],sourceFingerprints:{0:chain.fingerprint}}}}}),w.env)
+  offsets.length=0
+  await reuseResearch(w.home,w.env,new Date('2026-12-06T03:00:00'),{bot:w.bot,orca:w.orca})
+  const state=readState(w.home,w.env)
+  assert.equal(offsets.length,60,'twenty reads of three provider pages')
+  assert.equal(state.research.probes['goal-0'].chains[0].nextCursor,60)
+  assert.notEqual(state.research.records['goal-0'].day,'2026-12-06','unread tail is never complete')
+  if(changed)tail='Changed tail'
+  offsets.length=0
+  await reuseResearch(w.home,w.env,new Date('2026-12-07T03:00:00'),{bot:w.bot,orca:w.orca})
+  assert.equal(offsets[0],60,'restart recovery uses the durable cursor')
+  assert.equal(readState(w.home,w.env).research.probes['goal-0'].chains[0].observations.length,100,'retained identities stay bounded')
+  assert.notEqual(readState(w.home,w.env).research.records['goal-0'].day,'2026-12-07')
+  offsets.length=0
+  await reuseResearch(w.home,w.env,new Date('2026-12-08T03:00:00'),{bot:w.bot,orca:w.orca})
+  assert.equal(offsets[0],120)
+  assert.equal(readState(w.home,w.env).research.probes['goal-0'],undefined)
+  assert.equal(readState(w.home,w.env).research.records['goal-0'].day==='2026-12-08',!changed)
+ }
+})
+test('probe progress is cancelled on scope changes and provider revision changes invalidate a chain', async () => {
+ const { reuseResearch, normalizeResearchSource }=await import('../lib/research.mjs')
+ const w=world(1);scope(w,'gmail','gmail:thread:fixture','fixture@example.com')
+ const b=w.t.research_begin({});w.t.research_write({batch:b.batch,slug:'goal-0',status:'blocked',summary:'Synthetic previous read.'})
+ w.orca.call=async args=>args.join(' ')==='bot connectors'?{bot:w.bot,services:[{source:'google',signedIn:true,actsAs:'owner'}]}:{account:'fixture@example.com',messages:[{ref:'gmail:msg:one',body:'Observed.'}],nextOffset:(args.includes('--offset') ? Number(args[args.indexOf('--offset')+1]) : 0)+1}
+ await reuseResearch(w.home,w.env,new Date('2026-12-06T03:00:00'),{bot:w.bot,orca:w.orca})
+ assert.ok(readState(w.home,w.env).research.probes['goal-0'])
+ const file=join(w.home,'goals/goal-0/GOAL.md');writeFileSync(file,readFileSync(file,'utf8')+'\nOwner changed the input.\n')
+ await reuseResearch(w.home,w.env,new Date('2026-12-07T03:00:00'),{bot:w.bot,orca:w.orca})
+ assert.deepEqual(readState(w.home,w.env).research.probes,{})
+ const partial=normalizeResearchSource({status:'partial',records:[],nextCursor:3,providerRevision:'first'})
+ const invalid=normalizeResearchSource({status:'complete',records:[],nextCursor:null,providerRevision:'second'},partial)
+ assert.equal(invalid.status,'partial');assert.equal(invalid.changed,true);assert.equal(invalid.nextCursor,null)
+})
+
+test('disabling research cancels durable probes without another provider read',async()=>{
+ const {reuseResearch}=await import('../lib/research.mjs');const w=world(1)
+ updateState(w.home,s=>({...s,research:{schema:1,records:{},enabled:false,probes:{'goal-0':{binding:'old',chains:{0:{nextCursor:10}}}}}}),w.env)
+ await reuseResearch(w.home,w.env,now,{bot:w.bot,orca:{call:async()=>{throw new Error('disabled probe read')}}})
+ assert.deepEqual(readState(w.home,w.env).research.probes,{})
+})

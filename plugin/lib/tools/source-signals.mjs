@@ -1,3 +1,4 @@
+import { isLiveRun } from '../run-status.mjs'
 import { defaultOrca, gate } from '../approval.mjs'
 import { signalScopes, signalStatus, configureSignals, collectSignals, SIGNAL_JOBS, signalWarning } from '../source-signals.mjs'
 import { readState, updateState } from '../state.mjs'
@@ -11,13 +12,13 @@ async function jobInvocation(cli,env,home,job,precheck) {
  const botId=readJson(join(home,'bot.json'),{})?.id
  try {
   const automation=(await cli.listAutomations()).find(a=>a.bot?.botId===botId && a.name===`orca-goals: ${job}`)
-  if (!automation) return null
+  if (!automation) return {gap:'Connected-source collection skipped: matching automation is missing or renamed. Run Enroll or reconcile bots to restore the job, then retry.'}
   const runs=await cli.automationRuns(automation.id)
   if (!Array.isArray(runs) || !runs.length) return {gap:'Connected-source collection skipped: Orca run history is unavailable or empty. Restore automation run-history access and retry on the next run.'}
   return runs.find(r=>{
    let id
    try { id=JSON.parse(r.precheckResult?.stdout?.trim().split('\n').at(-1)).precheck?.id } catch {}
-   return typeof r.id==='string' && r.chatSessionId===sessionId && r.automationId===automation.id && ['dispatching','dispatched','running'].includes(r.status) && (r.trigger==='manual' || precheck?.id && id===precheck.id)
+   return typeof r.id==='string' && r.chatSessionId===sessionId && r.automationId===automation.id && isLiveRun(r) && (r.trigger==='manual' || precheck?.id && id===precheck.id)
   }) || null
  } catch { return {gap:'Connected-source collection skipped: Orca run history could not be read. Restore automation list/run-history access and retry on the next run.'} }
 }
@@ -33,9 +34,12 @@ export function sourceSignalTools({ bot, home, session = {}, env = process.env, 
    if ([...(session.coverageBatches?.keys() || [])].some(id => id === readState(home,env).coverage?.jobs?.[job]?.pending && !readState(home,env).coverage?.batches?.[id]?.finished)) throw new Error('collect sources before reading this job digest; continue in a new run')
    const settings = { 'memory-upkeep': 'memoryUpkeep', relationships: 'relationshipUpkeep', ideas: 'ideasUpkeep' }
    if (readState(home,env)[settings[job]]?.enabled === false) return {off:true,reads:0}
-   const cli=orca || defaultOrca(env), invocation=c?.enabled ? await jobInvocation(cli,env,home,job,precheck) : null
+   const cli=orca || defaultOrca(env)
+   const due = precheck?.status === 'awaiting_report' && precheck.metrics?.sourceSignalDue
+   if (c?.enabled && !due && !env.ORCA_AGENT_SESSION_ID) return {skipped:true,reads:0,warning:signalWarning(start)}
+   const invocation=c?.enabled ? await jobInvocation(cli,env,home,job,precheck) : null
    if (invocation?.gap) {
-    updateState(home,s=>s.sourceSignals?.enabled && s.sourceSignals.revision===c.revision && (s.health?.[job]?.id || null)===precheckId ? {...s,sourceSignals:{...s.sourceSignals,deferred:{...s.sourceSignals.deferred,[job]:{precheckId,revision:c.revision,at:clock().getTime(),reason:invocation.gap}}}}:s,env)
+    updateState(home,s=>s.sourceSignals?.enabled && s.sourceSignals.revision===c.revision && s.health?.[job]?.status==='awaiting_report' && s.health?.[job]?.metrics?.sourceSignalDue && (s.health?.[job]?.id || null)===precheckId ? {...s,sourceSignals:{...s.sourceSignals,deferred:{...s.sourceSignals.deferred,[job]:{precheckId,revision:c.revision,at:clock().getTime(),reason:invocation.gap}}}}:s,env)
     const batch=writeCoverageDigest(home,job,clock().getTime()-2*86400000,{sessions:[],now:clock(),env,name:job,source:'local-only; connected collection skipped'}).coverage
     const response={skipped:true,reads:0,batch,warning:invocation.gap}
     session.sourceSignalResult={job,revision:c.revision,precheckId,result:response}

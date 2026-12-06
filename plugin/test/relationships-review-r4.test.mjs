@@ -85,3 +85,26 @@ test('a compacted default-ID fact can be observed again alongside unrelated inpu
  assert.equal(bank.claims[id].date, '2026-12-05')
  assert.equal(bank.claims.unrelated.text, 'Observation unrelated.')
 })
+
+test('compaction alone neither marks a session memory delta nor shifts an in-flight relationship snapshot', async () => {
+ const { allTools }=await import('../lib/tools/index.mjs'); const {artifactSnapshot,completionCheck}=await import('../lib/health.mjs')
+ const w=fakeWorld(); const ref='chat:fixture'; const claims={};const ids=[]
+ for(let i=0;i<1902;i++){const c=fact(`compact-${i}`,ref);claims[c.id]=c;ids.push(c.id)}
+ const id=relationshipId('person',ref)
+ updateState(w.home,s=>({...s,memoryBank:{schema:1,revision:1,claims,exclusions:{}},relationships:{schema:1,revision:1,entities:{[id]:{id,kind:'person',ref,refs:[ref],label:'Example person',aliases:[],claim_ids:ids,members:[]}}}}),w.env)
+ const artifacts=artifactSnapshot(w.home,'relationships',w.env)
+ updateState(w.home,s=>({...s,health:{relationships:{id:'in-flight',status:'awaiting_report',artifactVersion:2,artifacts}}}),w.env)
+ const session={}; const tools=Object.fromEntries(allTools({...w,session,clock:()=>now}).map(t=>[t.name,t.handler]))
+ const result=tools.memory_update({claims:[]})
+ assert.equal(result.changed,true);assert.equal(result.semanticChanged,false)
+ assert.equal(session.relationshipMemoryPrecheck,undefined)
+ assert.deepEqual(artifactSnapshot(w.home,'relationships',w.env),artifacts)
+ assert.equal(completionCheck(w.home,'relationships',null,true,w.env),'no_change')
+})
+
+test('an old in-flight relationship snapshot cannot report a format upgrade as a new write',async()=>{
+ const {completionCheck}=await import('../lib/health.mjs');const w=fakeWorld()
+ updateState(w.home,s=>({...s,relationships:{schema:1,revision:1,entities:{}},health:{relationships:{id:'legacy-precheck',status:'awaiting_report',artifacts:{'mind/relationships/ledger':'old-combined-fingerprint'}}}}),w.env)
+ assert.equal(completionCheck(w.home,'relationships',null,true,w.env),'no_change')
+ assert.throws(()=>completionCheck(w.home,'relationships',null,false,w.env),/required writes/)
+})

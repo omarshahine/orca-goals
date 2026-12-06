@@ -357,7 +357,7 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
           const currentLive = readText(join(home, 'skills', name, 'SKILL.md'), null)
           if ((currentLive === null ? null : hash(currentLive)) !== baseHash) throw new Error('live skill changed while preparing the revision; retry against its current content')
           const history = [...(cur?.history || []), ...(cur && cur.status !== 'proposed' ? [{ status: cur.status, rev: cur.rev, date: cur.date, origin:cur.origin, decided: cur.decided, owner_words: cur.owner_words, baseHash: cur.baseHash, payloadHash: cur.payloadHash }] : [])].slice(-20)
-          proposals[ref.key] = { status: 'proposed', rev, date: d, origin:ownerChat?'owner-chat':'background', baseHash, payloadHash, history }
+          proposals[ref.key] = { status: 'proposed', rev, date: d, origin:(cur?.status==='proposed' && cur.origin==='owner-chat' || ownerChat) ? 'owner-chat':'background', baseHash, payloadHash, history }
           return { ...s, proposals, skillProposalTimes: newDraft && !ownerChat ? [...times, { key: ref.key, at: clock().getTime() }] : times }
         },
         env,

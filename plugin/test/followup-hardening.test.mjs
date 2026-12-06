@@ -15,7 +15,7 @@ import { runPrecheck } from '../lib/precheck.mjs'
 import { reflectionHash } from '../lib/reflection.mjs'
 import { changeTopics } from '../lib/topics.mjs'
 
-test('an early deadline timer permanently stops its lane while its read is still running', async t => {
+test('an early deadline timer permanently stops its lane while its read is still running', { timeout: 5000 }, async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   let reads = 0
   const orca = { agentRead: () => { reads++; return new Promise(() => {}) } }

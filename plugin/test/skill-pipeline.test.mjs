@@ -103,3 +103,13 @@ test('pending-revision compaction keeps completed background opportunities in th
  updateState(home,s=>({...s,proposals:{'skills/earlier':{status:'proposed',date:'2026-12-05',history:[{status:'applied',date:'2026-12-03'},{status:'rejected',date:'2026-12-04'}]}},skillProposalTimes:[3,4,5].map(day=>({key:'skills/earlier',at:Date.parse(`2026-12-0${day}T10:00:00Z`)}))}),env)
  assert.throws(()=>t.skill_draft(draft),/rolling/)
 })
+
+test('a background revision preserves the owner-chat origin of a pending skill draft',()=>{
+ const w=fakeWorld();const chat=fakeSession(w)
+ const owner=Object.fromEntries(allTools({...w,env:chat.env,clock}).map(t=>[t.name,t.handler]))
+ owner.skill_draft(draft)
+ assert.equal(readState(w.home,w.env).proposals['skills/repeat-check'].origin,'owner-chat')
+ const background=Object.fromEntries(allTools({...w,clock}).map(t=>[t.name,t.handler]))
+ background.skill_draft({...draft,markdown:draft.markdown+'\nUpdated instructions.'})
+ assert.equal(readState(w.home,w.env).proposals['skills/repeat-check'].origin,'owner-chat')
+})

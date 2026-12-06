@@ -198,8 +198,11 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   }
   if (backfill && agent === 'claude') throw new Error('backfill is for bots read through Orca (Codex, Copilot); a Claude bot reads its transcripts directly')
   const study = job === 'study' ? studyInputs(home, env, now) : null
-  if (study && !force && !backfill && activity <= watermark) await reuseResearch(home, env, now, { bot, orca })
-  const research = study ? researchDue(home, env, now) : []
+  if (study && !force && !backfill && activity <= watermark) await reuseResearch(home, env, now, { bot, orca, clock })
+  const research = study ? researchDue(home, env, now).filter(g => {
+    const probe = readState(home, env).research?.probes?.[g.slug]
+    return force || backfill || !probe || probe.inputHash !== g.inputHash || probe.notesHash !== g.notesHash || !Object.values(probe.chains || {}).some(chain => chain.nextCursor != null)
+  }) : []
   if (study) updateState(home, s => ({ ...s, research: { schema: 1, records: {}, ...s.research, expectedDay: s.research?.enabled === false ? null : (research.length || Object.keys(s.research?.records || {}).length) ? localDate(now) : null } }), env)
   const dueBlocked = study?.due && state.studyDueChecked?.blocked && state.studyDueChecked.goalFingerprint === study.fingerprint && state.studyDueChecked.fingerprint === study.dueFingerprint
   const changedGoals = !dueBlocked && study?.goals.length && study.fingerprint !== state.jobInputs?.study

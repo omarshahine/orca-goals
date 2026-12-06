@@ -14,7 +14,7 @@ export function memoryTools({ bot, home, env = process.env, clock = () => new Da
   const result = updateMemory(home, change, env, clock(), evidence)
   const after = readState(home, env)
   const precheck = before.health?.relationships
-  if (result.changed && precheck?.status === 'awaiting_report' && after.health?.relationships?.id === precheck.id) session.relationshipMemoryPrecheck = precheck.id
+  if (result.semanticChanged && precheck?.status === 'awaiting_report' && after.health?.relationships?.id === precheck.id) session.relationshipMemoryPrecheck = precheck.id
   if (!after.relationships) return result
   if (relationshipPublicationFingerprint(before) === relationshipPublicationFingerprint(after)) return { ...result, relationships: { unchanged: true, written: [], conflicts: (after.relationshipConflicts || []).slice(0, 20) } }
   try {

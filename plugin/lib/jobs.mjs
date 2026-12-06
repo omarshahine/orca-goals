@@ -200,7 +200,7 @@ export function launchOf(a, applied = {}) {
   const model = a?.model ?? a?.bot?.model ?? setup?.launch?.model
   const effort = a?.effort ?? a?.bot?.effort ?? setup?.launch?.options?.effort
   if (model === undefined && effort === undefined && !setup) return { agent: applied?.agent ?? null, model: applied?.model ?? null, effort: applied?.effort ?? null, listed: false }
-  return { agent: setup?.agent ?? applied?.agent ?? (applied?.model ? 'claude' : null), model: model ?? null, effort: effort ?? null, listed: true }
+  return { agent: setup?.agent ?? applied?.agent ?? null, model: model ?? null, effort: effort ?? null, listed: true }
 }
 
 export function reconcileJob({ bot, botId, automations, job, spec, applied = {}, paused = false, previousRequest = null }) {
