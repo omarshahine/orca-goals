@@ -56,7 +56,7 @@ test('round 2: short-value fingerprints use distinct local HMAC keys with privat
   assert.ok(!JSON.stringify(readState(a.home, a.env).coverage.scrubHashes).includes(value))
 })
 
-for (const withLength of [true, false]) test(`round 2: legacy SHA rules migrate without plaintext and keep embedded matches (${withLength ? 'length' : 'hash-only'})`, () => {
+for (const withLength of [true, false]) test(`round 2: legacy SHA rules migrate without plaintext and keep ${withLength ? 'embedded' : 'whole-token'} matches (${withLength ? 'length' : 'hash-only'})`, () => {
   const w = fakeWorld()
   const value = 'leaf'
   const legacy = scrubHash(value)
@@ -67,9 +67,9 @@ for (const withLength of [true, false]) test(`round 2: legacy SHA rules migrate 
   assert.equal(rules[0].input, 'sha256')
   assert.ok(!JSON.stringify(rules).includes(legacy))
   assert.ok(!JSON.stringify(rules).includes(value))
-  archiveSources(w.home, sessions(`x=${value}suffix`), w.env)
+  archiveSources(w.home, sessions(withLength ? `x=${value}suffix` : `x=${value} suffix`), w.env)
   const batch = prepareCoverage(w.home, 'dream', { env: w.env })
-  assert.equal(readCoverageChunk(w.home, 'dream', batch.id, batch.chunks[0].id, w.env).text, 'x=****suffix')
+  assert.equal(readCoverageChunk(w.home, 'dream', batch.id, batch.chunks[0].id, w.env).text, withLength ? 'x=****suffix' : 'x=**** suffix')
 })
 
 test('round 2: losing the private key fails closed instead of silently rotating it', () => {

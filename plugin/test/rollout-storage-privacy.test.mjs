@@ -47,7 +47,7 @@ test('privacy: explicit owner scrubs remove old cached text and digests and surv
 
 test('automation chatter never consumes the owner input batch', () => {
   const w = fakeWorld()
-  const messages = ['Look-around: check the workspace', 'Tidy-up: clean the context', 'NO_REPLY', 'Repeated MEMORY.md contents: fixture context', '──── From: fixture (status) ────'].map(text => ({ role: 'user', at, text }))
+  const messages = ['Look-around: check the workspace', 'Tidy-up: clean the context', 'NO_REPLY', 'Repeated MEMORY.md contents: fixture context', '──── From: fixture (status) ────'].map((text, i) => ({ role: 'user', at, text, provenance: i === 4 ? 'agent-mail' : 'automation-prompt' }))
   for (const m of messages) assert.notEqual(provenance(m, {}), 'human-request')
   assert.equal(provenance({ role: 'user', text: 'Please update MEMORY.md contents with this preference.' }, {}), 'human-request')
   assert.equal(provenance({ role: 'user', text: 'Look around the code and explain it.' }, {}), 'human-request')

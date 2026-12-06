@@ -14,15 +14,16 @@ function jobName(job) { if (!JOBS.has(job)) throw validationError('unknown cover
 const ranges = chunk => chunk.ranges || [chunk]
 const sourcePath = id => `mind/coverage/sources/${id}.json`
 export function provenance(message, session) {
-  if (/^\s*(?:NO_REPLY\b|(?:#\s*)?(?:Look[ -]around|Tidy[ -]up)\s*(?::|$)|(?:#\s*)?(?:Repeated|Contents of|Current|Loaded) MEMORY\.md\b|Agent Tincan item waiting|You have .*agent mail)/i.test(message.text)) return 'automation-prompt'
+  const text = String(message.text || '').trim()
+  if (text === 'NO_REPLY') return 'automation-prompt'
   if (message.provenance) return message.provenance
   if (session.kind === 'legacy-digest') return 'legacy-context'
-  if (message.role === 'assistant') return 'bot-response'
-  if (/^\s*(?:<system-reminder>|<environment_context>|# AGENTS\.md instructions|You are working inside Orca, a multi-agent IDE)/i.test(message.text)) return 'system-context'
-  if (/^\s*(?:──── From:|\[Agent mail\.|<agent_notification\b|<teammate-message\b)/i.test(message.text)) return 'agent-mail'
-  if (session.automationPrompt && message.text.trim() === session.automationPrompt.trim()) return 'automation-prompt'
-  if (/^\s*(?:You are .+ scheduled|Run the (?:dream|study|skill-review|goal-checkin|inbox-delivery|memory-upkeep|relationships|ideas) job)/i.test(message.text)) return 'automation-prompt'
-  return message.role === 'user' ? 'human-request' : 'unknown-context'
+  if (session.automationPrompt && text === session.automationPrompt.trim()) return 'automation-prompt'
+  if (/^Run the (dream|study|skill-review|goal-checkin|inbox-delivery|memory-upkeep|relationships|ideas) job: read and follow mind\/jobs\/\1\.md\.$/.test(text)) return 'automation-prompt'
+  if (session.title?.startsWith(JOB_PREFIX) && /^Run the (?:dream|study|skill-review|goal-checkin|inbox-delivery|memory-upkeep|relationships|ideas) job\.?$/.test(text)) return 'automation-prompt'
+  if (/^\s*(?:<system-reminder>|<environment_context>|# AGENTS\.md instructions for |You are working inside Orca, a multi-agent IDE)/.test(text)) return 'system-context'
+  if (/^\s*(?:──── From:[^\n]*────(?:\r?\n|$)|\[Agent mail\.|<agent_notification\b|<teammate-message\b)/.test(text)) return 'agent-mail'
+  return message.role === 'user' ? 'human-request' : message.role === 'assistant' ? 'bot-response' : 'unknown-context'
 }
 
 function readable(source) { return !['automation-prompt', 'system-context', 'agent-mail'].includes(source.provenance) }
@@ -229,7 +230,7 @@ export function previewCoverageScrub(home, values = [], env = process.env, reque
   }
   changes.sort((a, b) => a.rel.localeCompare(b.rel) || (a.field || '').localeCompare(b.field || ''))
   const plan = { hashes, changes, skipped: skipped.sort(), coverage: scrubHash(JSON.stringify(coverage)) }
-  return { preview: scrubHash(JSON.stringify(plan)), hashes, changes, skipped: plan.skipped }
+  return { preview: scrubHash(JSON.stringify(plan)), hashes, matching: hashes.map(r => ({ hash: r.hash, mode: r.length ? 'embedded' : 'whole-token' })), changes, skipped: plan.skipped }
 }
 
 // Rewrite only the plugin's source cache, retaining offsets by masking each

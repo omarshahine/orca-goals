@@ -61,15 +61,24 @@ export function scrubContext(home, rules = [], env = process.env, values = []) {
   const migrated = rules.map(rule => {
     if (rule?.algorithm === 'hmac-sha256') {
       if (!['text', 'sha256'].includes(rule.input)) throw new Error('Invalid scrub fingerprint format')
-      return rule
+      return { ...rule }
     }
     if (rule?.algorithm !== undefined) throw new Error('Unsupported scrub fingerprint format')
     const hash = typeof rule === 'string' ? rule : rule.hash
     return { algorithm: 'hmac-sha256', input: 'sha256', hash: sign(hash, 'sha256'), ...(typeof rule !== 'string' && rule.length ? { length: rule.length } : {}) }
   })
-  for (const value of values) migrated.push({ algorithm: 'hmac-sha256', input: 'text', hash: sign(value, 'text'), length: value.length })
+  for (const value of values) {
+    const known = migrated.find(r => r.hash === sign(r.input === 'sha256' ? scrubHash(value) : value, r.input))
+    if (known) known.length = value.length
+    else migrated.push({ algorithm: 'hmac-sha256', input: 'text', hash: sign(value, 'text'), length: value.length })
+  }
+  const unique = new Map()
+  for (const rule of migrated) {
+    const id = `${rule.input}:${rule.hash}`
+    if (rule.length || !unique.has(id)) unique.set(id, rule)
+  }
   return {
-    rules: [...new Map(migrated.map(r => [`${r.input}:${r.hash}:${r.length || ''}`, r])).values()],
+    rules: [...unique.values()],
     fingerprint: (value, rule) => sign(rule.input === 'sha256' ? scrubHash(value) : value, rule.input),
   }
 }
@@ -81,26 +90,40 @@ export function redactHashes(text, hashes = [], preserveLength = false, fingerpr
   const rules = hashes.map(r => typeof r === 'string' ? { hash: r } : r)
   const lengths = [...new Set(rules.filter(r => r.length).map(r => r.length))].sort((a, b) => b - a)
   const unknown = rules.filter(r => !r.length)
-  const matched = []
+  const tokenMatches = []
+  const embeddedMatches = []
+  // Keep URLs, emails and punctuation-bearing IDs whole. Other words split
+  // at punctuation boundaries, so a bare hash never requires substring scans.
+  const tokens = /https?:\/\/[^\s<>"'`(),;]+|[\p{L}\p{N}_+.-]+@[\p{L}\p{N}.-]+|[\p{L}\p{N}_]+(?:[-.][\p{L}\p{N}_]+)*/gu
+  if (unknown.length) for (const token of text.matchAll(tokens)) {
+    const hashesByFormat = new Map()
+    if (unknown.some(r => {
+      const format = `${r.algorithm || 'sha256'}:${r.input || ''}`
+      if (!hashesByFormat.has(format)) hashesByFormat.set(format, r.algorithm === 'hmac-sha256' ? fingerprint(token[0], r) : scrubHash(token[0]))
+      return hashesByFormat.get(format) === r.hash
+    })) tokenMatches.push({ from: token.index, to: token.index + token[0].length })
+  }
   for (let start = 0; start < text.length; start++) {
-    // Legacy hash-only requests carry no length. Preserve their exact matching
-    // semantics, including embedded values, until an owner supplies a length.
-    const candidates = unknown.length
-      ? Array.from({ length: Math.max(0, text.length - start - 3) }, (_, i) => text.length - start - i)
-      : lengths
-    for (const length of candidates) {
+    for (const length of lengths) {
       if (start + length > text.length) continue
       const value = text.slice(start, start + length)
-      const found = rules.some(r => (!r.length || r.length === length) && (r.algorithm === 'hmac-sha256' ? fingerprint(value, r) : scrubHash(value)) === r.hash)
+      const found = rules.some(r => r.length === length && (r.algorithm === 'hmac-sha256' ? fingerprint(value, r) : scrubHash(value)) === r.hash)
       if (!found) continue
-      const last = matched.at(-1)
-      if (last && start <= last.to) last.to = Math.max(last.to, start + length)
-      else matched.push({ from: start, to: start + length })
+      embeddedMatches.push({ from: start, to: start + length })
       break
     }
   }
+  const merged = []
+  let tokenIndex = 0, embeddedIndex = 0
+  while (tokenIndex < tokenMatches.length || embeddedIndex < embeddedMatches.length) {
+    const token = tokenMatches[tokenIndex], embedded = embeddedMatches[embeddedIndex]
+    const range = !embedded || token && token.from <= embedded.from ? tokenMatches[tokenIndex++] : embeddedMatches[embeddedIndex++]
+    const last = merged.at(-1)
+    if (last && range.from <= last.to) last.to = Math.max(last.to, range.to)
+    else merged.push({ ...range })
+  }
   let out = '', cursor = 0
-  for (const range of matched) {
+  for (const range of merged) {
     out += text.slice(cursor, range.from) + (preserveLength ? '*'.repeat(range.to - range.from) : '[REDACTED]')
     cursor = range.to
   }
