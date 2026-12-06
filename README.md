@@ -29,6 +29,8 @@ It does not replace Orca's own memory upkeep. It never writes `MEMORY.md`, `memo
 
 Reads recent chats and cited memory-bank claims. Writes person and group pages and indexes under `mind/relationships/`.
 
+People you explicitly name in chat can get a low-confidence page with the original chat citation, even with connected sources off. A chat mention is an unverified identity; matching names in other chats or services stay separate. Scheduled runs skip clearly empty or chatter-only input.
+
 People from different sources stay separate even when names match. No evidence means no invented person, group or membership. Merges, corrections, exclusions and restores go through an approval question. Deleted or edited pages are protected. The job never contacts anyone. `relationship_control` includes a per-bot off switch.
 
 ### Ideas
