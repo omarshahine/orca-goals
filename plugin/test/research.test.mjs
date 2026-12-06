@@ -31,7 +31,7 @@ test('research validity includes the seventh local day in an eastern timezone', 
 test('persistent publication failure isolates one goal and remains visible in research health', async () => {
  const { fsOps } = await import('../lib/platform.mjs'); const { researchProgress } = await import('../lib/research.mjs')
  const w = world(2); const b = w.t.research_begin({}); const link = fsOps.link
- fsOps.link = (from,to) => { if (String(to).includes('/goals/goal-0/hidden_files/research/')) throw new Error('synthetic archive failure'); return link(from,to) }
+ fsOps.link = (from,to) => { if (String(to).replaceAll('\\','/').includes('/goals/goal-0/hidden_files/research/')) throw new Error('synthetic archive failure'); return link(from,to) }
  try {
   assert.throws(() => w.t.research_write(result(b.batch,'goal-0')), /synthetic archive failure/)
   w.t.research_write(result(b.batch,'goal-1'))
