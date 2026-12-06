@@ -6,7 +6,8 @@ import { readState, updateState } from '../state.mjs'
 import { readJson, removeInHome } from '../files.mjs'
 import { join } from 'node:path'
 import { defaultOrca } from '../approval.mjs'
-import { JOBS } from '../precheck.mjs'
+import { SIGNAL_JOBS } from '../source-signals.mjs'
+import { JOBS, runPrecheck } from '../precheck.mjs'
 import { healthKey, artifactSnapshot, runInputs, retainHealthRuns, runCorrelationPath } from '../health.mjs'
 
 export function runContextTools({ bot, home, env = process.env, session = {}, orca = null, clock = () => new Date() }) {
@@ -55,6 +56,14 @@ export function runContextTools({ bot, home, env = process.env, session = {}, or
             state = readState(home, env)
             try { removeInHome(home, runCorrelationPath(run.id), env) } catch { /* The persisted state binding is sufficient. */ }
           }
+        }
+        const upkeepSetting = { 'memory-upkeep': 'memoryUpkeep', relationships: 'relationshipUpkeep', ideas: 'ideasUpkeep' }[job]
+        if (!id && SIGNAL_JOBS.includes(job) && state.sourceSignals?.enabled && state[upkeepSetting]?.enabled !== false) {
+          const fresh = await runPrecheck({ bot, job, home, orca: cli, env, now: clock(), force: true, detached: true })
+          if (!fresh.run) throw new Error(`manual source precheck did not run: ${fresh.reason}`)
+          id = fresh.precheck.id
+          updateState(home, s => ({ ...s, healthRuns: { ...s.healthRuns, [id]: { ...s.healthRuns[id], automationRun: run.id } } }), env)
+          state = readState(home, env)
         }
         if (!id) {
           id = randomUUID()

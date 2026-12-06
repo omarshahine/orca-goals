@@ -57,16 +57,22 @@ export function recordPrecheck(home, job, goal, facts, env = process.env) {
 
 export async function trackedPrecheck(opts, run) {
   const { home, job, goal, env = process.env } = opts
+  // A direct UI manual run collects fresh inputs without superseding scheduled work.
+  const record = facts => {
+    if (!opts.detached) return recordPrecheck(home, job, goal, facts, env)
+    updateState(home, s => ({ ...s, healthRuns: retainHealthRuns({ ...s.healthRuns, [facts.id]: { ...facts, key: healthKey(job, goal), inputs: facts.inputs || runInputs(s, job) } }) }), env)
+    return facts
+  }
   const started = Date.now()
   const base = { id: randomUUID(), started, artifacts: artifactSnapshot(home, job, env) }
-  recordPrecheck(home, job, goal, { ...base, status: 'prechecking', reason: 'collecting inputs' }, env)
+  record({ ...base, status: 'prechecking', reason: 'collecting inputs' })
   try {
     const result = await run()
     const status = result.run ? 'awaiting_report' : result.blocked ? 'blocked' : result.sessions?.deferred > 0 ? 'unread_backlog' : 'quiet_skip'
-    const facts = recordPrecheck(home, job, goal, { ...base, status, reason: result.reason, elapsedMs: Date.now() - started, metrics: { force: opts.force === true, sourceSignalDue: result.sourceSignalDue === true, sourceSignalCheckAt: opts.now ? opts.now.getTime() : base.started, ...(result.sessions || {}), digestBytes: result.digest ? Buffer.byteLength(readText(result.digest.path, ''), 'utf8') : 0, omittedFrom: result.digest?.omittedFrom ?? null, backlogCharacters: result.digest?.backlog?.characters ?? 0, oldestUnread: result.digest?.backlog?.oldest ?? null, oldestUnreadBasis: result.digest?.backlog?.oldestBasis ?? null, historyGaps: result.digest?.gaps ?? 0, coverageBatch: result.digest?.coverage ?? null } }, env)
+    const facts = record({ ...base, status, inputs: result.inputs, reason: result.reason, elapsedMs: Date.now() - started, metrics: { force: opts.force === true, sourceSignalDue: result.sourceSignalDue === true, sourceSignalCheckAt: opts.now ? opts.now.getTime() : base.started, ...(result.sessions || {}), digestBytes: result.digest ? Buffer.byteLength(readText(result.digest.path, ''), 'utf8') : 0, omittedFrom: result.digest?.omittedFrom ?? null, backlogCharacters: result.digest?.backlog?.characters ?? 0, oldestUnread: result.digest?.backlog?.oldest ?? null, oldestUnreadBasis: result.digest?.backlog?.oldestBasis ?? null, historyGaps: result.digest?.gaps ?? 0, coverageBatch: result.digest?.coverage ?? null } })
     return { ...result, precheck: facts }
   } catch (err) {
-    err.precheck = recordPrecheck(home, job, goal, { ...base, status: /consent|approval/i.test(err.message) ? 'consent_failure' : /timeout|timed out/i.test(err.message) ? 'timeout' : 'failed_precheck', reason: err.message, elapsedMs: Date.now() - started }, env)
+    err.precheck = record({ ...base, status: /consent|approval/i.test(err.message) ? 'consent_failure' : /timeout|timed out/i.test(err.message) ? 'timeout' : 'failed_precheck', reason: err.message, elapsedMs: Date.now() - started })
     throw err
   }
 }
