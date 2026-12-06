@@ -119,37 +119,40 @@ export default function activate(orca, deps = {}) {
   // updates plugin-owned files and adds default-on upkeep, preserving existing schedules and explicit off switches.
   const runtimeErrors = {}
   const runtimeReady = (async () => {
+    let refreshed = 0, launchesChanged = 0, errors = 0
     let settings
     try { settings = await readSettings(orca, env, true) }
-    catch { return } // Never guess the selected bots for an automatic write.
+    catch { orca.log('activation: settings unavailable; no bots refreshed'); return } // Never guess the selected bots for an automatic write.
     for (const bot of parseBots(settings.bots)) {
       try {
         reconcileRuntime({ bot, pluginRoot, env })
       }
-      catch (err) { runtimeErrors[bot] = err.message; orca.log(`runtime ${bot}: ${err.message}`); continue }
+      catch (err) { errors++; runtimeErrors[bot] = err.message; orca.log(`runtime ${bot}: ${err.message}`); continue }
       if (!existsSync(join(botHome(bot, env), 'mind/VERSION'))) continue
       let launchError = null
-      try { await reconcileLaunches({ bot, orca: cli, settings, env }) }
-      catch (err) { launchError = `Job model update failed: ${err.message}`; orca.log(launchError) }
+      try { if (await reconcileLaunches({ bot, orca: cli, settings, env })) launchesChanged++ }
+      catch (err) { errors++; launchError = `Job model update failed: ${err.message}`; orca.log(launchError) }
       try { updateState(botHome(bot, env), s => ({ ...s, jobModelWarning: launchError }), env) }
       catch (err) { orca.log(`Could not record model health: ${err.message}`) }
       let upkeepError = null
       try { await reconcileMemoryUpkeep({ bot, orca: cli, pluginRoot, settings, env }) }
-      catch (err) { upkeepError = `Memory upkeep setup failed: ${err.message}`; orca.log(upkeepError) }
+      catch (err) { errors++; upkeepError = `Memory upkeep setup failed: ${err.message}`; orca.log(upkeepError) }
       try { updateState(botHome(bot, env), s => ({ ...s, memoryUpkeepError: upkeepError }), env) }
       catch (err) { orca.log(`Could not record upkeep health: ${err.message}`) }
       let ideasError = null
       try { await reconcileIdeas({ bot, orca: cli, settings, env }) }
-      catch (error) { ideasError = `Ideas automation setup failed: ${error.message}`; orca.log(ideasError) }
+      catch (error) { errors++; ideasError = `Ideas automation setup failed: ${error.message}`; orca.log(ideasError) }
       try { updateState(botHome(bot, env), s => ({ ...s, ideasUpkeepError: ideasError }), env) }
       catch (error) { orca.log(`Ideas warning could not be recorded: ${error.message}`) }
       let relationshipError = null
       try { await reconcileRelationshipUpkeep({ bot, orca: cli, pluginRoot, settings, env }) }
-      catch (error) { relationshipError = `Relationship automation setup failed: ${error.message}`; orca.log(relationshipError) }
+      catch (error) { errors++; relationshipError = `Relationship automation setup failed: ${error.message}`; orca.log(relationshipError) }
       try { updateState(botHome(bot, env), s => ({ ...s, relationshipUpkeepError: relationshipError }), env) }
       catch (error) { orca.log(`Relationship warning could not be recorded: ${error.message}`) }
 
+      refreshed++
     }
+    orca.log(`activation: bots refreshed=${refreshed}, bots with launch changes=${launchesChanged}, errors=${errors}; agentModels are provider-specific, verify IDs against the agent’s available models`)
   })()
   function requireRuntime(bot) {
     if (!existsSync(join(botHome(bot, env), 'mind/VERSION'))) throw new Error(`${bot} is not enrolled; run Enroll or reconcile bots`)
@@ -177,6 +180,7 @@ export default function activate(orca, deps = {}) {
       const done = await apply(p, { orca: cli, pluginRoot, env })
       delete runtimeErrors[bot]
       updateState(botHome(bot, env), s => ({ ...s, memoryUpkeepError: null, relationshipUpkeepError: null }), env)
+      orca.log(`reconcile: steps=${done.length}, launches changed=${p.steps.filter(step => ['create-automation', 'edit-automation'].includes(step.kind)).length}, errors=0`)
       const notes = p.steps.filter((x) => x.note).map((x) => x.note)
       return `${done.length} steps (${[...new Set(done)].join(', ')})${notes.length ? `; ${notes.join('; ')}` : ''}`
     }, env),

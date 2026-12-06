@@ -280,7 +280,7 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
         await orca.call(s.args)
         if (s.job === 'inbox-delivery') rememberDeliveryTrigger(home, s.args[s.args.indexOf('--trigger') + 1], env)
         if (key) updateState(home, st => ({ ...st, [key]: { ...st[key], automationSeen: true, creating: false } }), env)
-        updateState(home, (st) => ({ ...st, jobSettings: { ...(st.jobSettings || {}), [s.job]: {...st.jobSettings?.[s.job],...s.spec} } }), env)
+        updateState(home, (st) => ({ ...st, jobSettings: { ...(st.jobSettings || {}), [s.job]: {...st.jobSettings?.[s.job],...s.spec, ownerOverride: false} } }), env)
         break
       }
       case 'record-skill-schedule':
@@ -289,10 +289,13 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
       case 'record-delivery-trigger':
         rememberDeliveryTrigger(home, s.trigger, env)
         break
+      case 'record-job-launch':
+        updateState(home, st => ({ ...st, jobSettings: { ...st.jobSettings, [s.job]: { ...st.jobSettings?.[s.job], ...s.spec } } }), env)
+        break
       case 'edit-automation':
         await orca.call(s.args)
         if (s.job === 'inbox-delivery' && s.args.includes('--trigger')) rememberDeliveryTrigger(home, s.args[s.args.indexOf('--trigger') + 1], env)
-        updateState(home, (st) => ({ ...st, jobSettings: { ...(st.jobSettings || {}), [s.job]: {...st.jobSettings?.[s.job],...s.spec} } }), env)
+        updateState(home, (st) => ({ ...st, jobSettings: { ...(st.jobSettings || {}), [s.job]: {...st.jobSettings?.[s.job],...s.spec, ownerOverride: false} } }), env)
         break
       case 'add-mcp':
       case 'remove-mcp':
@@ -498,10 +501,10 @@ export async function reconcileLaunches({ bot, orca, settings = {}, env = proces
     for (const a of found) {
       const spec = { ...requested, name: a.name, prompt: a.prompt, precheck: typeof a.precheck === 'object' ? a.precheck?.command ?? null : a.precheck ?? null, rrule: a.rrule }
       const steps = reconcileJob({ bot, botId, automations: [a], job, spec, applied: readState(home,env).jobSettings?.[job], paused: a.enabled === false, previousRequest: readState(home,env).jobLaunchRequests?.[job] })
-      for (const step of steps) if (step.kind === 'edit-automation') {
-        await orca.call(step.args)
-        updateState(home, s => ({ ...s, jobSettings: { ...s.jobSettings, [job]: {...s.jobSettings?.[job],...step.spec} } }), env)
-        changed = true
+      for (const step of steps) if (['edit-automation', 'record-job-launch'].includes(step.kind)) {
+        if (step.kind === 'edit-automation') await orca.call(step.args)
+        updateState(home, s => ({ ...s, jobSettings: { ...s.jobSettings, [job]: {...s.jobSettings?.[job],...step.spec, ownerOverride: step.kind === 'record-job-launch' && step.spec.ownerOverride === true} } }), env)
+        if (step.kind === 'edit-automation') changed = true
       }
     }
   }

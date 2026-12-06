@@ -212,8 +212,14 @@ export function reconcileJob({ bot, botId, automations, job, spec, applied = {},
   // Preserve owner pins, including direct Orca edits, until the setting changes.
   // Only the old plain sonnet default is automatically upgraded.
   const knownLaunch = foundLaunch && (foundLaunch.model != null || foundLaunch.effort != null || applied?.agent || previousRequest)
-  const legacyDefault = spec.agent === 'claude' && foundLaunch?.model === 'sonnet' && applied?.model==='sonnet' && !previousRequest
-  if (knownLaunch && !changed && !legacyDefault && (!foundLaunch.agent || foundLaunch.agent === spec.agent)) {
+  const legacyDefault = !applied?.ownerOverride && spec.agent === 'claude' && foundLaunch?.model === 'sonnet' && foundLaunch?.effort === 'medium' && applied?.model === 'sonnet' && applied?.effort === 'medium' && (!previousRequest || previousRequest.model !== 'sonnet')
+  // A request may have been recorded before this job was updated. Retry only
+  // a launch still matching our applied record, preserving direct owner edits.
+  const differsFromApplied = (applied?.model ?? null) !== requested.model || (applied?.effort ?? null) !== requested.effort
+  const stillApplied = foundLaunch?.model === (applied?.model ?? null) && foundLaunch?.effort === (applied?.effort ?? null)
+  const unpinned = foundLaunch?.listed && foundLaunch.model === null && foundLaunch.effort === null
+  const unapplied = previousRequest && !applied?.ownerOverride && requested.model && differsFromApplied && (stillApplied || unpinned)
+  if (knownLaunch && !changed && !legacyDefault && !unapplied && (!foundLaunch.agent || foundLaunch.agent === spec.agent)) {
     spec = { ...spec, model: foundLaunch.model, effort: foundLaunch.effort }
   }
   const settingsOf = launchRecord(spec)
@@ -257,6 +263,7 @@ export function reconcileJob({ bot, botId, automations, job, spec, applied = {},
     if (args.length) steps.push({ kind: 'edit-automation', id: a.id, job, spec: settingsOf, args: ['automations', 'edit', a.id, ...args] })
   }
   for (const extra of found.slice(1)) steps.push({ kind: 'duplicate-automation', id: extra.id, note: `remove by hand: orca automations remove ${extra.id}` })
+  if (Object.keys(applied).length && !steps.some(step => step.spec) && (applied?.agent !== settingsOf.agent || applied?.model !== settingsOf.model || applied?.effort !== settingsOf.effort)) steps.push({ kind: 'record-job-launch', job, spec: { ...settingsOf, ownerOverride: settingsOf.model !== requested.model || settingsOf.effort !== requested.effort } })
   return steps
 }
 

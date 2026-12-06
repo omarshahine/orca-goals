@@ -158,6 +158,10 @@ node plugin/scripts/enroll.mjs --bot ExampleBot
 node plugin/scripts/enroll.mjs --bot ExampleBot --apply
 ```
 
+The script reads this profile’s saved plugin settings and shows a settings diff before the plan. Set `ORCA_USER_DATA_PATH` for a nonstandard profile, or use `--settings <file>` with an exported settings object (`{}` for a new install). Missing or unreadable settings stop enrollment. CLI flags override only the named settings for this reconciliation and never write the saved settings. Use `--help` to list the flags. Job templates and state records include names and values in the preview.
+
+`agentModels` IDs are specific to each agent. Confirm an ID against that agent’s available models before applying it. A dispatch failure is shown with its error in job health; reconciliation does not guess a replacement model.
+
 ## Upgrade
 
 ```sh

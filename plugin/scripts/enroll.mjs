@@ -9,11 +9,14 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { apply, applyUnenroll, outsideCommands, plan, planUnenroll } from '../lib/enroll.mjs'
+import { enrollmentSettings, previewStep, savedSettingsPath } from '../lib/enroll-settings.mjs'
 import { createOrca } from '../lib/orca.mjs'
 
 const pluginRoot = join(dirname(fileURLToPath(import.meta.url)), '..')
 const { values } = parseArgs({
   options: {
+    help: { type: 'boolean', short: 'h' },
+    settings: { type: 'string' },
     bot: { type: 'string', multiple: true },
     apply: { type: 'boolean', default: false },
     unenroll: { type: 'boolean', default: false },
@@ -25,11 +28,23 @@ const { values } = parseArgs({
     'study-time': { type: 'string' },
   },
 })
+if (values.help) {
+  console.log('usage: enroll.mjs --bot <Name> [--bot <Name>] [--apply] [--unenroll]\nReads saved plugin settings. --settings <file> selects an exported settings object ({} for a new install).\nOverrides: --model, --effort, --agent-models, --node, --dream-time, --study-time. Preview shows the settings diff and all planned record values. Saved settings are never written.')
+  process.exit(0)
+}
 if (!values.bot?.length) {
   process.stderr.write('usage: enroll.mjs --bot <Name> [--bot <Name>] [--apply]\n')
   process.exit(2)
 }
-const settings = Object.fromEntries(Object.entries({ model: values.model, effort: values.effort, agentModels: values['agent-models'], nodePath: values.node, dreamTime: values['dream-time'], studyTime: values['study-time'] }).filter(([, v]) => v))
+const overrides = Object.fromEntries(Object.entries({ model: values.model, effort: values.effort, agentModels: values['agent-models'], nodePath: values.node, dreamTime: values['dream-time'], studyTime: values['study-time'] }).filter(([, v]) => v !== undefined))
+let settings = {}
+if (!values.unenroll) {
+  try {
+    const loaded = enrollmentSettings(values.settings || savedSettingsPath(), overrides)
+    settings = loaded.settings
+    console.log(`Settings diff (saved → requested): ${JSON.stringify(loaded.diff)}`)
+  } catch (error) { console.error(error.message); process.exit(1) }
+}
 const orca = createOrca()
 let failed = false
 for (const bot of values.bot) {
@@ -37,7 +52,7 @@ for (const bot of values.bot) {
   try {
     p = values.unenroll ? await planUnenroll({ bot, orca }) : await plan({ bot, orca, pluginRoot, settings })
     console.log(`# ${bot} (${p.home})${p.agent ? ` agent ${p.agent}, node ${p.nodePath}` : ''}`)
-    for (const s of p.steps) console.log(`- ${s.kind}${s.rel ? ` ${s.rel}` : ''}${s.note ? `: ${s.note}` : ''}`)
+    for (const s of p.steps) console.log(previewStep(s))
     if (values.apply) console.log(`\napplied: ${(values.unenroll ? await applyUnenroll(p, { orca }) : await apply(p, { orca, pluginRoot })).join(', ')}`)
   } catch (err) {
     failed = true
