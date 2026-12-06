@@ -95,7 +95,7 @@ test('activation migrates old defaults without changing owner schedules, prompts
   await enroll(w, cli)
   const a = cli.state.automations[0]
   Object.assign(a, { model: 'sonnet', effort: 'medium', rrule: 'FREQ=DAILY;BYHOUR=13;BYMINUTE=0', prompt: 'Owner prompt', enabled: false })
-  updateState(w.home,s=>({...s,jobSettings:{...s.jobSettings,dream:{agent:'claude',model:'sonnet',effort:'medium'}}}),w.env)
+  updateState(w.home,s=>({...s,jobLaunchRequests:undefined,jobSettings:{...s.jobSettings,dream:{agent:'claude',model:'sonnet',effort:'medium'}}}),w.env)
   cli.state.automations[1].model = 'owner-choice'
   cli.state.automations.push({ id: 'unrelated', name: 'Other job', model: 'sonnet', bot: { botId: BOT_ID } })
   const { host, requests } = fakeHost({ bots: w.bot })
@@ -218,4 +218,11 @@ test('upkeep control recovery uses reading defaults when only a Dream launch is 
   const a=orca.state.automations.find(a=>a.name===`orca-goals: ${job}`)
   assert.deepEqual({model:a.model,effort:a.effort},expected(job))
  }
+})
+
+test('an explicit modern sonnet request keeps a direct owner effort pin',()=>{
+ const requested={agent:'claude',model:'sonnet',effort:'high'}
+ const a={id:'one',name:'orca-goals: dream',bot:{botId:BOT_ID,agentSetup:{agent:'claude'}},model:'sonnet',effort:'low',prompt:'p',precheck:'c',rrule:'daily'}
+ const steps=reconcileJob({bot:'ExampleBot',botId:BOT_ID,automations:[a],job:'dream',spec:{...requested,name:a.name,prompt:a.prompt,precheck:a.precheck,rrule:a.rrule},applied:requested,previousRequest:requested})
+ assert.ok(steps.every(s=>!s.args?.includes('--effort')))
 })

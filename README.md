@@ -158,7 +158,7 @@ Each Claude job has its own model and effort settings. They start as `default`, 
 
 An explicit per-job ID or effort wins over the global override, even when it equals a listed default. The old plain `sonnet` global value and its medium effort are treated as legacy defaults. Clear a per-job value to use the corresponding Background fallback. Clear both model values to run on the bot's own agent, model and effort. Other agents keep their Other agent models behavior; Claude job settings do not apply to them.
 
-On activation or reconcile, a recorded plugin-applied plain `sonnet` default moves to these per-job defaults. A direct owner pin to plain `sonnet` is preserved when the saved plugin launch was different. Other existing model choices, including versioned Sonnet IDs and direct automation edits, stay intact until the owner changes that job's settings. Existing schedules stay intact. Use the palette's Pause, Resume and Run now commands as needed.
+On activation or reconcile, a recorded plugin-applied plain `sonnet` default from before per-job requests moves to these per-job defaults. A direct owner pin to plain `sonnet` is preserved when the saved plugin launch was different. Other existing model choices, including versioned Sonnet IDs and direct automation edits, stay intact until the owner changes that job's settings. Existing schedules stay intact. Use the palette's Pause, Resume and Run now commands as needed.
 
 ## Optional connected-source signals
 

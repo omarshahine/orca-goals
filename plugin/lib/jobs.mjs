@@ -212,7 +212,7 @@ export function reconcileJob({ bot, botId, automations, job, spec, applied = {},
   // Preserve owner pins, including direct Orca edits, until the setting changes.
   // Only the old plain sonnet default is automatically upgraded.
   const knownLaunch = foundLaunch && (foundLaunch.model != null || foundLaunch.effort != null || applied?.agent || previousRequest)
-  const legacyDefault = spec.agent === 'claude' && foundLaunch?.model === 'sonnet' && (applied?.model==='sonnet' || previousRequest?.model==='sonnet')
+  const legacyDefault = spec.agent === 'claude' && foundLaunch?.model === 'sonnet' && applied?.model==='sonnet' && !previousRequest
   if (knownLaunch && !changed && !legacyDefault && (!foundLaunch.agent || foundLaunch.agent === spec.agent)) {
     spec = { ...spec, model: foundLaunch.model, effort: foundLaunch.effort }
   }
