@@ -31,7 +31,7 @@ A skill is worth proposing only when all of these hold:
 
 Most runs have nothing to propose. That is a good outcome; do not invent one.
 
-Undated work evidence, or no task with two dated workdays, is not a blocker. Keep reading and receipting every selected chunk, then report `ok` with `no_change`. Report `blocked` only when a tool refuses to continue, and name that tool and its error.
+Undated work evidence is not a blocker. Leave undated entries out of the two-day test, keep reading and receipting every selected chunk, and judge the tasks that do have dated days. Report `ok` with `no_change` only when no task qualifies. When `digest_read` says the session budget is exhausted, that is a normal stop: report the batches you finished as `ok`. Report `blocked` only when a tool refuses for another reason, and name that tool and its error.
 
 ## Write
 

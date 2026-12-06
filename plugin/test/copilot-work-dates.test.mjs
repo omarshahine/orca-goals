@@ -65,13 +65,41 @@ test('a read window that crosses local midnight, a cached read and an older base
   assert.deepEqual(records.map(r => r.date), [null, null, null, null])
 })
 
-test('an earlier undated ledger entry is upgraded once a read window dates it', () => {
+test('a later read window adds a dated record beside the earlier undated one, under a new id', () => {
   const w = copilotWorld()
   observeWork(w.home, [session(['Completed task A.'])], w.env, { readStart: at('2026-12-04T09:00:00'), readEnd: at('2026-12-04T09:00:05') })
   const texts = ['Completed task A.', 'Merged the fix for task B.']
-  assert.equal(collectWork(w.home, [session(texts)], w.env, new Date('2026-12-04T09:30:00')).find(r => r.summary.startsWith('Merged')).date, null)
+  const undated = collectWork(w.home, [session(texts)], w.env, new Date('2026-12-04T09:30:00')).find(r => r.summary.startsWith('Merged'))
+  assert.equal(undated.date, null)
   observeWork(w.home, [session(texts)], w.env, { readStart: at('2026-12-04T10:00:00'), readEnd: at('2026-12-04T10:00:05') })
-  assert.equal(collectWork(w.home, [session(texts)], w.env, new Date('2026-12-04T11:00:00')).find(r => r.summary.startsWith('Merged')).date, '2026-12-04')
+  const merged = collectWork(w.home, [session(texts)], w.env, new Date('2026-12-04T11:00:00')).filter(r => r.summary.startsWith('Merged'))
+  const dated = merged.find(r => r.date === '2026-12-04')
+  assert.ok(dated, 'dated record exists')
+  // A new id, so a Skill review that already reviewed the undated entry sees it again.
+  assert.notEqual(dated.id, undated.id)
+})
+
+test('identical work text done on two different days proves two workdays', () => {
+  const w = copilotWorld()
+  const read = (texts, day, hour) => observeWork(w.home, [session(texts)], w.env, { readStart: at(`${day}T${hour}:00:00`), readEnd: at(`${day}T${hour}:00:05`) })
+  const base = ['Completed setup.']
+  read(base, '2026-12-03', '08')
+  read([...base, 'Nightly build passed.'], '2026-12-03', '09')
+  read([...base, 'Nightly build passed.'], '2026-12-04', '08')
+  read([...base, 'Nightly build passed.', 'Nightly build passed.'], '2026-12-04', '09')
+  const now = new Date('2026-12-05T10:00:00')
+  const records = collectWork(w.home, [session([...base, 'Nightly build passed.', 'Nightly build passed.'])], w.env, now).filter(r => r.summary === 'Nightly build passed.')
+  assert.deepEqual(records.map(r => r.date).sort(), ['2026-12-03', '2026-12-04'])
+  assert.equal(workEvidence(w.home, records.map(r => r.id), w.env, now).length, 2)
+})
+
+test('a repeated message already in the earlier read is not counted again', () => {
+  const w = copilotWorld()
+  const read = (texts, hour) => observeWork(w.home, [session(texts)], w.env, { readStart: at(`2026-12-04T${hour}:00:00`), readEnd: at(`2026-12-04T${hour}:00:05`) })
+  read(['Tests passed.', 'Completed the deploy.', 'Tests passed.'], '08')
+  read(['Tests passed.', 'Completed the deploy.', 'Tests passed.'], '09')
+  read(['Completed the deploy.', 'Tests passed.'], '10')
+  assert.deepEqual(readState(w.home, w.env).workDated, {})
 })
 
 test('hourly upkeep prechecks on a Copilot bot date the work that Skill review later reads', async () => {
@@ -96,7 +124,32 @@ test('hourly upkeep prechecks on a Copilot bot date the work that Skill review l
 
 test('Skill review treats undated work evidence as no proposal, not a reason to stop as blocked', () => {
   const text = readFileSync(new URL('../templates/jobs/skill-review.md', import.meta.url), 'utf8')
-  assert.match(text, /Undated work evidence, or no task with two dated workdays, is not a blocker\. Keep reading and receipting every selected chunk, then report `ok` with `no_change`\./)
-  assert.match(text, /Report `blocked` only when a tool refuses to continue/)
+  assert.match(text, /Undated work evidence is not a blocker\. Leave undated entries out of the two-day test/)
+  assert.match(text, /Report `ok` with `no_change` only when no task qualifies\./)
+  assert.match(text, /session budget is exhausted, that is a normal stop/)
+  assert.match(text, /Report `blocked` only when a tool refuses for another reason, and name that tool and its error\./)
   assert.ok(text.indexOf('is not a blocker') < text.indexOf('NO_REPLY'))
+})
+
+test('a redacted work message keeps its read-window date when Skill review reads the chat from the cache', async () => {
+  const w = copilotWorld()
+  const orca = fakeOrca()
+  const secretUrl = 'https://builds.example.test/run?token=abcdef1234567890'
+  const chat = { id: CHAT, title: 'Build chat', lastActivityAt: at('2026-12-04T08:30:00'), lastAsked: 'run the build' }
+  orca.state.chats = [chat]
+  orca.state.reads[CHAT] = { entries: [{ kind: 'message', role: 'user', text: 'run the build' }, { kind: 'message', role: 'assistant', text: 'Completed the first build.' }] }
+  let clockNow = at('2026-12-04T09:00:00')
+  const clock = () => clockNow
+  await runPrecheck({ bot: 'Pilot', job: 'memory-upkeep', home: w.home, orca, now: new Date(clockNow), env: w.env, clock, force: true })
+  chat.lastActivityAt = at('2026-12-04T09:40:00')
+  orca.state.reads[CHAT].entries.push({ kind: 'message', role: 'assistant', text: `Fixed the build and verified it at ${secretUrl}` })
+  clockNow = at('2026-12-04T10:00:00')
+  await runPrecheck({ bot: 'Pilot', job: 'memory-upkeep', home: w.home, orca, now: new Date(clockNow), env: w.env, clock, force: true })
+  const reads = orca.calls.filter(c => c[0] === 'agent').length
+  clockNow = at('2026-12-04T11:00:00')
+  await runPrecheck({ bot: 'Pilot', job: 'skill-review', home: w.home, orca, now: new Date(clockNow), env: w.env, clock, force: true })
+  assert.equal(orca.calls.filter(c => c[0] === 'agent').length, reads, 'Skill review used the cached transport')
+  const work = readFileSync(join(w.home, 'mind/work.md'), 'utf8')
+  assert.ok(!work.includes(secretUrl))
+  assert.match(work, /- Date: 2026-12-04 \(read-window\)[\s\S]*?Fixed the build and verified it at \*+/)
 })
