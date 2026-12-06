@@ -1,0 +1,230 @@
+// v1.2.0 re-run, lane A: stale model holds (N1), the unmigrated plain sonnet
+// on upkeep jobs (7), converged reconcile previews (N6) and the Windows node
+// path (I5). All data is synthetic.
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { writeFileSync, readFileSync, readdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { apply, plan, reconcileLaunches, reconcileMemoryUpkeep } from '../lib/enroll.mjs'
+import { namesModel, rejectedAgentModel } from '../lib/model-health.mjs'
+import { resolveNode } from '../lib/platform.mjs'
+import { readState, updateState } from '../lib/state.mjs'
+import activate, { deactivate } from '../worker.mjs'
+import { fakeHost, fakeOrca, fakeWorld } from './helpers.mjs'
+
+const pluginRoot = fileURLToPath(new URL('..', import.meta.url))
+
+async function enrolled(agent = 'claude', settings = {}) {
+  const w = fakeWorld(), orca = fakeOrca({ tools: { agent, own: [] } })
+  writeFileSync(join(w.home, 'bot.json'), JSON.stringify({ id: '00000000-0000-4000-8000-000000000001', name: w.bot, agent }))
+  await apply(await plan({ ...w, orca, pluginRoot, nodePath: process.execPath, settings }), { orca, pluginRoot, env: w.env })
+  return { ...w, orca }
+}
+const byName = (w, job) => w.orca.state.automations.find(a => a.name === `orca-goals: ${job}`)
+
+// --- N1 -------------------------------------------------------------------
+
+test('a rejection of a different model ID never holds the corrected value (N1)', async () => {
+  const settings = { agentModels: 'copilot=selected-5.5' }
+  const w = await enrolled('copilot', settings)
+  const failing = byName(w, 'ideas')
+  // The old typo failed dispatch; its error names a longer ID that merely
+  // starts with the selected one.
+  w.orca.automationRuns = async id => id === failing.id ? [{ status: 'dispatch_failed', startedAt: 1000, error: "Invalid modelId 'selected-5.5S': not one of this session's models" }] : []
+  assert.equal(await rejectedAgentModel({ ...w, agent: 'copilot', settings, automations: w.orca.state.automations, botId: failing.bot.botId }), null)
+  const preview = await plan({ ...w, pluginRoot, nodePath: process.execPath, settings })
+  assert.ok(!preview.steps.some(step => step.kind === 'model-warning'))
+  await reconcileLaunches({ ...w, settings })
+  assert.equal(readState(w.home, w.env).jobModelWarning, null)
+})
+
+test('model rejection matching uses whole IDs, keeping sentence punctuation as a boundary (N1, #91)', () => {
+  assert.equal(namesModel('unknown model gpt-5.1', 'gpt-5'), false)
+  assert.equal(namesModel('unknown model gpt-5:latest', 'gpt-5'), false)
+  assert.equal(namesModel('unknown model x-gpt-5', 'gpt-5'), false)
+  assert.equal(namesModel("Invalid modelId 'gpt-5': not available", 'gpt-5'), true)
+  assert.equal(namesModel('unknown model gpt-5.', 'gpt-5'), true)
+  assert.equal(namesModel('unknown model gpt-5: try another', 'gpt-5'), true)
+})
+
+test('a later successful dispatch with the selected model clears an older rejection (N1)', async () => {
+  const settings = { agentModels: 'copilot=selected-model' }
+  const w = await enrolled('copilot', settings)
+  const failing = byName(w, 'ideas'), working = byName(w, 'dream')
+  const botId = failing.bot.botId
+  const rejection = { status: 'dispatch_failed', startedAt: 1000, error: 'Invalid modelId selected-model' }
+  let success = { status: 'completed', startedAt: 2000 }
+  w.orca.automationRuns = async id => id === failing.id ? [rejection] : id === working.id ? [success] : []
+  const check = () => rejectedAgentModel({ ...w, agent: 'copilot', settings, automations: w.orca.state.automations, botId })
+  assert.equal(working.model, 'selected-model')
+  assert.equal(await check(), null, 'a newer success on another job proves the model is accepted')
+  success = { status: 'completed', startedAt: 500 }
+  assert.match(await check(), /Launch updates are held/, 'an older success proves nothing')
+  // Persisted health without history follows the same rule.
+  w.orca.automationRuns = async id => id === working.id ? [{ status: 'completed', startedAt: 2000 }] : []
+  updateState(w.home, s => ({ ...s, health: { ...s.health, ideas: { status: 'failed_run', dispatchFailed: true, reason: rejection.error, started: 1000 } } }), w.env)
+  assert.equal(await check(), null)
+})
+
+test('the newest run decides even when history is listed oldest first (N1)', async () => {
+  const settings = { agentModels: 'copilot=selected-model' }
+  const w = await enrolled('copilot', settings)
+  const automation = byName(w, 'ideas')
+  w.orca.automationRuns = async id => id === automation.id ? [{ status: 'dispatch_failed', startedAt: 1000, error: 'Invalid modelId selected-model' }, { status: 'completed', startedAt: 2000 }] : []
+  assert.equal(await rejectedAgentModel({ ...w, agent: 'copilot', settings, automations: [automation], botId: automation.bot.botId }), null)
+})
+
+test('activation logs a held model update as a warning, not an error (N1)', async () => {
+  const settings = { agentModels: 'copilot=rejected-model' }
+  const w = await enrolled('copilot')
+  const failing = byName(w, 'dream')
+  w.orca.automationRuns = async id => id === failing.id ? [{ status: 'dispatch_failed', startedAt: 5000, error: 'Invalid modelId rejected-model' }] : []
+  const logs = [], warnings = []
+  const { host, requests } = fakeHost({ bots: w.bot, ...settings })
+  host.log = line => logs.push(line)
+  activate(host, { cli: w.orca, env: w.env, warn: line => warnings.push(line) }); deactivate()
+  await requests['mind.overview']({})
+  assert.ok(warnings.some(line => /Job model update held: .*rejected-model/.test(line)), warnings.join('\n'))
+  assert.ok(!logs.some(line => line.includes('Job model update failed')))
+  assert.match(logs.find(line => line.startsWith('activation:')), /errors=0, model holds=1/)
+  assert.match(readState(w.home, w.env).jobModelWarning, /held/)
+})
+
+// --- 7 --------------------------------------------------------------------
+
+test('a plain sonnet upkeep job created without a launch record is migrated (7)', async () => {
+  for (const path of ['preview', 'activation']) {
+    const w = await enrolled()
+    const upkeep = byName(w, 'memory-upkeep')
+    Object.assign(upkeep, { model: 'sonnet', effort: 'medium' })
+    // Older plugins created upkeep jobs without a jobSettings entry; the
+    // launch request was recorded later.
+    updateState(w.home, s => { const jobSettings = { ...s.jobSettings }; delete jobSettings['memory-upkeep']; return { ...s, jobSettings } }, w.env)
+    assert.equal(readState(w.home, w.env).jobLaunchRequests['memory-upkeep'].model, 'claude-sonnet-5-5')
+    if (path === 'preview') {
+      const preview = await plan({ ...w, pluginRoot, nodePath: process.execPath })
+      const edit = preview.steps.find(step => step.kind === 'edit-automation' && step.id === upkeep.id)
+      assert.ok(edit?.args.includes('claude-sonnet-5-5'), JSON.stringify(preview.steps))
+      await apply(preview, { orca: w.orca, pluginRoot, env: w.env })
+    } else await reconcileLaunches(w)
+    assert.deepEqual([upkeep.model, upkeep.effort], ['claude-sonnet-5-5', 'medium'])
+    const again = await plan({ ...w, pluginRoot, nodePath: process.execPath })
+    assert.ok(!again.steps.some(step => step.kind === 'edit-automation'), 'converged after migration')
+  }
+})
+
+test('owner pins on upkeep jobs with a launch record stay untouched (7)', async () => {
+  const w = await enrolled()
+  const upkeep = byName(w, 'memory-upkeep')
+  Object.assign(upkeep, { model: 'sonnet', effort: 'medium' })
+  const before = readState(w.home, w.env).jobSettings['memory-upkeep']
+  assert.equal(before.model, 'claude-sonnet-5-5')
+  await reconcileLaunches(w)
+  assert.equal(upkeep.model, 'sonnet', 'a direct owner edit after a recorded launch is a pin')
+})
+
+test('upkeep jobs the worker creates record their launch (7)', async () => {
+  const w = await enrolled()
+  w.orca.state.automations = w.orca.state.automations.filter(a => a.name !== 'orca-goals: memory-upkeep')
+  updateState(w.home, s => { const jobSettings = { ...s.jobSettings }; delete jobSettings['memory-upkeep']; return { ...s, jobSettings, memoryUpkeep: { ...s.memoryUpkeep, automationSeen: false, creating: false } } }, w.env)
+  assert.equal(await reconcileMemoryUpkeep({ ...w, pluginRoot }), true)
+  assert.deepEqual(readState(w.home, w.env).jobSettings['memory-upkeep'], { agent: 'claude', model: 'claude-sonnet-5-5', effort: 'medium' })
+})
+
+// --- N6 -------------------------------------------------------------------
+
+test('a converged reconcile previews an empty plan, and real drift still shows (N6)', async () => {
+  const w = await enrolled()
+  const preview = () => plan({ ...w, pluginRoot, nodePath: process.execPath })
+  assert.deepEqual((await preview()).steps, [])
+  // Next-run times move after every run; they are not drift.
+  const mirror = join(w.home, 'cron.d', readdirSync(join(w.home, 'cron.d'))[0])
+  writeFileSync(mirror, readFileSync(mirror, 'utf8').replace(/^next_run: .*$/m, 'next_run: 2026-12-06T10:00:00.000Z'))
+  assert.deepEqual((await preview()).steps, [])
+  // A changed template, a stale mirror and a changed request are drift.
+  writeFileSync(join(w.home, 'mind/jobs/dream.md'), 'edited\n')
+  writeFileSync(mirror, 'stale\n')
+  updateState(w.home, s => ({ ...s, jobLaunchRequests: { ...s.jobLaunchRequests, dream: { agent: 'claude', model: 'older', effort: 'high' } } }), w.env)
+  const kinds = (await preview()).steps.map(step => step.kind)
+  assert.deepEqual(kinds.filter(kind => ['job-template', 'record-launch-requests', 'mirrors'].includes(kind)).sort(), ['job-template', 'mirrors', 'record-launch-requests'])
+  await apply(await preview(), { orca: w.orca, pluginRoot, env: w.env })
+  assert.deepEqual((await preview()).steps, [])
+  // Bug 7's drift is visible in the preview, not hidden as converged.
+  Object.assign(byName(w, 'memory-upkeep'), { model: 'sonnet', effort: 'medium' })
+  updateState(w.home, s => { const jobSettings = { ...s.jobSettings }; delete jobSettings['memory-upkeep']; return { ...s, jobSettings } }, w.env)
+  assert.ok((await preview()).steps.some(step => step.kind === 'edit-automation'))
+})
+
+// --- I5 -------------------------------------------------------------------
+
+test('Windows prefers a stable path that resolves to the same versioned node (I5)', () => {
+  const versioned = 'C:\\Program Files\\WinGet\\Packages\\OpenJS.NodeJS.LTS_Microsoft.Winget.Source_8wekyb3d8bbwe\\node-v24.20.0-win-x64\\node.exe'
+  const links = 'C:\\Program Files\\WinGet\\Links\\node.exe'
+  const userVersioned = 'C:\\Users\\example\\AppData\\Local\\Microsoft\\WinGet\\Packages\\OpenJS.NodeJS.LTS_x\\node-v24.20.0-win-x64\\node.exe'
+  const userLinks = 'C:\\Users\\example\\AppData\\Local\\Microsoft\\WinGet\\Links\\node.exe'
+  const shimDir = 'C:\\Tools\\bin'
+  const same = (target, ...aliases) => p => [target, ...aliases].includes(p) ? target : null
+  const base = { platform: 'win32', executable: () => true, env: { SYSTEMDRIVE: 'C:' } }
+  // Machine-scope WinGet keeps its Links folder next to Packages.
+  assert.equal(resolveNode({ ...base, execPath: versioned, exists: p => [versioned, links].includes(p), realpath: same(versioned, links) }), links)
+  // A user-scope package without LOCALAPPDATA in the environment.
+  assert.equal(resolveNode({ ...base, execPath: userVersioned, exists: p => [userVersioned, userLinks].includes(p), realpath: same(userVersioned, userLinks) }), userLinks)
+  // A PATH entry linking to the same executable.
+  assert.equal(resolveNode({ ...base, env: { ...base.env, Path: `${versioned.slice(0, -'\\node.exe'.length)};${shimDir}` }, execPath: 'C:\\Orca\\Orca.exe', exists: p => [versioned, `${shimDir}\\node.exe`].includes(p) || p === 'C:\\Orca\\Orca.exe', realpath: same(versioned, `${shimDir}\\node.exe`) }), `${shimDir}\\node.exe`)
+  // A stable path to a different node is never substituted.
+  assert.equal(resolveNode({ ...base, execPath: versioned, exists: p => [versioned, links].includes(p), realpath: p => p }), versioned)
+  // Explicit settings are kept exactly.
+  assert.equal(resolveNode({ ...base, explicit: versioned, exists: () => true, realpath: same(versioned, links) }), versioned)
+})
+
+// --- #91 follow-ups in this area ------------------------------------------
+
+test('during a hold, missing jobs say the hold must clear and the evidence appears once (#91)', async () => {
+  const settings = { agentModels: 'copilot=rejected-model' }
+  const w = await enrolled('copilot')
+  const failing = byName(w, 'dream')
+  w.orca.automationRuns = async id => id === failing.id ? [{ status: 'dispatch_failed', startedAt: 5000, error: 'Invalid modelId rejected-model' }] : []
+  w.orca.state.automations = w.orca.state.automations.filter(a => !['orca-goals: study', 'orca-goals: skill-review'].includes(a.name))
+  const preview = await plan({ ...w, pluginRoot, nodePath: process.execPath, settings })
+  const warnings = preview.steps.filter(step => step.kind === 'model-warning')
+  assert.equal(warnings.filter(step => step.note.includes('Invalid modelId')).length, 1, 'the provider error is reported once')
+  for (const step of warnings.filter(step => step.job)) assert.match(step.note, /is not created while launch updates are held/)
+  assert.ok(!preview.steps.some(step => step.kind === 'create-automation'))
+  await apply(preview, { orca: w.orca, pluginRoot, env: w.env })
+  assert.match(readState(w.home, w.env).jobModelWarning, /Invalid modelId/, 'the panel keeps the evidence, not a per-job line')
+})
+
+test('a model hold on Ideas still applies saved delivery times (#91)', async () => {
+  const settings = { agentModels: 'copilot=rejected-model' }
+  const w = await enrolled('copilot')
+  const failing = byName(w, 'dream')
+  w.orca.automationRuns = async id => id === failing.id ? [{ status: 'dispatch_failed', startedAt: 5000, error: 'Invalid modelId rejected-model' }] : []
+  w.orca.state.automations = w.orca.state.automations.filter(a => a.name !== 'orca-goals: ideas')
+  updateState(w.home, s => ({ ...s, ideasUpkeep: { ...s.ideasUpkeep, automationSeen: false, creating: false }, deliveryPolicy: { ...s.deliveryPolicy, pendingTrigger: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=5' } }), w.env)
+  const { reconcileIdeas } = await import('../lib/enroll.mjs')
+  await assert.rejects(reconcileIdeas({ ...w, settings }), error => error.code === 'model_hold')
+  assert.equal(byName(w, 'inbox-delivery').rrule, 'FREQ=DAILY;BYHOUR=9;BYMINUTE=5')
+  assert.equal(readState(w.home, w.env).deliveryPolicy.pendingTrigger, null)
+})
+
+test('activation counts failed bots as errors only, and reconcile counts launch changes only (#91)', async () => {
+  const w = await enrolled()
+  const logs = []
+  let { host, handlers, requests } = fakeHost({ bots: w.bot })
+  host.log = line => logs.push(line)
+  const list = w.orca.listAutomations
+  let fail = true
+  w.orca.listAutomations = async () => { if (fail) { fail = false; throw new Error('synthetic list failure') } return list() }
+  activate(host, { cli: w.orca, env: w.env, warn: () => {} }); deactivate()
+  await requests['mind.overview']({})
+  assert.match(logs.find(line => line.startsWith('activation:')), /bots refreshed=0, .*errors=1/)
+  // A prompt-only edit is not a launch change.
+  byName(w, 'dream').prompt = 'Owner prompt'
+  ;({ host, handlers, requests } = fakeHost({ bots: w.bot }))
+  host.log = line => logs.push(line)
+  activate(host, { cli: w.orca, env: w.env, warn: () => {} }); deactivate()
+  await requests['mind.overview']({})
+  await handlers.reconcile()
+  assert.match(logs.findLast(line => line.startsWith('reconcile:')), /launches changed=0/)
+})

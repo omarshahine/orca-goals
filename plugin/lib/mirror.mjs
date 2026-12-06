@@ -1,7 +1,7 @@
 // cron.d mirrors (R16, R23): one read-only YAML file per automation of the bot.
 import { readdirSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
-import { ensureDirIn, removeInHome, toYaml, writeInHome } from './files.mjs'
+import { ensureDirIn, readText, removeInHome, toYaml, writeInHome } from './files.mjs'
 
 const HEADER = '# Read-only mirror written by orca-goals from `orca automations list`.\n# Do not edit. Change the automation in Orca; this file is rewritten.\n'
 
@@ -75,6 +75,26 @@ export function writeMirrors(home, botId, automations, { goalItems = {}, env = p
     }
   }
   return { written: [...keep].sort(), removed }
+}
+
+// Whether writeMirrors would change nothing but next-run times, which move
+// after every run. Read-only: reconcile previews use it.
+export function mirrorsCurrent(home, botId, automations, { goalItems = {} } = {}) {
+  const sansNextRun = text => text == null ? null : text.split('\n').filter(line => !line.startsWith('next_run:')).join('\n')
+  const expected = new Map()
+  for (const a of automations.filter((a) => a.bot && a.bot.botId === botId && safeId(a.id))) {
+    expected.set(`cron.d/${a.id}.yaml`, mirrorDoc(a))
+    const item = a.item ?? a.bot?.item
+    const slug = item != null ? goalItems[String(item)] : null
+    if (slug && /^[a-z0-9][a-z0-9-]{0,63}$/.test(slug)) expected.set(`goals/${slug}/crons/${a.id}.yaml`, mirrorDoc(a))
+  }
+  const present = safeList(join(home, 'cron.d')).filter(f => f.endsWith('.yaml')).map(f => `cron.d/${f}`)
+  for (const slug of safeList(join(home, 'goals'))) {
+    if (/^[a-z0-9][a-z0-9-]{0,63}$/.test(slug)) present.push(...safeList(join(home, 'goals', slug, 'crons')).filter(f => f.endsWith('.yaml')).map(f => `goals/${slug}/crons/${f}`))
+  }
+  if (present.some(rel => !expected.has(rel))) return false
+  for (const [rel, doc] of expected) if (sansNextRun(readText(join(home, rel), null)) !== sansNextRun(doc)) return false
+  return true
 }
 
 function safeList(dir) {
