@@ -128,7 +128,7 @@ function updateTopic(prior, args, now, legacy, archivedEvidence = []) {
  if (!validDate(nextReview)) throw new Error('next_review must be YYYY-MM-DD')
  if (prior?.nextReview <= today && nextReview !== prior.nextReview && (lastEvidence === prior.lastEvidence || priorEvents.some(e=>e.id === eventOf(lastEvidence)?.id))) {
   if(legacy && masteryWarning) { nextReview=prior.nextReview;masteryWarning+='; overdue review retained without a new event' }
-  else throw new Error('overdue review needs new evidence before rescheduling')
+  else throw Object.assign(new Error('overdue review needs new evidence before rescheduling'), { code: 'validation_error' })
  }
  if (nextReview < today && nextReview !== prior?.nextReview) throw new Error('next_review is in the past')
  const prompts = args.prompts === undefined ? prior?.prompts : args.prompts

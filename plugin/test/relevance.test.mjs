@@ -337,3 +337,17 @@ test('a forced run with blocked due learning uses its actual trigger reason', as
  assert.equal(forced.run, true)
  assert.equal(forced.reason, 'forced')
 })
+
+
+test('a corrected overdue-date validation does not leave a recovered review blocked by a tool failure', async () => {
+ const w = world(); learning(w)
+ const orca = fakeOrca()
+ await runPrecheck({ ...w, job: 'study', orca, now })
+ const tools = Object.fromEntries(allTools({ ...w, clock: () => now }).map(t => [t.name, t.handler]))
+ const topic = { topic: 'Topic', band: 'learning', last_evidence: 'A fixture [chat:fixture]', next_review: '2026-12-03', prompts: ['First?', 'Second?'] }
+ assert.throws(() => tools.study_write({ goals: [{ slug: 'fixture', topics: [{ ...topic, next_review: '2026-12-10' }] }] }), /new evidence/)
+ tools.study_write({ goals: [{ slug: 'fixture', topics: [topic] }] })
+ tools.run_report({ job: 'study', status: 'blocked', summary: 'Corrected the rejected date; waiting for new evidence' })
+ const next = await runPrecheck({ ...w, job: 'study', orca, now: new Date(now.getTime() + 86400000) })
+ assert.equal(next.run, false)
+})

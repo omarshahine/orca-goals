@@ -35,7 +35,7 @@ export function allTools(opts) {
     handler(args) {
       const failed = err => {
         session.toolRetries = (session.toolRetries || 0) + 1
-        if (tool.name !== 'run_report') session.failedTools.add(inputKey(tool, args, !err.code))
+        if (tool.name !== 'run_report') session.failedTools.add(err.code === 'validation_error' ? `${tool.name}:validation` : inputKey(tool, args, !err.code))
         session.toolErrors = session.failedTools.size
         throw err
       }
