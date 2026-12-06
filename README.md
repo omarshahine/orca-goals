@@ -61,7 +61,7 @@ Limits: five goals per batch and 20 per session. An unchanged goal can reuse its
 
 Reads recent work and live skills. Writes proposed skills under `proposals/skills/`, never into `skills/`.
 
-Work repeated on at least two different days can justify a draft. On Codex and Copilot bots, where Orca keeps no time per chat message, a work message gets a date when it first shows up between two of the plugin's chat reads on the same day. The hourly upkeep jobs make those reads, so work from the day upkeep starts is dated; older messages stay undated. `skill_validate` gives static feedback, and `skill_draft` queues the proposal for your decision. Background review adds at most three new proposals in a rolling seven days. Static checks are a review aid, not a safety guarantee. Nothing is installed, published or applied until you ask for it in chat.
+Work repeated on at least two different days can justify a draft. On Codex and Copilot bots, Orca keeps no time per chat message. A work message gets a date only when it first shows up between two of the plugin's reads of that chat on the same day. The hourly upkeep jobs make those reads, so work in a chat that stays active through the day is dated. Chats that run once, or once a day, stay undated: the first read of a chat has nothing to compare with, and a gap that crosses midnight dates nothing. Messages from before upkeep started stay undated too. Undated work does not count toward the two-day rule, and Skill review reports it as no change rather than blocked. `skill_validate` gives static feedback, and `skill_draft` queues the proposal for your decision. Background review adds at most three new proposals in a rolling seven days. Static checks are a review aid, not a safety guarantee. Nothing is installed, published or applied until you ask for it in chat.
 
 New bots review daily. Existing weekly schedules stay weekly until you turn on **Use daily Skill review on existing bots** or choose Daily.
 
@@ -112,7 +112,7 @@ node plugin/scripts/run-now.mjs --bot ExampleBot --job dream
 node plugin/scripts/run-now.mjs --bot ExampleBot --job goal-checkin --goal example-goal
 ```
 
-Enrollment previews the reconcile plan before `--apply`. Any job name works with `--job`. Run now uses the panel's forced precheck and refuses an already in-flight job or another preparing plugin request. When history is unavailable on an older build or a history request fails, Run now proceeds with a visible warning that in-flight runs could not be checked. A schedule can still start after that history check; direct Orca automation Run now bypasses this guard.
+Enrollment previews the reconcile plan before `--apply`. Any job name works with `--job`. For Inbox delivery with nothing due, Run now exits 0 and prints `"result": "nothing_to_deliver"` instead of failing. Run now uses the panel's forced precheck and refuses an already in-flight job or another preparing plugin request. When history is unavailable on an older build or a history request fails, Run now proceeds with a visible warning that in-flight runs could not be checked. A schedule can still start after that history check; direct Orca automation Run now bypasses this guard.
 
 If a manual run cannot read every chat in time, it keeps the chats it has, says which input is unread, and its health shows a history gap. A job launch that fails to dispatch shows as `dispatch_failed` with the error in job health, instead of waiting forever for a report.
 
@@ -205,12 +205,19 @@ What upgrade adds:
 
 Opt-in only: connected-source reading, goal research sources, goal action grants and daily Skill review on existing bots.
 
-What migrates automatically on the first update after upgrading to 1.2.0:
+What migrated automatically on the first update after upgrading to 1.2.0:
 
 - Coverage moves out of each state snapshot into shared files under `mind/coverage/state/`. The state schema becomes 2, and only three full snapshots are kept (was ten). An older runtime refuses schema 2 with an "upgrade the runtime" error instead of dropping coverage.
 - Cached chat labels are reclassified with the new chatter filter. Owner messages an earlier version labeled as automation or agent mail become owner input again. Batches in progress keep their sources and receipts.
 - Stored scrub rules move from plain SHA-256 to per-home HMAC fingerprints without needing the original values.
 - Older carried-over Dream lines get a 14-day expiry.
+
+What migrates automatically on the first update after upgrading to 1.2.1:
+
+- Cached chat labels are reclassified again with the envelope parser. Cached Orca notes, agent mail and routine prompts leave the cache. Cached bot replies to them are relabeled as context and left out of job input.
+- Owner messages that 1.2.0 cached together with Orca's notes have those notes blanked in place, at the same length, so receipts and citations stay valid. The owner's words stay.
+- Upkeep jobs that older versions created without a launch record, and that still run plain `sonnet`, move to the per-job defaults.
+- Each job whose Orca launch matches what orca-goals recorded gets a timestamp for its current agent and model. Model holds use it to decide whether a later successful run proves the model. No job or setting changes.
 
 ### Moving from a development folder
 
@@ -244,8 +251,8 @@ Per-job `default` means Background model and effort if you set them, otherwise t
 
 ## Troubleshooting
 
-- **Job health** shows quiet skips, unread backlog, history gaps, failed reads, timeouts, failed dispatches, blocked work and missing reports. Reports live under `mind/reports/`. Continuation checkpoints from one run share one report file, newest first.
-- **Rejected model:** if the agent rejects an `agentModels` value, health shows the first provider error and activation holds model changes on every job until you correct the value or a later run of that job dispatches. Scheduled changes you approved still apply. Missing jobs, including ones you re-enable from chat, are created after the hold clears.
+- **Job health** shows quiet skips, unread backlog, history gaps, failed reads, timeouts, failed dispatches, blocked work and missing reports. Reports live under `mind/reports/`, one file per job per day. Each run and continuation adds a section on top, newest first. If you edit the day's file, it is left alone and the next run starts a new `~<n>` file. A run that reads more than one batch keeps verified health.
+- **Rejected model:** if the agent rejects an `agentModels` value, health shows the first provider error and activation holds model changes on every job until you correct the value or a later run of any of the bot's jobs dispatches with that model. An error about a different model ID never holds a corrected value. Scheduled changes you approved still apply. Missing jobs, including ones you re-enable from chat, are created after the hold clears.
 - **Quiet skip message:** Orca shows "Precheck exited with code 1" for every quiet skip. Plugin health shows `quiet_skip` for these runs.
 - **Older chats:** for Codex and Copilot bots, the first Dream and Study look back 48 hours and Skill review seven days. To prepare older context, run `node plugin/bin/precheck.mjs --bot ExampleBot --job dream --backfill --since 30d` on the bot's host, then Run now. Claude bots read local transcripts and do not support this flag.
 - **Missing session ID:** if a gated tool says the session ID is missing, check that the agent passes `ORCA_AGENT_SESSION_ID` to MCP servers. Approval stays unavailable until it does.
@@ -259,7 +266,7 @@ The plugin reads enrolled bots' configuration, memory, skills, goal files and re
 
 In each bot home it writes `USER.md`, `dreams/`, `goals/`, `proposals/`, read-only automation mirrors in `cron.d/`, and runtime, digests, reports, banks, Ideas and state in `mind/`. The shared `~/.orca-goals/USER-CORE.md` is created once and then belongs to you. It never writes `SOUL.md`, `MEMORY.md`, `memory/`, `skills/`, `AGENTS.md`, `CLAUDE.md` or `bot.json`; it proposes changes instead. Keep bot homes and their backups private, because digests can contain personal information.
 
-Collected chat and source text passes through a credential filter before it is cached or written to a digest. It masks credential-bearing URLs, common API key formats, bearer tokens, labelled secrets and grouped license codes. It is a pattern filter, not a guarantee. Automation prompts, injected context, agent mail and `NO_REPLY` replies are left out of digests. Your own messages stay in, even when they start like a job prompt.
+Collected chat and source text passes through a credential filter before it is cached or written to a digest. It masks credential-bearing URLs, common API key formats, bearer tokens, labelled secrets and grouped license codes. It is a pattern filter, not a guarantee. Automation prompts, Orca's runtime notes, agent mail, `NO_REPLY` replies and bot replies to any of these are left out of digests. When Orca wraps your message in its notes, the notes are dropped and your words stay. Your own messages stay in, even when they start like a job prompt.
 
 To remove a specific value from generated digests and the cache, use the local `plugin/scripts/scrub-digests.mjs` command. It previews first and applies only with that preview's fingerprint. Chat never triggers a scrub. Rules are kept only as fingerprints keyed to the bot home. See the [plugin README](plugin/README.md#digest-privacy-and-storage) for input format and matching rules. Original transcripts and owner memory files are not changed.
 
@@ -276,7 +283,9 @@ Uninstalling without unenrolling leaves the bot jobs and MCP registrations behin
 - Connected sources are checked in scheduled bot turns, not by a cheap headless read or an instant wake. Orca has no bot-scoped headless connector API yet.
 - Orca has no reliable "conversation idle" signal, so delivery uses time windows and daily limits.
 - Action adapters cover GitHub issue comments and labels only.
-- Orca shows a generic exit-code message for quiet skips. A clearer message needs an Orca precheck-result API.
+- Orca shows a quiet skip as a failed run with a generic exit-code message. Plugin health shows `quiet_skip`. A clearer message needs an Orca precheck-result API.
+- Orca run history has no token or cost data, so the plugin cannot report what a job cost.
+- Runs that end with `NO_REPLY` (Dream, Study, Skill review, Inbox delivery) have no output snapshot in Orca. Each run's result is in its report under `mind/reports/`.
 - Small review follow-ups are tracked in [issue 86](https://github.com/omarshahine/orca-goals/issues/86) and [issue 91](https://github.com/omarshahine/orca-goals/issues/91).
 
 ## Development
