@@ -24,7 +24,8 @@ export function artifactSnapshot(home, job, env = process.env) {
     return { 'mind/ideas/ledger': ideas ? createHash('sha256').update(JSON.stringify(ideas)).digest('hex') : null }
   }
   if (job === 'relationships') {
-    const bank = readState(home, env).relationships
+    const state = readState(home, env)
+    const bank = state.relationships || state.memoryBank ? [state.relationships || null, state.memoryBank || null] : null
     return { 'mind/relationships/ledger': bank ? createHash('sha256').update(JSON.stringify(bank)).digest('hex') : null }
   }
   if (job === 'memory-upkeep') {
@@ -35,8 +36,6 @@ export function artifactSnapshot(home, job, env = process.env) {
     const text = readText(join(home, rel), null)
     return [rel, text === null ? null : createHash('sha256').update(text).digest('hex')]
   }))
-  const research = job === 'study' ? readState(home, env).research : null
-  if (research?.enabled !== false && research?.expectedDay) result['mind/research/ledger'] = createHash('sha256').update(JSON.stringify(research.records)).digest('hex')
   return result
 }
 
@@ -70,10 +69,9 @@ export function completionCheck(home, job, goal, noChange, env = process.env) {
   const skipped=deferred?.precheckId===facts.id && deferred?.revision===signals?.revision
   if (facts.metrics?.sourceSignalDue && signals?.enabled && !skipped && (signals.checked?.[job]?.precheckId !== facts.id || signals.checked?.[job]?.revision !== signals.revision)) throw new Error('run source_signal_collect in this bot turn before reporting source polling complete')
   const current = artifactSnapshot(home, job, env)
-  // Research coverage is checked separately; its ledger records activity, not a mandatory learning-file rewrite.
-  const missing = Object.keys(current).filter(rel => rel !== 'mind/research/ledger' && (current[rel] === null || current[rel] === facts.artifacts?.[rel]))
+  const missing = Object.keys(current).filter(rel => (current[rel] === null || current[rel] === facts.artifacts?.[rel]))
   if (missing.length && !noChange) throw new Error(`required writes missing or unchanged: ${missing.join(', ')}; use no_change: true only after checking that no update is needed`)
-  const changed = Object.keys(current).some(rel => rel !== 'mind/research/ledger' && current[rel] !== null && current[rel] !== facts.artifacts?.[rel])
+  const changed = Object.keys(current).some(rel => current[rel] !== null && current[rel] !== facts.artifacts?.[rel])
   return noChange && !changed ? 'no_change' : 'ok'
 }
 
