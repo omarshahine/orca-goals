@@ -41,14 +41,18 @@ export function signalDue(home, job, env = process.env, now = new Date(), force 
  if (s[settings[job]]?.enabled === false) return false
  const checked = c.checked?.[job]
  const nextPeriod = checked && (job === 'ideas' ? localDate(new Date(checked.at)) !== localDate(now) : Math.floor(checked.at/HOUR) !== Math.floor(now.getTime()/HOUR))
- return force || checked?.revision !== c.revision || nextPeriod || c.scopes.some(scope => {
+ return force || c.deferred?.[job]?.revision === c.revision || checked?.revision !== c.revision || nextPeriod || c.scopes.some(scope => {
   const p = c.progress?.[hash(scope)]
   return !p || p.cursor != null && p.nextPollAt <= now.getTime() || ['blocked','unavailable'].includes(p.status) && p.nextPollAt <= now.getTime()
  })
 }
+export function signalFailure(state) {
+ const c=state.sourceSignals
+ return Boolean(c?.enabled && (c.error || Object.values(c.progress || {}).some(p=>['blocked','unavailable'].includes(p.status))))
+}
 export function signalStatus(home, env) {
  const c = readState(home, env).sourceSignals
- return { enabled: c?.enabled === true && c.botId === readJson(join(home,'bot.json'),{})?.id, warning: c?.error || null, revision: c?.revision || 0, scopes: c?.scopes || [], consumers: SIGNAL_JOBS, checked: c?.checked || {}, progress: c?.progress || {} }
+ return { enabled: c?.enabled === true && c.botId === readJson(join(home,'bot.json'),{})?.id, warning: c?.error || null, revision: c?.revision || 0, scopes: c?.scopes || [], consumers: SIGNAL_JOBS, checked: c?.checked || {}, deferred: c?.deferred || {}, progress: c?.progress || {} }
 }
 // Revoke unread cached evidence as well as future reads. Existing owner artifacts survive.
 function purgeSignals(s, keep = new Set()) {
@@ -78,9 +82,11 @@ function compactProcessed(s, now) {
   if (!v.sourceSignal || now - v.retainedAt < HOUR || (jobs[v.onlyJob]?.offsets?.[id] || 0) < v.length) continue
   const j = jobs[v.onlyJob]
   jobs[v.onlyJob] = { ...j, consumed: { ...j.consumed, [id]: { length: v.length, seenAt: now } } }
+  jobs[v.onlyJob].offsets = { ...j.offsets }; delete jobs[v.onlyJob].offsets[id]
   delete sources[id]
  }
- return { ...s, coverage: { ...coverage, jobs, sources } }
+ const transport=Object.fromEntries(Object.entries(coverage.transport || {}).filter(([,t])=>t.sources.every(id=>sources[id])))
+ return { ...s, coverage: { ...coverage, jobs, sources, transport } }
 }
 function observationSessions(result, key, state, now, { complete, status, reason, botId }) {
  const settings = { 'memory-upkeep': 'memoryUpkeep', relationships: 'relationshipUpkeep', ideas: 'ideasUpkeep' }

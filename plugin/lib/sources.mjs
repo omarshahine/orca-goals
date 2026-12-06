@@ -97,7 +97,7 @@ export function createSourceReader({ bot, orca, authorize, github = githubAction
       const revoked = ['scope_denied', 'connection_unavailable', 'forbidden', 'not_connected', 'signed_out', 'consent_required'].includes(code)
       if (revoked) { records.length = 0; omitted.length = 0; characters = 0 }
       nextCursor = !revoked && supportsOffset(input.service) && (/rate|429/.test(code) || code === 'timeout') ? position() : null
-      return { status: records.length ? 'partial' : 'unavailable', reason: code === 'unsupported' ? 'unsupported continuation' : /rate|429/.test(code) ? 'rate_limited' : ['scope_denied', 'connection_unavailable', 'timeout', 'forbidden', 'not_connected', 'signed_out', 'consent_required'].includes(code) ? code : 'unavailable', records, scopeHash, service: input.service, account, pages: pageCount, characters, nextCursor, omitted }
+      return { status: records.length || omitted.length ? 'partial' : 'unavailable', reason: code === 'unsupported' ? 'unsupported continuation' : /rate|429/.test(code) ? 'rate_limited' : ['scope_denied', 'connection_unavailable', 'timeout', 'forbidden', 'not_connected', 'signed_out', 'consent_required'].includes(code) ? code : 'unavailable', records, scopeHash, service: input.service, account, pages: pageCount, characters, nextCursor, omitted }
 
     }
     const resumed = positioned ? continuation.page > 0 || continuation.record > 0 : (continuation || 0) > 0
