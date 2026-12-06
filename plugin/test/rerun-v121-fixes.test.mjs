@@ -145,3 +145,84 @@ test('#91: an imported Dream line dated after its publication date expires 14 da
  const claim = Object.values(readState(w.home, w.env).reflection.dream.claims).find(c => /Later dated friction/.test(c.text))
  assert.equal(claim.valid_until, '2026-12-09')
 })
+
+// --- Round 1 review ---------------------------------------------------------
+
+async function boundRun(job, text) {
+ const w = dreamWorld(text)
+ const { mkdirSync } = await import('node:fs')
+ mkdirSync(join(w.home, 'mind'), { recursive: true })
+ writeFileSync(join(w.home, 'mind/VERSION'), 'fixture')
+ w.orca.state.automations = [{ id: `${job}-job`, name: `orca-goals: ${job}`, bot: { botId: BOT_ID } }]
+ const checked = await runPrecheck({ ...w, job, now })
+ w.orca.automationRuns = async () => [{ id: 'scheduled', automationId: `${job}-job`, trigger: 'scheduled', status: 'dispatched', chatSessionId: 's', precheckResult: { stdout: JSON.stringify({ precheck: checked.precheck }) } }]
+ const t = w.tools({ ORCA_AGENT_SESSION_ID: 's' })
+ const id = (await t.run_context({ job })).precheck_id
+ const take = batch => { for (const c of batch.chunks) { t.digest_read({ job, batch: batch.id, chunk: c.id }); t.digest_consume({ job, batch: batch.id, chunk: c.id }) } }
+ return { w, t, id, take }
+}
+const memoryClaim = n => ({ claims: [{ bank: 'world', text: `Synthetic relationship fact ${n}.`, scope: 'fixture', source: '[chat:fixture-chat 2026-12-04]', date: '2026-12-04', speaker: 'unknown' }] })
+
+test('round 1: a Relationships continuation proves its own memory writes, not the first batch\'s', async () => {
+ const { t, take } = await boundRun('relationships', 'I had lunch with Example Person and we talked about the fixture plan. '.repeat(8000))
+ const first = t.digest_read({ job: 'relationships' })
+ take(first)
+ t.memory_update(memoryClaim(1))
+ assert.notEqual(t.run_report({ job: 'relationships', status: 'ok', coverage_batch: first.id, summary: 'Batch one wrote memory.' }).status, 'unverified')
+ const second = t.digest_read({ job: 'relationships', batch: first.id, next: true })
+ assert.ok(second.chunks.length)
+ take(second)
+ assert.throws(() => t.run_report({ job: 'relationships', status: 'ok', coverage_batch: second.id, summary: 'Batch two claims a write.' }), /required writes missing or unchanged/)
+ t.memory_update(memoryClaim(2))
+ assert.notEqual(t.run_report({ job: 'relationships', status: 'ok', coverage_batch: second.id, summary: 'Batch two wrote memory.' }).status, 'unverified')
+})
+
+const dreamTools = (w, clock = () => now) => Object.fromEntries(allTools({ ...w, orca: fakeOrca({}), env: w.env, session: {}, clock }).map(x => [x.name, x.handler]))
+async function legacyDream(w, text) {
+ const { mkdirSync } = await import('node:fs')
+ mkdirSync(join(w.home, 'dreams/alignment'), { recursive: true })
+ writeFileSync(join(w.home, 'dreams/alignment/latest.md'), text)
+}
+
+test('round 1: a cited dream line with an impossible date is kept with a warning and never blocks later writes', async () => {
+ const w = fakeWorld()
+ const t = dreamTools(w)
+ await legacyDream(w, '<!-- orca-goals: copy of 2026-12-01.md -->\n' + dream('Old').replace('- Old note for Current frictions. [chat:fixture-chat 2026-12-05]', '- Impossible date friction. [chat:fixture-chat 2026-99-01]'))
+ const first = t.dream_write({ markdown: dream('First') })
+ assert.match(first.warning, /invalid date/)
+ const claim = Object.values(readState(w.home, w.env).reflection.dream.claims).find(c => /Impossible date friction/.test(c.text))
+ assert.equal(claim.date, '2026-12-01')
+ assert.ok(t.dream_write({ markdown: dream('Second') }).written.length)
+ assert.ok(t.reflection_update({ target: 'dream', claims: [] }).revision)
+ // The same line through reflection_update alone also never throws.
+ const v = fakeWorld()
+ await legacyDream(v, dream('Old').replace('- Old note for Current frictions. [chat:fixture-chat 2026-12-05]', '- Impossible date friction. [chat:fixture-chat 2026-99-01]'))
+ assert.match(dreamTools(v).reflection_update({ target: 'dream', claims: [] }).warning, /invalid date/)
+})
+
+test('round 1: a failed detail write after the import commit is repaired by the next dream_write', async () => {
+ const { readFileSync, existsSync } = await import('node:fs')
+ const { importDreamDocument } = await import('../lib/tools/reflection.mjs')
+ const w = fakeWorld()
+ await legacyDream(w, dream('Old'))
+ importDreamDocument(w.home, w.env, '2026-12-05')
+ const { unlinkSync } = await import('node:fs')
+ // The detail file was lost after its import hash was committed.
+ unlinkSync(join(w.home, 'mind/reflection/dream.md'))
+ importDreamDocument(w.home, w.env, '2026-12-05')
+ assert.ok(existsSync(join(w.home, 'mind/reflection/dream.md')))
+ assert.match(readFileSync(join(w.home, 'mind/reflection/dream.md'), 'utf8'), /Old note for Current frictions/)
+})
+
+test('round 1: dream_write-only imports expire and archive claims like reflection_update', async () => {
+ const { readdirSync, readFileSync } = await import('node:fs')
+ const w = fakeWorld()
+ await legacyDream(w, '<!-- orca-goals: copy of 2026-11-01.md -->\n' + dream('Old').replaceAll('2026-12-05', '2026-11-01'))
+ dreamTools(w).dream_write({ markdown: dream('Tonight') })
+ const state = readState(w.home, w.env)
+ // The old dream's lines were valid until 2026-11-15; today is 2026-12-05.
+ assert.ok(!Object.values(state.reflection.dream.claims).some(c => /Old note/.test(c.text)))
+ assert.equal(readdirSync(join(w.home, 'mind/reflection/archive/dream')).length, 5)
+ assert.ok(state.reflection.dream.recentArchived.length >= 5)
+ assert.doesNotMatch(readFileSync(join(w.home, 'mind/reflection/dream.md'), 'utf8'), /Old note/)
+})
