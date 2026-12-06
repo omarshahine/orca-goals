@@ -6,7 +6,7 @@ import { fakeWorld, fakeOrca, BOT_ID } from './helpers.mjs'
 import { claudeProjectDir } from '../lib/paths.mjs'
 import { allTools } from '../lib/tools/index.mjs'
 import { readState, updateState } from '../lib/state.mjs'
-import { jobHealth } from '../lib/health.mjs'
+import { jobHealth, recordPrecheck } from '../lib/health.mjs'
 import { main } from '../scripts/run-now.mjs'
 
 for (const agent of ['claude', 'copilot']) for (const job of ['dream', 'study', 'skill-review']) test(`direct manual ${agent} ${job} collects and closes its own health`, async () => {
@@ -20,7 +20,7 @@ for (const agent of ['claude', 'copilot']) for (const job of ['dream', 'study', 
  orca.automationRuns=async()=>[run]
  const t=Object.fromEntries(allTools({...w,orca,env:{...w.env,ORCA_AGENT_SESSION_ID:'session'},clock:()=>now}).map(t=>[t.name,t.handler]))
  const context=await t.run_context({job});assert.ok(context.precheck_id)
- const batch=t.digest_read({job});assert.ok(batch.chunks.length)
+ const batch=t.digest_read({job});assert.equal(batch.chunks.length>0,withInput)
  for(const chunk of batch.chunks){t.digest_read({job,batch:batch.id,chunk:chunk.id});t.digest_consume({job,batch:batch.id,chunk:chunk.id})}
  t.run_report({job,status:'ok',no_change:true,coverage_batch:batch.id,summary:'Reviewed the synthetic input.'})
  const facts=readState(w.home,w.env).healthRuns[context.precheck_id]
@@ -79,4 +79,30 @@ for(const job of ['dream','study','skill-review']) test(`manual ${job} keeps a b
  assert.match(facts.inputGap,/read budget spent/)
  t.run_report({job,status:'ok',no_change:true,summary:context.warning})
  assert.equal(readState(w.home,w.env).healthRuns[context.precheck_id].status,'history_gap')
+})
+
+for (const withInput of [false, true]) for (const priorStatus of ['dispatch_failed', 'dispatched']) test(`manual Copilot Memory upkeep writes a report and respects ${priorStatus} scheduled health (input: ${withInput})`, async () => {
+ const w=fakeWorld(),now=new Date(),job='memory-upkeep'
+ mkdirSync(join(w.home,'mind'),{recursive:true});writeFileSync(join(w.home,'mind/VERSION'),'fixture-runtime')
+ writeFileSync(join(w.home,'bot.json'),JSON.stringify({id:BOT_ID,agent:'copilot'}))
+ recordPrecheck(w.home,job,null,{id:'stale',started:now.getTime()-10000,status:'awaiting_report',artifacts:{},metrics:{force:false}},w.env)
+ const orca=fakeOrca({automations:[{id:'job',name:`orca-goals: ${job}`,bot:{botId:BOT_ID}}],chats:withInput?[{id:'fixture-chat',lastActivityAt:now.getTime()-1000}]:[]})
+ orca.state.reads['fixture-chat']={entries:[{kind:'message',role:'user',text:'Keep this synthetic maintenance observation.'}]}
+ const manual={id:'manual',automationId:'job',trigger:'manual',status:'dispatched',chatSessionId:'session',startedAt:now.getTime()}
+ orca.automationRuns=async()=>[manual,{id:'earlier',automationId:'job',trigger:'scheduled',status:priorStatus,precheckResult:{stdout:JSON.stringify({precheck:{id:'stale'}})}}]
+ const t=Object.fromEntries(allTools({...w,orca,env:{...w.env,ORCA_AGENT_SESSION_ID:'session'}}).map(t=>[t.name,t.handler]))
+ const context=await t.run_context({job})
+ assert.equal(readState(w.home,w.env).health[job].id,'stale','collection leaves shared health alone until report')
+ await t.source_signal_collect({job})
+ const batch=t.digest_read({job});assert.equal(batch.chunks.length>0,withInput)
+ for(const c of batch.chunks){t.digest_read({job,batch:batch.id,chunk:c.id});t.digest_consume({job,batch:batch.id,chunk:c.id})}
+ const result=t.run_report({job,status:'ok',no_change:true,coverage_batch:batch.id,summary:'Reviewed the manual maintenance input.'})
+ assert.ok(result.report,'an authenticated manual run retains a report even without changed claims')
+ assert.match(readFileSync(join(w.home,result.report),'utf8'),/Reviewed the manual maintenance input/)
+ const state=readState(w.home,w.env)
+ assert.ok(state.healthRuns[context.precheck_id].finished)
+ assert.notEqual(state.healthRuns[context.precheck_id].status,'awaiting_report')
+ assert.equal(state.health[job].id,priorStatus==='dispatch_failed'?context.precheck_id:'stale')
+ if(priorStatus==='dispatch_failed') assert.ok(state.health[job].finished)
+ assert.notEqual(jobHealth(w.home,job,{...manual,status:'completed'},w.env).status,'awaiting_report')
 })

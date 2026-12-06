@@ -36,6 +36,7 @@ export function runContextTools({ bot, home, env = process.env, session = {}, or
       const cli = orca || defaultOrca(env)
       const botId = readJson(join(home, 'bot.json'), {}).id
       let run
+      let history = []
       let automationId
       try {
         const automation = (await cli.listAutomations()).find(a => a.bot?.botId === botId && a.name === `orca-goals: ${key}`)
@@ -43,6 +44,7 @@ export function runContextTools({ bot, home, env = process.env, session = {}, or
         automationId = automation.id
         for (let attempt = 0; attempt < 3; attempt++) {
           const runs = await cli.automationRuns(automation.id)
+          history = runs || []
           if (runs === null) return warning('Automation history unsupported')
           run = runs?.find(r => r.automationId === automation.id && r.chatSessionId === env.ORCA_AGENT_SESSION_ID && isLiveRun(r))
           if (run) break
@@ -83,10 +85,10 @@ export function runContextTools({ bot, home, env = process.env, session = {}, or
           }
         }
         const upkeepSetting = { 'memory-upkeep': 'memoryUpkeep', relationships: 'relationshipUpkeep', ideas: 'ideasUpkeep' }[job]
-        if (!id && (['dream', 'study', 'skill-review'].includes(job) || SIGNAL_JOBS.includes(job) && state.sourceSignals?.enabled && state[upkeepSetting]?.enabled !== false)) {
+        if (!id && (['dream', 'study', 'skill-review'].includes(job) || job === 'memory-upkeep' && state.memoryUpkeep?.enabled !== false || SIGNAL_JOBS.includes(job) && state.sourceSignals?.enabled && state[upkeepSetting]?.enabled !== false)) {
           const fresh = await runPrecheck({ bot, job, home, orca: cli, env, now: clock(), force: true, detached: true })
           if (!fresh.run) {
-            if (!['dream', 'study', 'skill-review'].includes(job)) throw new Error(`manual source precheck did not run: ${fresh.reason}`)
+            if (!['dream', 'study', 'skill-review', 'memory-upkeep'].includes(job)) throw new Error(`manual source precheck did not run: ${fresh.reason}`)
             inputGap = `Fresh manual inputs were not collected: ${fresh.reason}; using a local artifact snapshot. Do not claim unread chats were reviewed.`
           } else {
             id = fresh.precheck.id
@@ -99,6 +101,19 @@ export function runContextTools({ bot, home, env = process.env, session = {}, or
           const facts = { id, key, artifactVersion: 2, started: Date.now(), status: 'awaiting_report', ...(inputGap ? { inputGap } : {}), artifacts: artifactSnapshot(home, job, env), inputs: runInputs(state, job), automationRun: run.id, metrics: { force: true, sourceSignalDue: signalDue(home, job, env, clock(), true), sourceSignalCheckAt: clock().getTime() } }
           updateState(home, s => ({ ...s, healthRuns: retainHealthRuns({ ...s.healthRuns, [id]: facts }) }), env)
           state = readState(home, env)
+        }
+        // Replace an old pending health row only with terminal history proof.
+        // A live scheduled run, or one whose history is unavailable, keeps its health.
+        const shared = state.health?.[key]
+        if (shared?.id && shared.id !== id && ['prechecking', 'awaiting_report'].includes(shared.status)) {
+          const previous = history.find(row => {
+            if (state.healthRuns?.[shared.id]?.automationRun === row.id) return true
+            try { return JSON.parse(row.precheckResult?.stdout?.trim().split('\n').at(-1)).precheck?.id === shared.id } catch { return false }
+          })
+          if (previous && ['completed', 'succeeded', 'success', 'failed', 'dispatch_failed', 'timed_out', 'skipped_precheck', 'cancelled'].includes(previous.status)) {
+            updateState(home, s => ({ ...s, healthRuns: { ...s.healthRuns, [id]: { ...s.healthRuns[id], replacesHealth: shared.id } } }), env)
+            state = readState(home, env)
+          }
         }
         session.sourceSignalManualRun = run.id
         const batch = state.healthRuns?.[id]?.inputs?.coverageBatch

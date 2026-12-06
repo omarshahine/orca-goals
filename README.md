@@ -94,7 +94,7 @@ Approval gates cover goal setup, pause, stop, completion and retirement; action 
 
 Open the **Background mind on this host** panel from the status bar's **Mind** item or the palette. It shows goals, learning state, pending decisions, the Feed and job health for the selected bots on this host.
 
-- **Run now** buttons start Dream, Study and Skill review. The palette has the same three commands. Other jobs can be started from Orca's own automation Run now. Direct manual Dream, Study and Skill review collect fresh digest inputs when their job calls `run_context`.
+- **Run now** buttons start Dream, Study and Skill review. The palette has the same three commands. Other jobs can be started from Orca's own automation Run now. Direct manual Dream, Study, Skill review and Memory upkeep collect fresh digest inputs when their job calls `run_context`.
 - **Pause** and **Resume** stop or restart all of a bot's background jobs.
 - Task details show the schedule, the next run, up to 20 recent runs, health, delivery decisions and goal grants.
 - If a bot's runtime is out of date, the panel says so. Run **orca-goals: Enroll or reconcile bots** to fix it.

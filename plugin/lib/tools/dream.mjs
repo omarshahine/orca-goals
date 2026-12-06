@@ -255,7 +255,8 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       }
       if (top > 0) rel = `${base}~${top + 1}.md`
       for (let i = top + 2; existsSync(resolveWritable(home, rel, env)); i++) rel = `${base}~${i}.md`
-      const silent = job === 'memory-upkeep' && status === 'ok' && no_change && (!verified || verified === 'no_change') && !message && !forgets.length
+      const manual = reportFacts?.automationRun && reportFacts.metrics?.force === true
+      const silent = !manual && job === 'memory-upkeep' && status === 'ok' && no_change && (!verified || verified === 'no_change') && !message && !forgets.length
       if (silent) rel = null
       const saveReport = text => { if (rel) writeInHome(home, rel, job === 'memory-upkeep' ? markedUpkeepReport(text) : text, env) }
       saveReport(lines.join('\n'))
@@ -264,7 +265,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
           home,
           (s) => {
             const currentHealth = s.health?.[key]
-            const live = !reportId || currentHealth?.id === reportId || (!['prechecking', 'awaiting_report'].includes(currentHealth?.status) && (reportFacts?.started || 0) >= (currentHealth?.started || 0))
+            const live = !reportId || currentHealth?.id === reportId || currentHealth?.id === reportFacts?.replacesHealth && Boolean(currentHealth?.id) || (!['prechecking', 'awaiting_report'].includes(currentHealth?.status) && (reportFacts?.started || 0) >= (currentHealth?.started || 0))
             if (job === 'study' && status === 'blocked' && coverage_batch && !ownedCoverage && s.coverage?.jobs?.study?.pending !== coverage_batch) throw new Error('Study coverage changed before blocked report; retry')
             let next = { ...s, watermarks: { ...s.watermarks }, pendingActivity: { ...s.pendingActivity, [job]: inputs.activity }, pendingRead: { ...s.pendingRead, [job]: inputs.read }, pendingJobInputs: { ...s.pendingJobInputs, [job]: inputs.jobInputs }, ...(job === 'study' ? { pendingStudyDue: inputs.studyDue, pendingStudyLeads: inputs.studyLeads } : {}) }
             let advanceLegacy = true
