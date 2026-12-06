@@ -1,5 +1,5 @@
 import { launchOf, parseAgentModels } from './jobs.mjs'
-import { readState } from './state.mjs'
+import { readState, updateState } from './state.mjs'
 import { jobHealth } from './health.mjs'
 
 const TERMINAL = ['dispatch_failed', 'completed', 'succeeded', 'success', 'failed', 'timed_out']
@@ -54,6 +54,27 @@ function latestTerminal(history) {
   const rows = (history || []).map((run, index) => ({ run, index })).filter(({ run }) => TERMINAL.includes(run?.status))
   rows.sort((a, b) => runTime(b.run) - runTime(a.run) || a.index - b.index)
   return rows[0]?.run || null
+}
+
+// Jobs recorded by an older plugin, and jobs that are already converged, emit
+// no launch step, so nothing else would ever record launchSince for them.
+// Stamp it now for each job whose launch Orca lists and that matches what
+// orca-goals recorded; only runs after this moment can then prove the model.
+// This writes plugin state only, never a job or an owner setting.
+export function seedLaunchSince({ home, automations, botId, env, now = Date.now() }) {
+  const current = (since, record) => typeof since?.at === 'number' && (since.model ?? null) === (record.model ?? null) && (since.agent ?? null) === (record.agent ?? null)
+  const due = st => automations.flatMap(a => {
+    if (a.bot?.botId !== botId || !a.name?.startsWith('orca-goals: ')) return []
+    const key = a.name.slice('orca-goals: '.length)
+    const record = st.jobSettings?.[key]
+    if (!record || current(st.launchSince?.[key], record)) return []
+    const live = launchOf(a, record)
+    if (!live.listed || (live.model ?? null) !== (record.model ?? null) || (live.agent ?? null) !== (record.agent ?? null)) return []
+    return [[key, { agent: record.agent ?? null, model: record.model ?? null, at: now }]]
+  })
+  if (!due(readState(home, env)).length) return false
+  updateState(home, st => ({ ...st, launchSince: { ...st.launchSince, ...Object.fromEntries(due(st)) } }), env)
+  return true
 }
 
 // Provider catalogs differ by host. A known model rejection is actionable

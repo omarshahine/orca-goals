@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { apply, plan, reconcileLaunches, reconcileMemoryUpkeep } from '../lib/enroll.mjs'
 import { namesModel, rejectedAgentModel } from '../lib/model-health.mjs'
+import { recordLaunch } from '../lib/jobs.mjs'
 import { resolveNode } from '../lib/platform.mjs'
 import { readState, updateState } from '../lib/state.mjs'
 import activate, { deactivate } from '../worker.mjs'
@@ -120,6 +121,68 @@ test('run history is read a few automations at a time (round 1)', async () => {
   await rejectedAgentModel({ ...w, agent: 'copilot', settings, automations: w.orca.state.automations, botId: ours[0].bot.botId })
   assert.equal(reads, ours.length)
   assert.ok(peak <= 3, `peak ${peak}`)
+})
+
+test('with a matching record, only a success after launchSince clears the hold (round 2)', async () => {
+  const settings = { agentModels: 'copilot=selected-model' }
+  const w = await enrolled('copilot', settings)
+  const t = Date.now() + 10_000
+  const failing = byName(w, 'ideas'), working = byName(w, 'dream')
+  updateState(w.home, s => ({ ...s, launchSince: { ...s.launchSince, dream: { agent: 'copilot', model: 'selected-model', at: t + 3000 } } }), w.env)
+  let success = { status: 'completed', startedAt: t + 2000 }
+  w.orca.automationRuns = async id => id === failing.id ? [{ status: 'dispatch_failed', startedAt: t + 1000, error: 'Invalid modelId selected-model' }] : id === working.id ? [success] : []
+  const check = () => rejectedAgentModel({ ...w, agent: 'copilot', settings, automations: w.orca.state.automations, botId: failing.bot.botId })
+  assert.equal(working.model, 'selected-model')
+  assert.match(await check(), /held/, 'a success before the model was recorded proves nothing')
+  success = { status: 'completed', startedAt: t + 4000 }
+  assert.equal(await check(), null)
+  // A stamp for a different model, or Orca now listing another model, proves nothing.
+  updateState(w.home, s => ({ ...s, launchSince: { ...s.launchSince, dream: { agent: 'copilot', model: 'old-model', at: t } } }), w.env)
+  assert.match(await check(), /held/)
+  updateState(w.home, s => ({ ...s, launchSince: { ...s.launchSince, dream: { agent: 'copilot', model: 'selected-model', at: t } } }), w.env)
+  working.model = 'owner-model'
+  assert.match(await check(), /held/)
+})
+
+test('recording the same launch again keeps its launchSince time (round 2)', () => {
+  const record = { agent: 'copilot', model: 'selected-model', effort: 'high' }
+  const first = recordLaunch({}, 'dream', record, 1000)
+  assert.equal(recordLaunch(first, 'dream', { ...record }, 5000).launchSince.dream.at, 1000)
+  assert.equal(recordLaunch(first, 'dream', { ...record, model: 'other-model' }, 5000).launchSince.dream.at, 5000)
+})
+
+test('an upgraded install seeds launchSince for converged and held jobs without touching them (round 2)', async () => {
+  const settings = { agentModels: 'copilot=selected-model' }
+  const w = await enrolled('copilot', settings)
+  const failing = byName(w, 'ideas'), working = byName(w, 'dream')
+  // An older plugin recorded launches but no launchSince.
+  updateState(w.home, s => { const { launchSince, ...rest } = s; return rest }, w.env)
+  const jobsBefore = JSON.stringify(w.orca.state.automations), settingsBefore = readState(w.home, w.env).jobSettings
+  // Converged: reconcile changes nothing, yet stamps the jobs.
+  w.orca.automationRuns = async () => []
+  const before = Date.now()
+  await reconcileLaunches({ ...w, settings })
+  const seeded = readState(w.home, w.env).launchSince
+  assert.equal(seeded.dream.model, 'selected-model')
+  assert.ok(seeded.dream.at >= before)
+  // Held: the stamp is still written while the hold stops every launch change.
+  updateState(w.home, s => { const { launchSince, ...rest } = s; return rest }, w.env)
+  const t = Date.now()
+  w.orca.automationRuns = async id => id === failing.id ? [{ status: 'dispatch_failed', startedAt: t - 5000, error: 'Invalid modelId selected-model' }] : id === working.id ? [{ status: 'completed', startedAt: t - 1000 }] : []
+  await assert.rejects(reconcileLaunches({ ...w, settings }), /held/)
+  const stamp = readState(w.home, w.env).launchSince.dream.at
+  assert.ok(stamp >= t)
+  assert.equal(JSON.stringify(w.orca.state.automations), jobsBefore, 'no job is edited')
+  assert.deepEqual(readState(w.home, w.env).jobSettings, settingsBefore, 'no recorded setting changes')
+  const check = () => rejectedAgentModel({ ...w, agent: 'copilot', settings, automations: w.orca.state.automations, botId: failing.bot.botId })
+  assert.match(await check(), /held/, 'a success from before the stamp does not count')
+  w.orca.automationRuns = async id => id === failing.id ? [{ status: 'dispatch_failed', startedAt: t - 5000, error: 'Invalid modelId selected-model' }] : id === working.id ? [{ status: 'completed', startedAt: stamp + 1000 }] : []
+  assert.equal(await check(), null, 'a later success now clears the hold')
+  // A job switched in Orca alone is not stamped.
+  updateState(w.home, s => { const { launchSince, ...rest } = s; return rest }, w.env)
+  working.model = 'owner-model'
+  await assert.rejects(reconcileLaunches({ ...w, settings }), /held/)
+  assert.equal(readState(w.home, w.env).launchSince?.dream, undefined)
 })
 
 test('the newest run decides even when history is listed oldest first (N1)', async () => {

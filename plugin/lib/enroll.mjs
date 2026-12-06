@@ -12,7 +12,7 @@ import { JOB_PREFIX, MCP_NAME, botHome, jobName, localDate, userCorePath } from 
 import { emptyState, readState, updateState, writeState } from './state.mjs'
 import { runCorrelationPath, pruneRunCorrelations, runInputs } from './health.mjs'
 import { runPrecheck } from './precheck.mjs'
-import { modelHoldError, rejectedAgentModel } from './model-health.mjs'
+import { modelHoldError, rejectedAgentModel, seedLaunchSince } from './model-health.mjs'
 import { isLiveRun } from './run-status.mjs'
 import { goalItems, listGoals } from './tools/goals.mjs'
 
@@ -544,6 +544,7 @@ export async function reconcileLaunches({ bot, orca, settings = {}, env = proces
   const agent = agentOf(home, await orca.botTools(bot))
   const state = readState(home, env)
   const automations = await orca.listAutomations()
+  seedLaunchSince({ home, automations, botId, env })
   const warning = await rejectedAgentModel({ home, agent, settings, orca, automations, botId, env, recordFailures: true })
   if (warning) {
     updateState(home, s => ({ ...s, jobModelWarning: warning }), env)
