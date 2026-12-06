@@ -200,13 +200,15 @@ test('new check-ins use their job default when no saved launch exists and keep t
  }finally{JOB_DEFAULTS.goalCheckin=previous}
 })
 
-test('check-in reconciliation uses the updated applied launch for later rows',async()=>{
+test('check-in reconciliation clears each independently recorded applied effort',async()=>{
  const w=fakeWorld(),orca=fakeOrca({automations:[1,2].map(i=>({id:`check-${i}`,name:`orca-goals: goal-checkin example-${i}`,bot:{botId:BOT_ID,agentSetup:{agent:'claude'}},model:'chosen-model',prompt:'p',precheck:'c',rrule:'daily',enabled:true}))})
  mkdirSync(join(w.home,'mind'),{recursive:true});writeFileSync(join(w.home,'mind/VERSION'),'fixture-runtime')
  updateState(w.home,s=>({...s,jobSettings:{'goal-checkin':{agent:'claude',model:'chosen-model',effort:'high'}},jobLaunchRequests:{'goal-checkin':{agent:'claude',model:'chosen-model',effort:null}}}),w.env)
  await reconcileLaunches({...w,orca,settings:{goalCheckinModel:'chosen-model',goalCheckinEffort:''}})
  const clears=orca.calls.filter(a=>a[0]==='automations' && a[1]==='edit' && a.includes('--agent'))
- assert.equal(clears.length,1,'the second listing already has the desired model and needs no repeated clear')
+ assert.equal(clears.length,2,'each check-in clears its own previously applied effort')
+ await reconcileLaunches({...w,orca,settings:{goalCheckinModel:'chosen-model',goalCheckinEffort:''}})
+ assert.equal(orca.calls.filter(a=>a[0]==='automations' && a[1]==='edit' && a.includes('--agent')).length,2,'subsequent reconciles do not repeat either clear')
 })
 test('upkeep control recovery uses reading defaults when only a Dream launch is stored',async()=>{
  const w=fakeWorld(),orca=fakeOrca()
