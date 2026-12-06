@@ -263,7 +263,7 @@ export function reconcileJob({ bot, botId, automations, job, spec, applied = {},
     if (args.length) steps.push({ kind: 'edit-automation', id: a.id, job, spec: settingsOf, args: ['automations', 'edit', a.id, ...args] })
   }
   for (const extra of found.slice(1)) steps.push({ kind: 'duplicate-automation', id: extra.id, note: `remove by hand: orca automations remove ${extra.id}` })
-  if (Object.keys(applied).length && !steps.some(step => step.spec) && (applied?.agent !== settingsOf.agent || applied?.model !== settingsOf.model || applied?.effort !== settingsOf.effort)) steps.push({ kind: 'record-job-launch', job, spec: { ...settingsOf, ownerOverride: settingsOf.model !== requested.model || settingsOf.effort !== requested.effort } })
+  if (Object.keys(applied).length && !steps.some(step => step.spec) && (applied?.agent !== settingsOf.agent || applied?.model !== settingsOf.model || applied?.effort !== settingsOf.effort)) steps.push({ kind: 'record-job-launch', job, spec: { ...settingsOf, ownerOverride: (settingsOf.model !== requested.model || settingsOf.effort !== requested.effort) || undefined } })
   return steps
 }
 
