@@ -31,9 +31,11 @@ export function runContextTools({ bot, home, env = process.env, session = {}, or
       const cli = orca || defaultOrca(env)
       const botId = readJson(join(home, 'bot.json'), {}).id
       let run
+      let automationId
       try {
         const automation = (await cli.listAutomations()).find(a => a.bot?.botId === botId && a.name === `orca-goals: ${key}`)
         if (!automation) return warning('Automation unavailable')
+        automationId = automation.id
         for (let attempt = 0; attempt < 3; attempt++) {
           const runs = await cli.automationRuns(automation.id)
           if (runs === null) return warning('Automation history unsupported')
@@ -48,11 +50,16 @@ export function runContextTools({ bot, home, env = process.env, session = {}, or
       if (run.trigger === 'manual') {
         id = Object.entries(state.healthRuns || {}).find(([, facts]) => facts.key === key && facts.automationRun === run.id)?.[0]
         if (!id) {
-          const receipt = readJson(join(home, runCorrelationPath(run.id)))
-          const original = state.healthRuns?.[receipt?.precheck]
+          let receipt = readJson(join(home, runCorrelationPath(run.id)))
+          for (let attempt = 0; !receipt && readJson(join(home, runCorrelationPath(`pending:${automationId}`))) && attempt < 50; attempt++) {
+            await new Promise(resolve => setTimeout(resolve, 100))
+            receipt = readJson(join(home, runCorrelationPath(run.id)))
+          }
+          if (!receipt && readJson(join(home, runCorrelationPath(`pending:${automationId}`)))) return warning('Panel dispatch correlation is still pending; retry run_context')
+          const original = state.healthRuns?.[receipt?.precheck] || receipt?.facts
           if (receipt?.run === run.id && receipt.key === key && original?.key === key && original.metrics?.force === true) {
             id = receipt.precheck
-            updateState(home, s => ({ ...s, healthRuns: { ...s.healthRuns, [id]: { ...s.healthRuns[id], automationRun: run.id } } }), env)
+            updateState(home, s => ({ ...s, healthRuns: { ...s.healthRuns, [id]: { ...original, ...s.healthRuns?.[id], automationRun: run.id } } }), env)
             state = readState(home, env)
             try { removeInHome(home, runCorrelationPath(run.id), env) } catch { /* The persisted state binding is sufficient. */ }
           }

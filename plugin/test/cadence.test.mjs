@@ -592,11 +592,13 @@ test('receipt recovery migrates once, bounds later reads, and keeps old exact re
  }
  updateState(w.home, st => {
   const rec = { ...st.goals.fixture, checkpointRevision: 3000, checkinCommit: { ...latest, complete: false } }
+  delete rec.checkinReceiptIndexFile
   delete rec.checkinReceiptIndex
   return { ...st, goals: { fixture: rec } }
  }, w.env)
  recoverCheckin(w.home, 'fixture', w.env)
- assert.equal(readState(w.home, w.env).goals.fixture.checkinReceiptIndex?.length, 3000)
+ assert.equal(readState(w.home, w.env).goals.fixture.checkinReceiptIndex, undefined)
+ assert.equal(JSON.parse(readFileSync(join(w.home, readState(w.home, w.env).goals.fixture.checkinReceiptIndexFile))).length, 3000)
  updateState(w.home, st => ({ ...st, goals: { fixture: { ...st.goals.fixture, checkinCommit: { ...st.goals.fixture.checkinCommit, complete: false } } } }), w.env)
  let reads = 0
  const read = fs.readFileSync
@@ -616,7 +618,7 @@ test('receipt recovery migrates once, bounds later reads, and keeps old exact re
  const page = fs.opendirSync(directory); const visible = new Set()
  try { for (let n = 0; n < 500; n++) { const entry = page.readSync(); if (!entry) break; visible.add(entry.name) } }
  finally { page.closeSync() }
- const index = readState(w.home, w.env).goals.fixture.checkinReceiptIndex
+ const index = JSON.parse(readFileSync(join(w.home, readState(w.home, w.env).goals.fixture.checkinReceiptIndexFile)))
  const historical = index.slice(1000, 2000).find(id => !visible.has(`${id}.json`))
  assert.ok(historical)
  writeFileSync(join(directory, `${historical}.json`), '{damaged historical receipt')
@@ -640,5 +642,13 @@ test('receipt recovery migrates once, bounds later reads, and keeps old exact re
  writeFileSync(damaged, JSON.stringify({ ...original, id: historical }))
  recoverAgain()
  assert.ok(!readState(w.home, w.env).goals.fixture.checkinRecoveryWarnings.some(warning => warning.includes(historical)), 'repairing the receipt clears its warning')
+
+ const damagedIds = Array.from({ length: 12 }, (_, n) => `damaged-${n}`)
+ for (const id of damagedIds) writeFileSync(join(directory, `${id}.json`), '{damaged')
+ updateState(w.home, st => ({ ...st, goals: { fixture: { ...st.goals.fixture, checkinRecoveryWarnings: damagedIds.map(id => `Damaged check-in receipt: ${id}.json`) } } }), w.env)
+ recoverAgain()
+ assert.equal(readState(w.home, w.env).goals.fixture.checkinRecoveryWarnings.length, 12)
+ recoverAgain()
+ assert.equal(readState(w.home, w.env).goals.fixture.checkinRecoveryWarnings.length, 12, 'all known damaged receipts remain in the recheck set')
 
 })

@@ -707,7 +707,16 @@ test('owner pause/resume and close tools reconcile Idea lifecycle immediately', 
     await withApproval(() => t.goal_control({ slug: 'example', action }), w.orca, 7, later.toISOString())
     assert.equal(readState(w.home, w.env).inbox[c.decision].ideaHeld, action === 'pause')
   }
+  const list = w.orca.listAutomations.bind(w.orca)
+  let cleanupObserved = false
+  w.orca.listAutomations = async () => {
+    if (readState(w.home, w.env).goals.example.status === 'closed') {
+      cleanupObserved = Boolean(readState(w.home, w.env).ideas[c.id])
+    }
+    return list()
+  }
   await withApproval(() => t.goal_close({ slug: 'example', reason: 'Finished this example.' }), w.orca, 7, later.toISOString())
+  assert.equal(cleanupObserved, true, 'automation cleanup runs before fallible Idea archival')
   assert.equal(readState(w.home, w.env).ideas[c.id], undefined)
   assert.equal(readState(w.home, w.env).inbox[c.decision].status, 'closed')
 })

@@ -224,10 +224,20 @@ function activeGoal(home, slug, env) {
   return g
 }
 
+function receiptIdentities(home, slug, state) {
+  const record = goalRecord(state, slug)
+  if (record?.checkinReceiptIndexFile) {
+    const ids = readJson(join(home, record.checkinReceiptIndexFile), null)
+    if (!Array.isArray(ids) || !ids.every(id => typeof id === 'string')) throw new Error('Check-in receipt index unavailable; restore the plugin index before recovery')
+    return ids
+  }
+  return record?.checkinReceiptIndex
+}
+
 function checkinEvents(home, slug, state, warnings) {
   const dir = join(home, 'goals', slug, 'hidden_files/checkins')
   const events = new Map()
-  const index = goalRecord(state, slug)?.checkinReceiptIndex
+  const index = receiptIdentities(home, slug, state)
   const cursor = goalRecord(state, slug)?.checkinReceiptAuditCursor || 0
   const selected = Array.isArray(index) ? [...index.slice(-500), ...index.slice(cursor, cursor + 500)] : null
   const files = new Set(selected ? selected.map(id => `${id}.json`) : readdirSync(dir))
@@ -286,16 +296,20 @@ export function recoverCheckin(home, slug, env) {
     const before = (readText(join(home, 'goals', slug, 'hidden_files/log.md'), '# Check-in log\n\n') || '').replace(stamp, '')
     const lines = before.split('\n').filter(line => !/<!-- checkin:[A-Za-z0-9_-]+ -->/.test(line))
     const events = checkinEvents(home, slug, state, warnings)
-    const previous = goalRecord(state, slug)?.checkinReceiptIndex
+    const previous = receiptIdentities(home, slug, state)
     receiptIndex = [...new Set([...(Array.isArray(previous) ? previous : []), ...events.map(event => event.id)])]
     for (const event of events) lines.push(`- ${event.at} ${event.result.status}: ${event.result.status === 'blocked' ? `${event.reason} Next: ${event.nextStep}` : `${event.result.checkpoint} (inputs: ${event.inputs.length})`} <!-- checkin:${event.id} -->`.replace(/[\r\n]+/g, ' '))
     return (lines.length > 520 ? [lines[0], '', ...lines.slice(-500)] : lines).join('\n')
   }, env)
+  const indexText = JSON.stringify(receiptIndex) + '\n'
+  const indexFile = `mind/checkin-index/${slug}/${createHash('sha256').update(indexText).digest('hex')}.json`
+  if (!existsSync(join(home, indexFile))) createAtomicExclusiveInHome(home, indexFile, indexText, env)
   publishGoalStatus(home, slug, env)
   updateState(home, s => {
     const r = goalRecord(s, slug)
     if (r?.checkinCommit?.id !== commit.id) return s
-    let next = withGoal(s, slug, { ...r, checkinReceiptIndex: receiptIndex, checkinReceiptAuditCursor: ((r.checkinReceiptAuditCursor || 0) + 500) % Math.max(1, receiptIndex.length), checkinRecoveryWarnings: [...warnings].slice(0, 10), checkinCommit: { ...r.checkinCommit, complete: true } })
+    const { checkinReceiptIndex, ...record } = r
+    let next = withGoal(s, slug, { ...record, checkinReceiptIndexFile: indexFile, checkinReceiptAuditCursor: ((r.checkinReceiptAuditCursor || 0) + 500) % Math.max(1, receiptIndex.length), checkinRecoveryWarnings: [...warnings], checkinCommit: { ...r.checkinCommit, complete: true } })
     if (warnings.size && r.status !== 'closed') next = { ...next, health: { ...next.health, [`goal-checkin ${slug}`]: { ...next.health?.[`goal-checkin ${slug}`], started: next.health?.[`goal-checkin ${slug}`]?.started ?? Date.now(), status: 'source_failure', reason: [...warnings].join('; ') } } }
     return next
   }, env)
@@ -759,7 +773,6 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
           next.quietCadences = 0
           next.retirementEpoch = (rec.retirementEpoch || 0) + 1
         }
-        if (Array.isArray(rec.checkinReceiptIndex)) next.checkinReceiptIndex = [...rec.checkinReceiptIndex.filter(previous => previous !== id), id]
         next.checkinCommit = { id, signature, inputs: ids, note: memo, reason: why, nextStep, at: now.toISOString(), date: localDate(now), result, complete: false }
         return withGoal(st, g.slug, next)
       }, env, { ...stateHooks, beforeCommit: attempt => {
@@ -807,8 +820,8 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       )
       publishGoalStatus(home, g.slug, env)
     } else updateState(home, pruneClosedGoalHealth, env)
-    const related = { ...refreshGoalIdeas(home, env, clock()), ...hierarchyView(readState(home, env), g.slug) }
     const cleanup = await removeGoalAutomations({ home, slug: g.slug, item: g.item, orca: cli() })
+    const related = { ...refreshGoalIdeas(home, env, clock()), ...hierarchyView(readState(home, env), g.slug) }
     let cleanupWarning
     try { if (!cleanup.error) updateState(home, st => {
       const inbox = { ...st.inbox }
