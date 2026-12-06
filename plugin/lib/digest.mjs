@@ -272,7 +272,7 @@ export async function collectFromOrca(
     readCount++
     const r = res.r
     const entries = r && Array.isArray(r.entries) ? r.entries : []
-    collected.push({ chat: c.id, activity: c.lastActivityAt, limited: r?.limited === true })
+    collected.push({ chat: c.id, activity: c.lastActivityAt, limited: r?.limited === true, ...(res.cached ? { cached: true } : { readStartedAt: res.readStartedAt, readEndedAt: res.readEndedAt }) })
     const messages = entries
       .filter((e) => e && e.kind === 'message' && (e.role === 'user' || e.role === 'assistant') && typeof e.text === 'string' && e.text.trim())
       .map((e) => ({ at: null, role: e.role, text: fullText ? e.text : cut(e.text.trim()), ...(res.cached ? { provenance: e.provenance, onlyJob: e.onlyJob, order: e.order } : {}) }))

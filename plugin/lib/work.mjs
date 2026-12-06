@@ -64,9 +64,10 @@ function newTail(previous, current) {
 // written between the two reads; when both fall on the same local day, each
 // such work message becomes a dated ledger record ('read-window') at once, so
 // it survives leaving Orca's history window before the weekly Skill review.
-// The same text on two days yields two records. A read that began no later
-// than the stored one (a concurrent job committing out of order), the first
-// read of a chat, cached reads and windows across midnight date nothing.
+// The same text on two days yields two records. A read that began before the
+// stored read ended (concurrent jobs, either commit order), a read sharing no
+// anchor with the stored one, the first read of a chat, cached reads and
+// windows across midnight date nothing. An empty read is a valid baseline.
 export function observeWork(home, sessions = [], env = process.env, { readStart, readEnd = Date.now() } = {}) {
   const timed = s => {
     const start = Number.isFinite(s.readStartedAt) ? s.readStartedAt : readStart
@@ -74,20 +75,33 @@ export function observeWork(home, sessions = [], env = process.env, { readStart,
     return Number.isFinite(start) && Number.isFinite(end) && end >= start ? { start, end } : null
   }
   const fresh = sessions.filter(s => s && typeof s.id === 'string' && !s.transportCached && Array.isArray(s.messages) && s.messages.length && s.messages.every(untimed) && timed(s))
+  // A successful read that held no user or assistant message is still a
+  // baseline: everything a later read shows was written after it.
+  const listed = new Set(sessions.map(s => s?.id))
+  for (const c of sessions.collected || []) if (c && typeof c.chat === 'string' && !c.cached && !listed.has(c.chat) && Number.isFinite(c.readStartedAt) && Number.isFinite(c.readEndedAt)) fresh.push({ id: c.chat, title: null, messages: [], readStartedAt: c.readStartedAt, readEndedAt: c.readEndedAt })
   if (!fresh.length) return
-  const form = textForm(home, env)
+  let form = null
   const reads = fresh.map(s => {
     const { start, end } = timed(s)
     const maintenance = isMaintenanceRun(s.title)
     // Raw text orders the log: a scrub rule added between reads cannot make
     // an old message look new.
     const sequence = s.messages.map(m => shortHash(['seen', s.id, m.role, m.text.trim()], 12))
-    const records = s.messages.map(m => {
-      if (maintenance || !workMessage(m)) return null
-      const text = summary(form(m.text))
-      return { text, key: dateKey(s.id, form(m.text)) }
-    })
-    return { id: s.id, start, end, sequence, records }
+    // Redact only messages that turn out to be new, once each.
+    const cache = new Map()
+    const record = i => {
+      if (cache.has(i)) return cache.get(i)
+      const m = s.messages[i]
+      let value = null
+      if (!maintenance && workMessage(m)) {
+        form ||= textForm(home, env)
+        const safe = form(m.text)
+        value = { text: summary(safe), key: dateKey(s.id, safe) }
+      }
+      cache.set(i, value)
+      return value
+    }
+    return { id: s.id, start, end, sequence, record }
   })
   const apply = st => {
     const seen = { ...(st.workSeen || {}) }
@@ -96,18 +110,24 @@ export function observeWork(home, sessions = [], env = process.env, { readStart,
     for (const read of reads) {
       latest = Math.max(latest, read.end)
       const previous = seen[read.id]
-      // Only a read that began after the stored one can extend it.
+      // Only a read that began after the stored one can replace it, and only
+      // one that began after the stored read ended can date anything: reads
+      // that overlap in time may have taken their snapshots in either order.
       if (Number.isFinite(previous?.at) && previous.at >= read.start) continue
+      if (Number.isFinite(previous?.end) && previous.end >= read.start) continue
       const day = localDate(new Date(read.end))
-      if (Array.isArray(previous?.sequence) && Number.isFinite(previous.at) && localDate(new Date(previous.at)) === day) {
-        const added = newTail(previous.sequence, read.sequence).length
-        for (const record of read.records.slice(read.records.length - added)) {
-          if (!record) continue
-          const id = hash([read.id, null, null, 'bot-outcome', record.text, day])
-          ledger[id] ||= { id, date: day, basis: 'read-window', source: `[run:${runTag(read.id)} ${day}]`, summary: record.text, provenance: 'bot-outcome', observedAt: read.end, key: record.key }
+      if (Array.isArray(previous?.sequence) && Number.isFinite(previous.at) && Number.isFinite(previous.end) && localDate(new Date(previous.at)) === day) {
+        const tail = newTail(previous.sequence, read.sequence)
+        // Without a shared anchor the reads cannot be ordered: date nothing.
+        const anchored = previous.sequence.length === 0 || tail.length < read.sequence.length
+        if (anchored) for (let i = read.sequence.length - tail.length; i < read.sequence.length; i++) {
+          const entry = read.record(i)
+          if (!entry) continue
+          const id = hash([read.id, null, null, 'bot-outcome', entry.text, day])
+          ledger[id] ||= { id, date: day, basis: 'read-window', source: `[run:${runTag(read.id)} ${day}]`, summary: entry.text, provenance: 'bot-outcome', observedAt: read.end, key: entry.key }
         }
       }
-      seen[read.id] = { at: read.start, sequence: read.sequence }
+      seen[read.id] = { at: read.start, end: read.end, sequence: read.sequence }
     }
     const keepSeen = Object.entries(seen).filter(([, v]) => latest - v.at <= WINDOW_KEEP_MS).sort(([, a], [, b]) => b.at - a.at).slice(0, 300)
     return { workSeen: Object.fromEntries(keepSeen), workEvidence: retainWork(ledger, latest) }

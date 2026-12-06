@@ -214,3 +214,43 @@ test('each fresh Orca chat read carries its own read times, and cached reads car
   assert.equal(cached.transportCached, true)
   assert.equal(cached.readStartedAt, undefined)
 })
+
+test('two reads of one chat that overlap in time date nothing old, whichever commits first', () => {
+  const w = copilotWorld()
+  const A = turn('run 1', 'Completed task A.'), B = turn('run 2', 'Completed task B.'), C = turn('run 3', 'Completed task C.')
+  observeWork(w.home, [chatRead([...A, ...B], { readStartedAt: at('2026-12-04T08:00:00'), readEndedAt: at('2026-12-04T08:00:01') })], w.env)
+  // Job X's read runs 09:00:00 to 09:00:30 and sees C; it commits first.
+  observeWork(w.home, [chatRead([...A, ...B, ...C], { readStartedAt: at('2026-12-04T09:00:00'), readEndedAt: at('2026-12-04T09:00:30') })], w.env)
+  // Job Y's read ran inside X's (09:00:10 to 09:00:11), before C; it commits second.
+  observeWork(w.home, [chatRead([...A, ...B], { readStartedAt: at('2026-12-04T09:00:10'), readEndedAt: at('2026-12-04T09:00:11') })], w.env)
+  assert.deepEqual(readWindowDays(w), ['2026-12-04 Completed task C.'])
+  assert.equal(readState(w.home, w.env).workSeen[CHAT].at, at('2026-12-04T09:00:00'))
+})
+
+test('a later read that shares no anchor with the stored one becomes the baseline without dating', () => {
+  const w = copilotWorld()
+  readWindow(w, turn('run 1', 'Completed task A.'), '2026-12-04T08:00:00')
+  readWindow(w, [...turn('run 8', 'Completed task D.'), ...turn('run 9', 'Completed task E.')], '2026-12-04T09:00:00')
+  assert.deepEqual(readWindowDays(w), [])
+  readWindow(w, [...turn('run 8', 'Completed task D.'), ...turn('run 9', 'Completed task E.'), ...turn('run 10', 'Completed task F.')], '2026-12-04T10:00:00')
+  assert.deepEqual(readWindowDays(w), ['2026-12-04 Completed task F.'])
+})
+
+test('a successful read with no messages is a baseline, so the next read dates what appeared', () => {
+  const w = copilotWorld()
+  const empty = Object.assign([], { collected: [{ chat: CHAT, activity: 1, limited: false, readStartedAt: at('2026-12-04T08:00:00'), readEndedAt: at('2026-12-04T08:00:01') }] })
+  observeWork(w.home, empty, w.env)
+  readWindow(w, turn('run 1', 'Completed task A.'), '2026-12-04T09:00:00')
+  assert.deepEqual(readWindowDays(w), ['2026-12-04 Completed task A.'])
+})
+
+test('an empty Orca chat read is listed in collected with its read times', async () => {
+  const { collectFromOrca } = await import('../lib/digest.mjs')
+  const orca = fakeOrca()
+  const chat = { id: CHAT, title: 'Build chat', lastActivityAt: at('2026-12-04T08:30:00'), lastAsked: 'x' }
+  orca.state.reads[CHAT] = { entries: [{ kind: 'tool', name: 'build' }] }
+  let tick = at('2026-12-04T09:00:00')
+  const sessions = await collectFromOrca(orca, 'Pilot', 0, { chats: [chat], clock: () => (tick += 1000) })
+  assert.equal(sessions.length, 0)
+  assert.ok(sessions.collected[0].readEndedAt > sessions.collected[0].readStartedAt)
+})
