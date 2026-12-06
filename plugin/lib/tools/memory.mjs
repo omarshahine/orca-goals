@@ -15,7 +15,7 @@ export function memoryTools({ bot, home, env = process.env, clock = () => new Da
   const after = readState(home, env)
   const bound = session.reportContracts?.get('relationships')
   const precheck = bound ? before.healthRuns?.[bound] || session.reportInputSnapshots?.get('relationships') : before.health?.relationships
-  if (result.changed && ['awaiting_report', 'superseded'].includes(precheck?.status)) session.relationshipMemoryPrecheck = precheck.id
+  if (result.semanticChanged && ['awaiting_report', 'superseded'].includes(precheck?.status)) session.relationshipMemoryPrecheck = precheck.id
   if (!after.relationships) return result
   if (relationshipPublicationFingerprint(before) === relationshipPublicationFingerprint(after)) return { ...result, relationships: { unchanged: true, written: [], conflicts: (after.relationshipConflicts || []).slice(0, 20) } }
   try {

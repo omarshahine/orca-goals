@@ -461,3 +461,169 @@ test('receipt pruning retains proposed briefs and missing-file hashes cannot equ
  for(let i=1;i<36;i++) { const t=w.tools(()=>new Date(now.getTime()+i*6*60000)); const c=t.research_begin({refresh:true}); t.research_write({batch:c.batch,slug:'goal-0',status:'no_change',summary:`Review ${i}`}) }
  assert.equal(readFileSync(proposed,'utf8'),'# Retain this proposal\n')
 })
+
+// A chain longer than one precheck resumes without acknowledging its unread tail.
+test('quiet probes resume across nights, detect tail changes and eventually complete', async () => {
+ const { reuseResearch, normalizeResearchSource } = await import('../lib/research.mjs')
+ const { createSourceReader } = await import('../lib/sources.mjs')
+ for (const changed of [false, true]) {
+  const w=world(1); scope(w,'gmail','gmail:thread:fixture','fixture@example.com')
+  let tail='Stable tail'; const offsets=[]
+  w.orca.call=async args=> {
+   if(args.join(' ')==='bot connectors')return {bot:w.bot,services:[{source:'google',signedIn:true,actsAs:'owner'}]}
+   const offset=(args.includes('--offset') ? Number(args[args.indexOf('--offset')+1]) : 0); offsets.push(offset)
+   return {account:'fixture@example.com',messages:[{ref:`gmail:msg:record${offset}`,body:offset===164?tail:'Stable record'}],nextOffset:offset<164?offset+1:null}
+  }
+  const reader=createSourceReader({bot:w.bot,orca:w.orca,maxPages:10,authorize:()=>({service:'gmail',account:'fixture@example.com',resources:['gmail:thread:fixture']})})
+  let chain=null
+  do { chain=normalizeResearchSource(await reader.read({service:'gmail',resource:'gmail:thread:fixture',...(chain?{cursor:chain.nextCursor}:{})}),chain) }while(chain.nextCursor!==null)
+  const b=w.t.research_begin({}); w.t.research_write({batch:b.batch,slug:'goal-0',status:'blocked',summary:'Previously checked synthetic evidence.'})
+  updateState(w.home,s=>({...s,research:{...s.research,records:{...s.research.records,'goal-0':{...s.research.records['goal-0'],sourceFingerprints:{0:chain.fingerprint}}}}}),w.env)
+  offsets.length=0
+  await reuseResearch(w.home,w.env,new Date('2026-12-06T03:00:00'),{bot:w.bot,orca:w.orca})
+  const state=readState(w.home,w.env)
+  assert.equal(offsets.length,60,'twenty reads of three provider pages')
+  assert.equal(state.research.probes['goal-0'].chains[0].nextCursor,60)
+  assert.notEqual(state.research.records['goal-0'].day,'2026-12-06','unread tail is never complete')
+  if(changed)tail='Changed tail'
+  offsets.length=0
+  await reuseResearch(w.home,w.env,new Date('2026-12-07T03:00:00'),{bot:w.bot,orca:w.orca})
+  assert.equal(offsets[0],60,'restart recovery uses the durable cursor')
+  assert.equal(readState(w.home,w.env).research.probes['goal-0'].chains[0].observations.length,100,'retained identities stay bounded')
+  assert.notEqual(readState(w.home,w.env).research.records['goal-0'].day,'2026-12-07')
+  offsets.length=0
+  await reuseResearch(w.home,w.env,new Date('2026-12-08T03:00:00'),{bot:w.bot,orca:w.orca})
+  assert.equal(offsets[0],120)
+  assert.equal(readState(w.home,w.env).research.probes['goal-0'],undefined)
+  assert.equal(readState(w.home,w.env).research.records['goal-0'].day==='2026-12-08',!changed)
+ }
+})
+test('probe progress is cancelled on scope changes and provider revision changes invalidate a chain', async () => {
+ const { reuseResearch, normalizeResearchSource }=await import('../lib/research.mjs')
+ const w=world(1);scope(w,'gmail','gmail:thread:fixture','fixture@example.com')
+ const b=w.t.research_begin({});w.t.research_write({batch:b.batch,slug:'goal-0',status:'blocked',summary:'Synthetic previous read.'})
+ w.orca.call=async args=>args.join(' ')==='bot connectors'?{bot:w.bot,services:[{source:'google',signedIn:true,actsAs:'owner'}]}:{account:'fixture@example.com',messages:[{ref:'gmail:msg:one',body:'Observed.'}],nextOffset:(args.includes('--offset') ? Number(args[args.indexOf('--offset')+1]) : 0)+1}
+ await reuseResearch(w.home,w.env,new Date('2026-12-06T03:00:00'),{bot:w.bot,orca:w.orca})
+ assert.ok(readState(w.home,w.env).research.probes['goal-0'])
+ const file=join(w.home,'goals/goal-0/GOAL.md');writeFileSync(file,readFileSync(file,'utf8')+'\nOwner changed the input.\n')
+ await reuseResearch(w.home,w.env,new Date('2026-12-07T03:00:00'),{bot:w.bot,orca:w.orca})
+ assert.deepEqual(readState(w.home,w.env).research.probes,{})
+ const partial=normalizeResearchSource({status:'partial',records:[],nextCursor:3,providerRevision:'first'})
+ const invalid=normalizeResearchSource({status:'complete',records:[],nextCursor:null,providerRevision:'second'},partial)
+ assert.equal(invalid.status,'partial');assert.equal(invalid.changed,true);assert.equal(invalid.nextCursor,null)
+})
+
+test('disabling research cancels durable probes without another provider read',async()=>{
+ const {reuseResearch}=await import('../lib/research.mjs');const w=world(1)
+ updateState(w.home,s=>({...s,research:{schema:1,records:{},enabled:false,probes:{'goal-0':{binding:'old',chains:{0:{nextCursor:10}}}}}}),w.env)
+ await reuseResearch(w.home,w.env,now,{bot:w.bot,orca:{call:async()=>{throw new Error('disabled probe read')}}})
+ assert.deepEqual(readState(w.home,w.env).research.probes,{})
+})
+
+test('a nightly rate-limited probe expires from admission and exposes its source gap',async()=>{
+ const {runPrecheck}=await import('../lib/precheck.mjs');const {jobHealth}=await import('../lib/health.mjs')
+ const {researchProgress,RESEARCH_PROBE_MAX_AGE}=await import('../lib/research.mjs')
+ const w=world(1);const file=join(w.home,'goals/goal-0/GOAL.md')
+ writeFileSync(file,readFileSync(file,'utf8').replace('kind: learning','kind: project'))
+ scope(w,'gmail','gmail:thread:fixture','fixture@example.com')
+ const b=w.t.research_begin({});w.t.research_write({batch:b.batch,slug:'goal-0',status:'blocked',summary:'Source is not available yet.'})
+ let reads=0
+ w.orca.call=async args=>{
+  if(args.join(' ')==='bot connectors')return {bot:w.bot,services:[{source:'google',signedIn:true,actsAs:'owner'}]}
+  reads++;throw Object.assign(new Error('Synthetic provider limit'),{code:'rate_limited'})
+ }
+ const start=new Date('2026-12-06T03:00:00')
+ for(let night=0;night<30;night++){
+  const time=new Date(start.getTime()+night*86400000)
+  assert.equal((await runPrecheck({...w,job:'study',now:time})).run,false)
+  const probe=readState(w.home,w.env).research.probes['goal-0']
+  assert.equal(probe.at,start.getTime(),'nightly visits cannot renew admission')
+  assert.equal(probe.chains[0].nextCursor,0)
+ }
+ const before=reads;const expired=new Date(start.getTime()+RESEARCH_PROBE_MAX_AGE)
+ const result=await runPrecheck({...w,job:'study',now:expired})
+ assert.equal(result.run,true,'an expired cursor must stop suppressing scheduled research')
+ assert.equal(reads,before,'expiry does not start another provider read')
+ const state=readState(w.home,w.env)
+ assert.equal(state.research.probes['goal-0'].expired,true)
+ assert.notEqual(state.research.records['goal-0'].day,'2027-01-05','expiry is not coverage')
+ assert.match(jobHealth(w.home,'study',null,w.env,expired.getTime()).reason,/probe expired.*coverage/)
+ assert.equal(researchProgress(w.home,w.env,expired).blocked,1)
+ assert.match(researchProgress(w.home,w.env,expired).outcomes[0].reason,/probe expired/)
+})
+
+for (const trigger of ['expired brief','owner-edited brief','publication warnings']) test(`required research refresh wins over a quiet probe: ${trigger}`,async()=>{
+ const {runPrecheck}=await import('../lib/precheck.mjs')
+ const {reuseResearch,researchDue}=await import('../lib/research.mjs')
+ for(const existingProbe of [false,true]){
+  const w=world(1);const file=join(w.home,'goals/goal-0/GOAL.md')
+  writeFileSync(file,readFileSync(file,'utf8').replace('kind: learning','kind: project'))
+  scope(w,'gmail','gmail:thread:fixture','fixture@example.com')
+  let limited=false,reads=0
+  w.orca.call=async args=>{
+   if(args.join(' ')==='bot connectors')return {bot:w.bot,services:[{source:'google',signedIn:true,actsAs:'owner'}]}
+   reads++
+   if(limited)throw Object.assign(new Error('Synthetic provider limit'),{code:'rate_limited'})
+   return {account:'fixture@example.com',messages:[{ref:'gmail:msg:one',body:'Stable evidence.'}]}
+  }
+  const b=w.t.research_begin({});await w.t.research_source_read({batch:b.batch,slug:'goal-0',source:0})
+  w.t.research_write(result(b.batch,'goal-0'))
+  limited=true
+  if(existingProbe){
+   await reuseResearch(w.home,w.env,new Date('2026-12-06T03:00:00'),{bot:w.bot,orca:w.orca})
+   assert.equal(readState(w.home,w.env).research.probes['goal-0'].chains[0].nextCursor,0)
+  }
+  const brief=join(w.home,'goals/goal-0/research.md')
+  if(trigger==='owner-edited brief')writeFileSync(brief,'# Owner revision to retain\n')
+  if(trigger==='publication warnings')updateState(w.home,s=>({...s,research:{...s.research,records:{...s.research.records,'goal-0':{...s.research.records['goal-0'],result:{...s.research.records['goal-0'].result,warnings:['Synthetic publication conflict.']}}}}}),w.env)
+  const ownerText=readFileSync(brief,'utf8'),before=reads
+  const time=new Date(trigger==='expired brief'?'2026-12-08T03:00:00':'2026-12-07T03:00:00')
+  assert.equal(researchDue(w.home,w.env,time).length,1)
+  assert.equal((await runPrecheck({...w,job:'study',now:time})).run,true,'a required refresh must not wait for a quiet probe')
+  assert.equal(reads,before,'a required refresh bypasses probe admission')
+  assert.equal(readFileSync(brief,'utf8'),ownerText)
+ }
+})
+
+async function expiredGapWorld(){
+ const {researchGoals,researchHash}=await import('../lib/research.mjs')
+ const w=world(1),time=new Date('2026-12-06T03:00:00'),file=join(w.home,'goals/goal-0/GOAL.md')
+ writeFileSync(file,readFileSync(file,'utf8').replace('kind: learning','kind: project'))
+ scope(w,'gmail','gmail:thread:fixture','fixture@example.com')
+ const b=w.t.research_begin({});w.t.research_write({batch:b.batch,slug:'goal-0',status:'blocked',summary:'Awaiting source access.'})
+ const goal=researchGoals(w.home,w.env)[0],record=readState(w.home,w.env).research.records['goal-0']
+ const probe={expired:true,at:time.getTime()-31*86400000,inputHash:goal.inputHash,notesHash:goal.notesHash,chains:{},reason:'Connected research source probe expired; research remains due.',binding:researchHash([w.bot,goal.inputHash,goal.notesHash,goal.sources,record.id,record.sourceFingerprints])}
+ updateState(w.home,s=>({...s,research:{...s.research,probes:{'goal-0':probe}}}),w.env)
+ return {...w,time,probe}
+}
+test('fresh reviewed research immediately clears an expired bound gap and its blocked report',async()=>{
+ const {researchProgress}=await import('../lib/research.mjs');const {jobHealth}=await import('../lib/health.mjs');const {runPrecheck}=await import('../lib/precheck.mjs')
+ const w=await expiredGapWorld()
+ assert.equal(researchProgress(w.home,w.env,w.time).blocked,1)
+ assert.match(jobHealth(w.home,'study',null,w.env,w.time.getTime()).reason,/probe expired/)
+ await runPrecheck({...w,job:'study',now:w.time,force:true})
+ w.orca.call=async args=>args.join(' ')==='bot connectors'?{bot:w.bot,services:[{source:'google',signedIn:true,actsAs:'owner'}]}:{account:'fixture@example.com',messages:[{ref:'gmail:msg:one',body:'Fresh evidence.'}]}
+ const t=w.tools(()=>w.time),batch=t.research_begin({})
+ await t.research_source_read({batch:batch.batch,slug:'goal-0',source:0})
+ t.research_write(result(batch.batch,'goal-0',{summary:'Fresh reviewed source evidence.'}))
+ assert.equal(readState(w.home,w.env).research.probes['goal-0'],undefined)
+ const progress=researchProgress(w.home,w.env,w.time)
+ assert.equal(progress.reviewed,1);assert.equal(progress.remaining,0);assert.equal(progress.blocked,0)
+ assert.equal(progress.outcomes[0].reason,'Fresh reviewed source evidence.')
+ assert.doesNotMatch(jobHealth(w.home,'study',null,w.env,w.time.getTime())?.reason || '',/probe expired|research remains due/)
+ assert.notEqual(t.run_report({job:'study',status:'ok',no_change:true,summary:'Reviewed current research.'}).status,'blocked')
+ // A retained stale probe from an older install cannot override the new receipt.
+ updateState(w.home,s=>({...s,research:{...s.research,probes:{'goal-0':w.probe}}}),w.env)
+ assert.equal(researchProgress(w.home,w.env,w.time).blocked,0)
+ assert.doesNotMatch(jobHealth(w.home,'study',null,w.env,w.time.getTime())?.reason || '',/probe expired|research remains due/)
+})
+test('removing a goal immediately removes its expired gap from research and job health',async()=>{
+ const {researchProgress}=await import('../lib/research.mjs');const {jobHealth}=await import('../lib/health.mjs')
+ const w=await expiredGapWorld()
+ assert.equal(researchProgress(w.home,w.env,w.time).blocked,1)
+ assert.match(jobHealth(w.home,'study',null,w.env,w.time.getTime()).reason,/probe expired/)
+ unlinkSync(join(w.home,'goals/goal-0/GOAL.md'))
+ const progress=researchProgress(w.home,w.env,w.time)
+ assert.equal(progress.active,0);assert.equal(progress.blocked,0);assert.equal(progress.remaining,0)
+ assert.doesNotMatch(jobHealth(w.home,'study',null,w.env,w.time.getTime())?.reason || '',/probe expired|research remains due/)
+})

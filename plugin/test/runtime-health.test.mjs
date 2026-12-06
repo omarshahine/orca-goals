@@ -311,10 +311,10 @@ for (const manualFirst of [false, true]) test(`overlapping reports use authentic
  const scheduled = await trackedPrecheck({ ...w, job: 'dream' }, async () => ({ run: true, reason: 'scheduled' }))
  for (const file of artifacts) writeFileSync(join(w.home, file), '# Scheduled update B\n')
  const orca = fakeOrca({ automations: [{ id: 'dream-job', name: 'orca-goals: dream', bot: { botId: BOT_ID } }] })
- const runs = [{ id: 'scheduled-run', automationId: 'dream-job', chatSessionId: 'scheduled-session', trigger: 'scheduled', status: 'running', precheckResult: { stdout: JSON.stringify({ precheck: scheduled.precheck }) } }]
+ const runs = [{ id: 'scheduled-run', automationId: 'dream-job', chatSessionId: 'scheduled-session', trigger: 'scheduled', status: 'dispatched', precheckResult: { stdout: JSON.stringify({ precheck: scheduled.precheck }) } }]
  orca.automationRuns = async () => runs
  orca.runAutomation = async () => {
-  const run = { id: 'manual-run', automationId: 'dream-job', chatSessionId: 'manual-session', trigger: 'manual', status: 'running' }
+  const run = { id: 'manual-run', automationId: 'dream-job', chatSessionId: 'manual-session', trigger: 'manual', status: 'dispatched' }
   runs.push(run)
   return { run }
  }
@@ -342,7 +342,7 @@ test('unmatched invocation context cannot borrow a forced shared snapshot', asyn
  const w = fakeWorld()
  const precheck = await trackedPrecheck({ ...w, job: 'study', force: true }, async () => ({ run: true }))
  const orca = fakeOrca({ automations: [{ id: 'study-job', name: 'orca-goals: study', bot: { botId: BOT_ID } }] })
- orca.automationRuns = async () => [{ id: 'other-run', automationId: 'study-job', chatSessionId: 'another-session', status: 'running', trigger: 'manual' }]
+ orca.automationRuns = async () => [{ id: 'other-run', automationId: 'study-job', chatSessionId: 'another-session', status: 'dispatched', trigger: 'manual' }]
  const tools = Object.fromEntries(allTools({ ...w, orca, env: { ...w.env, ORCA_AGENT_SESSION_ID: 'unmatched-session' } }).map(t => [t.name, t.handler]))
  const context = await tools.run_context({ job: 'study' })
  assert.match(context.warning, /No matching live/)
@@ -373,7 +373,7 @@ test('a direct manual invocation prepares one fresh baseline after dispatch visi
  const scheduled = await trackedPrecheck({ ...w, job: 'study' }, async () => ({ run: true }))
  const orca = fakeOrca({ automations: [{ id: 'study-job', name: 'orca-goals: study', bot: { botId: BOT_ID } }] })
  let reads = 0
- orca.automationRuns = async () => ++reads < 2 ? [] : [{ id: 'direct-run', automationId: 'study-job', chatSessionId: 'direct-session', status: 'running', trigger: 'manual' }]
+ orca.automationRuns = async () => ++reads < 2 ? [] : [{ id: 'direct-run', automationId: 'study-job', chatSessionId: 'direct-session', status: 'dispatched', trigger: 'manual' }]
  const tools = Object.fromEntries(allTools({ ...w, orca, env: { ...w.env, ORCA_AGENT_SESSION_ID: 'direct-session' } }).map(t => [t.name, t.handler]))
  const first = await tools.run_context({ job: 'study' })
  assert.equal(reads, 2)
@@ -389,7 +389,7 @@ test('an evicted invocation binding never falls back to the latest shared snapsh
  const w = fakeWorld()
  const first = await trackedPrecheck({ ...w, job: 'study' }, async () => ({ run: true }))
  const orca = fakeOrca({ automations: [{ id: 'study-job', name: 'orca-goals: study', bot: { botId: BOT_ID } }] })
- orca.automationRuns = async () => [{ id: 'scheduled-run', automationId: 'study-job', chatSessionId: 'scheduled-session', status: 'running', trigger: 'scheduled', precheckResult: { stdout: JSON.stringify({ precheck: first.precheck }) } }]
+ orca.automationRuns = async () => [{ id: 'scheduled-run', automationId: 'study-job', chatSessionId: 'scheduled-session', status: 'dispatched', trigger: 'scheduled', precheckResult: { stdout: JSON.stringify({ precheck: first.precheck }) } }]
  const tools = Object.fromEntries(allTools({ ...w, orca, env: { ...w.env, ORCA_AGENT_SESSION_ID: 'scheduled-session' } }).map(t => [t.name, t.handler]))
  await tools.run_context({ job: 'study' })
  const current = await trackedPrecheck({ ...w, job: 'study' }, async () => ({ run: true }))
@@ -432,7 +432,7 @@ test('a dispatched Run now stays successful if invocation correlation cannot be 
  const { runNow } = await import('../lib/enroll.mjs')
  const w = fakeWorld()
  const orca = fakeOrca({ automations: [{ id: 'study-job', name: 'orca-goals: study', bot: { botId: BOT_ID } }] })
- const run = { id: 'dispatched-run', automationId: 'study-job', chatSessionId: 'manual-session', status: 'running', trigger: 'manual' }
+ const run = { id: 'dispatched-run', automationId: 'study-job', chatSessionId: 'manual-session', status: 'dispatched', trigger: 'manual' }
  let dispatches = 0
  const link = fsOps.link
  orca.runAutomation = async () => {

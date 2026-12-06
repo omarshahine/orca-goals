@@ -1,3 +1,4 @@
+import { isLiveRun } from '../run-status.mjs'
 import { validationError } from '../validation.mjs'
 import { signalDue } from '../source-signals.mjs'
 import { randomUUID } from 'node:crypto'
@@ -39,7 +40,7 @@ export function runContextTools({ bot, home, env = process.env, session = {}, or
         for (let attempt = 0; attempt < 3; attempt++) {
           const runs = await cli.automationRuns(automation.id)
           if (runs === null) return warning('Automation history unsupported')
-          run = runs?.find(r => r.automationId === automation.id && r.chatSessionId === env.ORCA_AGENT_SESSION_ID && ['dispatching', 'dispatched', 'running'].includes(r.status))
+          run = runs?.find(r => r.automationId === automation.id && r.chatSessionId === env.ORCA_AGENT_SESSION_ID && isLiveRun(r))
           if (run) break
           if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 100))
         }
@@ -79,7 +80,7 @@ export function runContextTools({ bot, home, env = process.env, session = {}, or
         }
         if (!id) {
           id = randomUUID()
-          const facts = { id, key, started: Date.now(), status: 'awaiting_report', artifacts: artifactSnapshot(home, job, env), inputs: runInputs(state, job), automationRun: run.id, metrics: { force: true, sourceSignalDue: signalDue(home, job, env, clock(), true), sourceSignalCheckAt: clock().getTime() } }
+          const facts = { id, key, artifactVersion: 2, started: Date.now(), status: 'awaiting_report', artifacts: artifactSnapshot(home, job, env), inputs: runInputs(state, job), automationRun: run.id, metrics: { force: true, sourceSignalDue: signalDue(home, job, env, clock(), true), sourceSignalCheckAt: clock().getTime() } }
           updateState(home, s => ({ ...s, healthRuns: retainHealthRuns({ ...s.healthRuns, [id]: facts }) }), env)
           state = readState(home, env)
         }

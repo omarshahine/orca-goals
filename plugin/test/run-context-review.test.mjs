@@ -42,7 +42,7 @@ for (const mode of ['missing-session', 'unsupported-history']) test(`warning con
 test('a superseded bound report commits its own coverage and watermark without claiming newer inputs', async () => {
  const w = world()
  const first = await runPrecheck({ ...w, job: 'dream', now })
- w.orca.automationRuns = async () => [{ id: 'scheduled-run', automationId: 'dream-job', trigger: 'scheduled', status: 'running', chatSessionId: 'scheduled-session', precheckResult: { stdout: JSON.stringify({ precheck: first.precheck }) } }]
+ w.orca.automationRuns = async () => [{ id: 'scheduled-run', automationId: 'dream-job', trigger: 'scheduled', status: 'dispatched', chatSessionId: 'scheduled-session', precheckResult: { stdout: JSON.stringify({ precheck: first.precheck }) } }]
  const t = w.tools({ ORCA_AGENT_SESSION_ID: 'scheduled-session' })
  await t.run_context({ job: 'dream' })
  const batch = t.digest_read({ job: 'dream' }); consume(t, batch)
@@ -61,7 +61,7 @@ test('direct manual context leaves a concurrent scheduled health and coverage un
  const w = world()
  const first = await runPrecheck({ ...w, job: 'dream', now })
  const before = readState(w.home, w.env)
- w.orca.automationRuns = async () => [{ id: 'direct-run', automationId: 'dream-job', trigger: 'manual', status: 'running', chatSessionId: 'manual-session' }]
+ w.orca.automationRuns = async () => [{ id: 'direct-run', automationId: 'dream-job', trigger: 'manual', status: 'dispatched', chatSessionId: 'manual-session' }]
  const context = await w.tools({ ORCA_AGENT_SESSION_ID: 'manual-session' }).run_context({ job: 'dream' })
  assert.ok(context.precheck_id)
  assert.notEqual(context.precheck_id, first.precheck.id)
@@ -114,7 +114,7 @@ test('superseded Study keeps its own blocked-read acknowledgement and due checkp
  w.orca.state.reads['fixture-chat'].entries[0].text = 'Please remember this synthetic learning context. '.repeat(300)
  const first = await runPrecheck({ ...w, job: 'study', now })
  w.orca.state.automations.push({ id: 'study-job', name: 'orca-goals: study', bot: { botId: BOT_ID } })
- w.orca.automationRuns = async () => [{ id: 'scheduled-study', automationId: 'study-job', trigger: 'scheduled', status: 'running', chatSessionId: 'study-session', precheckResult: { stdout: JSON.stringify({ precheck: first.precheck }) } }]
+ w.orca.automationRuns = async () => [{ id: 'scheduled-study', automationId: 'study-job', trigger: 'scheduled', status: 'dispatched', chatSessionId: 'study-session', precheckResult: { stdout: JSON.stringify({ precheck: first.precheck }) } }]
  const t = w.tools({ ORCA_AGENT_SESSION_ID: 'study-session' })
  await t.run_context({ job: 'study' })
  const batch = t.digest_read({ job: 'study' }); assert.ok(batch.chunks.length)
@@ -151,7 +151,7 @@ test('superseded Study keeps its own blocked-read acknowledgement and due checkp
 test('a direct manual completion becomes live health when no scheduled run is pending', async () => {
  const w = world()
  recordPrecheck(w.home, 'dream', null, { id: 'previous-completion', started: Date.now() - 1000, status: 'ok' }, w.env)
- w.orca.automationRuns = async () => [{ id: 'direct-run', automationId: 'dream-job', trigger: 'manual', status: 'running', chatSessionId: 'manual-session' }]
+ w.orca.automationRuns = async () => [{ id: 'direct-run', automationId: 'dream-job', trigger: 'manual', status: 'dispatched', chatSessionId: 'manual-session' }]
  const t = w.tools({ ORCA_AGENT_SESSION_ID: 'manual-session' })
  const context = await t.run_context({ job: 'dream' })
  t.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Completed the direct manual turn' })
@@ -175,4 +175,10 @@ test('warning context can resume its known older batch without borrowing the new
  assert.equal(state.healthRuns[first.precheck.id].finished > 0, true)
  assert.equal(state.health.dream.id, second.precheck.id)
  assert.equal(state.health.dream.status, 'awaiting_report')
+})
+
+test('invocation binding uses the same verified live states as action and source collection',async()=>{
+ const w=world();const checked=await runPrecheck({...w,job:'dream',now})
+ w.orca.automationRuns=async()=>[{id:'fixture-run',automationId:'dream-job',chatSessionId:'fixture-session',trigger:'scheduled',status:'running',precheckResult:{stdout:JSON.stringify({precheck:{id:checked.precheck.id}})}}]
+ assert.match((await w.tools({ORCA_AGENT_SESSION_ID:'fixture-session'}).run_context({job:'dream'})).warning,/No matching live/)
 })

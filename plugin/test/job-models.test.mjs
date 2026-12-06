@@ -248,3 +248,15 @@ test('stale enrollment reconciliation keeps the existing skill schedule baseline
  await apply(stale,{orca,pluginRoot,env:w.env})
  assert.equal(readState(w.home,w.env).jobSettings['skill-review'].requestedSchedule,previous)
 })
+
+test('a listed model without agent evidence never infers Claude',()=>{
+ assert.equal(launchOf({model:'custom-model',bot:{agentSetup:{}}},{model:'custom-model'}).agent,null)
+})
+test('a plain Sonnet pin requires an applied default before automatic upgrade',()=>{
+ const automation={id:'one',name:'orca-goals: dream',model:'sonnet',effort:'medium',bot:{botId:BOT_ID,agentSetup:{agent:'claude'}}}
+ const spec={agent:'claude',...expected('dream'),name:automation.name,prompt:'p',precheck:'c',rrule:'daily'}
+ const without=reconcileJob({bot:'ExampleBot',botId:BOT_ID,automations:[automation],job:'dream',spec})
+ assert.ok(without.every(s=>!s.args?.includes('claude-opus-5-5')))
+ const withApplied=reconcileJob({bot:'ExampleBot',botId:BOT_ID,automations:[automation],job:'dream',spec,applied:{agent:'claude',model:'sonnet',effort:'medium'}})
+ assert.ok(withApplied.some(s=>s.args?.includes('claude-opus-5-5')))
+})

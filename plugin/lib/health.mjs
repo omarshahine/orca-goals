@@ -1,3 +1,5 @@
+import { researchProbeGaps } from './research.mjs'
+import { isLiveRun } from './run-status.mjs'
 import { signalWarning, signalFailure } from './source-signals.mjs'
 // Local run facts supplement Orca history; a report from yesterday is not
 // evidence that today's automation completed its contract.
@@ -37,7 +39,9 @@ export function artifactSnapshot(home, job, env = process.env) {
     return { 'mind/ideas/ledger': ideas ? createHash('sha256').update(JSON.stringify(ideas)).digest('hex') : null }
   }
   if (job === 'relationships') {
-    const bank = readState(home, env).relationships
+    const stored = readState(home, env).relationships
+    // Archive relocation is bookkeeping, not a new identity delta.
+    const bank = stored && { ...stored, revision: undefined, entities: Object.fromEntries(Object.entries(stored.entities || {}).map(([id, entity]) => [id, { ...entity, archived_claims: undefined }])) }
     return { 'mind/relationships/ledger': bank ? createHash('sha256').update(JSON.stringify(bank)).digest('hex') : null }
   }
   if (job === 'memory-upkeep') {
@@ -76,7 +80,7 @@ export async function trackedPrecheck(opts, run) {
     return facts
   }
   const started = Date.now()
-  const base = { id: randomUUID(), started, artifacts: artifactSnapshot(home, job, env) }
+  const base = { id: randomUUID(), started, artifactVersion: 2, artifacts: artifactSnapshot(home, job, env) }
   record({ ...base, status: 'prechecking', reason: 'collecting inputs' })
   try {
     const result = await run()
@@ -98,20 +102,22 @@ export function completionCheck(home, job, goal, noChange, env = process.env, fa
   if (facts.metrics?.sourceSignalDue && signals?.enabled && !skipped && !collected && (signals.checked?.[job]?.precheckId !== facts.id || signals.checked?.[job]?.revision !== signals.revision)) throw new Error('run source_signal_collect in this bot turn before reporting source polling complete')
   const current = artifactSnapshot(home, job, env)
   const ownMemoryWrite = job === 'relationships' && typeof memoryPrecheck === 'string' && memoryPrecheck === facts.id
-  const missing = Object.keys(current).filter(rel => (current[rel] === null || current[rel] === facts.artifacts?.[rel]))
+  const formatTransition = job === 'relationships' && facts.artifactVersion !== 2
+  const missing = Object.keys(current).filter(rel => (formatTransition || current[rel] === null || current[rel] === facts.artifacts?.[rel]))
   if (missing.length && !noChange && !ownMemoryWrite) throw new Error(`required writes missing or unchanged: ${missing.join(', ')}; use no_change: true only after checking that no update is needed`)
-  const changed = ownMemoryWrite || Object.keys(current).some(rel => current[rel] !== null && current[rel] !== facts.artifacts?.[rel])
+  const changed = ownMemoryWrite || !formatTransition && Object.keys(current).some(rel => current[rel] !== null && current[rel] !== facts.artifacts?.[rel])
   return noChange && !changed ? 'no_change' : 'ok'
 }
 
 export function jobHealth(home, key, run = null, env = process.env, now = Date.now()) {
   const state = readState(home, env)
   const facts = warningHealth(home, key, run, env, now)
-  const inProgress=['prechecking','awaiting_report'].includes(facts?.status) || ['dispatching','dispatched','running'].includes(run?.status)
+  const inProgress=['prechecking','awaiting_report'].includes(facts?.status) || isLiveRun(run)
   const backlog = !inProgress && (facts?.status === 'unread_backlog' || state.health?.[key]?.status === 'unread_backlog' || state.health?.[key]?.metrics?.unreadBacklog || hasPendingCoverage(home, key, env))
   const deferred=state.sourceSignals?.deferred?.[key]
   const sourceGap=['memory-upkeep','relationships','ideas'].includes(key) && state.sourceSignals?.enabled && deferred?.revision===state.sourceSignals.revision && deferred?.precheckId===(state.health?.[key]?.id || null) ? deferred : null
-  const notes = []
+  const probeGaps = key === 'study' ? Object.values(researchProbeGaps(home, env, state)).map(probe => probe.reason) : []
+  const notes = [...new Set(probeGaps)]
   if (sourceGap) notes.push(sourceGap.reason)
   if (backlog && facts?.status !== 'unread_backlog') notes.push('Unread digest backlog remains')
   if (backlog && activeCoverageGaps(state, key, now).length) notes.push('Source history or retained cache coverage is incomplete')
@@ -120,7 +126,7 @@ export function jobHealth(home, key, run = null, env = process.env, now = Date.n
     if (warning) notes.push(warning)
   }
   if (state.reportRetentionWarning) notes.push(state.reportRetentionWarning)
-  return notes.length ? { ...facts, status: ['memory-upkeep','relationships','ideas'].includes(key) && signalFailure(state) && (!facts || ['ok','no_change','quiet_skip'].includes(facts.status)) ? 'source_failure' : sourceGap && (!facts || ['ok','no_change','quiet_skip'].includes(facts.status)) ? 'history_gap' : facts?.status || (backlog ? 'unread_backlog' : ['memory-upkeep','relationships','ideas'].includes(key) && signalWarning(state) && !signalFailure(state) ? 'history_gap' : 'source_failure'), reason: [facts?.reason, ...notes].filter(Boolean).join('; '), ...(backlog ? { unreadBacklog: true } : {}) } : facts
+  return notes.length ? { ...facts, status: probeGaps.length && (!facts || ['ok','no_change','quiet_skip'].includes(facts.status)) ? 'history_gap' : ['memory-upkeep','relationships','ideas'].includes(key) && signalFailure(state) && (!facts || ['ok','no_change','quiet_skip'].includes(facts.status)) ? 'source_failure' : sourceGap && (!facts || ['ok','no_change','quiet_skip'].includes(facts.status)) ? 'history_gap' : facts?.status || (backlog ? 'unread_backlog' : ['memory-upkeep','relationships','ideas'].includes(key) && signalWarning(state) && !signalFailure(state) ? 'history_gap' : 'source_failure'), reason: [facts?.reason, ...notes].filter(Boolean).join('; '), ...(backlog ? { unreadBacklog: true } : {}) } : facts
 }
 
 function warningHealth(home, key, run, env, now) {
