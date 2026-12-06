@@ -233,6 +233,7 @@ export async function reuseResearch(home, env, now, { bot, orca } = {}) {
      if (['timeout', 'rate_limited'].includes(result.reason)) break
     } while (true)
    }
+   if ((reads >= 20 || Date.now() >= deadline) && g.sources.some((_, index) => typeof probes[g.slug][index] !== 'string')) { visited--; break }
   }
  }
  updateState(home, s => {

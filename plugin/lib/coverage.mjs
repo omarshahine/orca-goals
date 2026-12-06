@@ -158,7 +158,7 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
     const retained = Object.fromEntries(Object.entries(entries).filter(([id]) => accepted.sources[id]))
     const result = boundedCoverage({ ...coverage, sources: { ...(coverage.sources || {}), ...retained }, gaps: nextGaps, collections, recovery, transport }, now, limits)
     const discarded = Object.values(entries).filter(source => !accepted.sources[source.id])
-    for (const source of discarded) for (const markers of Object.values(result.collections || {})) delete markers[source.chat]
+    if (job) for (const source of discarded) delete result.collections[job][source.chat]
     if (discarded.length) result.retention = { evictedMessages: (result.retention?.evictedMessages || 0) + discarded.length, evictedBytes: (result.retention?.evictedBytes || 0) + discarded.reduce((n, source) => n + source.bytes, 0), at: now, jobs: [...new Set([...(result.retention?.jobs || []), ...affectedJobsFor(discarded, coverage)])] }
     return { ...s, coverage: result }
   }, env)

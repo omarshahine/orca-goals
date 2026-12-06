@@ -154,7 +154,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
         message = null
         messageGoal = null
       }
-      const verified = status === 'ok' && completionCheck(home, job, goal, no_change, env)
+      const verified = status === 'ok' && completionCheck(home, job, goal, no_change, env, session.relationshipMemoryPrecheck)
       if (status === 'ok' && coverage_batch && !finishCoverageState(readState(home, env), job, coverage_batch, session.coverageOwner).complete) throw new Error('read and consume every selected digest chunk before reporting this coverage batch complete')
       const studyReadChunks = new Set(session.readChunks || [])
       if (status !== 'ok') {

@@ -8,11 +8,13 @@ import { readJson, readText } from '../files.mjs'
 import { HOST } from '../platform.mjs'
 import { join } from 'node:path'
 const claimSchema = { type: 'object', properties: { id: { type: 'string' }, bank: { type: 'string', enum: MEMORY_BANKS }, text: { type: 'string' }, scope: { type: 'string' }, source: { type: 'string' }, date: { type: 'string' }, speaker: { type: 'string' }, kind: { type: 'string', enum: ['observation', 'preference', 'provisional', 'correction'] }, valid_until: { type: 'string' }, supersedes: { type: 'array', items: { type: 'string' } }, contradicts: { type: 'array', items: { type: 'string' } } }, required: ['bank', 'text', 'scope', 'source', 'date', 'speaker'] }
-export function memoryTools({ bot, home, env = process.env, clock = () => new Date(), orca = null, platform = HOST.platform }) {
+export function memoryTools({ bot, home, env = process.env, clock = () => new Date(), orca = null, platform = HOST.platform, session = {} }) {
  function applyMemory(change, evidence = null) {
   const before = readState(home, env)
   const result = updateMemory(home, change, env, clock(), evidence)
   const after = readState(home, env)
+  const precheck = before.health?.relationships
+  if (result.changed && precheck?.status === 'awaiting_report' && after.health?.relationships?.id === precheck.id) session.relationshipMemoryPrecheck = precheck.id
   if (!after.relationships) return result
   if (relationshipPublicationFingerprint(before) === relationshipPublicationFingerprint(after)) return { ...result, relationships: { unchanged: true, written: [], conflicts: (after.relationshipConflicts || []).slice(0, 20) } }
   try {

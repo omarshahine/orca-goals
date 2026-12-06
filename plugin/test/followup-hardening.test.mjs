@@ -78,10 +78,10 @@ test('archived relationship choices leave live claims eligible for pins', () => 
   assert.ok(readState(w.home,w.env).memoryBank.claims.live)
 })
 
-test('relationship health observes memory-only changes', () => {
+test('relationship snapshots ignore unrelated memory-only changes', () => {
   const w = fakeWorld(); const before = artifactSnapshot(w.home, 'relationships', w.env)
   updateState(w.home, s => ({ ...s, memoryBank: { schema: 1, revision: 1, claims: {} } }), w.env)
-  assert.notDeepEqual(artifactSnapshot(w.home, 'relationships', w.env), before)
+  assert.deepEqual(artifactSnapshot(w.home, 'relationships', w.env), before)
 })
 
 test('unenrolled bots can disable relationship upkeep with the existing owner approval', async () => {
