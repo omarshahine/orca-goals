@@ -88,9 +88,19 @@ async function settingsBot(orca, bot, env) {
   return bot
 }
 
+// A created job, or an edit that sets or clears its agent, model or effort;
+// prompt-, precheck-, trigger- and pause-only edits are not launch changes.
+function launchStep(step) {
+  if (step.kind === 'create-automation') return true
+  return step.kind === 'edit-automation' && ['--agent', '--model', '--effort'].some(flag => step.args?.includes(flag))
+}
+
 export default function activate(orca, deps = {}) {
   const cli = deps.cli || createOrca()
   const env = deps.env || process.env
+  // Orca's worker API logs at info only; a worker's stderr lands in
+  // `orca plugin logs` above info, so held model updates stand out there.
+  const warn = deps.warn || (line => { console.warn(`warning: ${line}`) })
   let historyReads = 0
   const historyWaiters = []
   const historyCache = new Map()
@@ -119,7 +129,7 @@ export default function activate(orca, deps = {}) {
   // updates plugin-owned files and adds default-on upkeep, preserving existing schedules and explicit off switches.
   const runtimeErrors = {}
   const runtimeReady = (async () => {
-    let refreshed = 0, launchesChanged = 0, errors = 0
+    let refreshed = 0, launchesChanged = 0, errors = 0, holds = 0
     let settings
     try { settings = await readSettings(orca, env, true) }
     catch { orca.log('activation: settings unavailable; no bots refreshed'); return } // Never guess the selected bots for an automatic write.
@@ -128,31 +138,48 @@ export default function activate(orca, deps = {}) {
         reconcileRuntime({ bot, pluginRoot, env })
       }
       catch (err) { errors++; runtimeErrors[bot] = err.message; orca.log(`runtime ${bot}: ${err.message}`); continue }
+      const errorsBefore = errors
       if (!existsSync(join(botHome(bot, env), 'mind/VERSION'))) continue
       let launchError = null
       try { if (await reconcileLaunches({ bot, orca: cli, settings, env })) launchesChanged++ }
-      catch (err) { errors++; launchError = `Job model update failed: ${err.message}`; orca.log(launchError) }
+      catch (err) {
+        if (err.code === 'model_hold') { holds++; launchError = `Job model update held: ${err.message}`; warn(`${bot}: ${launchError}`) }
+        else { errors++; launchError = `Job model update failed: ${err.message}`; orca.log(launchError) }
+      }
       try { updateState(botHome(bot, env), s => ({ ...s, jobModelWarning: launchError }), env) }
       catch (err) { orca.log(`Could not record model health: ${err.message}`) }
       let upkeepError = null
       try { await reconcileMemoryUpkeep({ bot, orca: cli, pluginRoot, settings, env }) }
-      catch (err) { errors++; upkeepError = `Memory upkeep setup failed: ${err.message}`; orca.log(upkeepError) }
+      catch (err) {
+        upkeepError = `Memory upkeep setup failed: ${err.message}`
+        if (err.code === 'model_hold') warn(`${bot}: ${upkeepError}`)
+        else { errors++; orca.log(upkeepError) }
+      }
       try { updateState(botHome(bot, env), s => ({ ...s, memoryUpkeepError: upkeepError }), env) }
       catch (err) { orca.log(`Could not record upkeep health: ${err.message}`) }
       let ideasError = null
       try { await reconcileIdeas({ bot, orca: cli, settings, env }) }
-      catch (error) { errors++; ideasError = `Ideas automation setup failed: ${error.message}`; orca.log(ideasError) }
+      catch (error) {
+        ideasError = `Ideas automation setup failed: ${error.message}`
+        if (error.code === 'model_hold') warn(`${bot}: ${ideasError}`)
+        else { errors++; orca.log(ideasError) }
+      }
       try { updateState(botHome(bot, env), s => ({ ...s, ideasUpkeepError: ideasError }), env) }
       catch (error) { orca.log(`Ideas warning could not be recorded: ${error.message}`) }
       let relationshipError = null
       try { await reconcileRelationshipUpkeep({ bot, orca: cli, pluginRoot, settings, env }) }
-      catch (error) { errors++; relationshipError = `Relationship automation setup failed: ${error.message}`; orca.log(relationshipError) }
+      catch (error) {
+        relationshipError = `Relationship automation setup failed: ${error.message}`
+        if (error.code === 'model_hold') warn(`${bot}: ${relationshipError}`)
+        else { errors++; orca.log(relationshipError) }
+      }
       try { updateState(botHome(bot, env), s => ({ ...s, relationshipUpkeepError: relationshipError }), env) }
       catch (error) { orca.log(`Relationship warning could not be recorded: ${error.message}`) }
 
-      refreshed++
+      // A bot whose launch or upkeep setup failed is counted in errors only.
+      if (errors === errorsBefore) refreshed++
     }
-    orca.log(`activation: bots refreshed=${refreshed}, bots with launch changes=${launchesChanged}, errors=${errors}; agentModels are provider-specific, verify IDs against the agent’s available models`)
+    orca.log(`activation: bots refreshed=${refreshed}, bots with launch changes=${launchesChanged}, errors=${errors}, model holds=${holds}; agentModels are provider-specific, verify IDs against the agent’s available models`)
   })()
   function requireRuntime(bot) {
     if (!existsSync(join(botHome(bot, env), 'mind/VERSION'))) throw new Error(`${bot} is not enrolled; run Enroll or reconcile bots`)
@@ -180,7 +207,7 @@ export default function activate(orca, deps = {}) {
       const done = await apply(p, { orca: cli, pluginRoot, env })
       delete runtimeErrors[bot]
       updateState(botHome(bot, env), s => ({ ...s, memoryUpkeepError: null, relationshipUpkeepError: null }), env)
-      orca.log(`reconcile: steps=${done.length}, launches changed=${p.steps.filter(step => ['create-automation', 'edit-automation'].includes(step.kind)).length}, errors=0`)
+      orca.log(`reconcile: steps=${done.length}, launches changed=${p.steps.filter(launchStep).length}, errors=0`)
       const notes = p.steps.filter((x) => x.note).map((x) => x.note)
       return `${done.length} steps (${[...new Set(done)].join(', ')})${notes.length ? `; ${notes.join('; ')}` : ''}`
     }, env),

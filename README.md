@@ -177,9 +177,9 @@ node plugin/scripts/enroll.mjs --bot ExampleBot
 node plugin/scripts/enroll.mjs --bot ExampleBot --apply
 ```
 
-The script reads this profile’s saved plugin settings and shows a settings diff before the plan. Set `ORCA_USER_DATA_PATH` for a nonstandard profile, or use `--settings <file>` with an exported settings object (`{}` for a host using only defaults). If this profile has no saved settings file, enrollment names the checked path, warns, and uses defaults. Unreadable or malformed settings and missing explicit `--settings` files stop enrollment. CLI flags override only the named settings for this reconciliation and never write the saved settings. Use `--help` to list the flags. Job templates and state records include names and values in the preview.
+The script reads this profile’s saved plugin settings and shows a settings diff before the plan. Set `ORCA_USER_DATA_PATH` for a nonstandard profile, or use `--settings <file>` with an exported settings object (`{}` for a host using only defaults). If this profile has no saved settings file, enrollment names the checked path, warns, and uses defaults. Unreadable or malformed settings and missing explicit `--settings` files stop enrollment. CLI flags override only the named settings for this reconciliation and never write the saved settings. Use `--help` to list the flags. Job templates and state records include names and values in the preview. A converged bot previews `nothing to change`; template, record and mirror steps appear only when they would change something (next-run times in mirrors do not count).
 
-`agentModels` IDs are specific to each agent. Confirm an ID against that agent’s available models before applying it. A dispatch failure is shown with its error in job health. If an `agentModels` value has already been rejected, enrollment prints that first error and activation holds launch updates so the rejection cannot spread to more jobs. Correct the setting, or verify the model with a successful dispatch, before retrying; reconciliation does not guess a replacement model.
+`agentModels` IDs are specific to each agent. Confirm an ID against that agent’s available models before applying it. A dispatch failure is shown with its error in job health. If an `agentModels` value has already been rejected, enrollment prints that first error and activation holds launch updates so the rejection cannot spread to more jobs. The rejection must name the selected ID exactly, so an error about a different ID never holds a corrected value. A later successful run of any of the bot's jobs clears the hold, but only when orca-goals set that job to the model before the run and Orca still lists it; a job you switched in Orca itself needs a new run first. A hold is logged as a warning in `orca plugin logs`, apart from errors. Correct the setting, or verify the model with a successful dispatch, before retrying; reconciliation does not guess a replacement model.
 
 ## Upgrade
 
@@ -195,7 +195,7 @@ What existing installs keep:
 - Custom schedules, pause state and the MCP registration.
 - Weekly Skill review, until you opt in to daily.
 - One delivery post per day, until you change it.
-- Model choices you set yourself. An old plain `sonnet` default moves to the per-job defaults.
+- Model choices you set yourself. An old plain `sonnet` default moves to the per-job defaults, including on upkeep jobs older versions created without a launch record.
 - Saved plugin settings. Enrollment and reconcile read them and never write them; CLI flags apply to one run only.
 
 What upgrade adds:
@@ -251,7 +251,7 @@ Per-job `default` means Background model and effort if you set them, otherwise t
 - **Missing session ID:** if a gated tool says the session ID is missing, check that the agent passes `ORCA_AGENT_SESSION_ID` to MCP servers. Approval stays unavailable until it does.
 - **Damaged check-in receipt:** move the named file out of `goals/<slug>/hidden_files/checkins/`, then let a fresh check-in run.
 - **Old hourly reports:** preview them with `node plugin/scripts/legacy-upkeep.mjs --home <bot-home>`, keep the rows you approve, then rerun with `--approved <reviewed.json>`. Approved reports move to `mind/reports/owner-reviewed/`.
-- **Windows:** install Node on the bot's host. Node path must name the executable. Reconcile if it moves.
+- **Windows:** install Node on the bot's host. Node path must name the executable. When Node runs from a versioned WinGet folder, detection prefers a WinGet `Links` or PATH entry that resolves to the same `node.exe`, so a Node update does not break jobs. Reconcile if it moves.
 
 ## Privacy and files
 
