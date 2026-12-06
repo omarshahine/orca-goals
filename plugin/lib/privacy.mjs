@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { createHash, createHmac, randomBytes } from 'node:crypto'
 import { readText, writeInHome, ensureDirIn, parentIdentity } from './files.mjs'
 import { resolveWritable } from './guard.mjs'
+import { retryTransient } from './platform.mjs'
 
 export function redact(text, literals = [], preserveLength = false) {
   const hide = value => preserveLength ? '*'.repeat(value.length) : '[REDACTED]'
@@ -30,7 +31,7 @@ export const SCRUB_KEY_PATH = 'mind/privacy/scrub.key'
 function localScrubKey(home, env, requireExisting) {
   let path = resolveWritable(home, SCRUB_KEY_PATH, env)
   try {
-    const key = readFileSync(path)
+    const key = retryTransient(() => readFileSync(path))
     if (key.length !== 32) throw new Error('Invalid local scrub key')
     return key
   } catch (err) {
@@ -42,13 +43,13 @@ function localScrubKey(home, env, requireExisting) {
   const identity = parentIdentity(home, SCRUB_KEY_PATH, env)
   const tmp = join(dir, `.scrub-key-${process.pid}-${randomBytes(12).toString('hex')}`)
   const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW || 0), 0o600)
-  try { writeFileSync(fd, randomBytes(32)) } finally { closeSync(fd) }
   try {
+    try { writeFileSync(fd, randomBytes(32)) } finally { closeSync(fd) }
     resolveWritable(home, SCRUB_KEY_PATH, env)
     if (parentIdentity(home, SCRUB_KEY_PATH, env) !== identity) throw new Error('Privacy directory changed during key publication')
-    try { linkSync(tmp, path) } catch (err) { if (err.code !== 'EEXIST') throw err }
+    try { retryTransient(() => linkSync(tmp, path)) } catch (err) { if (err.code !== 'EEXIST') throw err }
   } finally { unlinkSync(tmp) }
-  const key = readFileSync(resolveWritable(home, SCRUB_KEY_PATH, env))
+  const key = retryTransient(() => readFileSync(resolveWritable(home, SCRUB_KEY_PATH, env)))
   if (key.length !== 32) throw new Error('Invalid local scrub key')
   return key
 }
@@ -82,10 +83,11 @@ export function redactHashes(text, hashes = [], preserveLength = false, fingerpr
   const unknown = rules.filter(r => !r.length)
   const matched = []
   for (let start = 0; start < text.length; start++) {
-    const candidates = [...lengths]
     // Legacy hash-only requests carry no length. Preserve their exact matching
     // semantics, including embedded values, until an owner supplies a length.
-    if (unknown.length) for (let length = text.length - start; length >= 4; length--) if (!candidates.includes(length)) candidates.push(length)
+    const candidates = unknown.length
+      ? Array.from({ length: Math.max(0, text.length - start - 3) }, (_, i) => text.length - start - i)
+      : lengths
     for (const length of candidates) {
       if (start + length > text.length) continue
       const value = text.slice(start, start + length)
