@@ -404,3 +404,73 @@ test('manual work cannot move a legacy goal’s frozen coverage date forward', a
   assert.equal((await runPrecheck({ ...w, job: 'goal-checkin', goal: 'fixture', now: w.time() })).run, true)
   assert.notEqual(tools.goal_checkin_begin({ slug: 'fixture', cadence: true }).completed, true)
 })
+
+
+test('listing failures and missing automations preserve scheduled authority', async () => {
+  for (const failure of ['list', 'missing']) {
+    const w = world()
+    if (failure === 'list') w.orca.listAutomations = async () => { throw new Error('Listing unavailable') }
+    const tools = w.tools({ ORCA_AGENT_SESSION_ID: 'background-chat' })
+    const context = await tools.goal_checkin_context({ slug: 'fixture' })
+    assert.equal(context.cadence, true)
+    assert.equal(context.force_id, undefined)
+    assert.match(context.warning, /scheduled cadence/)
+    assert.notEqual(tools.goal_checkin_begin({ slug: 'fixture', ...context }).completed, true)
+    assert.throws(() => tools.goal_checkin_begin({ slug: 'fixture', cadence: true, force_id: 'unverified' }), /verified manual/)
+  }
+})
+
+test('manual dispatch waits for visibility, with a bounded scheduled fallback', async () => {
+  for (const visibleAfter of [2, Infinity]) {
+    const w = world()
+    finish(w, w.tools())
+    w.orca.state.automations.push({ id: 'checkin', name: 'orca-goals: goal-checkin fixture', bot: { botId: BOT_ID } })
+    let reads = 0
+    w.orca.automationRuns = async () => ++reads >= visibleAfter ? [{ id: 'manual-visible', automationId: 'checkin', trigger: 'manual', chatSessionId: 'delayed-chat' }] : []
+    const tools = w.tools({ ORCA_AGENT_SESSION_ID: 'delayed-chat' })
+    const context = await tools.goal_checkin_context({ slug: 'fixture' })
+    assert.ok(reads >= 2 && reads <= 3)
+    assert.equal(context.force_id, visibleAfter === 2 ? 'manual-visible' : undefined)
+    assert.equal(tools.goal_checkin_begin({ slug: 'fixture', ...context }).completed === true, visibleAfter === Infinity)
+  }
+})
+
+test('pre-upgrade setup coverage stays frozen after a later ad hoc result', () => {
+  const w = world()
+  updateState(w.home, s => ({ ...s, goals: { fixture: { ...s.goals.fixture, setupId: 'legacy-setup', lastCheckin: '2026-12-04' } } }), w.env)
+  assert.equal(w.tools().goal_checkin_begin({ slug: 'fixture', cadence: true }).completed, true)
+  w.setTime('2026-12-05T10:00:00')
+  const tools = w.tools()
+  const begin = tools.goal_checkin_begin({ slug: 'fixture' })
+  tools.goal_checkin_advance({ slug: 'fixture', status: 'advanced', checkpoint: 'Ad hoc result', run_id: begin.run_id, expected_revision: begin.revision })
+  assert.notEqual(w.tools().goal_checkin_begin({ slug: 'fixture', cadence: true }).completed, true)
+})
+
+test('successful close retry clears confirmed retirement cleanup warnings', async () => {
+  const w = world()
+  const { entry, delivered } = await retirement(w)
+  const list = w.orca.listAutomations
+  w.orca.listAutomations = async () => { throw new Error('Temporary listing failure') }
+  ownerAnswer(w, delivered, 'Approve')
+  assert.ok((await w.tools().decision_resolve({ id: entry.id })).cleanup.error)
+  w.orca.listAutomations = list
+  await w.tools().goal_close({ slug: 'fixture', reason: 'Retry cleanup' })
+  for (let i = 0; i < 2; i++) {
+    const result = await w.tools().decision_resolve({ id: entry.id })
+    assert.ok(!result.cleanup?.error)
+    assert.ok(!result.next?.includes('cleanup is incomplete'))
+  }
+  assert.equal(readState(w.home, w.env).inbox[entry.id].cleanupError, null)
+})
+
+
+test('legacy mutations rebind after another session advances or the owner edits the goal', () => {
+  const w = world()
+  const tools = w.tools()
+  tools.goal_checkin_save_pending({ slug: 'fixture', source_id: 'fixture-input', source: 'fixture', content: 'Saved evidence' })
+  finish(w, w.tools())
+  writeFileSync(join(w.home, 'goals/fixture/GOAL.md'), '# Updated goal\n')
+  assert.throws(() => tools.goal_checkin_advance({ slug: 'fixture', status: 'advanced', checkpoint: 'Stale legacy result' }), /stale|changed/)
+  const result = tools.goal_checkin_advance({ slug: 'fixture', status: 'advanced', checkpoint: 'Rebound legacy result' })
+  assert.equal(result.revision, 2)
+})

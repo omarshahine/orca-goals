@@ -22,14 +22,26 @@ import { inboxTools } from './inbox.mjs'
 export function allTools(opts) {
   const session = opts.session || {}
   session.coverageOwner ||= randomUUID()
+  session.failedTools ||= new Set()
   const o = { ...opts, session }
   return [...sourceSignalTools(o), ...ideaTools(o), ...researchTools(o), ...relationshipTools(o), ...memoryTools(o), ...dreamTools(o), ...goalTools(o), ...studyTools(o), ...proposalTools(o), ...inboxTools(o), ...setupTools(o), ...coverageTools(o), ...actionTools(o), ...reflectionTools(o)].map(tool => ({
     ...tool,
     handler(args) {
-      const failed = err => { session.toolErrors = (session.toolErrors || 0) + 1; throw err }
+      const failed = err => {
+        session.toolRetries = (session.toolRetries || 0) + 1
+        if (tool.name !== 'run_report') session.failedTools.add(tool.name)
+        session.toolErrors = session.failedTools.size
+        throw err
+      }
+      const succeeded = result => {
+        if (tool.name === 'run_report') session.failedTools.clear()
+        else session.failedTools.delete(tool.name)
+        session.toolErrors = session.failedTools.size
+        return result
+      }
       try {
         const result = tool.handler(args)
-        return result && typeof result.then === 'function' ? result.catch(failed) : result
+        return result && typeof result.then === 'function' ? result.then(succeeded, failed) : succeeded(result)
       } catch (err) { return failed(err) }
     },
   }))
