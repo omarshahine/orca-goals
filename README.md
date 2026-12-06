@@ -61,7 +61,7 @@ Limits: five goals per batch and 20 per session. An unchanged goal can reuse its
 
 Reads recent work and live skills. Writes proposed skills under `proposals/skills/`, never into `skills/`.
 
-Work repeated on at least two different days can justify a draft. `skill_validate` gives static feedback, and `skill_draft` queues the proposal for your decision. Background review adds at most three new proposals in a rolling seven days. Static checks are a review aid, not a safety guarantee. Nothing is installed, published or applied until you ask for it in chat.
+Work repeated on at least two different days can justify a draft. On Codex and Copilot bots, where Orca keeps no time per chat message, a work message gets a date when it first shows up between two of the plugin's chat reads on the same day. The hourly upkeep jobs make those reads, so work from the day upkeep starts is dated; older messages stay undated. `skill_validate` gives static feedback, and `skill_draft` queues the proposal for your decision. Background review adds at most three new proposals in a rolling seven days. Static checks are a review aid, not a safety guarantee. Nothing is installed, published or applied until you ask for it in chat.
 
 New bots review daily. Existing weekly schedules stay weekly until you turn on **Use daily Skill review on existing bots** or choose Daily.
 

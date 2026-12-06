@@ -31,6 +31,8 @@ A skill is worth proposing only when all of these hold:
 
 Most runs have nothing to propose. That is a good outcome; do not invent one.
 
+Undated work evidence, or no task with two dated workdays, is not a blocker. Keep reading and receipting every selected chunk, then report `ok` with `no_change`. Report `blocked` only when a tool refuses to continue, and name that tool and its error.
+
 ## Write
 
 1. For each skill worth proposing (at most three a week), draft a narrow SKILL.md. Discover an already connected skill-creator capability if one is available and use it only to draft, never to publish, apply or install. Do not install a creator or another dependency. Without one, draft the Markdown yourself. Call `skill_validate` for static feedback, then `skill_draft` to validate and queue the proposal for owner review. The original `proposal_write` kind `skill` interface remains available for existing callers. Both use the existing evidence and owner-decision paths. Give the draft:

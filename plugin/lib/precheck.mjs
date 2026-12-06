@@ -8,7 +8,7 @@ import { pruneFeedInteractions } from './feed.mjs'
 // It refreshes the cron.d mirrors on every call, then skips a quiet day.
 import { join } from 'node:path'
 import { discoverNativeMemory, publishMemory } from './memory.mjs'
-import { collectWork } from './work.mjs'
+import { collectWork, observeWork } from './work.mjs'
 import { cadenceCompleted, cadenceOccurrence } from './cadence.mjs'
 import { collect, collectFromOrca, readBudget, readConcurrency, prune, automationOf, humanInRun } from './digest.mjs'
 import { appendInHome, botAgentOf, readJson, readText, writeInHome } from './files.mjs'
@@ -251,6 +251,9 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
           includeOwnRuns: job === 'skill-review',
           cachedSession: backfill ? null : (id, version, since) => cachedSession(home, id, version, since, env, job),
         })
+  // Every fresh Orca read dates newly seen work messages for Skill review.
+  // Best effort: a failure here only leaves the new messages undated.
+  if (sessions) try { observeWork(home, sessions, env, { readStart: started, readEnd: clock() }) } catch (err) { log(home, `work dating skipped: ${err.message}`) }
   let sessionMetrics = sessions ? { read: sessions.readCount, skipped: sessions.skipped, deferred: sessions.deferred, automationRuns: sessions.automationRuns, cacheHits: sessions.cacheHits } : null
   // The budget ran out before any chat was read: there is nothing to digest,
   // so skip and try again next time (the watermark stays).
