@@ -40,31 +40,37 @@ export function redactHashes(text, hashes = [], preserveLength = false) {
   return redact(out + text.slice(cursor), [], preserveLength)
 }
 
-// Explicitly quoted owner requests are exact removals, not model inference.
-export function requestedScrubs(messages) {
-  const values = []
-  for (const m of messages) if (m.role === 'user' && (/\b(?:scrub|redact|forget)\b/i.test(m.text) || /\bremove\b/i.test(m.text) && /\b(?:digest|cache|chat|history|secret|token|key|license)\b/i.test(m.text))) {
-    for (const match of m.text.matchAll(/[`"']([^`"'\n]{4,2048})[`"']/g)) values.push(match[1])
-  }
-  return values
-}
-
 // Owner scrub requests can be supplied locally without placing their values in
 // command arguments. Only plugin-generated digest files are rewritten.
-export function scrubDigests(home, env = process.env, literals = [], hashes = [], owned = {}) {
+export function scrubDigests(home, env = process.env, literals = [], hashes = [], owned = {}, { preview = false, explicit = literals.length > 0, changes = [] } = {}) {
   let changed = 0
   let names = []
   try { names = readdirSync(join(home, 'mind/digest')) } catch { return 0 }
   for (const name of names) {
-    if (!/^\d{4}-\d{2}-\d{2}(?:-[a-z-]+)?\.md$/.test(name)) continue
+    if (!/^(?:\d{4}-\d{2}-\d{2}(?:-[a-z-]+)?|backfill-(?:dream|study|skill-review|memory-upkeep|relationships|ideas))\.md$/.test(name)) continue
     const rel = `mind/digest/${name}`
     const before = readText(join(home, rel), '')
     if (!/^# (?:Chat digest|Consumed chat digest)/.test(before)) continue
     // Routine upkeep may only rewrite the exact published digest. An explicit
     // owner scrub authorizes targeted redaction of older generated digests too.
-    if (!literals.length && owned[rel] !== scrubHash(before)) continue
-    const after = redactHashes(redact(before, literals), hashes)
-    if (after !== before) { writeInHome(home, rel, after, env); changed++ }
+    if (!explicit && owned[rel] !== scrubHash(before)) continue
+    const after = redactHashes(redact(before, literals, true), hashes, true)
+    if (after !== before) {
+      if (!preview) writeInHome(home, rel, after, env)
+      changes.push({ rel, beforeHash: scrubHash(before), hash: scrubHash(after), ranges: maskRanges(before, after) })
+      changed++
+    }
   }
   return changed
+}
+
+// Preview contains offsets and hashes only, never the matched text.
+export function maskRanges(before, after) {
+  const ranges = []
+  for (let i = 0; i < before.length; i++) if (before[i] !== after[i]) {
+    const last = ranges.at(-1)
+    if (last?.to === i) last.to++
+    else ranges.push({ from: i, to: i + 1 })
+  }
+  return ranges
 }

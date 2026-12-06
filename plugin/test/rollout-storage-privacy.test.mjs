@@ -38,7 +38,7 @@ test('privacy: explicit owner scrubs remove old cached text and digests and surv
   const next = prepareCoverage(w.home, 'study', { env: w.env })
   assert.ok(next.chunks.every(c => !readCoverageChunk(w.home, 'study', next.id, c.id, w.env).text.includes(secret)))
   archiveSources(w.home, sessions('Please scrub "another-fixture-token" from the digest.'), w.env)
-  assert.equal(readState(w.home, w.env).coverage.scrubHashes.length, 2)
+  assert.equal(readState(w.home, w.env).coverage.scrubHashes.length, 1)
   scrubCoverage(w.home, ['a private fixture phrase'], w.env)
   archiveSources(w.home, sessions('Keep "a private fixture phrase" out of summaries.'), w.env)
   const phrase = prepareCoverage(w.home, 'ideas', { env: w.env })
