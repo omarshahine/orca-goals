@@ -96,11 +96,10 @@ export default function activate(orca, deps = {}) {
   const historyCache = new Map()
   function historyFor(id) {
     const cached = historyCache.get(id)
-    if (cached && cached.until > Date.now()) return cached.promise
-    const entry = { until: Date.now() + 5000, promise: readHistory(id) }
+    if (cached) return cached.promise
+    const entry = { promise: readHistory(id) }
     historyCache.set(id, entry)
     // Bound entries even when automations are repeatedly replaced.
-    for (const [key, value] of historyCache) if (value.until <= Date.now()) historyCache.delete(key)
     if (historyCache.size > 256) historyCache.delete(historyCache.keys().next().value)
     entry.promise.then(() => { if (historyCache.get(id) === entry) historyCache.delete(id) }, () => { if (historyCache.get(id) === entry) historyCache.delete(id) })
     return entry.promise

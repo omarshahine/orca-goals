@@ -62,13 +62,15 @@ test('bounded source probes rotate past the prior budget boundary', async () => 
  // Bind the changed goal inputs as previously reviewed, so probes are eligible.
  const { researchGoals } = await import('../lib/research.mjs')
  const goals=researchGoals(w.home,w.env)
- updateState(w.home,s=>({...s,research:{...s.research,records:Object.fromEntries(goals.map(g=>[g.slug,{...s.research.records[g.slug],inputHash:g.inputHash}]))}}),w.env)
+ updateState(w.home,s=>({...s,research:{...s.research,records:Object.fromEntries(goals.map(g=>[g.slug,{...s.research.records[g.slug],inputHash:g.inputHash,status:'blocked'}]))}}),w.env)
  w.orca.call=async()=>({})
  await reuseResearch(w.home,w.env,new Date('2026-12-06T03:00:00'),{bot:w.bot,orca:w.orca})
  const first=readState(w.home,w.env).research.probeCursor
- assert.ok(first>0 && first<25)
+ assert.equal(first,20)
+ assert.equal(Object.values(readState(w.home,w.env).research.records).filter(r=>r.day==='2026-12-06').length,20)
  await reuseResearch(w.home,w.env,new Date('2026-12-07T03:00:00'),{bot:w.bot,orca:w.orca})
- assert.notEqual(readState(w.home,w.env).research.probeCursor,first)
+ assert.equal(readState(w.home,w.env).research.probeCursor,15)
+ assert.ok(Object.values(readState(w.home,w.env).research.records).every(r=>r.day>='2026-12-06'),'every goal receives a probe within two visits')
 })
 test('all active goal kinds receive research outcomes without touching action checkpoints', () => {
  const w = world(); updateState(w.home, s => ({ ...s, actions: { receipt: { status: 'confirmed', slug: 'goal-0', used: 1 } }, actionGrants: { exact: { slug: 'goal-0', used: 1 } } }), w.env)
@@ -626,4 +628,57 @@ test('removing a goal immediately removes its expired gap from research and job 
  const progress=researchProgress(w.home,w.env,w.time)
  assert.equal(progress.active,0);assert.equal(progress.blocked,0);assert.equal(progress.remaining,0)
  assert.doesNotMatch(jobHealth(w.home,'study',null,w.env,w.time.getTime())?.reason || '',/probe expired|research remains due/)
+})
+
+test('expired probe health stays visible when bot.json name differs from its launch binding', async () => {
+ const {jobHealth}=await import('../lib/health.mjs');const w=await expiredGapWorld()
+ updateState(w.home,s=>({...s,research:{...s.research,probes:{'goal-0':{...w.probe,bot:w.bot}}}}),w.env)
+ writeFileSync(join(w.home,'bot.json'),JSON.stringify({id:'fixture',name:'Otherbot',agent:'claude'}))
+ const health=jobHealth(w.home,'study',null,w.env,w.time.getTime())
+ assert.equal(health.status,'history_gap');assert.match(health.reason,/Bot name differs/)
+})
+
+for(const changed of ['receipt','pending','deferred','fingerprints']) test(`expired probe cannot bind to a changed ${changed}`,async()=>{
+ const {researchProbeGaps}=await import('../lib/research.mjs');const w=await expiredGapWorld()
+ updateState(w.home,s=>{
+  const r=s.research.records['goal-0']
+  const delta=changed==='receipt'?{id:'new-receipt'}:changed==='pending'?{pending:true}:changed==='deferred'?{status:'deferred'}:{sourceFingerprints:{0:'new'}}
+  return {...s,research:{...s.research,records:{...s.research.records,'goal-0':{...r,...delta}}}}
+ },w.env)
+ assert.deepEqual(researchProbeGaps(w.home,w.env),{})
+})
+
+test('quiet probe progress survives a live batch without refreshing its reviewed record',async()=>{
+ const {reuseResearch}=await import('../lib/research.mjs');const w=await expiredGapWorld()
+ updateState(w.home,s=>({...s,research:{...s.research,probes:{},batch:{selected:[{slug:'goal-0'}],done:{},until:w.time.getTime()+60000}}}),w.env)
+ w.orca.call=async args=>args.join(' ')==='bot connectors'?{bot:w.bot,services:[{source:'google',signedIn:true,actsAs:'owner'}]}:{account:'fixture@example.com',messages:[{ref:'gmail:msg:one',body:'Synthetic.'}],nextOffset:(args.includes('--offset')?Number(args[args.indexOf('--offset')+1]):0)+1}
+ const before=readState(w.home,w.env).research.records['goal-0']
+ await reuseResearch(w.home,w.env,w.time,{bot:w.bot,orca:w.orca})
+ const after=readState(w.home,w.env).research
+ assert.equal(after.probes['goal-0'].chains[0].nextCursor,60)
+ assert.deepEqual(after.records['goal-0'],before)
+})
+
+test('exhausting an earlier source budget preserves a later source continuation',async()=>{
+ const {reuseResearch,researchGoals,researchHash}=await import('../lib/research.mjs');const w=await expiredGapWorld()
+ const path=join(w.home,'goals/goal-0/GOAL.md')
+ writeFileSync(path,readFileSync(path,'utf8').replace(/^research_sources:.*$/m,'research_sources: '+JSON.stringify(JSON.stringify([{service:'gmail',resource:'gmail:thread:fixture',account:'fixture@example.com'},{service:'gmail',resource:'gmail:thread:second',account:'fixture@example.com'}]))))
+ const goal=researchGoals(w.home,w.env)[0]
+ assert.equal(goal.sources.length,2)
+ updateState(w.home,s=>{
+  const record={...s.research.records['goal-0'],inputHash:goal.inputHash}
+  const binding=researchHash([w.bot,goal.inputHash,goal.notesHash,goal.sources,record.id,record.sourceFingerprints])
+  return {...s,research:{...s.research,records:{'goal-0':record},probes:{'goal-0':{binding,at:w.time.getTime(),inputHash:goal.inputHash,notesHash:goal.notesHash,chains:{1:{nextCursor:37,status:'partial'}}}}}}
+ },w.env)
+ w.orca.call=async args=>args.join(' ')==='bot connectors'?{bot:w.bot,services:[{source:'google',signedIn:true,actsAs:'owner'}]}:{account:'fixture@example.com',messages:[{ref:'gmail:msg:one',body:'Synthetic.'}],nextOffset:(args.includes('--offset')?Number(args[args.indexOf('--offset')+1]):0)+1}
+ await reuseResearch(w.home,w.env,w.time,{bot:w.bot,orca:w.orca})
+ assert.equal(readState(w.home,w.env).research.probes['goal-0'].chains[1].nextCursor,37)
+})
+
+test('a live batch cannot preserve a stale probe that suppresses required research',async()=>{
+ const {runPrecheck}=await import('../lib/precheck.mjs');const w=await expiredGapWorld()
+ updateState(w.home,s=>({...s,research:{...s.research,batch:{selected:[{slug:'goal-0'}],done:{},until:w.time.getTime()+60000},records:{...s.research.records,'goal-0':{...s.research.records['goal-0'],pending:true}},probes:{'goal-0':{...w.probe,expired:false,at:w.time.getTime(),chains:{0:{nextCursor:37}}}}}}),w.env)
+ const result=await runPrecheck({...w,job:'study',now:w.time})
+ assert.equal(result.run,true)
+ assert.equal(readState(w.home,w.env).research.probes['goal-0'],undefined)
 })

@@ -19,7 +19,7 @@ import { goalItems, publishAllGoalStatus, listGoals, readGoal, recoverCheckin } 
 import { leadRecords, publishLeads, renderStudying } from './tools/study.mjs'
 import { trackedPrecheck } from './health.mjs'
 import { deliveryDue, recordInboxAnswers } from './inbox.mjs'
-import { researchDue, reuseResearch, researchProgress, RESEARCH_PROBE_MAX_AGE, researchNeedsRefresh } from './research.mjs'
+import { researchDue, reuseResearch, researchProgress, RESEARCH_PROBE_MAX_AGE, researchNeedsRefresh, researchProbeCurrent } from './research.mjs'
 import { changeTopics, publishLearning } from './topics.mjs'
 import { studyInputs } from './study-inputs.mjs'
 import { seedDecisionInbox } from './tools/inbox.mjs'
@@ -202,7 +202,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   const research = study ? researchDue(home, env, now).filter(g => {
     const researchState = readState(home, env).research
     const probe = researchState?.probes?.[g.slug]
-    return researchNeedsRefresh(g, researchState?.records?.[g.slug], localDate(now)) || force || backfill || !probe || probe.expired || now.getTime() - probe.at >= RESEARCH_PROBE_MAX_AGE || probe.inputHash !== g.inputHash || probe.notesHash !== g.notesHash || !Object.values(probe.chains || {}).some(chain => chain.nextCursor != null)
+    return researchNeedsRefresh(g, researchState?.records?.[g.slug], localDate(now)) || force || backfill || !probe || probe.expired || now.getTime() - probe.at >= RESEARCH_PROBE_MAX_AGE || !researchProbeCurrent(bot, g, researchState?.records?.[g.slug], probe) || !Object.values(probe.chains || {}).some(chain => chain.nextCursor != null)
   }) : []
   if (study) updateState(home, s => ({ ...s, research: { schema: 1, records: {}, ...s.research, expectedDay: s.research?.enabled === false ? null : (research.length || Object.keys(s.research?.records || {}).length) ? localDate(now) : null } }), env)
   const checked = latestStudyCheckpoint(state)
