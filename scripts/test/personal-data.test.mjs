@@ -160,7 +160,7 @@ test('main accepts a hosted merge committer and agent trailers but rejects a per
  const address=(local,domain)=>[local,domain].join('@')
  const git=(args,env={})=>execFileSync('git',args,{cwd:root,encoding:'utf8',stdio:['ignore','pipe','pipe'],env:{...process.env,...env}})
  git(['init','-q','-b','main']);writeFileSync(join(root,'safe.txt'),'safe');git(['add','safe.txt'])
- const service={GIT_COMMITTER_NAME:'GitHub',GIT_COMMITTER_EMAIL:address('noreply','github.com')}
+ const service={GIT_AUTHOR_NAME:'Example Contributor',GIT_AUTHOR_EMAIL:address('123+example-contributor','users.noreply.github.com'),GIT_COMMITTER_NAME:'GitHub',GIT_COMMITTER_EMAIL:address('noreply','github.com')}
  const message=`Synthetic web merge\n\nCo-authored-by: Claude <${address('noreply','anthropic.com')}>\nCo-authored-by: Codex <${address('noreply','openai.com')}>`
  git(['-c','user.name=Example Contributor','-c',`user.email=${address('123+example-contributor','users.noreply.github.com')}`,'commit','-qm',message],service)
  const first=git(['rev-parse','HEAD']).trim(),payload=join(root,'event.json')
@@ -171,7 +171,7 @@ test('main accepts a hosted merge committer and agent trailers but rejects a per
  }
  assert.equal(check('0'.repeat(40),first),0)
  writeFileSync(join(root,'safe.txt'),'another safe change');git(['add','safe.txt'])
- git(['-c','user.name=Example Contributor','-c',`user.email=${address('person','private.test')}`,'commit','-qm','Synthetic personal-author fixture'],service)
+ git(['-c','user.name=Example Contributor','-c',`user.email=${address('person','private.test')}`,'commit','-qm','Synthetic personal-author fixture'],{...service,GIT_AUTHOR_EMAIL:address('person','private.test')})
  assert.equal(check(first,git(['rev-parse','HEAD']).trim()),1)
  assert.ok(logs.some(l=>l.includes('email')))
 })
