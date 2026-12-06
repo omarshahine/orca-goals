@@ -425,3 +425,28 @@ test('a legacy report cannot overwrite a precheck that starts while its report f
  assert.equal(readState(w.home, w.env).health.study.status, 'awaiting_report')
  assert.equal(readState(w.home, w.env).healthRuns[first.precheck.id].status, 'ok')
 })
+
+
+test('a dispatched Run now stays successful if invocation correlation cannot be persisted', async () => {
+ const { runNow } = await import('../lib/enroll.mjs')
+ const w = fakeWorld()
+ const orca = fakeOrca({ automations: [{ id: 'study-job', name: 'orca-goals: study', bot: { botId: BOT_ID } }] })
+ const run = { id: 'dispatched-run', automationId: 'study-job', chatSessionId: 'manual-session', status: 'running', trigger: 'manual' }
+ let dispatches = 0
+ const link = fsOps.link
+ orca.runAutomation = async () => {
+  dispatches++
+  fsOps.link = () => { throw new Error('Correlation persistence unavailable') }
+  return { run }
+ }
+ orca.automationRuns = async () => [run]
+ try { assert.equal(await runNow({ ...w, job: 'study', orca }), 'study-job') }
+ finally { fsOps.link = link }
+ assert.equal(dispatches, 1)
+ const initial = readState(w.home, w.env).health.study.id
+ const tools = Object.fromEntries(allTools({ ...w, orca, env: { ...w.env, ORCA_AGENT_SESSION_ID: 'manual-session' } }).map(t => [t.name, t.handler]))
+ const context = await tools.run_context({ job: 'study' })
+ assert.ok(context.precheck_id)
+ assert.notEqual(context.precheck_id, initial)
+ assert.equal(dispatches, 1)
+})

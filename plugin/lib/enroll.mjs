@@ -363,7 +363,10 @@ export async function runNow({ bot, job, goal = null, orca, env = process.env })
   const r = await runPrecheck({ bot, job, goal, home, orca, env, force: true })
   if (!r.run) throw new Error(`${name}: ${r.reason}`)
   const dispatched = await orca.runAutomation(a.id)
-  if (dispatched?.run?.id) updateState(home, s => s.healthRuns?.[r.precheck.id] ? { ...s, healthRuns: { ...s.healthRuns, [r.precheck.id]: { ...s.healthRuns[r.precheck.id], automationRun: dispatched.run.id } } } : s, env)
+  if (dispatched?.run?.id) {
+    try { updateState(home, s => s.healthRuns?.[r.precheck.id] ? { ...s, healthRuns: { ...s.healthRuns, [r.precheck.id]: { ...s.healthRuns[r.precheck.id], automationRun: dispatched.run.id } } } : s, env) }
+    catch { /* Dispatch succeeded. run_context can prepare a fresh snapshot from the authenticated manual run. */ }
+  }
   return a.id
 }
 
