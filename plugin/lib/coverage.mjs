@@ -10,7 +10,8 @@ import { JOB_PREFIX, localDate } from './paths.mjs'
 import { readState, updateState } from './state.mjs'
 const digest = text => createHash('sha256').update(text).digest('hex')
 export const COVERAGE_LIMITS = { maxSources: 2048, maxBytes: 32 * 1024 * 1024, maxBatches: 16, maxCollections: 4096, maxConsumed: 8192, consumedKeepMs: 90 * 86400000, keepMs: 14 * 86400000 }
-export const CLASSIFIER_VERSION = 2
+// 2: Orca's runtime envelope; 3: bot replies that end with NO_REPLY.
+export const CLASSIFIER_VERSION = 3
 const JOBS = new Set(['dream', 'study', 'skill-review', 'memory-upkeep', 'relationships', 'ideas'])
 function jobName(job) { if (!JOBS.has(job)) throw validationError('unknown coverage job'); return job }
 const ranges = chunk => chunk.ranges || [chunk]
@@ -22,14 +23,17 @@ export function provenance(message, session) {
 // is removed so only the owner's own words remain; an envelope with no owner
 // words is context, agent mail or a routine prompt. quiet marks a user turn
 // whose bot replies answer the runtime, not the owner.
+const NO_REPLY_END = /(?:^|\s)`?NO_REPLY`?\.?$/
 export function classifyMessage(message, session) {
   const raw = String(message.text || '')
   const text = raw.trim()
   const label = provenance => ({ provenance, text: message.text, quiet: ['system-context', 'agent-mail'].includes(provenance) })
   if (message.provenance) return label(message.provenance)
   if (session.kind === 'legacy-digest') return label('legacy-context')
-  // The sentinel ends a bot turn; an owner who types it is still the owner.
-  if (text === 'NO_REPLY' && message.role !== 'user') return label('automation-prompt')
+  // The sentinel ends a bot turn and tells Orca to send the owner nothing, so
+  // a bot reply that ends with it is not owner-facing. An owner who types it
+  // is still the owner.
+  if (message.role !== 'user' && NO_REPLY_END.test(text)) return label('automation-prompt')
   if (generatedContext(text) || message.role === 'user' && /^\[Request interrupted by user(?: for tool use)?\]$/.test(text)) return label('system-context')
   const envelope = message.role === 'user' ? splitEnvelope(raw) : null
   if (envelope) {
@@ -229,7 +233,8 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
       const body = JSON.stringify({ text: safeText }) + '\n'
       const archive = digest(JSON.stringify(safeText))
       bodies.set(archive, body)
-      entries[id] = { id, title: typeof session.title === 'string' ? redactHashes(session.title, privacy.rules, false, privacy.fingerprint).slice(0, 240) : null, role: message.role, chat: session.kind === 'legacy-digest' ? null : session.id, reference: session.reference || `chat:${session.id}`, onlyJob, ...(session.sourceSignal ? { sourceSignal: true, signalBotId: session.signalBotId } : {}), capturedFor: job, at: eventAt ?? activityAt ?? archiveAt ?? 0, eventAt, activityAt, archiveAt, timeBasis, order, length: safeText.length, provenance: label, classifierVersion: CLASSIFIER_VERSION, provenanceExplicit: message.provenanceExplicit ?? Boolean(message.provenance && message.classifierVersion === undefined), hash: archive, hashEncoding: 'json-string', archive, bytes: Buffer.byteLength(body), retainedAt: now }
+      const blankPrefix = previous.sources?.[id]?.length === safeText.length ? previous.sources[id].blankPrefix : undefined
+      entries[id] = { ...(blankPrefix ? { blankPrefix } : {}), id, title: typeof session.title === 'string' ? redactHashes(session.title, privacy.rules, false, privacy.fingerprint).slice(0, 240) : null, role: message.role, chat: session.kind === 'legacy-digest' ? null : session.id, reference: session.reference || `chat:${session.id}`, onlyJob, ...(session.sourceSignal ? { sourceSignal: true, signalBotId: session.signalBotId } : {}), capturedFor: job, at: eventAt ?? activityAt ?? archiveAt ?? 0, eventAt, activityAt, archiveAt, timeBasis, order, length: safeText.length, provenance: label, classifierVersion: CLASSIFIER_VERSION, provenanceExplicit: message.provenanceExplicit ?? Boolean(message.provenance && message.classifierVersion === undefined), hash: archive, hashEncoding: 'json-string', archive, bytes: Buffer.byteLength(body), retainedAt: now }
     }
   }
   const collected = sessions.collected || sessions.map(s => ({ chat: s.id, activity: s.lastActivityAt || s.messages.reduce((at, m) => Math.max(at, m.at || 0), 0), limited: s.limited === true, gapReason: s.gapReason }))
@@ -349,10 +354,28 @@ export function scrubCoverage(home, values = [], env = process.env, { hashes: re
       const original = source.text
       const mask = text => redactHashes(redact(text, values, true), allHashes, true, currentPrivacy.fingerprint)
       const stale = (metadata.classifierVersion ?? 0) < CLASSIFIER_VERSION
-      const classified = stale
+      // A version 2 record was labeled by the envelope classifier and the
+      // turn rule, whose trigger may sit before the collection window and is
+      // never cached, so its label is kept: an owner record is never parsed
+      // or blanked again (owner text that looks like a note must stay owner
+      // input), and a context-reply stays one. Only the version 3 NO_REPLY
+      // rule applies to its bot replies, and a non-owner user label is
+      // checked again so owner input is never dropped.
+      const envelopeStale = (metadata.classifierVersion ?? 0) < 2
+      const reclassify = stale && (envelopeStale || metadata.role === 'user' && metadata.provenance !== 'human-request')
+      const noReply = stale && !envelopeStale && !metadata.provenanceExplicit && metadata.role !== 'user' && ['bot-response', 'context-reply'].includes(metadata.provenance) && NO_REPLY_END.test(original.trim())
+      const classified = reclassify
         ? classifyMessage({ role: metadata.role, text: original, ...(metadata.provenanceExplicit ? { provenance: metadata.provenance } : {}) }, { kind: metadata.provenance === 'legacy-context' ? 'legacy-digest' : undefined, title: metadata.title })
+        : noReply ? { provenance: 'automation-prompt', quiet: false }
         : { provenance: provenance({ role: metadata.role, text: original, provenance: metadata.provenance }, {}), quiet: false }
-      if (stale) staleIds.add(id)
+      if (stale && envelopeStale) staleIds.add(id)
+      // Where the envelope was blanked, so only that span is collapsed for
+      // reading. A version 2 upgrade blanked it as a leading run of spaces;
+      // records written since are stored without it.
+      const ownEnvelope = envelopeStale && metadata.role === 'user' ? splitEnvelope(original) : null
+      const blankPrefix = ownEnvelope?.owner ? ownEnvelope.ownerStart
+        : stale && !envelopeStale && metadata.role === 'user' ? leadingBlank(original)
+        : metadata.blankPrefix || 0
       if (metadata.role === 'user' && (classified.quiet || ['system-context', 'agent-mail'].includes(classified.provenance))) quietUsers.add(id)
       // An owner record cached with Orca's envelope keeps its length and
       // offsets, but the envelope is blanked so only the owner's words remain
@@ -360,12 +383,12 @@ export function scrubCoverage(home, values = [], env = process.env, { hashes: re
       // A legacy blob holding several messages is blanked the same way for
       // each of its user messages, so every record sharing it stays valid.
       const blank = (text, role) => {
-        const envelope = stale && role === 'user' && typeof text === 'string' ? splitEnvelope(text) : null
+        const envelope = envelopeStale && role === 'user' && typeof text === 'string' ? splitEnvelope(text) : null
         return envelope?.owner ? ' '.repeat(envelope.ownerStart) + text.slice(envelope.ownerStart) : text
       }
       const safe = mask(blank(original, metadata.role))
       const title = redactHashes(redact(metadata.title || '', values, true), allHashes, true, currentPrivacy.fingerprint)
-      sources[id] = { ...metadata, classifierVersion: CLASSIFIER_VERSION, provenance: classified.provenance }
+      sources[id] = { ...metadata, classifierVersion: CLASSIFIER_VERSION, provenance: classified.provenance, ...(blankPrefix ? { blankPrefix } : {}) }
       const nextBlob = typeof blob.text === 'string' ? { ...blob, ...(typeof blob.title === 'string' ? { title: mask(blob.title) } : {}), text: safe } : { ...blob, title: mask(blob.title || ''), messages: blob.messages.map((m, i) => typeof m.text === 'string' ? { ...m, text: mask(blank(m.text, i === metadata.index ? metadata.role : m.role)) } : m) }
       if (JSON.stringify(nextBlob) === JSON.stringify(blob) && title === (metadata.title || '')) continue
       const body = JSON.stringify(nextBlob) + '\n'
@@ -443,6 +466,31 @@ export function activeCoverageGaps(state, job, now = Date.now()) {
   return gaps
 }
 
+// Orca notes that the version 2 relabel blanked in place keep their length,
+// so receipts and offsets stay valid. The source records that blanked span
+// as blankPrefix; it reads as one space and costs one character against the
+// chunk, batch and session budgets. A range never ends inside it. Any other
+// whitespace, such as code indentation, is read and counted as written.
+export function leadingBlank(text) {
+  let n = 0
+  while (n < text.length && text[n] === ' ') n++
+  return n >= 32 ? n : 0
+}
+export function collapseBlanks(text, from = 0, blank = 0) {
+  return from < blank ? ' ' + text.slice(blank - from) : text
+}
+// The end offset of the longest range from `from` with at most `room`
+// visible characters, and that visible size.
+export function visibleEnd(text, from, room, blank = 0) {
+  let i = from
+  let size = 0
+  if (i < blank && room >= 1) { i = blank; size = 1 }
+  const to = Math.min(text.length, i + Math.max(0, room - size))
+  return { to, size: size + to - i }
+}
+// A chunk's budget size; batches made before blank collapsing have none.
+export const chunkSizeOf = chunk => chunk.size ?? chunk.to - chunk.from
+
 function remaining(sources, offsets) {
   const pending = sources.filter(s => (offsets[s.id] || 0) < s.length)
   const oldest = pending.reduce((first, source) => first === null || source.at < first.at ? source : first, null)
@@ -481,7 +529,7 @@ export function prepareCoverage(home, job, { sinceMs = 0, env = process.env, max
     const chunks = []
     let freshIndex = 0
     let oldIndex = 0
-    for (let i = 0; chunks.length < maxChunks || chunks.at(-1).to - chunks.at(-1).from < chunkSize - 1;) {
+    for (let i = 0; chunks.length < maxChunks || chunkSizeOf(chunks.at(-1)) < chunkSize - 1;) {
       const order = i % 2 === 0 ? newest : oldest
       let index = i % 2 === 0 ? freshIndex : oldIndex
       let chosen = null
@@ -494,12 +542,6 @@ export function prepareCoverage(home, job, { sinceMs = 0, env = process.env, max
       else oldIndex = index
       const from = offsets[chosen.id] || 0
       const packed = chunks.at(-1)
-      let used = packed ? packed.to - packed.from : chunkSize
-      // Keep a short message whole when it can fit in a fresh chunk.
-      if (chosen.length - from <= chunkSize && chosen.length - from > chunkSize - used) used = chunkSize
-      if (used === chunkSize && chunks.length >= maxChunks) break
-      const room = used < chunkSize - 1 ? chunkSize - used : chunkSize
-      let to = Math.min(chosen.length, from + room)
       let text
       try { text = sourceText(home, chosen).text }
       catch {
@@ -513,12 +555,20 @@ export function prepareCoverage(home, job, { sinceMs = 0, env = process.env, max
         chosen.length = 0
         continue
       }
-      if (to < text.length && /[\uD800-\uDBFF]/.test(text[to - 1])) to--
+      let used = packed ? chunkSizeOf(packed) : chunkSize
+      // Keep a short message whole when it can fit in a fresh chunk.
+      // Looks one character past a fresh chunk, so selection stays linear.
+      const rest = visibleEnd(text, from, chunkSize + 1, chosen.blankPrefix).size
+      if (rest <= chunkSize && rest > chunkSize - used) used = chunkSize
+      if (used === chunkSize && chunks.length >= maxChunks) break
+      const room = used < chunkSize - 1 ? chunkSize - used : chunkSize
+      let { to, size } = visibleEnd(text, from, room, chosen.blankPrefix)
+      if (to < text.length && /[\uD800-\uDBFF]/.test(text[to - 1])) { to--; size-- }
       const id = digest(`${job}:${chosen.id}:${from}:${to}`)
-      const range = { id, source: chosen.id, from, to, at: chosen.at, timeBasis: chosen.timeBasis, provenance: chosen.provenance, chat: chosen.chat, reference: chosen.reference }
+      const range = { id, source: chosen.id, from, to, size, at: chosen.at, timeBasis: chosen.timeBasis, provenance: chosen.provenance, chat: chosen.chat, reference: chosen.reference }
       if (packed && used < chunkSize - 1) {
         const parts = [...ranges(packed), range]
-        chunks[chunks.length - 1] = { ...packed, id: digest(JSON.stringify(parts)), ranges: parts, from: 0, to: used + to - from, provenance: parts.every(r => r.provenance === parts[0].provenance) ? parts[0].provenance : 'mixed' }
+        chunks[chunks.length - 1] = { ...packed, id: digest(JSON.stringify(parts)), ranges: parts, from: 0, to: used + size, size: used + size, provenance: parts.every(r => r.provenance === parts[0].provenance) ? parts[0].provenance : 'mixed' }
       } else chunks.push(range)
       offsets[chosen.id] = to
       i++
@@ -546,7 +596,7 @@ export function readCoverageChunk(home, job, batchId, chunkId, env = process.env
   const state = readState(home, env)
   const messages = ranges(chunk).map(range => {
     const source = sourceText(home, state.coverage.sources[range.source])
-    return { ...range, title: source.title, eventAt: source.eventAt, activityAt: source.activityAt, archiveAt: source.archiveAt, text: source.text.slice(range.from, range.to) }
+    return { ...range, title: source.title, eventAt: source.eventAt, activityAt: source.activityAt, archiveAt: source.archiveAt, text: collapseBlanks(source.text.slice(range.from, range.to), range.from, state.coverage.sources[range.source].blankPrefix) }
   })
   return { ...messages[0], ...chunk, batch: batch.id, messages, text: messages.map(m => m.text).join(''), units: 'UTF-16 string offsets' }
 }

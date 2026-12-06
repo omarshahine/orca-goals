@@ -1,5 +1,5 @@
 import { readState } from '../state.mjs'
-import { coverageBatch, consumeCoverageChunk, readCoverageChunk, prepareCoverage } from '../coverage.mjs'
+import { chunkSizeOf, coverageBatch, consumeCoverageChunk, readCoverageChunk, prepareCoverage } from '../coverage.mjs'
 export function coverageTools({ home, env = process.env, session = {} }) {
   session.readChunks ||= new Set()
   return [
@@ -27,7 +27,7 @@ export function coverageTools({ home, env = process.env, session = {} }) {
           if (detached) { session.ownedCoverage ||= new Set(); session.ownedCoverage.add(batch) }
         }
         const current = coverageBatch(home, job, batch, env)
-        const size = current.chunks.reduce((n, c) => n + c.to - c.from, 0)
+        const size = current.chunks.reduce((n, c) => n + chunkSizeOf(c), 0)
         const used = [...session.coverageBatches.entries()].reduce((n, [id, size]) => n + (id === current.id ? 0 : size), 0)
         if (used + (session.workReadChars || 0) + size > 256000) throw new Error('session digest text budget exhausted; continue next run')
         session.coverageBatches.set(current.id, size)
