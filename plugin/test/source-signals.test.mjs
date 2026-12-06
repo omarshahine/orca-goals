@@ -560,7 +560,10 @@ for (const path of ['Orca UI', 'panel']) test(`${path} Run now collects fresh ch
   const bound = bindRun(w, job, { manual: true })
   let forced
   if (path === 'panel') {
-   w.orca.runAutomation = async id => ({ run: (await w.orca.automationRuns(id))[0] })
+   const history = w.orca.automationRuns
+   let dispatched = false
+   w.orca.automationRuns = async id => dispatched ? history(id) : []
+   w.orca.runAutomation = async id => { dispatched = true; return { run: (await history(id))[0] } }
    await runNow({ ...w, job })
    forced = readState(w.home, w.env).health[job].id
   }

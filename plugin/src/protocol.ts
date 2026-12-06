@@ -49,7 +49,7 @@ declare module 'orca' {
     /** Runs one system job now for one bot (Run now bypasses the precheck; the worker writes the digest first). */
     'mind.feed.interact': { input: { bot: string; id?: string; ids?: string[]; event: 'impression' | 'click' | 'helpful' | 'unhelpful'; visible?: boolean }; output: { recorded: boolean } }
     'mind.feed.read': { input: { bot: string; kind?: string; offset?: number }; output: { cards: FeedCard[]; next_offset: number | null; retained: number } }
-    'mind.run': { input: { bot: string; job: 'dream' | 'study' | 'skill-review' }; output: { started: string } }
+    'mind.run': { input: { bot: string; job: 'dream' | 'study' | 'skill-review' }; output: { started: string; warnings?: string[] } }
     /** Pauses or resumes a bot's background mind: disables or enables its orca-goals automations, never deletes them. */
     'mind.pause': { input: { bot: string; paused: boolean }; output: { paused: boolean; automations: number } }
   }
