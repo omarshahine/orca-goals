@@ -383,12 +383,26 @@ export async function setPaused({ bot, orca, paused, env = process.env }) {
   return ours.map((a) => a.id)
 }
 
+// Why Run now found no automation. A goal check-in exists only for an active
+// goal with an item and a check-in schedule; reconcile never creates one
+// otherwise, so "reconcile first" would send the owner in a circle.
+function missingJobReason({ bot, home, job, goal, name, env }) {
+  if (job === CHECKIN_JOB) {
+    const g = listGoals(home, env).find(x => x.slug === goal)
+    if (!g) return `${bot} has no goal ${goal}`
+    if (g.status !== 'active') return `goal ${goal} is ${g.status}; only active goals have check-ins`
+    if (!g.checkin) return `goal ${goal} has no check-in schedule, so it has no check-in to run; agree a schedule with the owner (goal_checkin_schedule) to create one`
+    if (!g.item) return `goal ${goal} has no linked item, so it has no check-in to run`
+  }
+  return `${bot} has no ${name} automation; reconcile first`
+}
+
 export async function runNow({ bot, job, goal = null, orca, env = process.env, onWarning = console.warn }) {
   const home = botHome(bot, env)
   const botId = botIdOf(home)
   const name = job === CHECKIN_JOB ? checkinName(goal) : jobName(job)
   const a = findJob(await orca.listAutomations(), botId, name)[0]
-  if (!a) throw new Error(`${bot} has no ${name} automation; reconcile first`)
+  if (!a) throw new Error(missingJobReason({ bot, home, job, goal, name, env }))
   // Serialize plugin callers across processes before any precheck mutates inputs.
   const token = randomUUID()
   updateState(home, s => {

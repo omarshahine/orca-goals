@@ -292,7 +292,9 @@ export function reconcileJob({ bot, botId, automations, job, spec, applied = {},
     if (args.length) steps.push({ kind: 'edit-automation', id: a.id, job, spec: settingsOf, args: ['automations', 'edit', a.id, ...args] })
   }
   for (const extra of found.slice(1)) steps.push({ kind: 'duplicate-automation', id: extra.id, note: `remove by hand: orca automations remove ${extra.id}` })
-  if ((Object.keys(applied).length || job === CHECKIN_JOB) && !steps.some(step => step.spec) && (applied?.agent !== settingsOf.agent || applied?.model !== settingsOf.model || applied?.effort !== settingsOf.effort)) steps.push({ kind: 'record-job-launch', job, spec: { ...settingsOf, ownerOverride: (settingsOf.model !== requested.model || settingsOf.effort !== requested.effort) || undefined } })
+  // Every job gets a launch record, including upkeep jobs created by a plugin
+  // that recorded none: without one, model health can never prove their model.
+  if (!steps.some(step => step.spec) && (applied?.agent !== settingsOf.agent || applied?.model !== settingsOf.model || applied?.effort !== settingsOf.effort)) steps.push({ kind: 'record-job-launch', job, spec: { ...settingsOf, ownerOverride: (settingsOf.model !== requested.model || settingsOf.effort !== requested.effort) || undefined } })
   return job === CHECKIN_JOB ? steps.map(step => step.spec ? { ...step, settingsKey: launchSettingsKey(job, spec.name) } : step) : steps
 }
 
