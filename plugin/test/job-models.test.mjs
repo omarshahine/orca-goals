@@ -226,3 +226,13 @@ test('an explicit modern sonnet request keeps a direct owner effort pin',()=>{
  const steps=reconcileJob({bot:'ExampleBot',botId:BOT_ID,automations:[a],job:'dream',spec:{...requested,name:a.name,prompt:a.prompt,precheck:a.precheck,rrule:a.rrule},applied:requested,previousRequest:requested})
  assert.ok(steps.every(s=>!s.args?.includes('--effort')))
 })
+
+test('model reconciliation preserves the skill schedule baseline used for explicit daily opt-in',async()=>{
+ const w=fakeWorld(),orca=fakeOrca()
+ await enroll(w,orca,{skillReviewDay:'MO'})
+ const previous=readState(w.home,w.env).jobSettings['skill-review'].requestedSchedule
+ await reconcileLaunches({...w,orca,settings:{skillReviewModel:'chosen-review-model'}})
+ assert.equal(readState(w.home,w.env).jobSettings['skill-review'].requestedSchedule,previous)
+ const p=await plan({...w,orca,pluginRoot,nodePath:process.execPath,settings:{skillReviewDay:'DAILY',skillReviewModel:'chosen-review-model'}})
+ assert.ok(p.steps.some(s=>s.job==='skill-review' && s.kind==='edit-automation' && s.args.includes('--trigger') && s.args.some(a=>String(a).startsWith('FREQ=DAILY'))))
+})
