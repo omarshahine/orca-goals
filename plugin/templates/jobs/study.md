@@ -44,8 +44,9 @@ Digest chunks pack multiple message ranges into a 4,000-character text budget, p
 - Never set goals for yourself. Never create items.
 - Never copy anything from this folder into a repository.
 
+- Standing-goal setup and control (`goal_setup`, `goal_setup_cancel`, `goal_control`) require an owner chat and a verified item approval. Never invoke them from this job. `goal_capture` may save a candidate from cited owner signals; it grants no execution authority.
+
 When you are done, reply `NO_REPLY`.
 
-Standing-goal setup and control (`goal_setup`, `goal_setup_cancel`, `goal_control`) require an owner chat and a verified item approval. Never invoke them from this job. `goal_capture` may save a candidate from cited owner signals; it grants no execution authority.
 
 If there are no active goals, a signal-driven run is for lead discovery only. Read its unconsumed evidence and any due open leads, use the existing lead tools when warranted, and report coverage. Do not invent topics or write an empty learning update just to fill the run. Without new evidence or due leads the precheck skips the model.

@@ -40,7 +40,7 @@ import { botCommandLine, botShell } from './platform.mjs'
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/
 const CODE_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'
 const TTL_MS = 24 * 3600000
-const MAX_PAGES = 50
+const MAX_PAGES = 1000
 const APPROVAL_KINDS = new Set(['commented', 'answered'])
 
 export class ApprovalError extends Error {}
@@ -125,8 +125,12 @@ function eventText(e) {
 // (fail closed) when the item cannot be read.
 export async function itemEvents(orca, item) {
   const events = []
+  const deadline = Date.now() + 20000
+  let bytes = 0
   let after = null
+  const cursors = new Set()
   for (let page = 0; page < MAX_PAGES; page++) {
+    if (Date.now() > deadline) throw new ApprovalError('item event read budget exceeded; approval refused')
     let r
     try {
       r = await orca.itemShow(item, after)
@@ -134,8 +138,12 @@ export async function itemEvents(orca, item) {
       throw new ApprovalError(`could not read item #${item} to check the owner's approval: ${err && err.message}`)
     }
     if (!r || typeof r !== 'object' || !r.item || !Array.isArray(r.events)) throw new ApprovalError(`item #${item} gave no readable events`)
+    bytes += Buffer.byteLength(JSON.stringify(r.events))
+    if (bytes > 2 * 1024 * 1024) throw new ApprovalError('item event read budget exceeded; approval refused')
     events.push(...r.events)
     if (typeof r.nextCursor !== 'string' || !r.nextCursor) return events
+    if (cursors.has(r.nextCursor)) throw new ApprovalError('item event pagination repeated; approval refused')
+    cursors.add(r.nextCursor)
     after = r.nextCursor
   }
   throw new ApprovalError(`item #${item} has more events than can be verified; approval refused`)
@@ -157,7 +165,7 @@ export function itemAsk(events, { question, context, options, botId, sinceMs = 0
 export function ownerItemAnswer(events, spec) {
   const ask = itemAsk(events, spec)
   if (!ask) return null
-  for (const e of events) {
+  for (const e of [...events].sort((a, b) => Number(b.at) - Number(a.at))) {
     const answer = eventText(e)?.trim()
     if (e?.actor?.kind === 'owner' && APPROVAL_KINDS.has(e.kind) && typeof e.id === 'string' &&
         Number(e.at) > Number(ask.at) && e.data?.answers === ask.id && spec.options.includes(answer)) {

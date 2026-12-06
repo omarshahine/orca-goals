@@ -29,6 +29,63 @@ function world() {
   return { ...w, chat, orca, github, tools, writes, comments, setTime: value => { now = new Date(value) }, setAccount: value => { account = value }, afterWrite: fn => { afterWrite = fn } }
 }
 const config = (kind = 'github.issue_comment') => ({ slug: 'fixture', kind, repository: 'example/project', issues: [12], account: 'fixture-owner', labels: kind === 'github.issue_add_labels' ? ['triaged'] : [], expires_at: '2026-12-12T10:00:00Z', max_actions: 5 })
+
+test('reauthorization reports an exhausted grant and explains label metadata writes', async () => {
+  const w = world(); const t = w.tools(); const approved = await grant(w, t)
+  updateState(w.home, s => ({ ...s, actionGrants: { ...s.actionGrants, [approved.grant.id]: { ...approved.grant, used: approved.grant.max_actions } } }), w.env)
+  await assert.rejects(t.goal_action_authorize(config()), /exhausted.*new expiry/)
+  const labelRequest = await t.goal_action_authorize(config('github.issue_add_labels'))
+  assert.match(labelRequest.context, /create approved labels.*repository label metadata/)
+})
+
+test('failed evidence blocks advancement after its terminal action is pruned', async () => {
+  const w = world(); const t = w.tools(); const approved = await grant(w, t); const args = await action(t, approved.grant.id)
+  const request = w.github.request
+  w.github.request = async (...call) => { if (call[0] === 'POST') throw Object.assign(new Error('rejected'), { status: 404, definitive: true }); return request(...call) }
+  const failed = await t.goal_action_execute(args)
+  // 128 newer unresolved entries force the old terminal receipt out of the index.
+  updateState(w.home, s => ({ ...s, actions: { ...s.actions, ...Object.fromEntries(Array.from({ length: 128 }, (_, n) => [n.toString(16).padStart(64, '0'), { status: 'uncertain', slug: 'other-goal', signature: 'fixture' }])) } }), w.env)
+  await t.goal_action_recover({ action_id: failed.id })
+  assert.equal(readState(w.home, w.env).actions[failed.id], undefined)
+  assert.throws(() => t.goal_checkin_advance({ slug: 'fixture', status: 'advanced', checkpoint: 'Incorrect success', run_id: args.run_id, expected_revision: args.expected_revision }), /failed action/)
+  updateState(w.home, s => ({ ...s, goals: { ...s.goals, fixture: { ...s.goals.fixture, checkinSnapshots: { ...s.goals.fixture.checkinSnapshots, shadow: { ...s.goals.fixture.checkinSnapshots[args.run_id] } } } } }), w.env)
+  assert.equal(t.goal_checkin_advance({ slug: 'fixture', status: 'blocked', reason: 'Provider refused', next_step: 'Correct the scope', run_id: args.run_id, expected_revision: args.expected_revision }).status, 'blocked')
+  await t.goal_action_recover({ action_id: failed.id })
+  assert.deepEqual(readState(w.home, w.env).goals.fixture.failedActionCadences, [])
+})
+
+test('comment recovery bounds history by the intent time and preserves uncertainty on incomplete reads', async () => {
+  const w = world(); const t = w.tools(); const approved = await grant(w, t); const args = await action(t, approved.grant.id)
+  const request = w.github.request
+  w.github.request = async (...call) => { const result = await request(...call); if (call[0] === 'POST') throw new Error('lost response'); return result }
+  const uncertain = await t.goal_action_execute(args)
+  let recoveryPath
+  w.github.request = async (...call) => { if (call[1].includes('/comments')) { recoveryPath = call[1]; throw new Error('response budget exceeded') }; return request(...call) }
+  await assert.rejects(t.goal_action_recover({ action_id: uncertain.id }), /budget/)
+  assert.equal(new URL(recoveryPath, 'https://api.github.com').searchParams.get('since'), new Date(Date.parse(uncertain.at) - 10 * 60000).toISOString())
+  assert.equal(readState(w.home, w.env).actions[uncertain.id].status, 'uncertain')
+  w.github.request = request
+  assert.equal((await t.goal_action_recover({ action_id: uncertain.id })).status, 'confirmed')
+  assert.equal(w.writes.length, 1)
+})
+test('comment recovery tolerates a fast host clock and duplicate provider rows without another write', async () => {
+  const w = world(); const t = w.tools(); const approved = await grant(w, t); const args = await action(t, approved.grant.id)
+  const request = w.github.request
+  w.github.request = async (...call) => { const result = await request(...call); if (call[0] === 'POST') throw new Error('lost response'); return result }
+  const uncertain = await t.goal_action_execute(args)
+  const serverTime = new Date(Date.parse(uncertain.at) - 5 * 60000).toISOString()
+  w.comments[0].updated_at = serverTime
+  w.github.request = async (...call) => {
+    if (call[1].includes('/comments')) {
+      const since = new URL(call[1], 'https://api.github.com').searchParams.get('since')
+      return w.comments.filter(c => c.updated_at >= since).flatMap(c => [c, c])
+    }
+    return request(...call)
+  }
+  assert.equal((await t.goal_action_recover({ action_id: uncertain.id })).status, 'confirmed')
+  assert.equal((await t.goal_action_recover({ action_id: uncertain.id })).status, 'confirmed')
+  assert.equal(w.writes.length, 1)
+})
 async function grant(w, t, kind, overrides = {}) {
   const c = { ...config(kind), ...overrides }
   const first = await t.goal_action_authorize(c)
