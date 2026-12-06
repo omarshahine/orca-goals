@@ -243,3 +243,41 @@ test('ok report cannot hide omitted required writes; explicit no-change can fini
   assert.ok(result.report)
   assert.equal(jobHealth(w.home, 'dream', null, w.env).status, 'no_change')
 })
+
+
+test('a missing automation does not disable history for other jobs', async () => {
+  const cli = createOrca(async args => ({ code: args[3] === 'missing' ? 1 : 0, stdout: JSON.stringify(args[3] === 'missing' ? { ok: false, error: { code: 'not_found', message: 'Automation not found' } } : { ok: true, result: { runs: [{ id: 'visible-run' }] } }) }))
+  await assert.rejects(cli.automationRuns('missing'), { code: 'not_found' })
+  assert.deepEqual(await cli.automationRuns('existing'), [{ id: 'visible-run' }])
+})
+
+test('report retry counts reset for the next report in the same session', () => {
+  const w = fakeWorld()
+  const tools = Object.fromEntries(allTools(w).map(t => [t.name, t.handler]))
+  assert.throws(() => tools.study_write({}), /goals/)
+  tools.study_write({ goals: [] })
+  tools.run_report({ job: 'study', status: 'blocked', summary: 'Reviewed validation recovery' })
+  assert.equal(readState(w.home, w.env).health.study.retries, 1)
+  tools.run_report({ job: 'study', status: 'blocked', summary: 'Independent next report' })
+  assert.equal(readState(w.home, w.env).health.study.retries, 0)
+})
+
+test('the precheck watchdog records timeout and exits without waiting for a hung CLI', async () => {
+  const { spawn } = await import('node:child_process')
+  const w = fakeWorld()
+  // Speed up only the outer watchdog, retaining the real CLI and entry point.
+  const preload = 'const original = globalThis.setTimeout; globalThis.setTimeout = (fn, ms, ...args) => original(fn, ms === 55000 ? 1 : ms, ...args)'
+  const result = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(preload)}`, join(pluginRoot, 'bin/precheck.mjs'), '--bot', w.bot, '--job', 'dream'], { env: { ...process.env, ...w.env, ORCA_GOALS_ORCA_BIN: process.execPath }, timeout: 5000 })
+    let stdout = ''; let stderr = ''
+    child.stdout.on('data', data => { stdout += data })
+    child.stderr.on('data', data => { stderr += data })
+    child.on('error', reject)
+    child.on('close', code => resolve({ code, stdout, stderr }))
+  })
+  assert.equal(result.code, 1, result.stderr)
+  const output = JSON.parse(result.stdout.trim())
+  assert.equal(output.reason, 'timeout')
+  assert.equal(output.precheck.status, 'timeout')
+  assert.equal(readState(w.home, w.env).health.dream.status, 'timeout')
+})
