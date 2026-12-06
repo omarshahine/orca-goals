@@ -1,3 +1,4 @@
+import { validationError } from '../validation.mjs'
 import { refreshGoalIdeas } from '../idea-lifecycle.mjs'
 // Goal tools (R12 to R16, R30, F3): goal_search, goal_create, goal_link_item,
 // goal_checkin_schedule, goal_checkin_begin, goal_checkin_save_pending, goal_checkin_advance and
@@ -54,19 +55,19 @@ function tokens(s) {
 }
 
 function text(v, name, max = 20000) {
-  if (typeof v !== 'string' || !v.trim()) throw new Error(`${name} is required`)
-  if (v.length > max) throw new Error(`${name} is too long`)
+  if (typeof v !== 'string' || !v.trim()) throw validationError(`${name} is required`)
+  if (v.length > max) throw validationError(`${name} is too long`)
   return v.trim()
 }
 
 function itemNumber(v) {
   const n = typeof v === 'string' && /^\d+$/.test(v) ? Number(v) : v
-  if (!Number.isInteger(n) || n < 1) throw new Error('item must be the Orca item number (a positive integer)')
+  if (!Number.isInteger(n) || n < 1) throw validationError('item must be the Orca item number (a positive integer)')
   return n
 }
 
 function checkSlug(slug) {
-  if (typeof slug !== 'string' || !SLUG.test(slug)) throw new Error('slug must be kebab-case, like learn-swift-concurrency')
+  if (typeof slug !== 'string' || !SLUG.test(slug)) throw validationError('slug must be kebab-case, like learn-swift-concurrency')
   return slug
 }
 
@@ -414,7 +415,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       await requireChat(home, env, { orca: cli(), bot })
       const t = text(title, 'title', 200)
       const s = checkSlug(slug ?? slugify(t))
-      if (!GOAL_KINDS.includes(kind)) throw new Error(`kind must be one of ${GOAL_KINDS.join(', ')}`)
+      if (!GOAL_KINDS.includes(kind)) throw validationError(`kind must be one of ${GOAL_KINDS.join(', ')}`)
       const o = text(outcome, 'outcome', 4000)
       const search = session.lastSearch
       if (!search) throw new Error('call goal_search first: a goal is created only after searching the existing ones')
@@ -680,11 +681,11 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       required: ['slug', 'status'],
     },
     handler: ({ slug, status, checkpoint, inputs, current_state, note, reason, next_step, expected_revision, run_id, no_change = false }) => {
-      if (typeof no_change !== 'boolean') throw new Error('no_change must be boolean')
+      if (typeof no_change !== 'boolean') throw validationError('no_change must be boolean')
       const g = activeGoal(home, slug, env)
       recoverCheckin(home, g.slug, env)
       const bound = run_id === undefined ? bindCheckin(activeGoal(home, slug, env)) : { revision: expected_revision, run_id }
-      if (run_id !== undefined && expected_revision === undefined) throw new Error('run_id requires expected_revision')
+      if (run_id !== undefined && expected_revision === undefined) throw validationError('run_id requires expected_revision')
       const revision = expected_revision ?? bound.revision
       const id = run_id ?? bound.run_id
       const stale = message => {
@@ -692,9 +693,9 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
         if (run_id === undefined) session.checkins.delete(g.slug)
         throw new Error(message)
       }
-      if (!Number.isSafeInteger(revision) || revision < 0) throw new Error('expected_revision must be a nonnegative integer')
-      if (typeof id !== 'string' || !/^[a-f0-9-]{1,80}$/.test(id)) throw new Error('invalid run_id')
-      if (!['advanced', 'blocked'].includes(status)) throw new Error('status must be advanced or blocked')
+      if (!Number.isSafeInteger(revision) || revision < 0) throw validationError('expected_revision must be a nonnegative integer')
+      if (typeof id !== 'string' || !/^[a-f0-9-]{1,80}$/.test(id)) throw validationError('invalid run_id')
+      if (!['advanced', 'blocked'].includes(status)) throw validationError('status must be advanced or blocked')
       const cp = status === 'advanced' ? text(checkpoint, 'checkpoint', 2000) : null
       const cs = status === 'advanced' && typeof current_state === 'string' && current_state.trim() ? text(current_state, 'current_state', 20000) : null
       const ids = status === 'advanced' && Array.isArray(inputs) ? [...new Set(inputs.map(x => text(x, 'input id', 500)))] : []

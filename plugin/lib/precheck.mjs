@@ -191,7 +191,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   if (study && !force && !backfill && activity <= watermark) await reuseResearch(home, env, now, { bot, orca })
   const research = study ? researchDue(home, env, now) : []
   if (study) updateState(home, s => ({ ...s, research: { schema: 1, records: {}, ...s.research, expectedDay: s.research?.enabled === false ? null : (research.length || Object.keys(s.research?.records || {}).length) ? localDate(now) : null } }), env)
-  const dueBlocked = study?.due && state.studyDueChecked?.blocked && state.studyDueChecked.goalFingerprint === study.fingerprint && state.studyDueChecked.fingerprint === study.dueFingerprint
+  const dueBlocked = study?.due && [state.studyDueChecked, ...Object.values(state.healthRuns || {}).map(run => run.inputProgress?.studyDueChecked)].some(checked => checked?.blocked && checked.goalFingerprint === study.fingerprint && checked.fingerprint === study.dueFingerprint)
   const changedGoals = !dueBlocked && study?.goals.length && study.fingerprint !== state.jobInputs?.study
   const dueLeads = study ? Object.values(state.leads || {}).filter(l => l.status === 'open' && (!l.snoozeUntil || l.snoozeUntil <= now.getTime())).map(l => [l.id, l.statement, l.snoozeUntil || null, l.evidence, l.confidence, l.kind, l.confirmIf, l.rejectIf]).sort(([a], [b]) => String(a).localeCompare(String(b))) : []
   const leadFingerprint = dueLeads.length ? createHash('sha256').update(JSON.stringify(dueLeads)).digest('hex') : null

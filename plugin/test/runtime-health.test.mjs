@@ -350,11 +350,11 @@ test('unmatched invocation context cannot borrow a forced shared snapshot', asyn
  const result = tools.run_report({ job: 'study', status: 'ok', no_change: true, summary: context.warning })
  assert.equal(result.status, 'unverified')
  assert.equal(readState(w.home, w.env).health.study.id, precheck.precheck.id)
- assert.equal(readState(w.home, w.env).health.study.status, 'awaiting_report')
+ assert.equal(readState(w.home, w.env).health.study.status, 'unverified')
 })
 
 
-test('legacy reporting refuses ambiguous overlapping baselines without replacing live health', async () => {
+test('legacy reporting ignores abandoned baselines from earlier attempts', async () => {
  const w = fakeWorld()
  mkdirSync(join(w.home, 'goals'), { recursive: true })
  writeFileSync(join(w.home, 'goals/STUDYING.md'), '# First baseline\n')
@@ -362,8 +362,8 @@ test('legacy reporting refuses ambiguous overlapping baselines without replacing
  writeFileSync(join(w.home, 'goals/STUDYING.md'), '# Second baseline\n')
  const current = await trackedPrecheck({ ...w, job: 'study', force: true }, async () => ({ run: true }))
  const tools = Object.fromEntries(allTools(w).map(t => [t.name, t.handler]))
- assert.equal(tools.run_report({ job: 'study', status: 'ok', summary: 'Cannot attribute this report', no_change: true }).status, 'unverified')
- assert.equal(readState(w.home, w.env).health.study.status, 'awaiting_report')
+ assert.notEqual(tools.run_report({ job: 'study', status: 'ok', summary: 'Completed the latest legacy attempt', no_change: true }).status, 'unverified')
+ assert.equal(readState(w.home, w.env).health.study.status, 'no_change')
  assert.equal(readState(w.home, w.env).health.study.id, current.precheck.id)
 })
 
@@ -380,7 +380,8 @@ test('a direct manual invocation prepares one fresh baseline after dispatch visi
  assert.ok(first.precheck_id)
  assert.notEqual(first.precheck_id, scheduled.precheck.id)
  assert.deepEqual(await tools.run_context({ job: 'study' }), first)
- assert.equal(readState(w.home, w.env).health.study.id, first.precheck_id)
+ assert.equal(readState(w.home, w.env).health.study.id, scheduled.precheck.id)
+ assert.equal(readState(w.home, w.env).healthRuns[first.precheck_id].automationRun, 'direct-run')
 })
 
 

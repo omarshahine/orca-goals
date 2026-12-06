@@ -40,11 +40,17 @@ export function artifactSnapshot(home, job, env = process.env) {
   return result
 }
 
+export function runInputs(state, job) {
+  return { activity: state.pendingActivity?.[job], read: state.pendingRead?.[job], jobInputs: state.pendingJobInputs?.[job], studyDue: state.pendingStudyDue, studyLeads: state.pendingStudyLeads, coverageBatch: state.coverage?.jobs?.[job]?.pending }
+}
+
+export const retainHealthRuns = runs => Object.fromEntries(Object.entries(runs).sort(([, a], [, b]) => (Number.isFinite(a.started) ? a.started : 0) - (Number.isFinite(b.started) ? b.started : 0)).slice(-128))
+
 export function recordPrecheck(home, job, goal, facts, env = process.env) {
   const key = healthKey(job, goal)
   updateState(home, s => {
-    const runs = { ...(s.healthRuns || {}), ...(facts.id ? { [facts.id]: { ...facts, key } } : {}) }
-    const healthRuns = Object.fromEntries(Object.entries(runs).sort(([, a], [, b]) => a.started - b.started).slice(-128))
+    const runs = { ...Object.fromEntries(Object.entries(s.healthRuns || {}).map(([id, run]) => [id, run.key === key && run.status === 'awaiting_report' && id !== facts.id && facts.status === 'prechecking' ? { ...run, status: 'superseded' } : run])), ...(facts.id ? { [facts.id]: { ...facts, key, inputs: facts.inputs || runInputs(s, job) } } : {}) }
+    const healthRuns = retainHealthRuns(runs)
     return pruneClosedGoalHealth({ ...s, healthRuns, health: { ...(s.health || {}), [key]: facts } })
   }, env)
   return facts
@@ -67,11 +73,12 @@ export async function trackedPrecheck(opts, run) {
 }
 
 export function completionCheck(home, job, goal, noChange, env = process.env, facts = readState(home, env).health?.[healthKey(job, goal)]) {
-  if (!facts || facts.status !== 'awaiting_report') return false
+  if (!facts || !['awaiting_report', 'superseded'].includes(facts.status)) return false
   const signals = readState(home,env).sourceSignals
-  const deferred=signals?.deferred?.[job]
+  const deferred=facts.sourceSignalDeferred || signals?.deferred?.[job]
   const skipped=deferred?.precheckId===facts.id && deferred?.revision===signals?.revision
-  if (facts.metrics?.sourceSignalDue && signals?.enabled && !skipped && (signals.checked?.[job]?.precheckId !== facts.id || signals.checked?.[job]?.revision !== signals.revision)) throw new Error('run source_signal_collect in this bot turn before reporting source polling complete')
+  const collected=facts.sourceSignalChecked?.precheckId===facts.id && facts.sourceSignalChecked?.revision===signals?.revision
+  if (facts.metrics?.sourceSignalDue && signals?.enabled && !skipped && !collected && (signals.checked?.[job]?.precheckId !== facts.id || signals.checked?.[job]?.revision !== signals.revision)) throw new Error('run source_signal_collect in this bot turn before reporting source polling complete')
   const current = artifactSnapshot(home, job, env)
   // Research coverage is checked separately; its ledger records activity, not a mandatory learning-file rewrite.
   const missing = Object.keys(current).filter(rel => rel !== 'mind/research/ledger' && (current[rel] === null || current[rel] === facts.artifacts?.[rel]))

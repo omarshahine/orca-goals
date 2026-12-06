@@ -1,3 +1,4 @@
+import { readState } from '../state.mjs'
 import { coverageBatch, consumeCoverageChunk, readCoverageChunk, prepareCoverage } from '../coverage.mjs'
 export function coverageTools({ home, env = process.env, session = {} }) {
   session.readChunks ||= new Set()
@@ -21,6 +22,12 @@ export function coverageTools({ home, env = process.env, session = {} }) {
         const used = [...session.coverageBatches.entries()].reduce((n, [id, size]) => n + (id === current.id ? 0 : size), 0)
         if (used + (session.workReadChars || 0) + size > 256000) throw new Error('session digest text budget exhausted; continue next run')
         session.coverageBatches.set(current.id, size)
+        const key = session.reportInputContracts?.get(job)
+        const own = key && (readState(home, env).healthRuns?.[key] || session.reportInputSnapshots?.get(job))
+        if (own && (own.inputs?.coverageBatch === current.id || readState(home, env).coverage?.jobs?.[job]?.pending === current.id)) {
+          session.ownedCoverage ||= new Set()
+          session.ownedCoverage.add(current.id)
+        }
         if (!chunk) return current
         const result = readCoverageChunk(home, job, current.id, chunk, env)
         session.readChunks.add(`${job}:${current.id}:${chunk}`)
@@ -33,7 +40,7 @@ export function coverageTools({ home, env = process.env, session = {} }) {
       inputSchema: { type: 'object', properties: { job: { type: 'string', enum: ['dream', 'study', 'skill-review', 'memory-upkeep', 'relationships', 'ideas'] }, batch: { type: 'string' }, chunk: { type: 'string' } }, required: ['job', 'batch', 'chunk'] },
       handler: ({ job, batch, chunk }) => {
         if (!session.readChunks.has(`${job}:${batch}:${chunk}`)) throw new Error('read this complete chunk with digest_read in this session before consuming it')
-        return consumeCoverageChunk(home, job, batch, chunk, env, session.coverageOwner)
+        return consumeCoverageChunk(home, job, batch, chunk, env, session.coverageOwner, session.ownedCoverage?.has(batch) === true)
       },
     },
   ]

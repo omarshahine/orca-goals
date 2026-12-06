@@ -90,6 +90,12 @@ test('background job templates bind report context before collecting inputs', ()
  for (const job of ['dream', 'study', 'memory-upkeep', 'relationships', 'ideas']) {
   const text = read(`jobs/${job}.md`)
   assert.match(text, /Call `run_context`/)
-  assert.ok(text.indexOf('Call `run_context`') < text.indexOf('Call `digest_read`') || !text.includes('Call `digest_read`'))
+  const context = text.indexOf('Call `run_context`')
+  const sources = text.indexOf('source_signal_collect')
+  const digest = text.indexOf('digest_read')
+  assert.ok(digest >= 0)
+  assert.ok(context < digest, `${job}: context must precede the first digest instruction`)
+  if (['memory-upkeep', 'relationships', 'ideas'].includes(job)) assert.ok(sources >= 0)
+  if (sources >= 0) assert.ok(context < sources, `${job}: context must precede source collection instructions`)
  }
 })

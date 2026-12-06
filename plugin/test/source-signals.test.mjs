@@ -470,3 +470,46 @@ test('missing caller metadata skips app reads, preserves local work and retries 
   assert.doesNotMatch(jobHealth(w.home,'memory-upkeep',null,w.env,later.getTime()).reason,/source collection skipped/i)
  }
 })
+
+
+test('manual run context collects against its isolated snapshot without completing scheduled source health', async () => {
+ const w = world(); w.enable()
+ const job = 'memory-upkeep'
+ const scheduled = await runPrecheck({ ...w, job, now })
+ const tools = Object.fromEntries(allTools({ ...bindRun(w, job, { manual: true }), clock: () => now }).map(t => [t.name, t.handler]))
+ const context = await tools.run_context({ job })
+ assert.notEqual(context.precheck_id, scheduled.precheck.id)
+ const collected = await tools.source_signal_collect({ job })
+ assert.ok(collected.batch)
+ const batch = tools.digest_read({ job })
+ for (const chunk of batch.chunks) { tools.digest_read({ job, batch: batch.id, chunk: chunk.id }); tools.digest_consume({ job, batch: batch.id, chunk: chunk.id }) }
+ const result = tools.run_report({ job, status: 'ok', no_change: true, summary: 'Reviewed manual source input', coverage_batch: batch.id })
+ assert.notEqual(result.status, 'unverified')
+ const state = readState(w.home, w.env)
+ assert.equal(state.health[job].id, scheduled.precheck.id)
+ assert.equal(state.health[job].status, 'awaiting_report')
+ assert.equal(state.healthRuns[context.precheck_id].sourceSignalChecked.precheckId, context.precheck_id)
+ assert.notEqual(state.sourceSignals.checked?.[job]?.precheckId, scheduled.precheck.id)
+})
+
+
+test('a bound manual turn with unavailable history can finish local work with its own source gap', async () => {
+ const w = world(); w.enable()
+ const job = 'memory-upkeep'
+ const scheduled = await runPrecheck({ ...w, job, now })
+ const tools = Object.fromEntries(allTools({ ...bindRun(w, job, { manual: true }), clock: () => now }).map(t => [t.name, t.handler]))
+ const context = await tools.run_context({ job })
+ w.orca.automationRuns = async () => null
+ const collected = await tools.source_signal_collect({ job })
+ assert.equal(collected.skipped, true)
+ assert.equal(w.reads.length, 0)
+ const batch = tools.digest_read({ job })
+ for (const c of batch.chunks) { tools.digest_read({ job, batch: batch.id, chunk: c.id }); tools.digest_consume({ job, batch: batch.id, chunk: c.id }) }
+ const report = tools.run_report({ job, status: 'ok', no_change: true, summary: collected.warning, coverage_batch: batch.id })
+ assert.equal(report.status, 'history_gap')
+ const state = readState(w.home, w.env)
+ assert.equal(state.health[job].id, scheduled.precheck.id)
+ assert.equal(state.health[job].status, 'awaiting_report')
+ assert.equal(state.healthRuns[context.precheck_id].sourceSignalDeferred.precheckId, context.precheck_id)
+ assert.ok(state.healthRuns[context.precheck_id].finished)
+})

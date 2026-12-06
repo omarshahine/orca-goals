@@ -1,3 +1,4 @@
+import { validationError } from './validation.mjs'
 // Read-only goal research has its own queue and receipts, never action checkpoints.
 import { createHash, randomUUID } from 'node:crypto'
 import { readdirSync } from 'node:fs'
@@ -16,7 +17,7 @@ export function researchSources(doc) {
  try {
   const raw = parseDoc(doc).data.research_sources
   const sources = raw == null ? [] : JSON.parse(raw)
-  if (!Array.isArray(sources) || sources.length > 5 || sources.some(s => !s || Object.keys(s).some(k => !['service','resource','account'].includes(k)) || typeof s.service !== 'string' || typeof s.resource !== 'string' || !s.resource || s.resource.length > 500 || /[\r\n\0]/.test(s.resource) || s.account !== undefined && s.account !== null && (typeof s.account !== 'string' || !s.account || s.account.length > 200 || /^[\s-]|[\r\n\0]/.test(s.account)))) throw new Error('invalid scopes')
+  if (!Array.isArray(sources) || sources.length > 5 || sources.some(s => !s || Object.keys(s).some(k => !['service','resource','account'].includes(k)) || typeof s.service !== 'string' || typeof s.resource !== 'string' || !s.resource || s.resource.length > 500 || /[\r\n\0]/.test(s.resource) || s.account !== undefined && s.account !== null && (typeof s.account !== 'string' || !s.account || s.account.length > 200 || /^[\s-]|[\r\n\0]/.test(s.account)))) throw validationError('invalid scopes')
   return { sources, source_error: null }
  } catch { return { sources: [], source_error: 'research_sources must be a JSON array of at most five exact service/resource/account scopes in GOAL.md' } }
 }
@@ -87,8 +88,8 @@ export function recoverResearch(home, env = process.env) {
  }
 }
 export function beginResearch(home, session, limit, env, now, refresh = false) {
- if (typeof refresh !== 'boolean') throw new Error('refresh must be boolean')
- if (!Number.isInteger(limit) || limit < 1 || limit > 5) throw new Error('research batch limit must be 1–5')
+ if (typeof refresh !== 'boolean') throw validationError('refresh must be boolean')
+ if (!Number.isInteger(limit) || limit < 1 || limit > 5) throw validationError('research batch limit must be 1–5')
  recoverResearch(home, env)
  if (ledger(readState(home, env)).enabled === false) return { batch: null, day: localDate(now), goals: [], remaining: 0, reason: 'nightly research is switched off' }
  for (const g of researchGoals(home, env)) {
@@ -118,24 +119,24 @@ export function beginResearch(home, session, limit, env, now, refresh = false) {
  const r = ledger(readState(home, env))
  return { batch: selected.length ? r.batch.id : null, day: localDate(now), goals: selected.map(g => ({ ...g, previous: r.records[g.slug] ? { status: r.records[g.slug].status, day: r.records[g.slug].day, summary: r.records[g.slug].summary, evidence: r.records[g.slug].evidence, brief: r.records[g.slug].generatedHash ? briefPath(g.slug) : null, valid_until: r.records[g.slug].valid_until } : null })), remaining: due.length, session_limit: 20 }
 }
-function line(value, name, max = 2000) { if (typeof value !== 'string' || !value.trim() || value.length > max || /[\r\n\0]/.test(value)) throw new Error(`${name} must be one nonempty line (maximum ${max})`); return value.trim() }
+function line(value, name, max = 2000) { if (typeof value !== 'string' || !value.trim() || value.length > max || /[\r\n\0]/.test(value)) throw validationError(`${name} must be one nonempty line (maximum ${max})`); return value.trim() }
 export function writeResearch(home, session, args, env, now) {
  const { batch, slug, status } = args
- if (!['brief','progress','no_change','blocked','deferred'].includes(status)) throw new Error('invalid research outcome')
+ if (!['brief','progress','no_change','blocked','deferred'].includes(status)) throw validationError('invalid research outcome')
  const summary = line(args.summary, 'summary')
  const evidence = args.evidence || []
- if (!Array.isArray(evidence) || evidence.length > 20) throw new Error('research evidence must contain at most 20 citations')
+ if (!Array.isArray(evidence) || evidence.length > 20) throw validationError('research evidence must contain at most 20 citations')
  const cited = evidence.map(e => ({ citation: line(e.citation, 'citation', 500), text: line(e.text, 'evidence') }))
- if (cited.some(e => !/^\[(goal|chat|item|digest|web|source|run):[^\]\r\n]+\]$/.test(e.citation) || e.citation.startsWith('[goal:') && e.citation !== `[goal:${slug}]`)) throw new Error('research evidence needs a source citation; action receipts are not research evidence')
+ if (cited.some(e => !/^\[(goal|chat|item|digest|web|source|run):[^\]\r\n]+\]$/.test(e.citation) || e.citation.startsWith('[goal:') && e.citation !== `[goal:${slug}]`)) throw validationError('research evidence needs a source citation; action receipts are not research evidence')
  const note = args.note === undefined ? null : line(args.note, 'note')
  const question = args.next_question === undefined ? null : line(args.next_question, 'next_question', 1000)
  const brief = args.brief === undefined ? null : args.brief
- if (brief !== null && (typeof brief !== 'string' || !brief.trim() || brief.length > 8000 || brief.includes('\0'))) throw new Error('brief must be bounded Markdown')
- if (status === 'brief' && (!brief || !question || !cited.length) || status === 'progress' && (!note || !cited.length)) throw new Error('a brief/progress outcome needs cited evidence and its required content')
- if (brief !== null && status !== 'brief' || note && !['brief','progress'].includes(status)) throw new Error('briefs and progress notes need their explicit research outcome')
- if (note && !cited.length) throw new Error('notes require cited evidence')
+ if (brief !== null && (typeof brief !== 'string' || !brief.trim() || brief.length > 8000 || brief.includes('\0'))) throw validationError('brief must be bounded Markdown')
+ if (status === 'brief' && (!brief || !question || !cited.length) || status === 'progress' && (!note || !cited.length)) throw validationError('a brief/progress outcome needs cited evidence and its required content')
+ if (brief !== null && status !== 'brief' || note && !['brief','progress'].includes(status)) throw validationError('briefs and progress notes need their explicit research outcome')
+ if (note && !cited.length) throw validationError('notes require cited evidence')
  const until = args.valid_until || localDate(now)
- if (!/^\d{4}-\d{2}-\d{2}$/.test(until) || !Number.isFinite(Date.parse(until)) || new Date(until).toISOString().slice(0,10) !== until || until < localDate(now) || Date.parse(until) > now.getTime() + 7 * 86400000) throw new Error('research validity must be today through seven days ahead')
+ if (!/^\d{4}-\d{2}-\d{2}$/.test(until) || !Number.isFinite(Date.parse(until)) || new Date(until).toISOString().slice(0,10) !== until || until < localDate(now) || Date.parse(until) > now.getTime() + 7 * 86400000) throw validationError('research validity must be today through seven days ahead')
  const signature = researchHash([status, summary, cited, note, question, brief, until]); let id
  updateState(home, s => {
   const r = ledger(s); const b = r.batch

@@ -1,0 +1,140 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { allTools } from '../lib/tools/index.mjs'
+import { runPrecheck } from '../lib/precheck.mjs'
+import { readState, updateState } from '../lib/state.mjs'
+import { recordPrecheck, trackedPrecheck } from '../lib/health.mjs'
+import { fakeWorld, fakeOrca, BOT_ID } from './helpers.mjs'
+const now = new Date('2026-12-05T12:00:00Z')
+function world() {
+ const w = fakeWorld()
+ writeFileSync(join(w.home, 'bot.json'), JSON.stringify({ id: BOT_ID, name: w.bot, agent: 'copilot' }))
+ const chat = { id: 'fixture-chat', title: 'Home', lastActivityAt: now.getTime() - 1000 }
+ const orca = fakeOrca({ chats: [chat], automations: [{ id: 'dream-job', name: 'orca-goals: dream', bot: { botId: BOT_ID } }] })
+ orca.state.reads[chat.id] = { entries: [{ kind: 'message', role: 'user', text: 'Please remember the fixture decision.' }] }
+ const tools = (env = {}, session = {}) => Object.fromEntries(allTools({ ...w, orca, env: { ...w.env, ...env }, session, clock: () => now }).map(t => [t.name, t.handler]))
+ return { ...w, orca, tools }
+}
+function consume(tools, batch) {
+ for (const c of batch.chunks) { tools.digest_read({ job: 'dream', batch: batch.id, chunk: c.id }); tools.digest_consume({ job: 'dream', batch: batch.id, chunk: c.id }) }
+}
+for (const mode of ['missing-session', 'unsupported-history']) test(`warning context still commits consumed input (${mode})`, async () => {
+ const w = world()
+ const first = await runPrecheck({ ...w, job: 'dream', now })
+ w.orca.automationRuns = async () => null
+ const t = w.tools(mode === 'unsupported-history' ? { ORCA_AGENT_SESSION_ID: 'fixture-session' } : {})
+ assert.ok((await t.run_context({ job: 'dream' })).warning)
+ const batch = t.digest_read({ job: 'dream' }); assert.ok(batch.chunks.length)
+ consume(t, batch)
+ const result = t.run_report({ job: 'dream', status: 'ok', no_change: true, coverage_batch: batch.id, summary: 'Processed local input with the context warning' })
+ assert.equal(result.status, 'unverified')
+ const state = readState(w.home, w.env)
+ assert.equal(state.watermarks.dream, first.pending)
+ assert.equal(state.pendingActivity.dream, undefined)
+ assert.equal(state.coverage.batches[batch.id].finished, true)
+ assert.ok(Object.values(state.coverage.jobs.dream.offsets).some(n => n > 0))
+ assert.equal(state.health.dream.status, 'unverified')
+ assert.ok(state.health.dream.finished)
+ assert.equal((await runPrecheck({ ...w, job: 'dream', now: new Date(now.getTime() + 1000) })).run, false)
+})
+test('a superseded bound report commits its own coverage and watermark without claiming newer inputs', async () => {
+ const w = world()
+ const first = await runPrecheck({ ...w, job: 'dream', now })
+ w.orca.automationRuns = async () => [{ id: 'scheduled-run', automationId: 'dream-job', trigger: 'scheduled', status: 'running', chatSessionId: 'scheduled-session', precheckResult: { stdout: JSON.stringify({ precheck: first.precheck }) } }]
+ const t = w.tools({ ORCA_AGENT_SESSION_ID: 'scheduled-session' })
+ await t.run_context({ job: 'dream' })
+ const batch = t.digest_read({ job: 'dream' }); consume(t, batch)
+ const later = await runPrecheck({ ...w, job: 'dream', now: new Date(now.getTime() + 1000), force: true })
+ updateState(w.home, s => ({ ...s, pendingActivity: { ...s.pendingActivity, dream: first.pending + 10000 } }), w.env)
+ t.run_report({ job: 'dream', status: 'ok', no_change: true, coverage_batch: batch.id, summary: 'Completed the scheduled input' })
+ const state = readState(w.home, w.env)
+ assert.equal(state.coverage.batches[batch.id].finished, true)
+ assert.ok(Object.values(state.coverage.jobs.dream.offsets).some(n => n > 0))
+ assert.equal(state.watermarks.dream, first.pending)
+ assert.equal(state.pendingActivity.dream, first.pending + 10000)
+ assert.equal(state.health.dream.id, later.precheck.id)
+ assert.equal(state.health.dream.status, 'awaiting_report')
+})
+test('direct manual context leaves a concurrent scheduled health and coverage untouched', async () => {
+ const w = world()
+ const first = await runPrecheck({ ...w, job: 'dream', now })
+ const before = readState(w.home, w.env)
+ w.orca.automationRuns = async () => [{ id: 'direct-run', automationId: 'dream-job', trigger: 'manual', status: 'running', chatSessionId: 'manual-session' }]
+ const context = await w.tools({ ORCA_AGENT_SESSION_ID: 'manual-session' }).run_context({ job: 'dream' })
+ assert.ok(context.precheck_id)
+ assert.notEqual(context.precheck_id, first.precheck.id)
+ const after = readState(w.home, w.env)
+ assert.deepEqual(after.health, before.health)
+ assert.deepEqual(after.coverage, before.coverage)
+ assert.deepEqual(after.pendingActivity, before.pendingActivity)
+})
+test('abandoned ledger entries do not poison a later legacy report', async () => {
+ const w = world()
+ mkdirSync(join(w.home, 'goals'), { recursive: true })
+ writeFileSync(join(w.home, 'goals/STUDYING.md'), '# Old baseline\n')
+ await trackedPrecheck({ ...w, job: 'study' }, async () => ({ run: true }))
+ writeFileSync(join(w.home, 'goals/STUDYING.md'), '# Current baseline\n')
+ const latest = await trackedPrecheck({ ...w, job: 'study' }, async () => ({ run: true }))
+ const result = w.tools().run_report({ job: 'study', status: 'ok', no_change: true, summary: 'Finished the current legacy attempt' })
+ assert.notEqual(result.status, 'unverified')
+ assert.equal(readState(w.home, w.env).health.study.id, latest.precheck.id)
+ assert.ok(readState(w.home, w.env).health.study.finished)
+})
+test('pruning discards missing-start entries before valid recent run records', () => {
+ const w = world()
+ updateState(w.home, s => ({ ...s, healthRuns: { ...Object.fromEntries(Array.from({ length: 128 }, (_, n) => [`run-${n}`, { started: n + 1 }])), partial: { automationRun: 'missing-entry' } } }), w.env)
+ recordPrecheck(w.home, 'dream', null, { id: 'current', started: 1000, status: 'awaiting_report' }, w.env)
+ const rows = readState(w.home, w.env).healthRuns
+ assert.equal(rows.partial, undefined)
+ assert.equal(Object.keys(rows).length, 128)
+ assert.ok(rows.current)
+})
+for (const kind of ['length', 'date', 'enum']) test(`corrected argument validation clears failure (${kind})`, () => {
+ const w = world()
+ mkdirSync(join(w.home, 'goals/learn'), { recursive: true })
+ writeFileSync(join(w.home, 'goals/learn/GOAL.md'), '---\ntitle: Fixture learning\nkind: learning\n---\n# Learn\n')
+ updateState(w.home, s => ({ ...s, goals: { learn: { status: 'active', kind: 'learning', files: true, title: 'Fixture learning', item: 1 } } }), w.env)
+ const session = {}; const t = w.tools({}, session)
+ const valid = { slug: 'learn', revision: 0, topic: 'Fixture', band: 'learning', last_evidence: 'An observation [chat:fixture 2026-12-04]', next_review: '2026-12-06', prompts: ['First?', 'Second?'] }
+ const invalid = { ...valid, ...(kind === 'length' ? { topic: 'x'.repeat(201) } : kind === 'date' ? { next_review: '2026-12-01' } : { band: 'invalid-band' }) }
+ assert.throws(() => t.topic_upsert(invalid))
+ assert.equal(session.toolErrors, 1)
+ t.topic_upsert(valid)
+ assert.equal(session.toolErrors, 0)
+})
+
+
+test('superseded Study keeps its own blocked-read acknowledgement and due checkpoint', async () => {
+ const w = world()
+ mkdirSync(join(w.home, 'goals/learn'), { recursive: true })
+ writeFileSync(join(w.home, 'goals/learn/GOAL.md'), '---\ntitle: Fixture learning\nkind: learning\n---\n# Learn\n')
+ writeFileSync(join(w.home, 'goals/STUDYING.md'), '# Studying\n\n## Fixture learning (`goals/learn`)\n\n### Topic\n\n- Mastery: learning\n- Last evidence: Observation [chat:fixture]\n- Next review: 2026-12-01\n- Retrieval prompts:\n  1. First?\n  2. Second?\n')
+ const first = await runPrecheck({ ...w, job: 'study', now })
+ w.orca.state.automations.push({ id: 'study-job', name: 'orca-goals: study', bot: { botId: BOT_ID } })
+ w.orca.automationRuns = async () => [{ id: 'scheduled-study', automationId: 'study-job', trigger: 'scheduled', status: 'running', chatSessionId: 'study-session', precheckResult: { stdout: JSON.stringify({ precheck: first.precheck }) } }]
+ const t = w.tools({ ORCA_AGENT_SESSION_ID: 'study-session' })
+ await t.run_context({ job: 'study' })
+ const batch = t.digest_read({ job: 'study' }); assert.ok(batch.chunks.length)
+ for (const c of batch.chunks) t.digest_read({ job: 'study', batch: batch.id, chunk: c.id })
+ const second = await runPrecheck({ ...w, job: 'study', now: new Date(now.getTime() + 1000), force: true })
+ t.run_report({ job: 'study', status: 'blocked', coverage_batch: batch.id, summary: 'Read due evidence but need more input' })
+ const state = readState(w.home, w.env)
+ assert.ok(Object.values(state.coverage.jobs.study.offsets).some(n => n > 0))
+ assert.equal(state.healthRuns[first.precheck.id].inputProgress.studyDueChecked.blocked, true)
+ assert.equal(state.health.study.id, second.precheck.id)
+ assert.equal(state.health.study.status, 'awaiting_report')
+})
+
+
+test('a direct manual completion becomes live health when no scheduled run is pending', async () => {
+ const w = world()
+ recordPrecheck(w.home, 'dream', null, { id: 'previous-completion', started: Date.now() - 1000, status: 'ok' }, w.env)
+ w.orca.automationRuns = async () => [{ id: 'direct-run', automationId: 'dream-job', trigger: 'manual', status: 'running', chatSessionId: 'manual-session' }]
+ const t = w.tools({ ORCA_AGENT_SESSION_ID: 'manual-session' })
+ const context = await t.run_context({ job: 'dream' })
+ t.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Completed the direct manual turn' })
+ assert.equal(readState(w.home, w.env).health.dream.id, context.precheck_id)
+ assert.ok(readState(w.home, w.env).health.dream.finished)
+})
