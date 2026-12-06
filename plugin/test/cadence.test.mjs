@@ -470,6 +470,7 @@ test('legacy mutations rebind after another session advances or the owner edits 
   tools.goal_checkin_save_pending({ slug: 'fixture', source_id: 'fixture-input', source: 'fixture', content: 'Saved evidence' })
   finish(w, w.tools())
   writeFileSync(join(w.home, 'goals/fixture/GOAL.md'), '# Updated goal\n')
+  assert.throws(() => tools.goal_checkin_advance({ slug: 'fixture', status: 'advanced', checkpoint: 'Stale legacy result' }), /stale|changed/)
   const result = tools.goal_checkin_advance({ slug: 'fixture', status: 'advanced', checkpoint: 'Rebound legacy result' })
   assert.equal(result.revision, 2)
 })

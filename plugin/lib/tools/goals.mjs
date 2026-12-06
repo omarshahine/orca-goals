@@ -536,12 +536,6 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
 
   session.checkins ||= new Map()
   const bindCheckin = (g, cadence = null) => {
-    const previous = session.checkins.get(g.slug)
-    if (previous) {
-      const rec = goalRecord(readState(home, env), g.slug)
-      const hash = createHash('sha256').update(readText(join(home, 'goals', g.slug, 'GOAL.md'), '') || '').digest('hex')
-      if ((previous.revision !== g.checkpointRevision && rec?.checkinCommit?.id !== previous.run_id) || previous.goalHash !== hash || (!rec?.checkinSnapshots?.[previous.run_id] && rec?.checkinCommit?.id !== previous.run_id)) session.checkins.delete(g.slug)
-    }
     if (!session.checkins.has(g.slug)) {
       const snapshot = { ...(cadence ? { cadence } : {}), revision: g.checkpointRevision, run_id: randomUUID(), goalHash: createHash('sha256').update(readText(join(home, 'goals', g.slug, 'GOAL.md'), '') || '').digest('hex') }
       updateState(home, st => {
@@ -677,6 +671,11 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       if (run_id !== undefined && expected_revision === undefined) throw new Error('run_id requires expected_revision')
       const revision = expected_revision ?? bound.revision
       const id = run_id ?? bound.run_id
+      const stale = message => {
+        // Reject this result first; a later legacy attempt may bind fresh state.
+        if (run_id === undefined) session.checkins.delete(g.slug)
+        throw new Error(message)
+      }
       if (!Number.isSafeInteger(revision) || revision < 0) throw new Error('expected_revision must be a nonnegative integer')
       if (typeof id !== 'string' || !/^[a-f0-9-]{1,80}$/.test(id)) throw new Error('invalid run_id')
       if (!['advanced', 'blocked'].includes(status)) throw new Error('status must be advanced or blocked')
@@ -707,13 +706,13 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
           return st
         }
         const snapshot = rec.checkinSnapshots?.[id]
-        if (!snapshot || snapshot.revision !== revision) throw new Error('stale check-in snapshot; begin again')
+        if (!snapshot || snapshot.revision !== revision) stale('stale check-in snapshot; begin again')
         expectedGoalHash = snapshot.goalHash
-        if (createHash('sha256').update(readText(join(home, 'goals', g.slug, 'GOAL.md'), '') || '').digest('hex') !== expectedGoalHash) throw new Error('GOAL.md changed during check-in; begin again')
-        if ((rec.checkpointRevision || 0) !== revision) throw new Error('stale check-in revision; begin again before reviewing inputs')
+        if (createHash('sha256').update(readText(join(home, 'goals', g.slug, 'GOAL.md'), '') || '').digest('hex') !== expectedGoalHash) stale('GOAL.md changed during check-in; begin again')
+        if ((rec.checkpointRevision || 0) !== revision) stale('stale check-in revision; begin again before reviewing inputs')
         if (rec.checkinCommit && !rec.checkinCommit.complete) throw new Error('recover the previous check-in before committing another result')
         const occurrence = snapshot.cadence
-        if (occurrence && !occurrence.manual && occurrence.scope !== JSON.stringify([rec.checkin, rec.cadenceRevision || 0])) throw new Error('stale cadence; begin again')
+        if (occurrence && !occurrence.manual && occurrence.scope !== JSON.stringify([rec.checkin, rec.cadenceRevision || 0])) stale('stale cadence; begin again')
         if (cadenceCompleted(rec, occurrence)) throw new Error('stale cadence: this occurrence already has a result')
         if (status === 'advanced' && snapshot.cadence && Object.values(st.actions || {}).some(a => a.slug === g.slug && a.cadence_key === snapshot.cadence.key && ['uncertain', 'failed'].includes(a.status))) throw new Error('recover or owner-abandon uncertain actions, or report this cadence blocked after a failed action, before advancing the checkpoint')
         const unsaved = ids.filter(input => inputState(home, g.slug, input) === 'unsaved')
@@ -741,7 +740,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
         return withGoal(st, g.slug, next)
       }, env, { ...stateHooks, beforeCommit: attempt => {
         stateHooks.beforeCommit?.(attempt)
-        if (expectedGoalHash && createHash('sha256').update(readText(join(home, 'goals', g.slug, 'GOAL.md'), '') || '').digest('hex') !== expectedGoalHash) throw new Error('GOAL.md changed during check-in; begin again')
+        if (expectedGoalHash && createHash('sha256').update(readText(join(home, 'goals', g.slug, 'GOAL.md'), '') || '').digest('hex') !== expectedGoalHash) stale('GOAL.md changed during check-in; begin again')
       } })
       recoverCheckin(home, g.slug, env)
       session.checkins.delete(g.slug)
