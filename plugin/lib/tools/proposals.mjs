@@ -187,7 +187,7 @@ export function proposalStatus(home, ref, state) {
   const file = fileStatus(home, ref)
   if (!rec && !file) return null
   if (rec) return { ...rec, status: rec.status, date: rec.date ?? file?.date ?? null, decided: rec.decided ?? null, owner_words: rec.owner_words ?? null, rev: rec.rev || 0 }
-  return { status: file.status || 'proposed', date: file.date ?? null, decided: file.decided ?? null, owner_words: file.owner_words ?? null, rev: 0 }
+  return { status: file.status || 'proposed', date: file.date ?? null, decided: file.decided ?? null, owner_words: file.owner_words ?? null, rev: Number(file.rev) || 0 }
 }
 
 function renderSkillProposal({ name, desc, meta, lines, live, bot }) {
