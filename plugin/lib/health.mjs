@@ -150,9 +150,13 @@ function warningHealth(home, key, run, env, now) {
 function runHealth(home, key, run, env, now) {
   const state = readState(home, env)
   const facts = state.health?.[key] || null
-  const dispatchTime = run?.startedAt ?? run?.createdAt
+  const dispatchTime = run?.precheckResult?.completedAt ?? run?.startedAt ?? run?.createdAt
   const dispatchAt = typeof dispatchTime === 'number' ? dispatchTime : Date.parse(dispatchTime) || 0
-  if (run?.status === 'dispatch_failed' && (!facts || dispatchAt >= facts.started)) {
+  let dispatchPrecheck = null
+  if (run?.status === 'dispatch_failed') {
+    try { dispatchPrecheck = JSON.parse(run.precheckResult?.stdout?.trim().split('\n').at(-1)).precheck?.id } catch {}
+  }
+  if (run?.status === 'dispatch_failed' && (!facts || dispatchAt >= facts.started || dispatchPrecheck && dispatchPrecheck === facts.id)) {
     const error = typeof run.error === 'string' ? run.error : run.error?.message || 'Automation dispatch failed; check the agentModels setting against the agent’s available models'
     const failed = { started: dispatchAt, finished: dispatchAt, status: 'failed_run', reason: error, dispatchFailed: true }
     if (facts?.status !== failed.status || facts?.started !== dispatchAt || facts?.reason !== error) updateState(home, s => ({ ...s, health: { ...s.health, [key]: failed } }), env)

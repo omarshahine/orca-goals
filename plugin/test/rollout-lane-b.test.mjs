@@ -47,6 +47,8 @@ test('enrollment help exits cleanly and preview names jobs and record values (14
 test('dispatch failures persist health and show provider errors without precheck evidence (5)', async () => {
   const w = await enrolled('copilot', { agentModels: 'copilot=custom-model' })
   const error = 'Invalid modelId custom-model: not one of this session models'
+  updateState(w.home, s => ({ ...s, health: { 'memory-upkeep': { id: 'attempt', started: 2010, status: 'awaiting_report' } } }), w.env)
+  assert.equal(jobHealth(w.home, 'memory-upkeep', { status: 'dispatch_failed', startedAt: 2000, error, precheckResult: { stdout: JSON.stringify({ precheck: { id: 'attempt' } }) } }, w.env).status, 'failed_run')
   w.orca.automationRuns = async () => [{ status: 'dispatch_failed', createdAt: 2000, error }]
   const { host, requests } = fakeHost({ bots: w.bot, agentModels: 'copilot=custom-model' })
   activate(host, { cli: w.orca, env: w.env }); deactivate()
