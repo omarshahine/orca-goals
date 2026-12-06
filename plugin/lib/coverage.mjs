@@ -21,8 +21,8 @@ export function provenance(message, session) {
   if (session.automationPrompt && text === session.automationPrompt.trim()) return 'automation-prompt'
   if (/^Run the (dream|study|skill-review|goal-checkin|inbox-delivery|memory-upkeep|relationships|ideas) job: read and follow mind\/jobs\/\1\.md\.$/.test(text)) return 'automation-prompt'
   if (session.title?.startsWith(JOB_PREFIX) && /^Run the (?:dream|study|skill-review|goal-checkin|inbox-delivery|memory-upkeep|relationships|ideas) job\.?$/.test(text)) return 'automation-prompt'
-  if (/^\s*(?:<system-reminder>|<environment_context>|# AGENTS\.md instructions for |You are working inside Orca, a multi-agent IDE)/.test(text)) return 'system-context'
-  if (/^\s*(?:──── From:[^\n]*────(?:\r?\n|$)|\[Agent mail\.|<agent_notification\b|<teammate-message\b)/.test(text)) return 'agent-mail'
+  if (/^<(system-reminder|environment_context)>[\s\S]*<\/\1>$/.test(text) || /^# AGENTS\.md instructions for [^\n]+\r?\n\s*<INSTRUCTIONS>[\s\S]*<\/INSTRUCTIONS>$/.test(text) || /^You are working inside Orca, a multi-agent IDE\. You are a dispatched worker\.\r?\nYour coordinator's Orca session ID is:/.test(text)) return 'system-context'
+  if (/^──── From:[^\n]*────(?:\r?\n|$)/.test(text) || /^\[Agent mail\. [\s\S]*\]$/.test(text) || /^<(agent_notification|teammate-message)\b[^>]*>[\s\S]*<\/\1>$/.test(text)) return 'agent-mail'
   return message.role === 'user' ? 'human-request' : message.role === 'assistant' ? 'bot-response' : 'unknown-context'
 }
 

@@ -50,7 +50,7 @@ test('round 3: hash-only tokens retain whole emails, URLs, identifiers and words
 
 test('round 3: owner sentences resembling automation headers remain available owner input', () => {
   const w = fakeWorld()
-  const texts = ['Current MEMORY.md needs this correction.', 'Loaded MEMORY.md is missing my preference.', 'Look around: I want a better explanation.', 'Tidy up: keep my existing shortcuts.', 'You have some agent mail that I want to discuss.', 'Repeated MEMORY.md text is confusing me.', 'NO_REPLY is the response I saw.']
+  const texts = ['Current MEMORY.md needs this correction.', 'Loaded MEMORY.md is missing my preference.', 'Look around: I want a better explanation.', 'Tidy up: keep my existing shortcuts.', 'You have some agent mail that I want to discuss.', 'Repeated MEMORY.md text is confusing me.', 'NO_REPLY is the response I saw.', 'You are working inside Orca, a multi-agent IDE; explain this feature.', '<system-reminder>Context</system-reminder> Please explain the result.']
   for (const text of texts) {
     assert.equal(provenance({ role: 'user', text }, {}), 'human-request')
     assert.equal(provenance({ role: 'user', text, provenance: 'human-request' }, {}), 'human-request')
