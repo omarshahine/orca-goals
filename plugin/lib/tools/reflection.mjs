@@ -5,7 +5,7 @@ import { createAtomicExclusiveInHome, readText, writeInHome } from '../files.mjs
 import { collectWork } from '../work.mjs'
 import { localDate } from '../paths.mjs'
 import { readState, updateState } from '../state.mjs'
-import { reflectionHash, writeReflection } from '../reflection.mjs'
+import { reflectionHash, reflectionPath, writeReflection } from '../reflection.mjs'
 import { CITATION, DREAM_SECTIONS, USER_FRAMING, validateDream, validateUser } from './dream.mjs'
 
 const canonical = value => value.normalize('NFKC').trim().replace(/\s+/g, ' ').replace(/\.+$/, '').toLowerCase()
@@ -32,15 +32,15 @@ export function parseReflectionClaim(value, index, today) {
 }
 // Import complete cited Markdown lines before structured rendering. Preserve
 // original wording and all citations; imported speaker identity is unknown.
-function importUserClaims(markdown, entries) {
+function importMarkdownClaims(markdown, entries, fallbackDate = null) {
   let section = DREAM_SECTIONS[0]
   for (const line of (markdown || '').split('\n')) {
     const heading = /^##\s+(.+?)\s*$/.exec(line)
     if (heading && DREAM_SECTIONS.includes(heading[1])) section = heading[1]
     const citations = line.match(new RegExp(CITATION.source, 'g'))
     if (!citations) continue
-    if (citations.length === 1 && citations[0] === '[memory:mind/reflection/user.md]' && /^- \d{4}-\d{2}-\d{2}: Supporting evidence and history\. /.test(line)) continue
-    const sourceDate = /\b\d{4}-\d{2}-\d{2}\b/.exec(line)?.[0]
+    if (citations.length === 1 && /^\[memory:mind\/reflection\/(?:user|dream)\.md\]$/.test(citations[0]) && /^- \d{4}-\d{2}-\d{2}: Supporting evidence and history\. /.test(line)) continue
+    const sourceDate = /\b\d{4}-\d{2}-\d{2}\b/.exec(line)?.[0] || fallbackDate
     // An undated local edit remains protected by the file-merge path. Its
     // complete original is also saved by the pre-replacement archive guard.
     if (!sourceDate) continue
@@ -48,14 +48,15 @@ function importUserClaims(markdown, entries) {
     if (!text || Object.values(entries).some(c => canonical(c.text) === canonical(text))) continue
     const id = reflectionHash(canonical(text)).slice(0, 24)
     if (entries[id]) continue
-    entries[id] = { id, text, date: sourceDate, source: citations[0], speaker: 'unknown (imported Markdown)', kind: 'observation', section, valid_until: null, supersedes: [], evidence: citations.map(source => ({ date: sourceDate, source, speaker: 'unknown (imported Markdown)' })), history: [], legacyLine: line }
+    const until = fallbackDate ? new Date(Date.parse(fallbackDate) + 14 * 86400000).toISOString().slice(0, 10) : null
+    entries[id] = { id, text, date: sourceDate, source: citations[0], speaker: 'unknown (imported Markdown)', kind: 'observation', section, valid_until: until, ...(fallbackDate ? { importedAt: fallbackDate } : {}), supersedes: [], evidence: citations.map(source => ({ date: sourceDate, source, speaker: 'unknown (imported Markdown)' })), history: [], legacyLine: line }
   }
 }
 
 function render(ledger, target, max) {
   const pointer = `- ${ledger.created}: Supporting evidence and history. [memory:mind/reflection/${target}.md]`
   const lines = target === 'user' ? ['# The owner', '', USER_FRAMING[0], '', pointer, ''] : ['# Alignment', '', pointer, '']
-  const claims = Object.values(ledger.claims).filter(c => !c.supersededBy && !c.expiredAt).sort((a, b) => Number(b.kind === 'correction') - Number(a.kind === 'correction') || a.id.localeCompare(b.id))
+  const claims = Object.values(ledger.claims).filter(c => !c.supersededBy && !c.expiredAt).sort((a, b) => Number(b.kind === 'correction') - Number(a.kind === 'correction') || (target === 'dream' ? (b.importedAt || b.date).localeCompare(a.importedAt || a.date) : 0) || a.id.localeCompare(b.id))
   let omitted = 0
   for (const section of DREAM_SECTIONS) {
     lines.push(`## ${section}`, '')
@@ -100,10 +101,14 @@ export function reflectionTools({ home, env = process.env, clock = () => new Dat
         const old = s.reflection?.[target] || { rev: 0, created: today, max_chars: 8000, claims: {} }
         if (expected_revision !== undefined && expected_revision !== old.rev) throw new Error('stale reflection revision; read the current detail and retry')
         const entries = structuredClone(old.claims); delta = { added: [], updated: [], expired: [], archived: [] }
-        const userMarkdown = target === 'user' ? readText(join(home, 'USER.md'), null) : null
-        const importHash = userMarkdown === null ? null : reflectionHash(userMarkdown)
-        if (target === 'user' && importHash !== s.reflectionImports?.user) importUserClaims(userMarkdown, entries)
-        const reflectionImports = target === 'user' ? { ...s.reflectionImports, user: importHash } : s.reflectionImports
+        const markdown = readText(join(home, reflectionPath(target)), null)
+        const importHash = markdown === null ? null : reflectionHash(markdown)
+        if (target === 'dream' && markdown !== null && importHash !== s.reflectionImports?.dream) createAtomicExclusiveInHome(home, `mind/reflection/archive/dream-documents/${importHash}.md`, markdown, env)
+        if (importHash !== s.reflectionImports?.[target]) importMarkdownClaims(markdown, entries, target === 'dream' ? /^<!-- orca-goals: copy of (\d{4}-\d{2}-\d{2})\.md -->\r?\n/.exec(markdown || '')?.[1] || today : null)
+        // Migrate imports created before the bounded Dream projection. Their
+        // complete original lines remain in detail and immutable archives.
+        if (target === 'dream') for (const c of Object.values(entries)) if (c.legacyLine && !c.valid_until) c.valid_until = new Date(Date.parse(c.date) + 14 * 86400000).toISOString().slice(0, 10)
+        const reflectionImports = { ...s.reflectionImports, [target]: importHash }
         const recentArchived = [...(old.recentArchived || [])]
         for (const c of incoming) {
           const contradicted=Object.values(entries).find(x=>x.supersededBy && canonical(x.text)===canonical(c.text))
@@ -150,6 +155,7 @@ export function reflectionTools({ home, env = process.env, clock = () => new Dat
       const rendered = render(ledger, target, ledger.max_chars)
       if (target === 'user') validateUser(rendered.body); else validateDream(rendered.body)
       const result = writeReflection(home, target, rendered.body, env, ledger.rev)
+      if (target === 'dream' && !result.superseded && !result.conflict && result.written) updateState(home, s => s.reflection?.dream?.rev !== ledger.rev ? s : ({ ...s, reflectionImports: { ...s.reflectionImports, dream: reflectionHash(rendered.body) } }), env)
       if (target === 'dream' && !result.conflict && !result.superseded && !result.unchanged) writeInHome(home, `dreams/alignment/${today}.md`, readText(join(home, 'dreams/alignment/latest.md'), ''), env)
       return { ...result, ...(ledger.capacityWarning ? { warning: 'Owner corrections exceed the claim budget; retained in full. Review them with the owner.' } : {}), revision: ledger.rev, delta, omitted: rendered.omitted, detail: `mind/reflection/${target}.md` }
     },

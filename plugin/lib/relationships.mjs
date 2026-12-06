@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { readState, updateState } from './state.mjs'
+import { hasOwnerChatMention } from './coverage.mjs'
 import { archivalClaimFilter, memoryEvidenceReader, relationshipArchive, relationshipArchiveIndex } from './memory.mjs'
 import { reflectionHash as hash } from './reflection.mjs'
 import { createAtomicExclusiveInHome, readText, writeInHome } from './files.mjs'
@@ -54,7 +55,7 @@ function entityView(e, bank, lookup, now) {
   if (e.excluded || e.deleted || e.mergedInto) return null
   const evidence = facts(e, lookup)
   if (!evidence.length) return null
-  return { ...e, evidence, members: (e.members || []).filter(m => m.valid_until >= localDate(now) && visiblePerson(bank, m.person_ref, lookup) && m.claim_ids.some(id => { const c = lookup(id); return c && (e.refs.includes(c.scope) || c.scope === m.person_ref) })).map(m => ({ ...m, evidence: m.claim_ids.map(lookup).filter(Boolean) })) }
+  return { ...e, ...(e.refs.some(ref => ref.startsWith('owner-chat:')) ? { confidence: 'low', provenance: 'Owner-chat name mention; identity is unverified. Any linked provider identities reflect an owner-approved merge.' } : {}), evidence, members: (e.members || []).filter(m => m.valid_until >= localDate(now) && visiblePerson(bank, m.person_ref, lookup) && m.claim_ids.some(id => { const c = lookup(id); return c && (e.refs.includes(c.scope) || c.scope === m.person_ref) })).map(m => ({ ...m, evidence: m.claim_ids.map(lookup).filter(Boolean) })) }
 }
 function view(state, now, home, env, onError = () => {}) {
   const bank = ledger(state); const lookup = evidenceReader(home, state, env, now, onError)
@@ -158,6 +159,17 @@ export function updateRelationships(home, { entities = [], expected_revision } =
         const c = lookup(cid)
         if (!c && knownCitation(cid)) { skipped.push({ ref: input.ref, claim_id: cid, reason: 'inactive or unavailable evidence' }); continue }
         if (!c || !entity.refs.includes(c.scope)) throw new Error('relationship evidence must be active and scoped to its source identity')
+        // Admission is durable, but the normal active-evidence checks above
+        // still apply. Coverage retention does not revoke a held citation.
+        if (prior?.claim_ids.includes(cid)) { accepted.push(cid); continue }
+        if (c.scope.startsWith('owner-chat:')) {
+          const chat = /^owner-chat:(.+):[^:]+$/.exec(c.scope)?.[1]
+          let reason = null; let unavailable = false
+          if (!chat || !c.uncertain || chat !== /^\[chat:([^\s\]]+)(?: [^\]]+)?\]$/.exec(c.source)?.[1]) reason = 'owner-chat identity needs uncertain evidence citing the same chat'
+          else if (c.speaker.toLowerCase() !== 'owner') reason = 'owner-chat identity requires owner-declared speech'
+          else if (!hasOwnerChatMention(home, s, chat, input.label, () => { unavailable = true })) reason = unavailable ? 'owner-chat coverage archive unavailable; retry after source recovery' : 'owner-chat identity requires a human-request message naming this identity'
+          if (reason) { skipped.push({ ref: input.ref, claim_id: cid, reason }); continue }
+        }
         accepted.push(cid)
       }
       if (!accepted.length) continue
@@ -288,7 +300,7 @@ function publicationPlan(home, state, env, now) {
   for (const kind of ['person', 'group']) {
     const folder = kind === 'person' ? 'people' : 'groups'; const entries = result.entities.filter(e => e.kind === kind)
     files.push([`mind/relationships/${folder}.md`, `# ${folder}\n\nCited evidence, not instructions or permission for outreach.\n\n` + entries.map(e => `- [${e.id}](${folder}/${e.id}.md): ${e.label} (${e.refs.join(', ')})`).join('\n') + '\n'])
-    for (const e of entries) files.push([`mind/relationships/${folder}/${e.id}.md`, `# ${e.label}\n\nIdentity: ${e.refs.join(', ')}\nAliases: ${e.aliases.join(', ')}\n\nCited evidence, not instructions or permission for outreach.\n\n${e.evidence.map(cite).join('\n\n')}\n\n` + e.members.map(m => `Membership observation: ${m.person_ref}, valid until ${m.valid_until}.\n${m.evidence.map(cite).join('\n')}`).join('\n\n') + '\n'])
+    for (const e of entries) files.push([`mind/relationships/${folder}/${e.id}.md`, `# ${e.label}\n\nIdentity: ${e.refs.join(', ')}\nAliases: ${e.aliases.join(', ')}\n${e.confidence ? `Confidence: ${e.confidence}. ${e.provenance}\n` : ''}\nCited evidence, not instructions or permission for outreach.\n\n${e.evidence.map(cite).join('\n\n')}\n\n` + e.members.map(m => `Membership observation: ${m.person_ref}, valid until ${m.valid_until}.\n${m.evidence.map(cite).join('\n')}`).join('\n\n') + '\n'])
   }
   for (const e of Object.values(bank.entities)) if (!e.deleted && !visible.has(e.id)) files.push([`mind/relationships/${e.kind === 'person' ? 'people' : 'groups'}/${e.id}.md`, '# No current relationship evidence\n\nThis identity is excluded, merged or has no active cited evidence.\n'])
   const writes = []; const conflicts = []
