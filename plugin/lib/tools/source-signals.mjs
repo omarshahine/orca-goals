@@ -38,8 +38,8 @@ export function sourceSignalTools({ bot, home, session = {}, env = process.env, 
    if (readState(home,env)[settings[job]]?.enabled === false) return {off:true,reads:0}
    const cli=orca || defaultOrca(env)
    const due = precheck?.status === 'awaiting_report' && precheck.metrics?.sourceSignalDue
-   if (c?.enabled && !due && !env.ORCA_AGENT_SESSION_ID) return {skipped:true,reads:0,warning:signalWarning(start)}
-   const invocation=c?.enabled ? await jobInvocation(cli,env,home,job,precheck) : null
+   const skipDiscovery = c?.enabled && !due && !env.ORCA_AGENT_SESSION_ID
+   const invocation = skipDiscovery ? {gap: signalWarning(start) || 'Connected-source collection is not due; local input remains available.'} : c?.enabled ? await jobInvocation(cli,env,home,job,precheck) : null
    if (invocation?.gap) {
     updateState(home,s=>{
      if (!s.sourceSignals?.enabled || s.sourceSignals.revision !== c.revision) return s

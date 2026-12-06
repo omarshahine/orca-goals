@@ -67,7 +67,7 @@ test('a crashed dispatch marker expires so direct manual runs can bind their fal
   const w = fakeWorld()
   const orca = fakeOrca({ automations: [{ id: 'automation', name: 'orca-goals: dream', bot: { botId: BOT_ID } }] })
   writeInHome(w.home, runCorrelationPath('pending:automation'), JSON.stringify({ at: Date.now() - 61000, precheck: 'crashed' }), w.env)
-  orca.automationRuns = async () => [{ id: 'direct', automationId: 'automation', trigger: 'manual', status: 'running', chatSessionId: 'fixture-session' }]
+  orca.automationRuns = async () => [{ id: 'direct', automationId: 'automation', trigger: 'manual', status: 'dispatched', chatSessionId: 'fixture-session' }]
   const result = await tools({ ...w, orca }, {}, { env: { ...w.env, ORCA_AGENT_SESSION_ID: 'fixture-session' } }).run_context({ job: 'dream' })
   assert.ok(result.precheck_id)
   assert.equal(result.warning, undefined)
@@ -86,7 +86,7 @@ test('run context waits for dispatch correlation and recovers an evicted snapsho
   const w = fakeWorld(); const orca = fakeOrca({ automations: [{ id: 'automation', name: 'orca-goals: dream', bot: { botId: BOT_ID } }] })
   const facts = { id: 'panel', key: 'dream', status: 'awaiting_report', started: now.getTime(), metrics: { force: true }, inputs: { activity: 42 } }
   writeInHome(w.home, runCorrelationPath('pending:automation'), JSON.stringify({ precheck: facts.id, at: Date.now() }), w.env)
-  orca.automationRuns = async () => [{ id: 'run', automationId: 'automation', trigger: 'manual', status: 'running', chatSessionId: 'fixture-session' }]
+  orca.automationRuns = async () => [{ id: 'run', automationId: 'automation', trigger: 'manual', status: 'dispatched', chatSessionId: 'fixture-session' }]
   const binding = tools({ ...w, orca }, {}, { env: { ...w.env, ORCA_AGENT_SESSION_ID: 'fixture-session' } }).run_context({ job: 'dream' })
   await new Promise(resolve => setImmediate(resolve))
   writeInHome(w.home, runCorrelationPath('run'), JSON.stringify({ run: 'run', key: 'dream', precheck: facts.id, facts }), w.env)
@@ -110,7 +110,7 @@ test('panel dispatch retains its input facts even if the ledger is evicted durin
   const w = fakeWorld()
   const orca = fakeOrca({ automations: [{ id: 'automation', name: 'orca-goals: dream', bot: { botId: BOT_ID } }] })
   let expected, binding
-  orca.automationRuns = async () => [{ id: 'run', automationId: 'automation', trigger: 'manual', status: 'running', chatSessionId: 'fixture-session' }]
+  orca.automationRuns = async () => [{ id: 'run', automationId: 'automation', trigger: 'manual', status: 'dispatched', chatSessionId: 'fixture-session' }]
   orca.runAutomation = async () => {
     expected = readState(w.home, w.env).health.dream.id
     assert.ok(existsSync(join(w.home, runCorrelationPath('pending:automation'))))
