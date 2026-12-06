@@ -4,7 +4,7 @@ This folder holds the manifest, trusted worker, bot runtime, MCP tools, job temp
 
 Job templates live in `templates/jobs/`: Memory upkeep, Relationships, Ideas, Dream, Study, Skill review, Inbox delivery and Goal check-ins. Enrollment copies the runtime and templates into each bot's `mind/` directory.
 
-Headless scripts live in `scripts/`: `enroll.mjs` previews and applies enrollment, `run-now.mjs` starts a job with the panel's guarded Run now (for inbox-delivery with nothing due it exits 0 with `"result": "nothing_to_deliver"`), and `scrub-digests.mjs` removes an exact value from generated digests (see below).
+Headless scripts live in `scripts/`: `enroll.mjs` previews and applies enrollment, `run-now.mjs` starts a job with the panel's guarded Run now (for inbox-delivery with nothing due it exits 0 with `"result": "nothing_to_deliver"`; for a goal check-in with no job it names the reason, such as no check-in schedule), and `scrub-digests.mjs` removes an exact value from generated digests (see below).
 
 See the [project README](../README.md) for what each job does, install and upgrade steps, settings, privacy and uninstall. See the [design](../docs/design.md) for storage and approval contracts.
 

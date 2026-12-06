@@ -35,7 +35,7 @@ People from different sources stay separate even when names match. No evidence m
 
 ### Ideas
 
-Reads recent chats and earlier decisions. Writes cited Ideas with why now, expected value and an optional goal. Full details are in `mind/ideas/`. Cards appear in the panel's Feed and are delivered as item questions.
+Reads recent chats and earlier decisions. Writes cited Ideas with why now, expected value and an optional goal. Each piece of evidence is a bracketed citation, for example `[chat:<chat id> YYYY-MM-DD]`. The job template, the `idea_write` tool and its error message all show this format. Full details are in `mind/ideas/`. Cards appear in the panel's Feed and are delivered as item questions.
 
 Accept starts a discussion. It does not start an action or a goal. Dismiss keeps the rejection. Not now snoozes the card for seven days. Repeated, rejected and resolved ideas stay quiet. Unanswered Ideas expire after 30 days. Up to three new Ideas for the same goal can share one post, each with its own question. Pausing a goal holds its Ideas, and closing it archives them. `ideas_control` changes the switch and delivery preferences with your approval.
 
@@ -45,7 +45,7 @@ Reads recent chats, cited memory, the current owner portrait and the last reflec
 
 Claims keep citations and dates. Your edits and deletions win. Proposed instruction changes, memory removals and repairs go to your decision inbox. Dreaming never edits core memory or identity files. Unread chat input stays visible as backlog, so a new portrait is not proof that everything was read.
 
-A nightly Dream update builds on the previous reflection instead of replacing it. Carried-over lines keep their citations, fit the size budget (newest first) and drop out after 14 days. Each complete earlier version is archived under `mind/reflection/archive/dream-documents/`.
+A nightly Dream update builds on the previous reflection instead of replacing it. Carried-over lines keep their citations, fit the size budget (newest first) and drop out 14 days after the Dream's date, or after the line's own date when that is later. Each complete earlier version is archived under `mind/reflection/archive/dream-documents/`. This also works on bots that only publish a whole Dream, such as bots upgraded from 1.1.0: each published Dream is added to the store under `mind/reflection/`, and the Markdown is never rewritten.
 
 ### Studying and research
 
@@ -112,7 +112,7 @@ node plugin/scripts/run-now.mjs --bot ExampleBot --job dream
 node plugin/scripts/run-now.mjs --bot ExampleBot --job goal-checkin --goal example-goal
 ```
 
-Enrollment previews the reconcile plan before `--apply`. Any job name works with `--job`. For Inbox delivery with nothing due, Run now exits 0 and prints `"result": "nothing_to_deliver"` instead of failing. Run now uses the panel's forced precheck and refuses an already in-flight job or another preparing plugin request. When history is unavailable on an older build or a history request fails, Run now proceeds with a visible warning that in-flight runs could not be checked. A schedule can still start after that history check; direct Orca automation Run now bypasses this guard.
+Enrollment previews the reconcile plan before `--apply`. Any job name works with `--job`. A goal check-in Run now says why there is nothing to run: the goal has no check-in schedule, is not active, has no linked item or does not exist. For Inbox delivery with nothing due, Run now exits 0 and prints `"result": "nothing_to_deliver"` instead of failing. Run now uses the panel's forced precheck and refuses an already in-flight job or another preparing plugin request. When history is unavailable on an older build or a history request fails, Run now proceeds with a visible warning that in-flight runs could not be checked. A schedule can still start after that history check; direct Orca automation Run now bypasses this guard.
 
 If a manual run cannot read every chat in time, it keeps the chats it has, says which input is unread, and its health shows a history gap. A job launch that fails to dispatch shows as `dispatch_failed` with the error in job health, instead of waiting forever for a report.
 
@@ -212,12 +212,19 @@ What migrated automatically on the first update after upgrading to 1.2.0:
 - Stored scrub rules move from plain SHA-256 to per-home HMAC fingerprints without needing the original values.
 - Older carried-over Dream lines get a 14-day expiry.
 
-What migrates automatically on the first update after upgrading to 1.2.1:
+What migrated automatically on the first update after upgrading to 1.2.1:
 
 - Cached chat labels are reclassified again with the envelope parser. Cached Orca notes, agent mail and routine prompts leave the cache. Cached bot replies to them are relabeled as context and left out of job input.
 - Owner messages that 1.2.0 cached together with Orca's notes have those notes blanked in place, at the same length, so receipts and citations stay valid. The owner's words stay.
 - Upkeep jobs that older versions created without a launch record, and that still run plain `sonnet`, move to the per-job defaults.
 - Each job whose Orca launch matches what orca-goals recorded gets a timestamp for its current agent and model. Model holds use it to decide whether a later successful run proves the model. No job or setting changes.
+
+What migrates automatically on the first update after upgrading to 1.2.2:
+
+- Cached chat labels are reclassified once more. Cached bot replies that end with `NO_REPLY` leave job input. Owner messages, including ones that mention `NO_REPLY`, stay owner input.
+- Report sections from an older version get their own run marker the next time a run writes that day's file. Sections already lost cannot be recovered.
+- The next Dream publish on a bot with no Dream store, such as one upgraded from 1.1.0, adds the current and new Dream to the store and archive.
+- Jobs with no launch record, such as upkeep jobs from older versions, get one from their current launch. No job is edited. A launch that differs from what orca-goals would set is kept as your choice.
 
 ### Moving from a development folder
 
@@ -251,7 +258,7 @@ Per-job `default` means Background model and effort if you set them, otherwise t
 
 ## Troubleshooting
 
-- **Job health** shows quiet skips, unread backlog, history gaps, failed reads, timeouts, failed dispatches, blocked work and missing reports. Reports live under `mind/reports/`, one file per job per day. Each run and continuation adds a section on top, newest first. If you edit the day's file, it is left alone and the next run starts a new `~<n>` file. A run that reads more than one batch keeps verified health.
+- **Job health** shows quiet skips, unread backlog, history gaps, failed reads, timeouts, failed dispatches, blocked work and missing reports. Reports live under `mind/reports/`, one file per job per day. Each run and continuation adds a section on top, newest first. If you edit the day's file, it is left alone and the next run starts a new `~<n>` file. A run that reads more than one batch keeps verified health, including a later batch that writes the Dream or `goals/STUDYING.md`. A report written by an older version keeps its run as its own section, so a later rewrite cannot drop it.
 - **Rejected model:** if the agent rejects an `agentModels` value, health shows the first provider error and activation holds model changes on every job until you correct the value or a later run of any of the bot's jobs dispatches with that model. An error about a different model ID never holds a corrected value. Scheduled changes you approved still apply. Missing jobs, including ones you re-enable from chat, are created after the hold clears.
 - **Quiet skip message:** Orca shows "Precheck exited with code 1" for every quiet skip. Plugin health shows `quiet_skip` for these runs.
 - **Older chats:** for Codex and Copilot bots, the first Dream and Study look back 48 hours and Skill review seven days. To prepare older context, run `node plugin/bin/precheck.mjs --bot ExampleBot --job dream --backfill --since 30d` on the bot's host, then Run now. Claude bots read local transcripts and do not support this flag.
