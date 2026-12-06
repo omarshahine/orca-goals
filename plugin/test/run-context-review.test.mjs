@@ -67,7 +67,8 @@ test('direct manual context leaves a concurrent scheduled health and coverage un
  assert.notEqual(context.precheck_id, first.precheck.id)
  const after = readState(w.home, w.env)
  assert.deepEqual(after.health, before.health)
- assert.deepEqual(after.coverage, before.coverage)
+ assert.equal(after.coverage.jobs.dream.pending, before.coverage.jobs.dream.pending)
+ assert.deepEqual(after.coverage.batches[first.digest.coverage], before.coverage.batches[first.digest.coverage])
  assert.deepEqual(after.pendingActivity, before.pendingActivity)
 })
 test('abandoned ledger entries do not poison a later legacy report', async () => {
@@ -154,7 +155,8 @@ test('a direct manual completion becomes live health when no scheduled run is pe
  w.orca.automationRuns = async () => [{ id: 'direct-run', automationId: 'dream-job', trigger: 'manual', status: 'dispatched', chatSessionId: 'manual-session' }]
  const t = w.tools({ ORCA_AGENT_SESSION_ID: 'manual-session' })
  const context = await t.run_context({ job: 'dream' })
- t.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Completed the direct manual turn' })
+ const batch = t.digest_read({ job: 'dream' }); consume(t, batch)
+ t.run_report({ job: 'dream', status: 'ok', no_change: true, coverage_batch: batch.id, summary: 'Completed the direct manual turn' })
  assert.equal(readState(w.home, w.env).health.dream.id, context.precheck_id)
  assert.ok(readState(w.home, w.env).health.dream.finished)
 })

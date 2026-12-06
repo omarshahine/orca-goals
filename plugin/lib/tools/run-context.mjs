@@ -79,7 +79,7 @@ export function runContextTools({ bot, home, env = process.env, session = {}, or
           }
         }
         const upkeepSetting = { 'memory-upkeep': 'memoryUpkeep', relationships: 'relationshipUpkeep', ideas: 'ideasUpkeep' }[job]
-        if (!id && SIGNAL_JOBS.includes(job) && state.sourceSignals?.enabled && state[upkeepSetting]?.enabled !== false) {
+        if (!id && (['dream', 'study', 'skill-review'].includes(job) || SIGNAL_JOBS.includes(job) && state.sourceSignals?.enabled && state[upkeepSetting]?.enabled !== false)) {
           const fresh = await runPrecheck({ bot, job, home, orca: cli, env, now: clock(), force: true, detached: true })
           if (!fresh.run) throw new Error(`manual source precheck did not run: ${fresh.reason}`)
           id = fresh.precheck.id
@@ -93,6 +93,8 @@ export function runContextTools({ bot, home, env = process.env, session = {}, or
           state = readState(home, env)
         }
         session.sourceSignalManualRun = run.id
+        const batch = state.healthRuns?.[id]?.inputs?.coverageBatch
+        if (batch) { session.selectedCoverage ||= new Map(); session.selectedCoverage.set(job, batch) }
       } else {
         try { id = JSON.parse(run.precheckResult?.stdout?.trim().split('\n').at(-1)).precheck?.id } catch {}
       }

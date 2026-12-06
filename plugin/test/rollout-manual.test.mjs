@@ -1,0 +1,62 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { mkdirSync, writeFileSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { fakeWorld, fakeOrca, BOT_ID } from './helpers.mjs'
+import { claudeProjectDir } from '../lib/paths.mjs'
+import { allTools } from '../lib/tools/index.mjs'
+import { readState, updateState } from '../lib/state.mjs'
+import { jobHealth } from '../lib/health.mjs'
+import { main } from '../scripts/run-now.mjs'
+
+for (const agent of ['claude', 'copilot']) for (const job of ['dream', 'study', 'skill-review']) test(`direct manual ${agent} ${job} collects and closes its own health`, async () => {
+ const w = fakeWorld(), now = new Date()
+ writeFileSync(join(w.home,'bot.json'),JSON.stringify({id:BOT_ID,agent}))
+ const entry = {type:'user',timestamp:now.toISOString(),message:{role:'user',content:'Remember this synthetic project decision.'}}
+ const dir=claudeProjectDir(w.home);mkdirSync(dir,{recursive:true});writeFileSync(join(dir,'fixture.jsonl'),JSON.stringify(entry)+'\n')
+ const orca=fakeOrca({automations:[{id:'job',name:`orca-goals: ${job}`,bot:{botId:BOT_ID}}],chats:[{id:'fixture-chat',lastActivityAt:now.getTime()}]})
+ orca.state.reads['fixture-chat']={entries:[{kind:'message',role:'user',text:entry.message.content}]}
+ const run={id:'manual',automationId:'job',trigger:'manual',status:'dispatched',chatSessionId:'session',startedAt:now.toISOString()}
+ orca.automationRuns=async()=>[run]
+ const t=Object.fromEntries(allTools({...w,orca,env:{...w.env,ORCA_AGENT_SESSION_ID:'session'},clock:()=>now}).map(t=>[t.name,t.handler]))
+ const context=await t.run_context({job});assert.ok(context.precheck_id)
+ const batch=t.digest_read({job});assert.ok(batch.chunks.length)
+ for(const chunk of batch.chunks){t.digest_read({job,batch:batch.id,chunk:chunk.id});t.digest_consume({job,batch:batch.id,chunk:chunk.id})}
+ t.run_report({job,status:'ok',no_change:true,coverage_batch:batch.id,summary:'Reviewed the synthetic input.'})
+ const facts=readState(w.home,w.env).healthRuns[context.precheck_id]
+ assert.ok(facts.finished);assert.notEqual(facts.status,'awaiting_report')
+ // Run-specific health must work even while another scheduled snapshot owns shared health.
+ updateState(w.home,s=>({...s,health:{...s.health,[job]:{id:'scheduled',started:now.getTime()-100,status:'awaiting_report'}}}),w.env)
+ assert.equal(jobHealth(w.home,job,{...run,status:'completed'},w.env).id,context.precheck_id)
+ assert.notEqual(jobHealth(w.home,job,{...run,status:'completed'},w.env).status,'awaiting_report')
+})
+for(const status of ['dispatching','dispatched']) test(`headless Run now refuses ${status} before collecting`,async()=>{
+ const w=fakeWorld(),orca=fakeOrca({automations:[{id:'job',name:'orca-goals: dream',bot:{botId:BOT_ID}}]})
+ orca.automationRuns=async()=>[{id:'active',status}]
+ await assert.rejects(main(['--bot',w.bot,'--job','dream'],{orca,env:w.env}),/already in flight/)
+ assert.equal(readState(w.home,w.env).health?.dream,undefined)
+ assert.deepEqual(readState(w.home,w.env).manualDispatches,{})
+})
+test('headless Run now uses forced precheck and reports the automation',async()=>{
+ const w=fakeWorld(),orca=fakeOrca({automations:[{id:'job',name:'orca-goals: dream',bot:{botId:BOT_ID}}]});let output
+ orca.automationRuns=async()=>[]
+ await main(['--bot',w.bot,'--job','dream'],{orca,env:w.env,output:value=>{output=JSON.parse(value)}})
+ assert.equal(output.started,'job');assert.equal(readState(w.home,w.env).health.dream.metrics.force,true)
+})
+test('Skill review template binds manual inputs before digest reads',()=>{
+ const template=readFileSync(new URL('../templates/jobs/skill-review.md',import.meta.url),'utf8')
+ assert.ok(template.includes('`run_context`'))
+ assert.ok(template.indexOf('`run_context`')<template.indexOf('`digest_read'))
+})
+
+test('completed manual history selects its bound health over stale shared health',()=>{
+ const w=fakeWorld(),started=Date.now()-1000
+ updateState(w.home,s=>({...s,health:{dream:{id:'stale',status:'awaiting_report',started}},healthRuns:{manual:{id:'manual',key:'dream',automationRun:'run',started,finished:started+500,status:'no_change'}}}),w.env)
+ assert.equal(jobHealth(w.home,'dream',{id:'run',status:'completed',startedAt:started},w.env).status,'no_change')
+})
+for(const unsupported of [false,true]) test(`Run now refuses unavailable history (${unsupported})`,async()=>{
+ const w=fakeWorld(),orca=fakeOrca({automations:[{id:'job',name:'orca-goals: dream',bot:{botId:BOT_ID}}]})
+ orca.automationRuns=async()=>{if(unsupported)return null;throw new Error('history unavailable')}
+ await assert.rejects(main(['--bot',w.bot,'--job','dream'],{orca,env:w.env}),/history/)
+ assert.equal(readState(w.home,w.env).health?.dream,undefined)
+})
