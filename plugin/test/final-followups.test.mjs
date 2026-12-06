@@ -34,7 +34,7 @@ test('state binding survives an unavailable independent correlation receipt', as
  const w = fakeWorld(); const orca = fakeOrca({ automations: [automation] }); const rename = fsOps.rename
  let context,expected
  w.env.ORCA_AGENT_SESSION_ID='fixture-session'
- orca.automationRuns=async()=>[{id:'fixture-run',automationId:automation.id,trigger:'manual',status:'dispatched',chatSessionId:'fixture-session'}]
+ orca.automationRuns=async()=>expected ? [{id:'fixture-run',automationId:automation.id,trigger:'manual',status:'dispatched',chatSessionId:'fixture-session'}] : []
  orca.runAutomation = async () => {
   expected=readState(w.home,w.env).health.dream.id
   context=tools({...w,orca}).run_context({job:'dream'})
@@ -48,19 +48,16 @@ test('state binding survives an unavailable independent correlation receipt', as
  assert.equal(Object.values(readState(w.home,w.env).healthRuns).find(r => r.automationRun === 'fixture-run').key, 'dream')
 })
 
-test('overlapping dispatches keep separate live pending markers', async () => {
- const w = fakeWorld(); const orca = fakeOrca({ automations: [automation] }); const releases = []
- orca.runAutomation = () => new Promise(resolve => releases.push(resolve))
+test('overlapping plugin dispatches refuse a second precheck and dispatch', async () => {
+ const w = fakeWorld(); const orca = fakeOrca({ automations: [automation] }); let release
+ orca.runAutomation = () => new Promise(resolve => { release = resolve })
  const first = runNow({ ...w, orca, job: 'dream' })
- while (releases.length < 1) await new Promise(setImmediate)
- const second = runNow({ ...w, orca, job: 'dream' })
- while (releases.length < 2) await new Promise(setImmediate)
- const markers = () => readdirSync(join(w.home,'mind/run-correlations')).map(f => JSON.parse(readFileSync(join(w.home,'mind/run-correlations',f),'utf8'))).filter(r => r.precheck && !r.run)
- assert.equal(markers().length,2)
- releases[0]({ run: { id: 'first' } }); await first
- assert.equal(markers().length,1)
- releases[1]({ run: { id: 'second' } }); await second
- assert.equal(markers().length,0)
+ while (!release) await new Promise(setImmediate)
+ const id = readState(w.home,w.env).health.dream.id
+ await assert.rejects(runNow({ ...w, orca, job: 'dream' }), /already preparing/)
+ assert.equal(readState(w.home,w.env).health.dream.id,id)
+ release({ run: { id: 'first' } }); await first
+ assert.deepEqual(readState(w.home,w.env).manualDispatches,{})
 })
 
 test('receipt pruning tolerates a file removed after directory enumeration', () => {

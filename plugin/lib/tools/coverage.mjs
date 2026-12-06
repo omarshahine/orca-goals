@@ -17,7 +17,7 @@ export function coverageTools({ home, env = process.env, session = {} }) {
           if (!session.coverageBatches.has(previous.id)) throw new Error('read the current batch in this session first')
           const used = [...session.coverageBatches.values()].reduce((n, v) => n + v, 0)
           if (used + (session.workReadChars || 0) + 64000 > 256000) throw new Error('session digest text budget exhausted; continue next run')
-          const detached = session.sourceSignalResult?.job === job
+          const detached = session.detachedCoverageJobs?.has(job) === true || session.sourceSignalResult?.job === job
           batch = prepareCoverage(home, job, { env, detached }).id
           session.selectedCoverage.set(job, batch)
           if (detached) { session.ownedCoverage ||= new Set(); session.ownedCoverage.add(batch) }

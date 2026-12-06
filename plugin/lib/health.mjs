@@ -149,7 +149,8 @@ function warningHealth(home, key, run, env, now) {
 
 function runHealth(home, key, run, env, now) {
   const state = readState(home, env)
-  const facts = state.health?.[key] || null
+  const bound = run?.id && Object.values(state.healthRuns || {}).find(f => f.key === key && f.automationRun === run.id)
+  const facts = bound || state.health?.[key] || null
   if (key === 'memory-upkeep' && state.memoryUpkeepError && (!facts || ['ok', 'no_change', 'quiet_skip', 'unread_backlog'].includes(facts.status))) return { ...facts, status: 'source_failure', reason: state.memoryUpkeepError }
   if (key === 'ideas' && state.ideasUpkeepError && (!facts || ['ok', 'no_change', 'quiet_skip', 'unread_backlog'].includes(facts.status))) return { ...facts, status: 'source_failure', reason: state.ideasUpkeepError }
   if (key === 'study' && Object.keys(state.learningArchiveErrors || {}).length && (!facts || ['ok','no_change','quiet_skip','unread_backlog','blocked'].includes(facts.status))) return {...facts,status:'source_failure',reason:Object.values(state.learningArchiveErrors)[0]}

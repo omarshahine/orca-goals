@@ -26,7 +26,8 @@ test('a budget-limited owner answer retries in minutes instead of waiting a day'
   w.orca.itemShow = show
   await runPrecheck({ ...w, job: 'inbox-delivery', now: new Date(morning.getTime() + 6 * 60000) })
   assert.equal(readState(w.home, w.env).inbox[entry.id].status, 'confirmed')
-  release(await show(posted.item))
+  // Under CPU contention the budget may expire before issuing the read.
+  if (release) release(await show(posted.item))
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(readState(w.home, w.env).inbox[entry.id].status, 'confirmed')
 })

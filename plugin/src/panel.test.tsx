@@ -225,3 +225,10 @@ test('rendering a Feed is not an impression; opening while visible records views
   assert.equal(events.length, 3)
   assert.deepEqual(panel.errors, [])
 })
+
+ test('Run now shows the history warning returned by the worker', async () => {
+  const host = mockHost({ requests: { 'mind.overview': () => pendingBot, 'mind.run': () => ({ started: 'auto-2', warnings: ['In-flight runs could not be checked.'] }) } })
+  panel = await mount(panelModule, { host })
+  await panel.press({ role: 'button', text: 'Run Skill review now' })
+  assert.ok(panel.find({ text: /In-flight runs could not be checked/ }))
+})

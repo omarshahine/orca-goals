@@ -110,7 +110,7 @@ test('panel dispatch retains its input facts even if the ledger is evicted durin
   const w = fakeWorld()
   const orca = fakeOrca({ automations: [{ id: 'automation', name: 'orca-goals: dream', bot: { botId: BOT_ID } }] })
   let expected, binding
-  orca.automationRuns = async () => [{ id: 'run', automationId: 'automation', trigger: 'manual', status: 'dispatched', chatSessionId: 'fixture-session' }]
+  orca.automationRuns = async () => expected ? [{ id: 'run', automationId: 'automation', trigger: 'manual', status: 'dispatched', chatSessionId: 'fixture-session' }] : []
   orca.runAutomation = async () => {
     expected = readState(w.home, w.env).health.dream.id
     assert.ok(existsSync(join(w.home, runCorrelationPath(`pending:automation:${expected}`))))
