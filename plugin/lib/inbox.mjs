@@ -3,11 +3,11 @@ import { maintainIdeas, lookupIdea, IDEA_RETENTION, refreshGoalIdeas, readArchiv
 // the ask. Approval asks have separate receipts; retries recover by file link.
 import { deliveryAwake, deliveryFull, deliveryClock, spendDelivery } from './delivery-policy.mjs'
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { itemAsk, itemEvents, ownerItemAnswer } from './approval.mjs'
 import { readJson, readText, writeInHome } from './files.mjs'
-import { resolveWritable } from './guard.mjs'
+import { GuardError, resolveWritable } from './guard.mjs'
 import { localDate } from './paths.mjs'
 import { readState, updateState } from './state.mjs'
 import { parseDoc } from './frontmatter.mjs'
@@ -17,6 +17,7 @@ import { materialize, proposalStatus, proposalStatusFile } from './tools/proposa
 
 const LEASE_MS = 5 * 60000
 const RECOVERY_ATTEMPTS = 3
+const RETRY_MS = 5 * 60000
 const WEEK_MS = 7 * 86400000
 const PRIORITY = { repair: 4, lead: 3, proposal: 2, retirement: 5, idea: 0, forget: 1 }
 const approvalDecision = entry => entry?.kind === 'retirement' && entry.source?.kind === 'retirement'
@@ -47,7 +48,16 @@ export function sourceCurrent(home, state, entry, env, now, forAnswer = false) {
       leadSnapshot(lead) === source.snapshot && (!lead.snoozeUntil || lead.snoozeUntil <= now.getTime()))
   }
   if (source.kind === 'proposal') {
-    const text = readText(resolveWritable(home, source.path, env), null)
+    let text
+    try {
+      const path = resolveWritable(home, source.path, env)
+      text = forAnswer ? readFileSync(path, 'utf8') : readText(path, null)
+    }
+    catch (err) {
+      // The guard can identify a non-directory ancestor before fs reports ENOTDIR.
+      if (['ENOENT', 'ENOTDIR'].includes(err.code) || err instanceof GuardError && err.message.startsWith('not a folder:')) return false
+      throw err
+    }
     if (text === null) return false
     const record = state.proposals?.[source.key]
     if (source.key.startsWith('skills/') && record?.payloadHash) {
@@ -311,20 +321,28 @@ export async function recordInboxAnswers({ home, orca, env = process.env, now = 
   // A killed or failed cleanup leaves its durable marker on the closed goal's
   // decision. Retry it even when there are no new asks to read or deliver.
   for (const entry of Object.values(readState(home, env).inbox || {})) {
-    if (entry.source?.kind === 'retirement' && entry.status === 'confirmed' && (entry.cleanup?.pending || entry.cleanup?.error || entry.cleanupError)) await cleanupRetirement({ home, entry, orca, env })
+    if (entry.source?.kind === 'retirement' && entry.status === 'confirmed' && (entry.cleanup?.pending || entry.cleanup?.error || entry.cleanupError) && !(entry.cleanup?.retryAt > now.getTime())) {
+      try { await cleanupRetirement({ home, entry, orca, env, now }) }
+      catch (err) {
+        // A state failure for one cleanup must not block unrelated delivery.
+        try { updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], cleanup: { ...s.inbox[entry.id].cleanup, pending: true, retryAt: now.getTime() + RETRY_MS }, cleanupError: `Retirement cleanup retry failed: ${err.message}` } } }), env) } catch {}
+      }
+    }
   }
   const deadline = performance.now() + Math.max(0, Math.min(budgetMs, 15000))
   // Only owner-answer reads share this deadline. Retirement cleanup keeps the
   // real client, after the closed state and pending marker are committed.
+  let budgetExceeded = false
+  const budgetError = () => { budgetExceeded = true; return new Error('Inbox answer scan budget exceeded') }
   const itemOrca = {
     async itemShow(...args) {
       const remaining = deadline - performance.now()
-      if (remaining <= 0) throw new Error('Inbox answer scan budget exceeded')
+      if (remaining <= 0) throw budgetError()
       let timer
       try {
         return await Promise.race([
           Promise.resolve().then(() => orca.itemShow(...args)),
-          new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Inbox answer scan budget exceeded')), remaining) }),
+          new Promise((_, reject) => { timer = setTimeout(() => reject(budgetError()), remaining) }),
         ])
       } finally { clearTimeout(timer) }
     }
@@ -342,7 +360,7 @@ export async function recordInboxAnswers({ home, orca, env = process.env, now = 
         const current = s.inbox[entry.id]
         if (!current || current.status !== entry.status || current.askEvent !== entry.askEvent || current.answerRetryAt > now.getTime() || archivedScans.has(entry.id) && current.lastAnswerScan !== entry.lastAnswerScan) return s
         claimed = true
-        return { ...s, inbox: { ...s.inbox, [entry.id]: { ...current, ...(archivedScans.has(entry.id) ? { lastAnswerScan: now.getTime() } : {}), answerScanAt: now.getTime(), answerRetryAt: now.getTime() + 86400000 } } }
+        return { ...s, inbox: { ...s.inbox, [entry.id]: { ...current, ...(archivedScans.has(entry.id) ? { lastAnswerScan: now.getTime() } : {}), answerScanAt: now.getTime(), answerRetryAt: now.getTime() + RETRY_MS } } }
       }, env)
       if (!claimed) continue
       try {
@@ -351,7 +369,7 @@ export async function recordInboxAnswers({ home, orca, env = process.env, now = 
       }
       catch (err) {
         // One inaccessible or changed suggestion must not block unrelated work.
-        updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], answerRetryAt: now.getTime() + 86400000, answerError: { message: err.message, at: now.getTime() } } } }), env)
+        updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], ...(budgetExceeded && archivedScans.has(entry.id) ? { lastAnswerScan: entry.lastAnswerScan ?? null } : {}), answerRetryAt: now.getTime() + (budgetExceeded ? RETRY_MS : 86400000), answerError: { message: err.message, at: now.getTime() } } } }), env)
       }
     }
   }
@@ -440,9 +458,9 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
   }
 }
 
-async function cleanupRetirement({ home, entry, orca, env }) {
+async function cleanupRetirement({ home, entry, orca, env, now }) {
   const id = entry.id
-  let cleanup = { pending: true, removed: [], error: 'Retirement cleanup pending; the next inbox run retries.' }
+  let cleanup = { pending: true, retryAt: now.getTime() + RETRY_MS, removed: [], error: 'Retirement cleanup pending; the next inbox run retries.' }
   // Persist before any CLI operation, including retries after a process kill.
   updateState(home, s => ({ ...s, inbox: { ...s.inbox, [id]: { ...s.inbox[id], cleanup, cleanupError: cleanup.error } } }), env)
   try {
@@ -450,7 +468,7 @@ async function cleanupRetirement({ home, entry, orca, env }) {
     cleanup = await removeGoalAutomations({ home, slug: entry.source.slug, item: readState(home, env).goals[entry.source.slug].item, orca })
     publishGoalStatus(home, entry.source.slug, env)
   } catch (err) { cleanup = { ...cleanup, removed: cleanup.removed || [], error: [cleanup.error, `Retirement cleanup incomplete: ${err.message}. The next inbox run retries.`].filter(Boolean).join('; ') } }
-  cleanup = { ...cleanup, pending: Boolean(cleanup.error) }
+  cleanup = { ...cleanup, pending: Boolean(cleanup.error), retryAt: cleanup.error ? now.getTime() + RETRY_MS : null }
   try { updateState(home, s => ({ ...s, inbox: { ...s.inbox, [id]: { ...s.inbox[id], cleanup, cleanupError: cleanup.error || null } } }), env) }
   catch (err) { cleanup = { ...cleanup, pending: true, error: `Could not record retirement cleanup: ${err.message}. The recorded pending marker remains for the next inbox run.` } }
   return cleanup
@@ -474,6 +492,8 @@ export async function resolveDecision({ home, id, orca, itemOrca = orca, env = p
   const archivedIdea = entry.kind === 'idea' && entry.askEvent && ['expired', 'closed'].includes(entry.status)
   if (archivedIdea && entry.answer?.askEvent === entry.askEvent) return { id, status: entry.status }
   if (entry.status !== 'delivered' && !archivedIdea) return { id, status: entry.status, ...(entry.source?.kind === 'retirement' && entry.status === 'confirmed' ? { goal: entry.source.slug, goal_status: 'closed', cleanup: entry.cleanup } : {}) }
+  const proposalRef = entry.source?.kind === 'proposal' ? proposalStatusFile(entry.source.path) : null
+  if (proposalRef && proposalRef.key !== entry.source.key) throw new Error('Proposal key and path disagree; inspect the saved decision before resolving it')
   if (entry.source?.kind === 'retirement' && !sourceCurrent(home, readState(home, env), entry, env, now)) {
     updateState(home, s => {
       const current = s.inbox?.[id]
@@ -509,8 +529,8 @@ export async function resolveDecision({ home, id, orca, itemOrca = orca, env = p
     const next = { ...s, inbox: { ...s.inbox, [id]: { ...current, ...(history ? { answerHistory: history } : {}), status: snooze ? 'pending' : status, snoozeUntil: snooze ? now.getTime() + WEEK_MS : null, ...(snooze && entry.batch ? { batch: null, item: null, askEvent: null, deliveryKey: `${entry.id}-after-${hash(entry.askEvent).slice(0, 16)}` } : {}), answer, answerError: null } } }
     if (entry.source?.kind === 'idea' && s.ideas?.[entry.source.id]) next.ideas = { ...s.ideas, [entry.source.id]: { ...s.ideas[entry.source.id], status: snooze ? 'open' : status, answer } }
     if (entry.source?.kind === 'proposal' && status === 'rejected') {
-      const key = entry.source.key
-      const current = proposalStatus(home, proposalStatusFile(entry.source.path), s)
+      const key = proposalRef.key
+      const current = proposalStatus(home, proposalRef, s)
       next.proposals = { ...s.proposals, [key]: { ...current, status: 'rejected', rev: (current?.rev || 0) + 1, decided: localDate(now), owner_words: answer.answer, approval: answer } }
     }
     if (entry.source?.kind === 'lead') {
@@ -527,10 +547,10 @@ export async function resolveDecision({ home, id, orca, itemOrca = orca, env = p
     }
     return next
   }, env)
-  if (entry.source?.kind === 'proposal' && status === 'rejected') materialize(home, proposalStatusFile(entry.source.path), env)
+  if (entry.source?.kind === 'proposal' && status === 'rejected') materialize(home, proposalRef, env)
   let cleanup = null
   if (entry.source?.kind === 'retirement' && status === 'confirmed') {
-    cleanup = await cleanupRetirement({ home, entry, orca, env })
+    cleanup = await cleanupRetirement({ home, entry, orca, env, now })
   }
   return { id, status, answer, ...(entry.source?.kind === 'retirement' && status === 'confirmed' ? refreshGoalIdeas(home, env, now) : {}), ...(entry.source?.kind === 'retirement' && status === 'confirmed' ? { goal: entry.source.slug, goal_status: 'closed', cleanup } : {}) }
 }
