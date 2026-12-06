@@ -236,3 +236,15 @@ test('model reconciliation preserves the skill schedule baseline used for explic
  const p=await plan({...w,orca,pluginRoot,nodePath:process.execPath,settings:{skillReviewDay:'DAILY',skillReviewModel:'chosen-review-model'}})
  assert.ok(p.steps.some(s=>s.job==='skill-review' && s.kind==='edit-automation' && s.args.includes('--trigger') && s.args.some(a=>String(a).startsWith('FREQ=DAILY'))))
 })
+
+test('stale enrollment reconciliation keeps the existing skill schedule baseline',async()=>{
+ const w=fakeWorld(),orca=fakeOrca(),settings={skillReviewDay:'MO'}
+ await enroll(w,orca,settings)
+ const automation=orca.state.automations.find(a=>a.name==='orca-goals: skill-review')
+ orca.state.automations=orca.state.automations.filter(a=>a!==automation)
+ const stale=await plan({...w,orca,settings,pluginRoot,nodePath:process.execPath})
+ orca.state.automations.push(automation)
+ const previous=readState(w.home,w.env).jobSettings['skill-review'].requestedSchedule
+ await apply(stale,{orca,pluginRoot,env:w.env})
+ assert.equal(readState(w.home,w.env).jobSettings['skill-review'].requestedSchedule,previous)
+})

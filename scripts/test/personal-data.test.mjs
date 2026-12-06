@@ -137,3 +137,14 @@ test('main scans author and committer identities in Actions commit ranges',()=>{
  assert.equal(count,1);assert.ok(logs.some(l=>l.includes('Push commit messages')))
  assert.ok(logs.every(l=>!l.includes(denied)))
 })
+
+test('feature pushes exclude commits already published on the default branch',()=>{
+ const before='a'.repeat(40),after='b'.repeat(40),tip='c'.repeat(40),calls=[]
+ collectPushText({before,after,ref:'refs/heads/feature',repository:{default_branch:'main'}},args=>{calls.push(args);return args[0]==='rev-parse'?tip:''})
+ assert.ok(calls.some(a=>a[0]==='log' && a.includes('--not') && a.includes(tip)))
+})
+test('a new feature branch at the default tip introduces no historical commits',()=>{
+ const tip='b'.repeat(40),calls=[]
+ collectPushText({before:'0'.repeat(40),after:tip,ref:'refs/heads/feature',repository:{default_branch:'main'}},args=>{calls.push(args);return args[0]==='rev-parse'?tip:''})
+ assert.ok(calls.some(a=>a[0]==='log' && a.includes(`${tip}..${tip}`)))
+})

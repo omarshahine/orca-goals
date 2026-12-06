@@ -54,22 +54,29 @@ export function collectPushText(event, git = args => execFileSync('git', args, {
   const sha = /^[a-f0-9]{40,64}$/i
   if (!sha.test(event.before ?? '') || !sha.test(event.after ?? '')) throw new Error('Invalid push range')
   if (/^0+$/.test(event.after)) return [] // A deleted ref introduces no commits.
+  const published = () => {
+    const branch=event.repository?.default_branch
+    if(typeof branch!=='string' || !branch)throw new Error('Missing default branch')
+    git(['check-ref-format',`refs/heads/${branch}`])
+    const tip=git(['rev-parse','--verify',`refs/remotes/origin/${branch}^{commit}`]).trim()
+    if(!sha.test(tip))throw new Error('Invalid default branch revision')
+    return {tip,branch}
+  }
   let base = event.before
   let available = !/^0+$/.test(base)
   if (available) {
     try { git(['cat-file', '-e', `${base}^{commit}`]) } catch { available = false }
   }
-  if (!available) {
-    // New refs and force-pushes may have no locally available previous tip.
-    // Exclude published default-branch history rather than rescanning it.
-    const branch = event.repository?.default_branch
-    if (typeof branch !== 'string' || !branch) throw new Error('Missing default branch')
-    git(['check-ref-format', `refs/heads/${branch}`])
-    base = git(['rev-parse', '--verify', `refs/remotes/origin/${branch}^{commit}`]).trim()
-    if (!sha.test(base)) throw new Error('Invalid default branch revision')
-  }
-  const range = !available && base === event.after ? event.after : `${base}..${event.after}`
-  return [git(['log', '--format=%B%n%an <%ae>%n%cn <%ce>', range, '--'])]
+  let baseline=null
+  if(!available){baseline=published();base=baseline.tip}
+  // A replacement default tip must scan reachable history, never head..head.
+  // Feature pushes introduce no already-published default-branch commits.
+  const replacement=!available && event.ref===`refs/heads/${baseline.branch}`
+  const range=replacement && base===event.after ? event.after : `${base}..${event.after}`
+  const feature=available && typeof event.ref==='string' && event.repository?.default_branch && event.ref!==`refs/heads/${event.repository.default_branch}`
+  const exclude=feature?['--not',published().tip]:[]
+  return [git(['log', '--format=%B%n%an <%ae>%n%cn <%ce>', range, ...exclude, '--'])]
+
 }
 
 export function main({cwd=process.cwd(),env=process.env,log=console.log,error=console.error}={}) {

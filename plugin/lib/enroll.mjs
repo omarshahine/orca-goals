@@ -270,7 +270,7 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
           for (const step of steps) if (step.args) await orca.call(step.args)
           const live = launchOf(found[0], readState(home, env).jobSettings?.[s.job])
           const reconciled = steps.findLast(step => step.spec)?.spec || { agent: live.agent || spec.agent || null, model: live.model, effort: live.effort }
-          updateState(home, st => ({ ...st, jobSettings: { ...st.jobSettings, [s.job]: reconciled }, jobLaunchRequests: { ...st.jobLaunchRequests, [s.job]: s.spec } }), env)
+          updateState(home, st => ({ ...st, jobSettings: { ...st.jobSettings, [s.job]: {...st.jobSettings?.[s.job],...reconciled} }, jobLaunchRequests: { ...st.jobLaunchRequests, [s.job]: s.spec } }), env)
           if (s.job === 'inbox-delivery') rememberDeliveryTrigger(home, spec.rrule, env)
           if (key) updateState(home, st => ({ ...st, [key]: { ...st[key], automationSeen: true, creating: false } }), env)
           break
