@@ -9,6 +9,8 @@ First research every selected active goal, including project and habit goals. Se
 
 ## Read
 
+For a direct manual run with no digest batch or no selected chunks, check only whether active goal research, learning topics or open leads need review. If none do, finish immediately with an ok, no_change `run_report` and a short empty-input summary. Do not retry missing batches or search for unrelated work. Due work and coverage gaps still need their normal review or blocked report.
+
 Before your first tool call, discover the orca-goals tools and load each tool's input schema. Never guess required fields. Research and learning are distinct phases. Do not write an empty learning projection just to fill a project-research or lead-only run; use no_change when it needs no update. The existing study_write interface remains available for learning deltas.
 
 The Markdown digest is a bounded batch of available source text. Call `digest_read({"job":"study"})` to get its current batch id and selected chunk ids, then expand each chunk with `digest_read` using job, batch and chunk. Read and process each full chunk before recording its receipt with `digest_consume`. Pass that batch id as `coverage_batch` to the final `run_report`. Receipts commit processing coverage only on a successful report; collection and an old success report do not prove consumption. Receipts belong to this session and batch issue. After failure or a superseding/reissued batch, read and process the current chunks again before receipting them. Identical untimed replies remain ambiguous; they do not prove a new owner event or repeated intention.
