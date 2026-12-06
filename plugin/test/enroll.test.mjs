@@ -222,6 +222,26 @@ test('a stale create reconciles changed launch requests and replaces a foreign i
   assert.ok(orca.calls.some(a => a[1] === 'remove' && a[2] === oldId))
 })
 
+test('stale creates save reconciled owner pins, separately from the requested launch', async () => {
+  for (const drift of [false, true]) {
+    const w = fakeWorld(); const orca = fakeOrca()
+    const initial = await plan({ ...w, orca, pluginRoot, nodePath: process.execPath })
+    const stale = await plan({ ...w, orca, pluginRoot, nodePath: process.execPath })
+    await apply(initial, { orca, pluginRoot, env: w.env })
+    const live = orca.state.automations.find(a => a.name === 'orca-goals: dream')
+    live.model = 'synthetic-owner-pin'; live.effort = 'low'
+    if (drift) live.prompt = 'Outdated prompt'
+    const step = stale.steps.find(s => s.kind === 'create-automation' && s.job === 'dream')
+    await apply({ ...stale, steps: [step] }, { orca, pluginRoot, env: w.env })
+    const state = readState(w.home, w.env)
+    assert.equal(state.jobSettings.dream.model, live.model)
+    assert.equal(state.jobSettings.dream.effort, live.effort)
+    assert.deepEqual(state.jobLaunchRequests.dream, step.spec)
+    assert.notEqual(state.jobSettings.dream.model, step.spec.model)
+    if (drift) assert.notEqual(live.prompt, 'Outdated prompt')
+  }
+})
+
 test('enroll --apply prints applied steps without outside commands to run again', { skip: process.platform === 'win32' ? 'POSIX synthetic CLI' : false }, async () => {
   const { chmodSync } = await import('node:fs')
   const { spawnSync } = await import('node:child_process')

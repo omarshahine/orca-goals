@@ -308,24 +308,27 @@ function archivedAnswerScans(home, env, now) {
 }
 
 export async function recordInboxAnswers({ home, orca, env = process.env, now = new Date(), budgetMs = 15000 }) {
+  // A killed or failed cleanup leaves its durable marker on the closed goal's
+  // decision. Retry it even when there are no new asks to read or deliver.
+  for (const entry of Object.values(readState(home, env).inbox || {})) {
+    if (entry.source?.kind === 'retirement' && entry.status === 'confirmed' && (entry.cleanup?.pending || entry.cleanup?.error || entry.cleanupError)) await cleanupRetirement({ home, entry, orca, env })
+  }
   const deadline = performance.now() + Math.max(0, Math.min(budgetMs, 15000))
-  // Race each CLI read/write, not the resolver: once a call times out its
-  // continuation must never consume an answer or start another cleanup call.
-  const bounded = new Proxy(orca, { get(target, key) {
-    const value = target[key]
-    if (typeof value !== 'function') return value
-    return async (...args) => {
+  // Only owner-answer reads share this deadline. Retirement cleanup keeps the
+  // real client, after the closed state and pending marker are committed.
+  const itemOrca = {
+    async itemShow(...args) {
       const remaining = deadline - performance.now()
       if (remaining <= 0) throw new Error('Inbox answer scan budget exceeded')
       let timer
       try {
         return await Promise.race([
-          Promise.resolve().then(() => value.apply(target, args)),
+          Promise.resolve().then(() => orca.itemShow(...args)),
           new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Inbox answer scan budget exceeded')), remaining) }),
         ])
       } finally { clearTimeout(timer) }
     }
-  } })
+  }
   const archivedScans = archivedAnswerScans(home, env, now)
   // Consume authenticated owner decisions before considering refreshed lead snapshots.
   const entries = Object.values(readState(home, env).inbox || {}).sort((a, b) => (a.answerScanAt || 0) - (b.answerScanAt || 0))
@@ -343,7 +346,7 @@ export async function recordInboxAnswers({ home, orca, env = process.env, now = 
       }, env)
       if (!claimed) continue
       try {
-        await resolveDecision({ home, id: entry.id, orca: bounded, env, now })
+        await resolveDecision({ home, id: entry.id, orca, itemOrca, env, now })
         updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], answerRetryAt: null } } }), env)
       }
       catch (err) {
@@ -437,7 +440,23 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
   }
 }
 
-export async function resolveDecision({ home, id, orca, env = process.env, now = new Date() }) {
+async function cleanupRetirement({ home, entry, orca, env }) {
+  const id = entry.id
+  let cleanup = { pending: true, removed: [], error: 'Retirement cleanup pending; the next inbox run retries.' }
+  // Persist before any CLI operation, including retries after a process kill.
+  updateState(home, s => ({ ...s, inbox: { ...s.inbox, [id]: { ...s.inbox[id], cleanup, cleanupError: cleanup.error } } }), env)
+  try {
+    const { publishGoalStatus, removeGoalAutomations } = await import('./tools/goals.mjs')
+    cleanup = await removeGoalAutomations({ home, slug: entry.source.slug, item: readState(home, env).goals[entry.source.slug].item, orca })
+    publishGoalStatus(home, entry.source.slug, env)
+  } catch (err) { cleanup = { ...cleanup, removed: cleanup.removed || [], error: [cleanup.error, `Retirement cleanup incomplete: ${err.message}. The next inbox run retries.`].filter(Boolean).join('; ') } }
+  cleanup = { ...cleanup, pending: Boolean(cleanup.error) }
+  try { updateState(home, s => ({ ...s, inbox: { ...s.inbox, [id]: { ...s.inbox[id], cleanup, cleanupError: cleanup.error || null } } }), env) }
+  catch (err) { cleanup = { ...cleanup, pending: true, error: `Could not record retirement cleanup: ${err.message}. The recorded pending marker remains for the next inbox run.` } }
+  return cleanup
+}
+
+export async function resolveDecision({ home, id, orca, itemOrca = orca, env = process.env, now = new Date() }) {
   let entry = readState(home, env).inbox?.[id]
   if (!entry) {
     const archived = readArchivedIdeaDecision(home, id)
@@ -465,7 +484,7 @@ export async function resolveDecision({ home, id, orca, env = process.env, now =
   }
   const botId = readJson(join(home, 'bot.json'), {}).id
   const spec = deliverySpec(readState(home, env), entry, botId)
-  const answer = ownerItemAnswer(batchEvents(await itemEvents(orca, entry.item), spec), { ...spec, askId: entry.askEvent })
+  const answer = ownerItemAnswer(batchEvents(await itemEvents(itemOrca, entry.item), spec), { ...spec, askId: entry.askEvent })
   if (answer && entry.batch) answer.answer = answer.answer.replace(/ \([a-f0-9]{8}\)$/, '')
   if (!answer) return { id, status: 'awaiting-owner' }
   let status
@@ -511,13 +530,7 @@ export async function resolveDecision({ home, id, orca, env = process.env, now =
   if (entry.source?.kind === 'proposal' && status === 'rejected') materialize(home, proposalStatusFile(entry.source.path), env)
   let cleanup = null
   if (entry.source?.kind === 'retirement' && status === 'confirmed') {
-    try {
-      const { publishGoalStatus, removeGoalAutomations } = await import('./tools/goals.mjs')
-      cleanup = await removeGoalAutomations({ home, slug: entry.source.slug, item: readState(home, env).goals[entry.source.slug].item, orca })
-      publishGoalStatus(home, entry.source.slug, env)
-    } catch (err) { cleanup = { ...cleanup, removed: cleanup?.removed || [], error: [cleanup?.error, `Retirement cleanup incomplete: ${err.message}. Retry goal_close.`].filter(Boolean).join('; ') } }
-    try { updateState(home, s => ({ ...s, inbox: { ...s.inbox, [id]: { ...s.inbox[id], cleanup, cleanupError: cleanup.error || null } } }), env) }
-    catch (err) { cleanup = { ...cleanup, error: `Could not record retirement cleanup: ${err.message}. The recorded pending marker remains; retry goal_close.` } }
+    cleanup = await cleanupRetirement({ home, entry, orca, env })
   }
   return { id, status, answer, ...(entry.source?.kind === 'retirement' && status === 'confirmed' ? refreshGoalIdeas(home, env, now) : {}), ...(entry.source?.kind === 'retirement' && status === 'confirmed' ? { goal: entry.source.slug, goal_status: 'closed', cleanup } : {}) }
 }
