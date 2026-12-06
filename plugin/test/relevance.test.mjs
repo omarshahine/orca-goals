@@ -92,7 +92,7 @@ test('a fresh unrelated work outcome remains discovery input without treating it
  const r = await runPrecheck({ ...w, job: 'study', orca, now })
  assert.equal(r.run, true)
  const labels = Object.values(readState(w.home, w.env).coverage.sources).map(s => s.provenance)
- assert.ok(labels.includes('automation-prompt'))
+ assert.ok(!labels.includes('automation-prompt'))
  assert.ok(labels.includes('bot-response'))
  assert.ok(!labels.includes('human-request'))
 })

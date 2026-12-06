@@ -18,9 +18,9 @@
 // A writer would have to stall for a week between that check and its link()
 // to reuse a number.
 import { closeSync, constants, lstatSync, openSync, readdirSync, renameSync, unlinkSync, writeSync } from 'node:fs'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { join } from 'node:path'
-import { ensureDirIn, parentIdentity } from './files.mjs'
+import { ensureDirIn, parentIdentity, readJson, writeInHome } from './files.mjs'
 import { resolveWritable } from './guard.mjs'
 import { HOST, TRANSIENT, fsOps, retryTransient } from './platform.mjs'
 
@@ -39,19 +39,22 @@ import { HOST, TRANSIENT, fsOps, retryTransient } from './platform.mjs'
 const NO_HARD_LINKS = new Set(['ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV', 'EISDIR', 'EINVAL'])
 
 const DIR = 'mind/state'
-const KEEP = 10
+const KEEP = 3
 const MAX_TRIES = 200
 const HOUR = 3600000
 const VERSION_FILE = /^(\d{12})\.json$/
 const TMP_FILE = /^\.tmp-/
 const NOFOLLOW = constants.O_NOFOLLOW || 0
+// Committed tombstones cannot be refilled by any writer. Avoid rereading that
+// immutable prefix on every receipt update; a replaced directory resets it.
+const prunedThrough = new Map()
 
 const fileName = (v) => `${String(v).padStart(12, '0')}.json`
 
 function ages(env) {
   const num = (k, d) => (env[k] !== undefined ? Number(env[k]) : d)
   return {
-    prune: num('ORCA_GOALS_STATE_PRUNE_AGE_MS', HOUR),
+    prune: num('ORCA_GOALS_STATE_PRUNE_AGE_MS', 0),
     tombstone: num('ORCA_GOALS_STATE_TOMBSTONE_AGE_MS', 7 * 24 * HOUR),
     tmp: num('ORCA_GOALS_STATE_TMP_AGE_MS', HOUR),
   }
@@ -132,12 +135,32 @@ export function readVersioned(home, env = process.env) {
     for (const v of vs) {
       const f = parse(v === vs[0] ? topText : readText(home, v, env))
       if (f) {
-        if (f.state.version !== undefined && f.state.version !== 1) throw new Error(`unsupported orca-goals state schema ${f.state.version}; upgrade the runtime before reading or writing`)
+        if (f.state.version !== undefined && ![1, 2].includes(f.state.version)) throw new Error(`unsupported orca-goals state schema ${f.state.version}; upgrade the runtime before reading or writing`)
         found = f
         break
       }
     }
-    return { state: { ...emptyState(), ...(found ? found.state : {}) }, version: vs[0], topText, id: found ? found.id || null : null }
+    const loaded = { ...emptyState(), ...(found ? found.state : {}) }
+    loaded.version = 1
+    let coverageParts = null
+    if (loaded.coverageRef) {
+      if (!/^[a-f0-9]{64}$/.test(loaded.coverageRef)) throw new Error('invalid coverage reference')
+      const coverage = readJson(resolveWritable(home, `mind/coverage/state/${loaded.coverageRef}.json`, env), null)
+      if (!coverage || createHash('sha256').update(JSON.stringify(coverage)).digest('hex') !== loaded.coverageRef) throw new Error('coverage snapshot missing or corrupt')
+      if ([1, 2].includes(coverage.format) && coverage.parts) {
+        loaded.coverage = {}
+        if (coverage.format === 2) coverageParts = coverage.parts
+        for (const [key, ref] of Object.entries(coverage.parts)) {
+          if (!/^[a-f0-9]{64}$/.test(ref)) throw new Error('invalid coverage part reference')
+          const value = readJson(resolveWritable(home, `mind/coverage/state/${ref}.json`, env), undefined)
+          if (value === undefined || createHash('sha256').update(JSON.stringify(value)).digest('hex') !== ref) throw new Error('coverage part missing or corrupt')
+          if (coverage.format === 2 && (!value || !Object.hasOwn(value, 'value'))) throw new Error('invalid coverage part')
+          loaded.coverage[key] = coverage.format === 2 ? value.value : value
+        }
+      } else loaded.coverage = coverage
+      delete loaded.coverageRef
+    }
+    return { state: loaded, version: vs[0], topText, id: found ? found.id || null : null, coverageParts, coverageRoot: found?.state.coverageRef }
   }
   throw new Error('orca-goals state kept changing while reading')
 }
@@ -168,6 +191,27 @@ export function writeTemp(dir, text, write = writeSync) {
 // exact text). True if this call created v.
 function commit(home, v, base, body, env) {
   // Serialize first, so a bad state never leaves a temp file behind.
+  if (body.state.coverage) {
+    const parts = {}
+    const publish = value => {
+      const json = JSON.stringify(value)
+      const ref = createHash('sha256').update(json).digest('hex')
+      const rel = `mind/coverage/state/${ref}.json`
+      writeInHome(home, rel, json, env)
+      return ref
+    }
+    for (const [key, value] of Object.entries(body.state.coverage)) if (value !== undefined) {
+      // Reuse only a part protected by this CAS base. Reusing an old orphan
+      // would race GC between its age check and this writer's commit. Changed
+      // parts get a nonce, so they can never alias an orphan being collected.
+      parts[key] = base.coverageParts?.[key] && JSON.stringify(value) === JSON.stringify(base.state.coverage?.[key])
+        ? base.coverageParts[key]
+        : publish({ nonce: randomBytes(16).toString('hex'), value })
+    }
+    const ref = publish({ format: 2, parts })
+    const { coverage, ...rest } = body.state
+    body = { ...body, state: { ...rest, version: 2, coverageRef: ref } }
+  }
   const text = JSON.stringify(body, null, 2) + '\n'
   // The folder goes through the guard. File names are built from a number,
   // and version files are only ever created (link) or replaced whole
@@ -215,6 +259,9 @@ function mtimeAge(path) {
 // Tombstone old versions, delete old tombstones, clean abandoned temp files.
 function prune(home, newest, env) {
   const dir = stateDir(home, env)
+  const identity = parentIdentity(home, `${DIR}/${fileName(newest)}`, env)
+  const cached = prunedThrough.get(dir)
+  let through = cached?.identity === identity && cached.through < newest ? cached.through : 0
   const age = ages(env)
   const up = versions(home, env).sort((a, b) => a - b)
 
@@ -224,18 +271,22 @@ function prune(home, newest, env) {
   for (const v of up) if (v <= newest - KEEP && mtimeAge(join(dir, fileName(v))) >= age.prune) cutoff = v
   for (const v of up) {
     if (v > cutoff) break
+    if (v <= through) continue
     const text = readForPrune(home, v, env)
     if (text === undefined) break
-    if (text === null || text === '') continue
+    if (text === null || text === '') { through = v; continue }
     const tmp = writeTemp(dir, '')
     try {
       renameSync(tmp, join(dir, fileName(v)))
+      through = v
     } catch {
       try {
         unlinkSync(tmp)
       } catch {}
+      break
     }
   }
+  prunedThrough.set(dir, { identity, through })
 
   // 2. Delete tombstones, lowest first, stopping at the first number that is
   //    still a real version or a tombstone younger than the tombstone age.
@@ -246,6 +297,28 @@ function prune(home, newest, env) {
     if (text !== '' || mtimeAge(join(dir, fileName(v))) < age.tombstone) break
     try {
       unlinkSync(join(dir, fileName(v)))
+    } catch {}
+  }
+
+  // Immutable sidecars are shared by unchanged state versions. A grace period
+  // protects writers that published a sidecar before their state CAS.
+  // Amortize snapshot scanning across receipt writes. The grace period still
+  // protects unpublished parts between collection passes.
+  if (newest % 32 === 0) {
+    const refs = new Set(versions(home, env).map(v => parse(readForPrune(home, v, env))?.state?.coverageRef).filter(Boolean))
+    try {
+      // The historical listing can have been tombstoned by concurrent writers.
+      // Protect a hydrated current snapshot too. Newly changed parts use fresh
+      // nonces and cannot age into this GC pass; unchanged parts stay protected.
+      const latest = readVersioned(home, env)
+      if (latest.coverageRoot) refs.add(latest.coverageRoot)
+      for (const part of Object.values(latest.coverageParts || {})) refs.add(part)
+      const sideDir = resolveWritable(home, 'mind/coverage/state', env)
+      for (const ref of [...refs]) {
+        const manifest = readJson(join(sideDir, `${ref}.json`), null)
+        if ([1, 2].includes(manifest?.format)) for (const part of Object.values(manifest.parts || {})) refs.add(part)
+      }
+      for (const file of readdirSync(sideDir)) if (/^[a-f0-9]{64}\.json$/.test(file) && !refs.has(file.slice(0, -5)) && mtimeAge(join(sideDir, file)) >= HOUR) unlinkSync(resolveWritable(home, `mind/coverage/state/${file}`, env))
     } catch {}
   }
 
