@@ -283,3 +283,19 @@ test('round 2: the invalid-date warning for USER.md says the date was kept as wr
  const result = dreamTools(w).reflection_update({ target: 'user', claims: [] })
  assert.match(result.warning, /kept as written/)
 })
+
+// --- Round 3 review ---------------------------------------------------------
+
+test('round 3: a Dream that repeats an imported line re-cites it and extends its expiry', async () => {
+ const w = fakeWorld()
+ // The same cited lines in two publications; the second adds one line.
+ const body = dream('Repeated').replaceAll('2026-12-05', '2026-11-30')
+ dreamTools(w, () => new Date('2026-12-01T12:00:00Z')).dream_write({ markdown: body, date: '2026-12-01' })
+ dreamTools(w, () => new Date('2026-12-10T12:00:00Z')).dream_write({ markdown: body.replace('## Current frictions\n\n', '## Current frictions\n\n- A new friction. [chat:fixture-chat 2026-12-09]\n'), date: '2026-12-10' })
+ const claim = Object.values(readState(w.home, w.env).reflection.dream.claims).find(c => /Repeated note for Current frictions/.test(c.text))
+ assert.equal(claim.valid_until, '2026-12-24')
+ dreamTools(w, () => new Date('2026-12-16T12:00:00Z')).reflection_update({ target: 'dream', claims: [] })
+ const { readFileSync } = await import('node:fs')
+ const latest = readFileSync(join(w.home, 'dreams/alignment/latest.md'), 'utf8')
+ for (const section of SECTIONS) assert.match(latest, new RegExp(`Repeated note for ${section}`))
+})

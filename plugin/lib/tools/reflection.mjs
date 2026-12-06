@@ -61,12 +61,26 @@ function importMarkdownClaims(markdown, entries, fallbackDate = null) {
     // complete original is also saved by the pre-replacement archive guard.
     if (!sourceDate) continue
     const text = line.replace(new RegExp(CITATION.source, 'g'), '').replace(/^\s*(?:[-*]|\d+\.)\s+/, '').replace(/^\d{4}-\d{2}-\d{2}:?\s*/, '').trim()
-    if (!text || Object.values(entries).some(c => canonical(c.text) === canonical(text))) continue
-    const id = reflectionHash(canonical(text)).slice(0, 24)
-    if (entries[id]) continue
+    if (!text) continue
     // A line dated after the dream's publication date expires 14 days after
     // its own date, never before it (#91).
     const until = fallbackDate ? new Date(Date.parse(sourceDate > fallbackDate ? sourceDate : fallbackDate) + 14 * 86400000).toISOString().slice(0, 10) : null
+    const existing = Object.values(entries).find(c => canonical(c.text) === canonical(text))
+    if (existing) {
+      // A later Dream that repeats an imported line re-cites it: its new
+      // citations join the evidence and its date and expiry move forward,
+      // so a still-cited line never expires on its first import's date.
+      if (fallbackDate && existing.legacyLine && !existing.supersededBy && existing.kind !== 'correction') {
+        const evidence = [...(existing.evidence || [])]
+        for (const source of citations) if (!evidence.some(e => e.source === source && e.date === sourceDate)) evidence.push({ date: sourceDate, source, speaker: 'unknown (imported Markdown)' })
+        const later = (a, b) => a && b ? (a > b ? a : b) : a || b
+        Object.assign(existing, { evidence: evidence.slice(-40), date: later(existing.date, sourceDate), importedAt: later(existing.importedAt, fallbackDate) })
+        if (!existing.valid_until || until > existing.valid_until) Object.assign(existing, { valid_until: until, expiredAt: null, legacyLine: line })
+      }
+      continue
+    }
+    const id = reflectionHash(canonical(text)).slice(0, 24)
+    if (entries[id]) continue
     entries[id] = { id, text, date: sourceDate, source: citations[0], speaker: 'unknown (imported Markdown)', kind: 'observation', section, valid_until: until, ...(fallbackDate ? { importedAt: fallbackDate } : {}), supersedes: [], evidence: citations.map(source => ({ date: sourceDate, source, speaker: 'unknown (imported Markdown)' })), history: [], legacyLine: line }
   }
   return invalidDates
