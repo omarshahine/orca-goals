@@ -104,7 +104,11 @@ for (const path of ['proposals/soul/2026-12-04-legacy.md', 'legacy-unparseable']
   assert.deepEqual(await resolveDecision({ ...w, id: entry.id, now: morning }), { id: entry.id, status: 'rejected' })
 })
 
-test('slow owner-answer reads cannot stall a due delivery precheck and save backoff before reading', async () => {
+test('slow owner-answer reads cannot stall a due delivery precheck and save backoff before reading', async t => {
+  let elapsed = 0
+  t.mock.method(performance, 'now', () => elapsed)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const reading = Promise.withResolvers()
   const w = world(); let release; let reads = 0
   const old = enqueueDecision(w.home, { kind: 'repair', subject: 'Old ask', body: 'Old evidence.' }, w.env, early)
   const next = enqueueDecision(w.home, { kind: 'repair', subject: 'Next old ask', body: 'Other evidence.' }, w.env, early)
@@ -113,11 +117,16 @@ test('slow owner-answer reads cannot stall a due delivery precheck and save back
   w.orca.itemShow = () => {
     reads++
     assert.ok(readState(w.home, w.env).inbox[old.id].answerRetryAt > morning.getTime())
+    reading.resolve()
     return new Promise(resolve => { release = resolve })
   }
-  const started = performance.now()
-  const result = await runPrecheck({ ...w, job: 'inbox-delivery', now: morning, answerBudgetMs: 100 })
-  assert.equal(result.run, true); assert.ok(performance.now() - started < 2000)
+  const precheck = runPrecheck({ ...w, job: 'inbox-delivery', now: morning, answerBudgetMs: 100 })
+  await reading.promise
+  // Expire the shared deadline only once the first read is pending.
+  elapsed = 100
+  t.mock.timers.tick(100)
+  const result = await precheck
+  assert.equal(result.run, true)
   assert.equal(reads, 1)
   const state = readState(w.home, w.env)
   assert.match(state.inbox[old.id].answerError.message, /budget exceeded/)
