@@ -26,6 +26,8 @@ export const WEEKDAYS = ['MO', 'TU', 'WE', 'TH', 'FR', 'SA', 'SU']
 // daily skill review for new enrollment. Goal check-ins are per goal.
 export const SYSTEM_JOBS = ['dream', 'study', 'skill-review', 'inbox-delivery']
 export const CHECKIN_JOB = 'goal-checkin'
+// Hourly and daily upkeep jobs the plugin creates itself (memory, people, Ideas).
+export const UPKEEP_JOBS = ['memory-upkeep', 'relationships', 'ideas']
 export const SLUG = /^[a-z0-9][a-z0-9-]{0,63}$/
 
 // A node that survives upgrades (see resolveNode): an explicit path first,
@@ -167,6 +169,16 @@ export function launchRecord(spec) {
   return { agent: spec.agent ?? null, model: spec.model ?? null, effort: spec.effort ?? null }
 }
 
+// Record a job's launch and when orca-goals first recorded its current agent
+// and model (launchSince). A run proves a model only when it launched after
+// that time (model-health). A job recorded by an older plugin gets the time of
+// this write, which can only be later than the truth.
+export function recordLaunch(st, key, record, now = Date.now()) {
+  const prev = st.launchSince?.[key]
+  const same = typeof prev?.at === 'number' && (prev.model ?? null) === (record?.model ?? null) && (prev.agent ?? null) === (record?.agent ?? null)
+  return { ...st, jobSettings: { ...st.jobSettings, [key]: record }, launchSince: { ...st.launchSince, [key]: same ? prev : { agent: record?.agent ?? null, model: record?.model ?? null, at: now } } }
+}
+
 // A job created while the bot is paused starts disabled, so Resume is the
 // only way any of its jobs run again (KTD11).
 // --model and --effort only when the agent has a launch (launchFor); without
@@ -212,7 +224,9 @@ export function reconcileJob({ bot, botId, automations, job, spec, applied = {},
   const found = findJob(automations, botId, spec.name)
   const foundLaunch = found[0] && launchOf(found[0], applied)
   if (launchWarning) {
-    if (!found.length) return [{ kind: 'model-warning', job, note: launchWarning }]
+    // The bot-level warning carries the evidence once; a missing job only
+    // says it waits for the hold to clear.
+    if (!found.length) return [{ kind: 'model-warning', job, reason: launchWarning, note: `${spec.name} is not created while launch updates are held; correct the agentModels setting (or let a run with that model dispatch), then run Enroll or reconcile bots.` }]
     spec = { ...spec, model: foundLaunch.model, effort: foundLaunch.effort }
     previousRequest = null
     applied = { ...applied, ownerOverride: true }
@@ -222,7 +236,12 @@ export function reconcileJob({ bot, botId, automations, job, spec, applied = {},
   // Preserve owner pins, including direct Orca edits, until the setting changes.
   // Only the old plain sonnet default is automatically upgraded.
   const knownLaunch = foundLaunch && (foundLaunch.model != null || foundLaunch.effort != null || applied?.agent || previousRequest)
-  const legacyDefault = !applied?.ownerOverride && spec.agent === 'claude' && foundLaunch?.model === 'sonnet' && foundLaunch?.effort === 'medium' && applied?.model === 'sonnet' && applied?.effort === 'medium' && (!previousRequest || previousRequest.model !== 'sonnet')
+  // Upkeep jobs were created by the plugin with that default and, before
+  // per-job models, without a launch record; with no record their plain
+  // sonnet launch is the same old default, not an owner pin.
+  const unrecordedUpkeep = UPKEEP_JOBS.includes(job) && applied?.agent == null && applied?.model == null && applied?.effort == null
+  const appliedLegacy = (applied?.model === 'sonnet' && applied?.effort === 'medium') || unrecordedUpkeep
+  const legacyDefault = !applied?.ownerOverride && spec.agent === 'claude' && foundLaunch?.model === 'sonnet' && foundLaunch?.effort === 'medium' && appliedLegacy && (!previousRequest || previousRequest.model !== 'sonnet')
   // A request may have been recorded before this job was updated. Retry only
   // a launch still matching our applied record, preserving direct owner edits.
   const differsFromApplied = (applied?.model ?? null) !== requested.model || (applied?.effort ?? null) !== requested.effort

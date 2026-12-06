@@ -81,7 +81,15 @@ export function isExecutableFile(file, platform = HOST.platform) {
   }
 }
 
-export function resolveNode({ explicit = '', platform = HOST.platform, env = process.env, execPath = process.execPath, exists = existsSync, executable = (f) => isExecutableFile(f, platform) } = {}) {
+function realpathOf(file) {
+  try { return fs.realpathSync.native(file) } catch { return null }
+}
+
+// A node.exe inside a versioned install folder (a WinGet package, a
+// node-vX.Y.Z folder) moves on the next Node update.
+const VERSIONED_NODE = /\\WinGet\\Packages\\|\\node-v\d/i
+
+export function resolveNode({ explicit = '', platform = HOST.platform, env = process.env, execPath = process.execPath, exists = existsSync, executable = (f) => isExecutableFile(f, platform), realpath = realpathOf } = {}) {
   const p = pathFor(platform)
   if (explicit) {
     // Checked before any job is planned, so a folder (the Node install
@@ -100,13 +108,23 @@ export function resolveNode({ explicit = '', platform = HOST.platform, env = pro
     const shims = [env.VOLTA_HOME && p.join(env.VOLTA_HOME, 'bin', 'node.exe'), env.LOCALAPPDATA && p.join(env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links', 'node.exe')].filter(Boolean)
     for (const c of shims) if (exists(c) && executable(c)) return c
   }
-  if (isNodeExe(execPath, platform) && exists(execPath)) return execPath
   const exe = platform === 'win32' ? 'node.exe' : 'node'
-  for (const d of pathDirs(env, platform)) {
-    if (!p.isAbsolute(d)) continue
-    const c = p.join(d, exe)
-    if (exists(c)) return c
+  const onPath = pathDirs(env, platform).filter(d => p.isAbsolute(d)).map(d => p.join(d, exe))
+  // On Windows a versioned node is replaced by a stable path to the same
+  // executable when one exists: the WinGet Links folder next to its package
+  // (user or machine scope) or a PATH entry linking to it.
+  const stable = (found) => {
+    if (platform !== 'win32' || !VERSIONED_NODE.test(found)) return found
+    const target = realpath(found)
+    if (!target) return found
+    const wingetRoot = /^(.*\\WinGet)\\Packages\\/i.exec(found)?.[1]
+    const programFiles = env.ProgramFiles || env.PROGRAMFILES
+    const candidates = [wingetRoot && p.join(wingetRoot, 'Links', 'node.exe'), programFiles && p.join(programFiles, 'WinGet', 'Links', 'node.exe'), ...onPath].filter(Boolean)
+    for (const c of candidates) if (c.toLowerCase() !== found.toLowerCase() && !VERSIONED_NODE.test(c) && exists(c) && executable(c) && realpath(c)?.toLowerCase() === target.toLowerCase()) return c
+    return found
   }
+  if (isNodeExe(execPath, platform) && exists(execPath)) return stable(execPath)
+  for (const c of onPath) if (exists(c)) return stable(c)
   throw new Error('no node found for the orca-goals precheck and MCP server: set the orca-goals "Node path" setting (or --node) to an absolute node path')
 }
 

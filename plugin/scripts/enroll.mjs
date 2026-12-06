@@ -54,6 +54,7 @@ for (const bot of values.bot) {
     p = values.unenroll ? await planUnenroll({ bot, orca }) : await plan({ bot, orca, pluginRoot, settings })
     console.log(`# ${bot} (${p.home})${p.agent ? ` agent ${p.agent}, node ${p.nodePath}` : ''}`)
     for (const s of p.steps) console.log(previewStep(s))
+    if (!p.steps.length) console.log('- nothing to change (converged)')
     if (values.apply) console.log(`\napplied: ${(values.unenroll ? await applyUnenroll(p, { orca }) : await apply(p, { orca, pluginRoot })).join(', ')}`)
   } catch (err) {
     failed = true
