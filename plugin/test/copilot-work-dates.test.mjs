@@ -99,7 +99,7 @@ test('a repeated message already in the earlier read is not counted again', () =
   read(['Tests passed.', 'Completed the deploy.', 'Tests passed.'], '08')
   read(['Tests passed.', 'Completed the deploy.', 'Tests passed.'], '09')
   read(['Completed the deploy.', 'Tests passed.'], '10')
-  assert.deepEqual(readState(w.home, w.env).workDated, {})
+  assert.deepEqual(Object.values(readState(w.home, w.env).workEvidence || {}).filter(e => e.basis === 'read-window'), [])
 })
 
 test('hourly upkeep prechecks on a Copilot bot date the work that Skill review later reads', async () => {
@@ -152,4 +152,65 @@ test('a redacted work message keeps its read-window date when Skill review reads
   const work = readFileSync(join(w.home, 'mind/work.md'), 'utf8')
   assert.ok(!work.includes(secretUrl))
   assert.match(work, /- Date: 2026-12-04 \(read-window\)[\s\S]*?Fixed the build and verified it at \*+/)
+})
+
+const turn = (user, reply) => [{ at: null, role: 'user', text: user }, { at: null, role: 'assistant', text: reply }]
+const chatRead = (messages, extra = {}) => ({ id: CHAT, title: 'Build chat', lastActivityAt: 0, messages, ...extra })
+const readWindow = (w, messages, start, extra = {}) => observeWork(w.home, [chatRead(messages, { readStartedAt: at(start), readEndedAt: at(start) + 2000, ...extra })], w.env, { readStart: at(start), readEnd: at(start) + 2000 })
+const readWindowDays = w => Object.values(readState(w.home, w.env).workEvidence || {}).filter(e => e.basis === 'read-window').map(e => `${e.date} ${e.summary}`).sort()
+
+test('overlapping prechecks that commit out of order never date an old message', () => {
+  const w = copilotWorld()
+  readWindow(w, [...turn('run 1', 'Completed task A.')], '2026-12-04T08:00:00')
+  // Job X began at 09:00:00 but read the chat late (09:00:30) and saw B; it commits first.
+  observeWork(w.home, [chatRead([...turn('run 1', 'Completed task A.'), ...turn('run 2', 'Completed task B.')], { readStartedAt: at('2026-12-04T09:00:30'), readEndedAt: at('2026-12-04T09:00:31') })], w.env, { readStart: at('2026-12-04T09:00:00'), readEnd: at('2026-12-04T09:00:40') })
+  // Job Y began later (09:00:10) but read the chat earlier (09:00:20), before B; it commits second.
+  observeWork(w.home, [chatRead([...turn('run 1', 'Completed task A.')], { readStartedAt: at('2026-12-04T09:00:20'), readEndedAt: at('2026-12-04T09:00:21') })], w.env, { readStart: at('2026-12-04T09:00:10'), readEnd: at('2026-12-04T09:00:50') })
+  assert.deepEqual(readWindowDays(w), ['2026-12-04 Completed task B.'])
+  assert.equal(readState(w.home, w.env).workSeen[CHAT].at, at('2026-12-04T09:00:30'))
+})
+
+test('a repeated outcome is dated in a busy chat whose history window is already full', () => {
+  const w = copilotWorld()
+  const runs = (from, to, reply) => Array.from({ length: to - from + 1 }, (_, i) => turn(`Run ${from + i}`, reply)).flat()
+  readWindow(w, runs(1, 4, 'Nightly build passed.'), '2026-12-04T08:00:00')
+  // One pair rolled out of the newest-N window and a new pair arrived.
+  readWindow(w, runs(2, 5, 'Nightly build passed.'), '2026-12-04T09:00:00')
+  assert.deepEqual(readWindowDays(w), ['2026-12-04 Nightly build passed.'])
+  readWindow(w, runs(3, 6, 'Nightly build passed.'), '2026-12-05T09:00:00')
+  readWindow(w, runs(4, 7, 'Nightly build passed.'), '2026-12-05T10:00:00')
+  assert.deepEqual(readWindowDays(w), ['2026-12-04 Nightly build passed.', '2026-12-05 Nightly build passed.'])
+})
+
+test('identical prompt and reply pairs in a full window stay undated, since the reads cannot tell them apart', () => {
+  const w = copilotWorld()
+  const same = Array.from({ length: 4 }, () => turn('Run the build', 'Nightly build passed.')).flat()
+  readWindow(w, same, '2026-12-04T08:00:00')
+  readWindow(w, same, '2026-12-04T09:00:00')
+  assert.deepEqual(readWindowDays(w), [])
+})
+
+test('a dated message that leaves the history window before Skill review is still in the ledger', () => {
+  const w = copilotWorld()
+  readWindow(w, [...turn('run 1', 'Completed task A.')], '2026-12-04T08:00:00')
+  readWindow(w, [...turn('run 1', 'Completed task A.'), ...turn('run 2', 'Merged the fix for task B.')], '2026-12-04T09:00:00')
+  // A week later the chat's window no longer holds task B.
+  const records = collectWork(w.home, [chatRead([...turn('run 9', 'Completed task Z.')])], w.env, new Date('2026-12-10T10:00:00'))
+  const b = records.find(r => r.summary === 'Merged the fix for task B.')
+  assert.equal(b?.date, '2026-12-04')
+  assert.match(readFileSync(join(w.home, 'mind/work.md'), 'utf8'), /Date: 2026-12-04 \(read-window\)[\s\S]*?Merged the fix for task B\./)
+})
+
+test('each fresh Orca chat read carries its own read times, and cached reads carry none', async () => {
+  const { collectFromOrca } = await import('../lib/digest.mjs')
+  const orca = fakeOrca()
+  const chat = { id: CHAT, title: 'Build chat', lastActivityAt: at('2026-12-04T08:30:00'), lastAsked: 'run the build' }
+  orca.state.reads[CHAT] = { entries: [{ kind: 'message', role: 'assistant', text: 'Completed the build.' }] }
+  let tick = at('2026-12-04T09:00:00')
+  const clock = () => (tick += 1000)
+  const [fresh] = await collectFromOrca(orca, 'Pilot', 0, { chats: [chat], clock })
+  assert.ok(Number.isFinite(fresh.readStartedAt) && fresh.readEndedAt > fresh.readStartedAt)
+  const [cached] = await collectFromOrca(orca, 'Pilot', 0, { chats: [chat], clock, cachedSession: () => ({ messages: [{ at: null, role: 'assistant', text: 'Completed the build.' }], limited: false }) })
+  assert.equal(cached.transportCached, true)
+  assert.equal(cached.readStartedAt, undefined)
 })
