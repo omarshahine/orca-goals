@@ -304,3 +304,21 @@ test('merged health: an older bound dispatch failure closes only its own run fac
   assert.equal(state.healthRuns['old-precheck'].automationRun, 'old-run')
   assert.deepEqual(state.healthRuns['old-precheck'].inputs, { coverageBatch: 'old-batch' })
 })
+
+
+for (const [tool, job, key] of [['memory_control', 'memory-upkeep', 'memoryUpkeep'], ['relationship_control', 'relationships', 'relationshipUpkeep']]) {
+  test(`round 4: ${tool} cannot create upkeep with a rejected model`, async () => {
+    const w = await enrolled()
+    w.orca.state.automations = w.orca.state.automations.filter(a => a.name !== `orca-goals: ${job}`)
+    updateState(w.home, s => ({ ...s, upkeepSettings: { ...s.upkeepSettings, agentModels: 'claude=rejected-model:high' }, [key]: { ...s[key], enabled: false, ownerEnabled: false }, health: { dream: { started: 5000, status: 'failed_run', dispatchFailed: true, reason: 'Invalid modelId rejected-model' } } }), w.env)
+    const chat = fakeSession(w)
+    const tools = Object.fromEntries(allTools({ ...w, env: chat.env, clock: () => new Date('2026-11-30T10:00:00') }).map(t => [t.name, t.handler]))
+    await assert.rejects(withApproval(() => tools[tool]({ operation: 'enable', item: 7 }), w.orca, 7), /Launch updates are held/)
+    assert.ok(!w.orca.state.automations.some(a => a.name === `orca-goals: ${job}`))
+    assert.equal(readState(w.home, w.env)[key].ownerEnabled, true)
+    assert.equal(readState(w.home, w.env)[key].creating, true, 'the approved enable intent remains pending rather than looking owner-deleted')
+    updateState(w.home, s => ({ ...s, upkeepSettings: { ...s.upkeepSettings, agentModels: 'claude=accepted-model:high' } }), w.env)
+    assert.equal((await tools[tool]({ operation: 'enable', item: 7 })).enabled, true)
+    assert.equal(w.orca.state.automations.find(a => a.name === `orca-goals: ${job}`).model, 'accepted-model')
+  })
+}
