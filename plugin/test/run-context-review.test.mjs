@@ -111,6 +111,7 @@ test('superseded Study keeps its own blocked-read acknowledgement and due checkp
  mkdirSync(join(w.home, 'goals/learn'), { recursive: true })
  writeFileSync(join(w.home, 'goals/learn/GOAL.md'), '---\ntitle: Fixture learning\nkind: learning\n---\n# Learn\n')
  writeFileSync(join(w.home, 'goals/STUDYING.md'), '# Studying\n\n## Fixture learning (`goals/learn`)\n\n### Topic\n\n- Mastery: learning\n- Last evidence: Observation [chat:fixture]\n- Next review: 2026-12-01\n- Retrieval prompts:\n  1. First?\n  2. Second?\n')
+ w.orca.state.reads['fixture-chat'].entries[0].text = 'Please remember this synthetic learning context. '.repeat(300)
  const first = await runPrecheck({ ...w, job: 'study', now })
  w.orca.state.automations.push({ id: 'study-job', name: 'orca-goals: study', bot: { botId: BOT_ID } })
  w.orca.automationRuns = async () => [{ id: 'scheduled-study', automationId: 'study-job', trigger: 'scheduled', status: 'running', chatSessionId: 'study-session', precheckResult: { stdout: JSON.stringify({ precheck: first.precheck }) } }]
@@ -119,12 +120,31 @@ test('superseded Study keeps its own blocked-read acknowledgement and due checkp
  const batch = t.digest_read({ job: 'study' }); assert.ok(batch.chunks.length)
  for (const c of batch.chunks) t.digest_read({ job: 'study', batch: batch.id, chunk: c.id })
  const second = await runPrecheck({ ...w, job: 'study', now: new Date(now.getTime() + 1000), force: true })
+ const newer = w.tools()
+ const liveBatch = newer.digest_read({ job: 'study' })
+ assert.notEqual(liveBatch.id, batch.id)
+ assert.ok(liveBatch.chunks.length >= 2)
+ for (const chunk of liveBatch.chunks) {
+  newer.digest_read({ job: 'study', batch: liveBatch.id, chunk: chunk.id })
+  newer.digest_consume({ job: 'study', batch: liveBatch.id, chunk: chunk.id })
+ }
+ const receipts = readState(w.home, w.env).coverage.receipts.study
  t.run_report({ job: 'study', status: 'blocked', coverage_batch: batch.id, summary: 'Read due evidence but need more input' })
  const state = readState(w.home, w.env)
  assert.ok(Object.values(state.coverage.jobs.study.offsets).some(n => n > 0))
  assert.equal(state.healthRuns[first.precheck.id].inputProgress.studyDueChecked.blocked, true)
  assert.equal(state.health.study.id, second.precheck.id)
  assert.equal(state.health.study.status, 'awaiting_report')
+ assert.equal(state.coverage.jobs.study.pending, liveBatch.id, 'an older blocked review must preserve the live pending batch')
+ assert.deepEqual(state.coverage.receipts.study, receipts, 'the newer reader keeps its receipts')
+ assert.equal(state.coverage.batches[liveBatch.id].revision, state.coverage.jobs.study.revision)
+ assert.equal(state.coverage.batches[batch.id], undefined)
+ newer.run_report({ job: 'study', status: 'ok', no_change: true, coverage_batch: liveBatch.id, summary: 'Reviewed the newer input' })
+ const completed = readState(w.home, w.env)
+ assert.equal(completed.coverage.jobs.study.pending, null)
+ assert.equal(completed.coverage.batches[liveBatch.id].finished, true)
+ for (const [source, offset] of Object.entries(state.coverage.jobs.study.offsets)) assert.ok(completed.coverage.jobs.study.offsets[source] >= offset)
+
 })
 
 

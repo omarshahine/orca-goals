@@ -410,7 +410,13 @@ export function acknowledgeStudyReads(state, batchId, readChunks, allowSupersede
   }
   const batches = { ...coverage.batches }
   delete batches[batchId]
-  return { ...state, coverage: { ...coverage, jobs: { ...coverage.jobs, study: { ...progress, offsets, pending: null, revision: progress.revision + 1 } }, batches, receipts: { ...coverage.receipts, study: {} } } }
+  const superseded = progress.pending !== batchId
+  const revision = progress.revision + 1
+  const live = superseded && batches[progress.pending]
+  if (live) batches[live.id] = { ...live, revision }
+  // A blocked older review acknowledges only its own input. Keep the newer
+  // reader's pending batch and receipts valid on the merged progress revision.
+  return { ...state, coverage: { ...coverage, jobs: { ...coverage.jobs, study: { ...progress, offsets, pending: superseded ? progress.pending : null, revision } }, batches, receipts: superseded ? coverage.receipts : { ...coverage.receipts, study: {} } } }
 }
 
 // A relevance skip acknowledges classified context, not model processing.
