@@ -355,7 +355,7 @@ export async function setPaused({ bot, orca, paused, env = process.env }) {
   return ours.map((a) => a.id)
 }
 
-export async function runNow({ bot, job, goal = null, orca, env = process.env }) {
+export async function runNow({ bot, job, goal = null, orca, env = process.env, onWarning = console.warn }) {
   const home = botHome(bot, env)
   const botId = botIdOf(home)
   const name = job === CHECKIN_JOB ? checkinName(goal) : jobName(job)
@@ -369,8 +369,9 @@ export async function runNow({ bot, job, goal = null, orca, env = process.env })
     return { ...s, manualDispatches: { ...s.manualDispatches, [a.id]: { token, expires: Date.now() + 120000 } } }
   }, env)
   try {
-    const runs = await orca.automationRuns?.(a.id)
-    if (runs === null) throw new Error(`${name}: automation history unsupported; cannot safely check for an in-flight run`)
+    let runs
+    try { runs = await orca.automationRuns?.(a.id) } catch { /* Older or unavailable history must not disable manual runs. */ }
+    if (!Array.isArray(runs)) onWarning(`${name}: automation history unavailable; in-flight runs could not be checked. Run now will proceed and may overlap an existing run.`)
     const active = runs?.find(isLiveRun)
     if (active) throw new Error(`${name}: run ${active.id} is already in flight`)
     // Run now bypasses Orca's precheck, so write the digest here first.

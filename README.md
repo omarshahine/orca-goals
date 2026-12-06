@@ -108,7 +108,7 @@ node plugin/scripts/run-now.mjs --bot ExampleBot --job dream
 node plugin/scripts/run-now.mjs --bot ExampleBot --job goal-checkin --goal example-goal
 ```
 
-Enrollment previews the reconcile plan before `--apply`. Run now uses the panel's forced precheck and refuses an already in-flight job or another preparing plugin request. History errors refuse dispatch. A schedule can still start after that history check; direct Orca automation Run now bypasses this guard.
+Enrollment previews the reconcile plan before `--apply`. Run now uses the panel's forced precheck and refuses an already in-flight job or another preparing plugin request. When history is unavailable on an older build or a history request fails, Run now proceeds with a visible warning that in-flight runs could not be checked. A schedule can still start after that history check; direct Orca automation Run now bypasses this guard.
 
 Quiet scheduled skips retain `quiet_skip` in plugin health and structured run history. Orca currently requires a nonzero precheck exit to skip, and displays its generic “Precheck exited with code 1” message. Removing that message requires an Orca precheck-result API change; exit 0 would incorrectly start the model.
 

@@ -54,9 +54,29 @@ test('completed manual history selects its bound health over stale shared health
  updateState(w.home,s=>({...s,health:{dream:{id:'stale',status:'awaiting_report',started}},healthRuns:{manual:{id:'manual',key:'dream',automationRun:'run',started,finished:started+500,status:'no_change'}}}),w.env)
  assert.equal(jobHealth(w.home,'dream',{id:'run',status:'completed',startedAt:started},w.env).status,'no_change')
 })
-for(const unsupported of [false,true]) test(`Run now refuses unavailable history (${unsupported})`,async()=>{
- const w=fakeWorld(),orca=fakeOrca({automations:[{id:'job',name:'orca-goals: dream',bot:{botId:BOT_ID}}]})
- orca.automationRuns=async()=>{if(unsupported)return null;throw new Error('history unavailable')}
- await assert.rejects(main(['--bot',w.bot,'--job','dream'],{orca,env:w.env}),/history/)
- assert.equal(readState(w.home,w.env).health?.dream,undefined)
+for(const history of ['unsupported','error','missing']) test(`Run now warns and proceeds with ${history} history`,async()=>{
+ const w=fakeWorld(),orca=fakeOrca({automations:[{id:'job',name:'orca-goals: dream',bot:{botId:BOT_ID}}]});let output
+ if(history!=='missing') orca.automationRuns=async()=>{if(history==='unsupported')return null;throw new Error('history unavailable')}
+ await main(['--bot',w.bot,'--job','dream'],{orca,env:w.env,output:value=>{output=JSON.parse(value)}})
+ assert.equal(output.started,'job')
+ assert.match(output.warnings.join(' '),/in-flight runs could not be checked/)
+ assert.equal(readState(w.home,w.env).health.dream.metrics.force,true)
+})
+for(const job of ['dream','study','skill-review']) test(`manual ${job} keeps a bound local snapshot when the read budget is spent`,async()=>{
+ const w=fakeWorld(),now=new Date()
+ writeFileSync(join(w.home,'bot.json'),JSON.stringify({id:BOT_ID,agent:'copilot'}))
+ const orca=fakeOrca({automations:[{id:'job',name:`orca-goals: ${job}`,bot:{botId:BOT_ID}}],chats:[{id:'fixture-chat',lastActivityAt:now.getTime()}]})
+ orca.automationRuns=async()=>[{id:'manual',automationId:'job',trigger:'manual',status:'dispatched',chatSessionId:'session'}]
+ orca.agentRead=()=>new Promise(()=>{})
+ const env={...w.env,ORCA_AGENT_SESSION_ID:'session',ORCA_GOALS_READ_BUDGET_MS:'1'}
+ const t=Object.fromEntries(allTools({...w,orca,env,clock:()=>now}).map(t=>[t.name,t.handler]))
+ const context=await t.run_context({job})
+ assert.ok(context.precheck_id)
+ assert.match(context.warning,/read budget spent/)
+ assert.match(context.warning,/Do not claim unread chats were reviewed/)
+ const facts=readState(w.home,w.env).healthRuns[context.precheck_id]
+ assert.equal(facts.automationRun,'manual');assert.equal(facts.status,'awaiting_report')
+ assert.match(facts.inputGap,/read budget spent/)
+ t.run_report({job,status:'ok',no_change:true,summary:context.warning})
+ assert.equal(readState(w.home,w.env).healthRuns[context.precheck_id].status,'history_gap')
 })
