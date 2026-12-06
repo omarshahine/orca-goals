@@ -7,24 +7,39 @@ import { fakeWorld } from './helpers.mjs'
 import { scrubContext, scrubHash, redactHashes } from '../lib/privacy.mjs'
 import { readState, readVersioned, updateState } from '../lib/state.mjs'
 
-test('round 4: 300k punctuation and mixed runs finish below 100 ms', t => {
+// A linear-time guard that holds under load: a quadratic scan grows about
+// 100x from 30k to 300k characters, a linear one about 10x. Each size takes
+// the fastest of five runs, and the absolute bound is generous.
+test('round 4: 300k punctuation and mixed runs scan in linear time', t => {
   const w = fakeWorld()
   const context = scrubContext(w.home, [scrubHash('fixture-unmatched')], w.env)
   const samples = [
-    ['dashes', '-'.repeat(300000)],
-    ['dots', '.'.repeat(300000)],
-    ['pluses', '+'.repeat(300000)],
-    ['mixed punctuation', '-.+'.repeat(100000)],
-    ['mixed words', 'a+'.repeat(150000)],
+    ['dashes', n => '-'.repeat(n)],
+    ['dots', n => '.'.repeat(n)],
+    ['pluses', n => '+'.repeat(n)],
+    ['mixed punctuation', n => '-.+'.repeat(n / 3)],
+    ['mixed words', n => 'a+'.repeat(n / 2)],
   ]
   redactHashes('warmup -.+ a+a+', context.rules, true, context.fingerprint)
-  for (const [label, text] of samples) {
-    const start = performance.now()
-    const result = redactHashes(text, context.rules, true, context.fingerprint)
-    const elapsed = performance.now() - start
-    assert.equal(result, text)
-    assert.ok(elapsed < 100, `${label}: ${elapsed.toFixed(2)} ms`)
-    t.diagnostic(`${label}: ${elapsed.toFixed(2)} ms for ${text.length} characters`)
+  // The fastest of five runs ignores GC pauses and load from parallel tests;
+  // a quadratic scan stays slow on every run.
+  const fastest = text => {
+    const runs = []
+    for (let i = 0; i < 5; i++) {
+      const start = performance.now()
+      const result = redactHashes(text, context.rules, true, context.fingerprint)
+      runs.push(performance.now() - start)
+      assert.equal(result, text)
+    }
+    return Math.min(...runs)
+  }
+  for (const [label, make] of samples) {
+    const small = fastest(make(30000))
+    const large = fastest(make(300000))
+    const ratio = large / Math.max(small, 0.5)
+    t.diagnostic(`${label}: ${small.toFixed(2)} ms for 30k, ${large.toFixed(2)} ms for 300k (x${ratio.toFixed(1)})`)
+    assert.ok(ratio < 40, `${label}: 300k took x${ratio.toFixed(1)} the 30k time`)
+    assert.ok(large < 2000, `${label}: ${large.toFixed(2)} ms`)
   }
 })
 

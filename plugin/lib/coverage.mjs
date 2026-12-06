@@ -1,5 +1,6 @@
 import { redact, redactHashes, scrubHash, scrubDigests, maskRanges, scrubContext } from './privacy.mjs'
 import { validationError } from './validation.mjs'
+import { generatedContext, splitEnvelope } from './chatter.mjs'
 // Available source text and per-job consumption are separate durable records.
 import { readdirSync, statSync } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
@@ -9,26 +10,95 @@ import { JOB_PREFIX, localDate } from './paths.mjs'
 import { readState, updateState } from './state.mjs'
 const digest = text => createHash('sha256').update(text).digest('hex')
 export const COVERAGE_LIMITS = { maxSources: 2048, maxBytes: 32 * 1024 * 1024, maxBatches: 16, maxCollections: 4096, maxConsumed: 8192, consumedKeepMs: 90 * 86400000, keepMs: 14 * 86400000 }
-export const CLASSIFIER_VERSION = 1
+export const CLASSIFIER_VERSION = 2
 const JOBS = new Set(['dream', 'study', 'skill-review', 'memory-upkeep', 'relationships', 'ideas'])
 function jobName(job) { if (!JOBS.has(job)) throw validationError('unknown coverage job'); return job }
 const ranges = chunk => chunk.ranges || [chunk]
 const sourcePath = id => `mind/coverage/sources/${id}.json`
 export function provenance(message, session) {
-  const text = String(message.text || '').trim()
-  if (text === 'NO_REPLY') return 'automation-prompt'
-  if (message.provenance) return message.provenance
-  if (session.kind === 'legacy-digest') return 'legacy-context'
-  if (session.automationPrompt && text === session.automationPrompt.trim()) return 'automation-prompt'
-  if (/^Run the (dream|study|skill-review|goal-checkin|inbox-delivery|memory-upkeep|relationships|ideas) job: read and follow mind\/jobs\/\1\.md\.$/.test(text)) return 'automation-prompt'
-  if (/^Run the goal-checkin job for goal [a-z0-9][a-z0-9-]{0,63}: read and follow mind\/jobs\/goal-checkin\.md\.$/.test(text)) return 'automation-prompt'
-  if (session.title?.startsWith(JOB_PREFIX) && /^Run the (?:dream|study|skill-review|goal-checkin|inbox-delivery|memory-upkeep|relationships|ideas) job\.?$/.test(text)) return 'automation-prompt'
-  if (/^<(system-reminder|environment_context)>[\s\S]*<\/\1>$/.test(text) || /^# AGENTS\.md instructions for [^\n]+\r?\n\s*<INSTRUCTIONS>[\s\S]*<\/INSTRUCTIONS>$/.test(text) || /^You are working inside Orca, a multi-agent IDE\. You are a dispatched worker\.\r?\nYour coordinator's Orca session ID is:/.test(text)) return 'system-context'
-  if (/^──── From:[^\n]*────(?:\r?\n|$)/.test(text) || /^\[Agent mail\. [\s\S]*\]$/.test(text) || /^<(agent_notification|teammate-message)\b[^>]*>[\s\S]*<\/\1>$/.test(text)) return 'agent-mail'
-  return message.role === 'user' ? 'human-request' : message.role === 'assistant' ? 'bot-response' : 'unknown-context'
+  return classifyMessage(message, session).provenance
+}
+// One label plus the text to keep. Orca's runtime envelope around a user turn
+// is removed so only the owner's own words remain; an envelope with no owner
+// words is context, agent mail or a routine prompt. quiet marks a user turn
+// whose bot replies answer the runtime, not the owner.
+export function classifyMessage(message, session) {
+  const raw = String(message.text || '')
+  const text = raw.trim()
+  const label = provenance => ({ provenance, text: message.text, quiet: ['system-context', 'agent-mail'].includes(provenance) })
+  if (message.provenance) return label(message.provenance)
+  if (session.kind === 'legacy-digest') return label('legacy-context')
+  // The sentinel ends a bot turn; an owner who types it is still the owner.
+  if (text === 'NO_REPLY' && message.role !== 'user') return label('automation-prompt')
+  if (generatedContext(text) || message.role === 'user' && /^\[Request interrupted by user(?: for tool use)?\]$/.test(text)) return label('system-context')
+  const envelope = message.role === 'user' ? splitEnvelope(raw) : null
+  if (envelope) {
+    if (envelope.routine) return { provenance: 'automation-prompt', text: message.text, quiet: true }
+    if (!envelope.owner) return label(envelope.mail ? 'agent-mail' : 'system-context')
+    const inner = classifyMessage({ role: 'user', text: envelope.owner }, session)
+    return { ...inner, text: envelope.owner }
+  }
+  if (session.automationPrompt && text === session.automationPrompt.trim()) return label('automation-prompt')
+  if (/^Run the (dream|study|skill-review|goal-checkin|inbox-delivery|memory-upkeep|relationships|ideas) job: read and follow mind\/jobs\/\1\.md\.$/.test(text)) return label('automation-prompt')
+  if (/^Run the goal-checkin job for goal [a-z0-9][a-z0-9-]{0,63}: read and follow mind\/jobs\/goal-checkin\.md\.$/.test(text)) return label('automation-prompt')
+  if (session.title?.startsWith(JOB_PREFIX) && /^Run the (?:dream|study|skill-review|goal-checkin|inbox-delivery|memory-upkeep|relationships|ideas) job\.?$/.test(text)) return label('automation-prompt')
+  if (/^<(system-reminder|environment_context)>[\s\S]*<\/\1>$/.test(text) || /^# AGENTS\.md instructions for [^\n]+\r?\n\s*<INSTRUCTIONS>[\s\S]*<\/INSTRUCTIONS>$/.test(text) || /^You are working inside Orca, a multi-agent IDE\. You are a dispatched worker\.\r?\nYour coordinator's Orca session ID is:/.test(text)) return label('system-context')
+  if (/^──── From:[^\n]*────(?:\r?\n|$)/.test(text) || /^\[Agent mail\. [\s\S]*\]$/.test(text) || /^<(agent_notification|teammate-message|task-notification)\b[^>]*>[\s\S]*<\/\1>$/.test(text)) return label('agent-mail')
+  return label(message.role === 'user' ? 'human-request' : message.role === 'assistant' ? 'bot-response' : 'unknown-context')
 }
 
-function readable(source) { return !['automation-prompt', 'system-context', 'agent-mail'].includes(source.provenance) }
+// Labels kept out of digests, batches and the shared source budget.
+export const UNREAD_PROVENANCE = Object.freeze(['automation-prompt', 'system-context', 'agent-mail', 'context-reply'])
+function readable(source) { return !UNREAD_PROVENANCE.includes(source.provenance) }
+
+// Turn state for bot replies. A reply after an Orca note, agent mail or an
+// Orca routine answers the runtime, not the owner, and becomes context-reply.
+// A note or mail that arrives while the owner's turn is still open (the bot
+// has not ended its turn) does not hide the bot's answer. Without turn-end
+// information the owner's turn stays open, so replies are kept.
+// turnTracker(initial) returns track(message, classified) -> label; its
+// .turn is the live state, which a reader can carry across a watermark.
+export function turnTracker(initial) {
+  const turn = { owner: Boolean(initial?.owner), quiet: Boolean(initial?.quiet) }
+  const track = (message, classified) => {
+    let label = classified.provenance
+    if (message.role === 'user') {
+      if (label === 'human-request') { turn.owner = true; turn.quiet = false }
+      else if (classified.quiet) { if (!turn.owner) turn.quiet = true }
+      else { turn.owner = false; turn.quiet = false }
+    } else if (message.role === 'assistant') {
+      if (!message.provenance && turn.quiet && !turn.owner && label === 'bot-response') label = 'context-reply'
+      if (message.endTurn === true) turn.owner = false
+    }
+    return label
+  }
+  track.turn = turn
+  return track
+}
+// Labels for a session's messages, in order (null for skipped entries).
+// session.priorTurn is the turn state the reader computed over the messages
+// before the collection window, which are never archived.
+export function sessionLabels(session) {
+  const track = turnTracker(session.priorTurn)
+  const usable = m => m.provenance !== 'tool-outcome' && typeof m.text === 'string' && m.text
+  return session.messages.map(m => {
+    if (!usable(m)) return null
+    const classified = classifyMessage(m, session)
+    return { ...classified, provenance: track(m, classified) }
+  })
+}
+const ownerInput = source => source.provenance === 'human-request' || source.provenance === 'external-source'
+// Running totals since the first loss, with owner input counted separately.
+// A total started by an older version has no reliable owner count or start
+// date, so those stay unknown rather than undercounted.
+function retentionAfter(previous, { messages, owner, bytes, jobs, now }) {
+  return { evictedMessages: (previous?.evictedMessages || 0) + messages, ...(previous && !Number.isFinite(previous.evictedOwnerMessages) ? {} : { evictedOwnerMessages: (previous?.evictedOwnerMessages || 0) + owner }), evictedBytes: (previous?.evictedBytes || 0) + bytes, ...(previous && !Number.isFinite(previous.since) ? {} : { since: previous?.since ?? now }), at: now, reported: [], jobs: [...new Set([...(previous?.jobs || []), ...jobs])] }
+}
+function retentionReason(retention) {
+  const owner = Number.isFinite(retention.evictedOwnerMessages) ? `, ${retention.evictedOwnerMessages} of them owner input,` : ''
+  const since = Number.isFinite(retention.since) ? ` since ${new Date(retention.since).toISOString().slice(0, 10)}` : ''
+  return `${retention.evictedMessages} source record(s)${owner} expired or exceeded the cache retention limits${since}; unavailable ranges were not marked processed.`
+}
 function inScope(source, job, progress) {
   if (!readable(source)) return false
   return source.onlyJob ? source.onlyJob === job : source.at > (progress?.since ?? 0)
@@ -41,20 +111,22 @@ function boundedCoverage(coverage, now, limits) {
   const archives = new Set()
   let bytes = 0
   let evictedMessages = 0
+  let evictedOwner = 0
   let evictedBytes = 0
   const affectedJobs = new Set()
   let count = 0
   const pinned = new Set(Object.values(coverage.batches || {}).filter(b => !b.finished && now - b.createdAt <= limits.keepMs).flatMap(b => b.chunks.flatMap(ranges).map(r => r.source)))
   // Reserve the existing live readers' budget before admitting fresh input.
   // Otherwise new input plus pinned ranges could grow beyond the cache cap.
-  const ordered = Object.values(coverage.sources || {}).sort((a, b) => Number(pinned.has(b.id)) - Number(pinned.has(a.id)) || b.at - a.at || b.order - a.order || a.id.localeCompare(b.id))
+  // At the count or byte cap, owner input outlives bot text of any age.
+  const ordered = Object.values(coverage.sources || {}).sort((a, b) => Number(pinned.has(b.id)) - Number(pinned.has(a.id)) || Number(ownerInput(b)) - Number(ownerInput(a)) || b.at - a.at || b.order - a.order || a.id.localeCompare(b.id))
   for (const source of ordered) {
     if (!readable(source) && !pinned.has(source.id)) continue
     const size = archives.has(source.archive) ? 0 : source.bytes || source.length * 4 + 64
     if (!pinned.has(source.id) && (now - (source.retainedAt ?? now) > limits.keepMs || count >= limits.maxSources || bytes + size > limits.maxBytes)) {
       const jobs = Object.entries(coverage.jobs || {})
       for (const name of JOBS) if (inScope(source, name, coverage.jobs?.[name]) && (coverage.jobs?.[name]?.offsets?.[source.id] || 0) < source.length) affectedJobs.add(name)
-      if (!jobs.length || (source.capturedFor && !coverage.jobs?.[source.capturedFor]) || jobs.some(([job, progress]) => inScope(source, job, progress) && (progress.offsets[source.id] || 0) < source.length)) { evictedMessages++; evictedBytes += size }
+      if (!jobs.length || (source.capturedFor && !coverage.jobs?.[source.capturedFor]) || jobs.some(([job, progress]) => inScope(source, job, progress) && (progress.offsets[source.id] || 0) < source.length)) { evictedMessages++; evictedBytes += size; if (ownerInput(source)) evictedOwner++ }
       continue
     }
     sources[source.id] = source
@@ -76,7 +148,7 @@ function boundedCoverage(coverage, now, limits) {
   const collections = Object.fromEntries(Object.entries(coverage.collections || {}).map(([job, values]) => [job, Object.fromEntries(Object.entries(values).sort((a, b) => b[1] - a[1]).slice(0, limits.maxCollections))]))
   const gaps = Object.fromEntries(Object.entries(coverage.gaps || {}).filter(([, gap]) => now - (gap.observedAt ?? gap.at ?? 0) <= limits.keepMs).sort((a, b) => b[1].observedAt - a[1].observedAt).slice(0, limits.maxCollections))
   const recovery = Object.fromEntries(Object.entries(coverage.recovery || {}).filter(([, g]) => now - (g.observedAt ?? g.at ?? 0) <= limits.keepMs).slice(-limits.maxCollections))
-  const retention = evictedMessages ? { evictedMessages: (coverage.retention?.evictedMessages || 0) + evictedMessages, evictedBytes: (coverage.retention?.evictedBytes || 0) + evictedBytes, at: now, reported: [], jobs: [...new Set([...(coverage.retention?.jobs || []), ...affectedJobs])] } : coverage.retention
+  const retention = evictedMessages ? retentionAfter(coverage.retention, { messages: evictedMessages, owner: evictedOwner, bytes: evictedBytes, jobs: affectedJobs, now }) : coverage.retention
   const transport = Object.fromEntries(Object.entries(coverage.transport || {}).filter(([, t]) => t.sources.every(id => sources[id])).sort((a, b) => b[1].at - a[1].at).slice(0, limits.maxCollections))
   return { ...coverage, sources, jobs, batches, receipts, runReceipts: Object.fromEntries(Object.entries(coverage.runReceipts || {}).filter(([id]) => batches[id] && !batches[id].finished)), collections, gaps, recovery, retention, transport, archiveBytes: bytes }
 }
@@ -131,25 +203,33 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
     else completed.add(session.id)
     const firstHuman = session.messages.findIndex((m, i) => ((m.order ?? i) > 0 || Boolean(session.automationPrompt)) && m.role === 'user' && provenance(m, session) === 'human-request')
     const occurrences = new Map()
+    const labels = sessionLabels(session)
     for (const [order, message] of session.messages.entries()) {
       // Tool-return metadata belongs only in the bounded work ledger. It
       // must never spend the shared source budget or evict unread owner input.
-      if (message.provenance === 'tool-outcome' || typeof message.text !== 'string' || !message.text) continue
-      if (!readable({ provenance: provenance(message, session) })) continue
+      const classified = labels[order]
+      if (!classified) continue
+      const label = classified.provenance
+      if (!readable({ provenance: label })) continue
+      // Owner words without Orca's envelope; identity stays on the raw text so
+      // a later read of the same message maps to the same source.
+      const kept = classified.text
       const onlyJob = message.onlyJob || session.onlyJob || (message.provenance === 'tool-outcome' || session.title?.startsWith(JOB_PREFIX) && (firstHuman < 0 || order < firstHuman) ? 'skill-review' : null)
       const identity = digest(JSON.stringify([...(onlyJob ? [onlyJob] : []), session.id, message.id ?? null, message.role, message.at ?? null, message.text]))
       const occurrence = occurrences.get(identity) || 0
       occurrences.set(identity, occurrence + 1)
-      const id = digest(`${identity}:${occurrence}`)
+      // A replay from the transport cache carries the stored text (without
+      // the envelope), so it reuses the source id it was cached under.
+      const id = typeof message.sourceId === 'string' && /^[a-f0-9]{64}$/.test(message.sourceId) ? message.sourceId : digest(`${identity}:${occurrence}`)
       const eventAt = Number.isFinite(message.at) ? message.at : null
       const activityAt = Number.isFinite(session.lastActivityAt) ? session.lastActivityAt : null
       const archiveAt = Number.isFinite(session.archiveTime) ? session.archiveTime : null
       const timeBasis = eventAt !== null ? 'message-time' : activityAt !== null ? 'chat-activity' : 'archive-time'
-      const safeText = redactHashes(message.text, privacy.rules, true, privacy.fingerprint)
+      const safeText = redactHashes(kept, privacy.rules, true, privacy.fingerprint)
       const body = JSON.stringify({ text: safeText }) + '\n'
       const archive = digest(JSON.stringify(safeText))
       bodies.set(archive, body)
-      entries[id] = { id, title: typeof session.title === 'string' ? redactHashes(session.title, privacy.rules, false, privacy.fingerprint).slice(0, 240) : null, role: message.role, chat: session.kind === 'legacy-digest' ? null : session.id, reference: session.reference || `chat:${session.id}`, onlyJob, ...(session.sourceSignal ? { sourceSignal: true, signalBotId: session.signalBotId } : {}), capturedFor: job, at: eventAt ?? activityAt ?? archiveAt ?? 0, eventAt, activityAt, archiveAt, timeBasis, order, length: safeText.length, provenance: provenance(message, session), classifierVersion: CLASSIFIER_VERSION, provenanceExplicit: message.provenanceExplicit ?? Boolean(message.provenance && message.classifierVersion === undefined), hash: archive, hashEncoding: 'json-string', archive, bytes: Buffer.byteLength(body), retainedAt: now }
+      entries[id] = { id, title: typeof session.title === 'string' ? redactHashes(session.title, privacy.rules, false, privacy.fingerprint).slice(0, 240) : null, role: message.role, chat: session.kind === 'legacy-digest' ? null : session.id, reference: session.reference || `chat:${session.id}`, onlyJob, ...(session.sourceSignal ? { sourceSignal: true, signalBotId: session.signalBotId } : {}), capturedFor: job, at: eventAt ?? activityAt ?? archiveAt ?? 0, eventAt, activityAt, archiveAt, timeBasis, order, length: safeText.length, provenance: label, classifierVersion: CLASSIFIER_VERSION, provenanceExplicit: message.provenanceExplicit ?? Boolean(message.provenance && message.classifierVersion === undefined), hash: archive, hashEncoding: 'json-string', archive, bytes: Buffer.byteLength(body), retainedAt: now }
     }
   }
   const collected = sessions.collected || sessions.map(s => ({ chat: s.id, activity: s.lastActivityAt || s.messages.reduce((at, m) => Math.max(at, m.at || 0), 0), limited: s.limited === true, gapReason: s.gapReason }))
@@ -157,6 +237,11 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
     if (c.limited) gaps[c.chat] = { ...gaps[c.chat], chat: c.chat, at: c.activity, observedAt: now, reason: c.gapReason || gaps[c.chat]?.reason || 'Orca reported that this history read was truncated.' }
     else completed.add(c.chat)
   }
+  // A source cached by an earlier classifier keeps its stored text and
+  // offsets; replacing it in place would shift receipts and pinned ranges.
+  // The kept record still belongs to this chat's replay index.
+  const kept = []
+  for (const [id, entry] of Object.entries(entries)) if (previous.sources?.[id] && previous.sources[id].length !== entry.length) { kept.push(entry); delete entries[id] }
   if (admit && !admit(readState(home, env), entries)) throw new Error('source signal publication fenced or cache capacity reached')
   const accepted = boundedCoverage({ ...previous, sources: { ...(previous.sources || {}), ...entries } }, now, limits)
   for (const source of Object.values(accepted.sources)) if (bodies.has(source.archive)) writeInHome(home, sourcePath(source.archive), bodies.get(source.archive), env)
@@ -174,13 +259,13 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
     const transport = { ...(coverage.transport || {}) }
     for (const c of collected) {
       const session = sessions.find(s => s.id === c.chat)
-      transport[c.chat] = { version: session?.transportVersion || `orca:${c.activity}`, since: session?.collectionSince ?? 0, at: now, title: session?.title ? redactHashes(session.title, currentPrivacy.rules, false, currentPrivacy.fingerprint) : null, activity: c.activity, limited: c.limited, sources: Object.values(entries).filter(e => e.chat === c.chat).map(e => e.id) }
+      transport[c.chat] = { version: session?.transportVersion || `orca:${c.activity}`, since: session?.collectionSince ?? 0, at: now, title: session?.title ? redactHashes(session.title, currentPrivacy.rules, false, currentPrivacy.fingerprint) : null, activity: c.activity, limited: c.limited, sources: [...Object.values(entries), ...kept].filter(e => e.chat === c.chat).sort((a, b) => a.order - b.order).map(e => e.id) }
     }
     const retained = Object.fromEntries(Object.entries(entries).filter(([id]) => accepted.sources[id]))
     const result = boundedCoverage({ ...coverage, sources: { ...(coverage.sources || {}), ...retained }, gaps: nextGaps, collections, recovery, transport }, now, limits)
     const discarded = Object.values(entries).filter(source => !accepted.sources[source.id])
     if (job) for (const source of discarded) delete result.collections[job][source.chat]
-    if (discarded.length) result.retention = { evictedMessages: (result.retention?.evictedMessages || 0) + discarded.length, evictedBytes: (result.retention?.evictedBytes || 0) + discarded.reduce((n, source) => n + source.bytes, 0), at: now, reported: [], jobs: [...new Set([...(result.retention?.jobs || []), ...affectedJobsFor(discarded, coverage)])] }
+    if (discarded.length) result.retention = retentionAfter(result.retention, { messages: discarded.length, owner: discarded.filter(ownerInput).length, bytes: discarded.reduce((n, source) => n + source.bytes, 0), jobs: affectedJobsFor(discarded, coverage), now })
     return { ...s, coverage: { ...result, ...(coverage.scrubHashes?.length ? { scrubHashes: currentPrivacy.rules } : {}) } }
   }, env)
   collectGarbage(home, env, new Set(Object.values(previous.sources || {}).map(s => s.archive)))
@@ -255,24 +340,54 @@ export function scrubCoverage(home, values = [], env = process.env, { hashes: re
     const currentPrivacy = scrubContext(home, [...(coverage.scrubHashes || []), ...hashes], env)
     const allHashes = currentPrivacy.rules
     const sources = { ...coverage.sources }
+    const staleIds = new Set()
+    const quietUsers = new Set()
     for (const [id, metadata] of Object.entries(sources)) {
       let verified
       try { verified = verifiedSource(home, metadata) } catch { continue }
       const { blob, source } = verified
       const original = source.text
       const mask = text => redactHashes(redact(text, values, true), allHashes, true, currentPrivacy.fingerprint)
-      const safe = mask(original)
-      const title = redactHashes(redact(metadata.title || '', values, true), allHashes, true, currentPrivacy.fingerprint)
       const stale = (metadata.classifierVersion ?? 0) < CLASSIFIER_VERSION
-      sources[id] = { ...metadata, classifierVersion: CLASSIFIER_VERSION, provenance: stale
-        ? provenance({ role: metadata.role, text: original, ...(metadata.provenanceExplicit ? { provenance: metadata.provenance } : {}) }, { kind: metadata.provenance === 'legacy-context' ? 'legacy-digest' : undefined, title: metadata.title })
-        : provenance({ role: metadata.role, text: original, provenance: metadata.provenance }, {}) }
-      const nextBlob = typeof blob.text === 'string' ? { ...blob, ...(typeof blob.title === 'string' ? { title: mask(blob.title) } : {}), text: safe } : { ...blob, title: mask(blob.title || ''), messages: blob.messages.map(m => typeof m.text === 'string' ? { ...m, text: mask(m.text) } : m) }
+      const classified = stale
+        ? classifyMessage({ role: metadata.role, text: original, ...(metadata.provenanceExplicit ? { provenance: metadata.provenance } : {}) }, { kind: metadata.provenance === 'legacy-context' ? 'legacy-digest' : undefined, title: metadata.title })
+        : { provenance: provenance({ role: metadata.role, text: original, provenance: metadata.provenance }, {}), quiet: false }
+      if (stale) staleIds.add(id)
+      if (metadata.role === 'user' && (classified.quiet || ['system-context', 'agent-mail'].includes(classified.provenance))) quietUsers.add(id)
+      // An owner record cached with Orca's envelope keeps its length and
+      // offsets, but the envelope is blanked so only the owner's words remain
+      // readable (and only they can name a person).
+      // A legacy blob holding several messages is blanked the same way for
+      // each of its user messages, so every record sharing it stays valid.
+      const blank = (text, role) => {
+        const envelope = stale && role === 'user' && typeof text === 'string' ? splitEnvelope(text) : null
+        return envelope?.owner ? ' '.repeat(envelope.ownerStart) + text.slice(envelope.ownerStart) : text
+      }
+      const safe = mask(blank(original, metadata.role))
+      const title = redactHashes(redact(metadata.title || '', values, true), allHashes, true, currentPrivacy.fingerprint)
+      sources[id] = { ...metadata, classifierVersion: CLASSIFIER_VERSION, provenance: classified.provenance }
+      const nextBlob = typeof blob.text === 'string' ? { ...blob, ...(typeof blob.title === 'string' ? { title: mask(blob.title) } : {}), text: safe } : { ...blob, title: mask(blob.title || ''), messages: blob.messages.map((m, i) => typeof m.text === 'string' ? { ...m, text: mask(blank(m.text, i === metadata.index ? metadata.role : m.role)) } : m) }
       if (JSON.stringify(nextBlob) === JSON.stringify(blob) && title === (metadata.title || '')) continue
       const body = JSON.stringify(nextBlob) + '\n'
       const archive = digest(body)
       writeInHome(home, sourcePath(archive), body, env)
       sources[id] = { ...sources[id], title, archive, hash: metadata.hashEncoding === 'json-string' ? digest(JSON.stringify(safe)) : digest(safe), bytes: Buffer.byteLength(body) }
+    }
+    // Relabel earlier-cached bot replies with the same turn rule as new
+    // collection, in each chat's order. Cached records carry no turn-end
+    // information, so an owner turn stays open and its replies are kept.
+    if (staleIds.size) {
+      const chats = new Map()
+      for (const source of Object.values(sources)) if (source.chat) (chats.get(source.chat) || chats.set(source.chat, []).get(source.chat)).push(source)
+      for (const list of chats.values()) {
+        if (!list.some(source => staleIds.has(source.id))) continue
+        const track = turnTracker()
+        for (const source of list.sort((a, b) => a.at - b.at || a.order - b.order || a.id.localeCompare(b.id))) {
+          const message = { role: source.role, ...(source.provenanceExplicit || !staleIds.has(source.id) ? { provenance: source.provenance } : {}) }
+          const label = track(message, { provenance: source.provenance, quiet: quietUsers.has(source.id) })
+          if (label !== source.provenance) sources[source.id] = { ...sources[source.id], provenance: label }
+        }
+      }
     }
     const transport = Object.fromEntries(Object.entries(coverage.transport || {}).map(([id, record]) => [id, { ...record, title: redactHashes(redact(record.title || '', values, true), allHashes, true, currentPrivacy.fingerprint) }]))
     const batches = { ...coverage.batches }
@@ -304,10 +419,14 @@ export function cachedSession(home, id, version, sinceMs, env = process.env, job
   const cache = coverage?.transport?.[id]
   if (!cache || cache.version !== version || cache.since > sinceMs) return null
   try {
+    // An index with nothing in this window would look like a chat with
+    // nothing new; read the chat again instead. (Sources kept for another
+    // job are a real, empty replay for this one.)
+    if (!cache.sources.some(key => coverage.sources[key] && (coverage.sources[key].eventAt === null || coverage.sources[key].eventAt > sinceMs))) return null
     const messages = cache.sources.filter(key => !coverage.sources[key]?.onlyJob || coverage.sources[key].onlyJob === job).map(key => {
       const metadata = coverage.sources[key]
       const source = sourceText(home, metadata)
-      return { at: metadata.eventAt, role: metadata.role, text: source.text, provenance: metadata.provenance, classifierVersion: metadata.classifierVersion, provenanceExplicit: metadata.provenanceExplicit, onlyJob: metadata.onlyJob, order: metadata.order }
+      return { sourceId: key, at: metadata.eventAt, role: metadata.role, text: source.text, provenance: metadata.provenance, classifierVersion: metadata.classifierVersion, provenanceExplicit: metadata.provenanceExplicit, onlyJob: metadata.onlyJob, order: metadata.order }
     }).sort((a, b) => a.order - b.order).filter(m => m.at === null || m.at > sinceMs)
     return { id, title: cache.title, lastActivityAt: cache.activity, limited: cache.limited, messages, transportVersion: version, collectionSince: sinceMs }
   } catch { return null }
@@ -320,7 +439,7 @@ export function activeCoverageGaps(state, job, now = Date.now()) {
   const sources = Object.values(coverage.sources || {})
   const gaps = Object.values(coverage.gaps || {}).filter(g => (!g.onlyJob || g.onlyJob === job) && now - (g.observedAt ?? g.at ?? 0) <= COVERAGE_LIMITS.keepMs && sources.some(source => (source.chat === g.chat || source.reference === g.reference) && inScope(source, job, progress) && (progress?.offsets?.[source.id] || 0) < source.length))
   for (const gap of Object.values(coverage.recovery || {})) if ((!gap.onlyJob || gap.onlyJob === job) && now - (gap.observedAt ?? gap.at ?? 0) <= COVERAGE_LIMITS.keepMs) gaps.push(gap)
-  if (!coverage.retention?.reported?.includes(job) && coverage.retention?.at && (!coverage.retention.jobs || coverage.retention.jobs.includes(job)) && now - coverage.retention.at <= COVERAGE_LIMITS.keepMs) gaps.push({ reference: 'coverage:retention', retentionAt: coverage.retention.at, evictedMessages: coverage.retention.evictedMessages, reason: `${coverage.retention.evictedMessages} source record(s) expired or exceeded the cache retention limits; unavailable ranges were not marked processed.` })
+  if (!coverage.retention?.reported?.includes(job) && coverage.retention?.at && (!coverage.retention.jobs || coverage.retention.jobs.includes(job)) && now - coverage.retention.at <= COVERAGE_LIMITS.keepMs) gaps.push({ reference: 'coverage:retention', retentionAt: coverage.retention.at, evictedMessages: coverage.retention.evictedMessages, reason: retentionReason(coverage.retention) })
   return gaps
 }
 
