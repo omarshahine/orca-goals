@@ -3,7 +3,7 @@ import { readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { readText, readJson } from './files.mjs'
 import { readState, updateState } from './state.mjs'
-import { parseReportName } from './reports.mjs'
+import { parseReportName, reportSections } from './reports.mjs'
 const KINDS = ['idea', 'research', 'reflection', 'outcome', 'delivery']
 const key = text => createHash('sha256').update(text).digest('hex').slice(0, 32)
 function feedCards(home, env) {
@@ -22,9 +22,14 @@ function feedCards(home, env) {
   let files = []
   try { files = readdirSync(join(home, 'mind/reports')).filter(f => parseReportName(f)?.job === 'dream').sort().reverse().slice(0, 40) } catch {}
   for (const file of files) {
-    const text = readText(join(home, 'mind/reports', file), '')
-    const at = Date.parse(/^- finished: (.+)$/m.exec(text)?.[1] || '')
-    cards.push({ id: key(`reflection:${file}`), kind: 'reflection', title: 'Dream reflection', text: (/## Summary\s*\n([\s\S]*?)(?:\n## |$)/.exec(text)?.[1] || 'See the run report.').trim(), at: Number.isFinite(at) ? at : 0, status: /^- status: (.+)$/m.exec(text)?.[1] || 'unknown', path: `mind/reports/${file}` })
+    // A day report holds one section per run, newest first. Each run keeps its
+    // own card; the oldest section keeps the file's original card id.
+    const sections = reportSections(readText(join(home, 'mind/reports', file), ''))
+    sections.forEach((text, index) => {
+      const run = sections.length - index
+      const at = Date.parse(/^- finished: (.+)$/m.exec(text)?.[1] || '')
+      cards.push({ id: key(run === 1 ? `reflection:${file}` : `reflection:${file}#${run}`), kind: 'reflection', title: 'Dream reflection', text: (/## Summary\s*\n([\s\S]*?)(?:\n## |$)/.exec(text)?.[1] || 'See the run report.').trim(), at: Number.isFinite(at) ? at : 0, status: /^- status: (.+)$/m.exec(text)?.[1] || 'unknown', path: `mind/reports/${file}` })
+    })
   }
   return cards
 }

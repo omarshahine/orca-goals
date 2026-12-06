@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { readText, writeInHome } from './files.mjs'
 import { localDate } from './paths.mjs'
 import { isMaintenanceJob, isMaintenanceRun } from './maintenance.mjs'
-import { parseReportName } from './reports.mjs'
+import { parseReportName, reportSections } from './reports.mjs'
 import { readState, updateState } from './state.mjs'
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const maintenanceEvidence = entry => isMaintenanceJob(entry?.job) || isMaintenanceJob(parseReportName(/\[report:mind\/reports\/([^\s\]]+\.md)(?:\s|\])/.exec(entry?.source || '')?.[1] || '')?.job)
@@ -28,7 +28,7 @@ export function collectWork(home, sessions = [], env = process.env, now = new Da
     const parsed = parseReportName(file)
     if (!parsed || isMaintenanceJob(parsed.job) || parsed.date > localDate(now) || now.getTime() - Date.parse(parsed.date) > 8 * 86400000) continue
     // A day's report holds one section per run, newest first.
-    for (const text of readText(join(home, 'mind/reports', file), '').split(/\n---\n\n(?=# )/)) {
+    for (const text of reportSections(readText(join(home, 'mind/reports', file), ''))) {
       const body = /## Summary\s*\n([\s\S]*?)(?=\n## |$)/.exec(text)?.[1]?.trim()
       if (!body || /- no_change: true/.test(text) || /^(?:no (?:new|repeated|change)|nothing|quiet)\b/i.test(body)) continue
       const brief = summary(body)

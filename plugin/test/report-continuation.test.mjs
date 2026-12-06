@@ -156,3 +156,77 @@ test('guarded Run now names the trigger of the run already in flight', async () 
  orca.automationRuns = async () => [{ id: 'active', trigger: 'scheduled', status: 'dispatched' }]
  await assert.rejects(main(['--bot', w.bot, '--job', 'dream'], { orca, env: w.env }), /scheduled run active is already in flight/)
 })
+
+async function threeBatchRun() {
+ const w = world('A synthetic decision with context. '.repeat(8000))
+ const { t, id } = await scheduledRun(w)
+ const first = t.digest_read({ job: 'dream' })
+ consume(t, first)
+ assert.equal(t.run_report({ job: 'dream', status: 'ok', no_change: true, coverage_batch: first.id, summary: 'Processed the first batch.' }).status, 'unread_backlog')
+ return { w, t, id, first }
+}
+
+test('a stale session on a closed binding cannot regain verified health through next:true', async () => {
+ const { w, id, first } = await threeBatchRun()
+ const stale = w.tools({ ORCA_AGENT_SESSION_ID: 'fixture-session' }, { reportContracts: new Map([['dream', id]]), reportInputContracts: new Map([['dream', id]]) })
+ stale.digest_read({ job: 'dream', batch: first.id })
+ const batch = stale.digest_read({ job: 'dream', batch: first.id, next: true })
+ consume(stale, batch)
+ assert.equal(stale.run_report({ job: 'dream', status: 'ok', no_change: true, coverage_batch: batch.id, summary: 'Stale batch.' }).status, 'unverified')
+ const next = stale.digest_read({ job: 'dream', batch: batch.id, next: true })
+ assert.ok(next.chunks.length)
+ consume(stale, next)
+ assert.equal(stale.run_report({ job: 'dream', status: 'ok', no_change: true, coverage_batch: next.id, summary: 'Stale continuation.' }).status, 'unverified')
+ assert.equal(readState(w.home, w.env).healthRuns[id].status, 'unverified')
+})
+
+test('a replayed continuation report is unverified', async () => {
+ const { t, first } = await threeBatchRun()
+ const next = t.digest_read({ job: 'dream', batch: first.id, next: true })
+ consume(t, next)
+ assert.notEqual(t.run_report({ job: 'dream', status: 'ok', no_change: true, coverage_batch: next.id, summary: 'Continuation.' }).status, 'unverified')
+ assert.equal(t.run_report({ job: 'dream', status: 'ok', no_change: true, coverage_batch: next.id, summary: 'Replay.' }).status, 'unverified')
+})
+
+test('the Feed keeps a separate reflection card for every same-day Dream run', async () => {
+ const { feedPage } = await import('../lib/feed.mjs')
+ const w = world()
+ unbound(w).run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Morning reflection.' })
+ unbound(w, () => new Date(now.getTime() + 3600000)).run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Evening reflection.' })
+ const cards = feedPage(w.home, { kind: 'reflection' }, w.env, now).cards
+ assert.deepEqual(cards.map(c => c.text), ['Evening reflection.', 'Morning reflection.'])
+ assert.equal(new Set(cards.map(c => c.id)).size, 2)
+})
+
+test('rewrites replace only their own section and never an owner edit', async () => {
+ const { saveDayReport } = await import('../lib/reports.mjs')
+ const w = world(), base = 'mind/reports/2026-12-05-dream', job = 'dream'
+ const sec = (name, status = 'ok') => `# dream run 2026-12-05\n\n- status: ${status}\n\n## Summary\n\n${name}\n`
+ const a = saveDayReport(w.home, { base, job, section: sec('Run A'), env: w.env })
+ // An overlapping run adds its section before A rewrites its own.
+ saveDayReport(w.home, { base, job, section: sec('Run B'), env: w.env })
+ saveDayReport(w.home, { base, job, section: sec('Run A', 'unread_backlog'), prior: a, env: w.env })
+ const text = read(w, a.rel)
+ assert.match(text, /Run B/)
+ assert.match(text, /status: unread_backlog\n\n## Summary\n\nRun A/)
+ assert.equal(text.match(/Run A/g).length, 1)
+ // An owner edit after the first save is kept; the rewrite goes to a new file.
+ const c = saveDayReport(w.home, { base: 'mind/reports/2026-12-05-study', job: 'study', section: sec('Run C'), env: w.env })
+ writeFileSync(join(w.home, c.rel), read(w, c.rel) + 'Owner note.\n')
+ const owner = read(w, c.rel)
+ const moved = saveDayReport(w.home, { base: 'mind/reports/2026-12-05-study', job: 'study', section: sec('Run C', 'failed'), prior: c, env: w.env })
+ assert.equal(read(w, c.rel), owner)
+ assert.equal(moved.rel, 'mind/reports/2026-12-05-study~2.md')
+})
+
+test('report writers take a per-day lock and clear a stale one', async () => {
+ const { saveDayReport } = await import('../lib/reports.mjs')
+ const { utimesSync } = await import('node:fs')
+ const w = world(), base = 'mind/reports/2026-12-05-dream', lock = join(w.home, 'mind/locks/report-2026-12-05-dream.lock')
+ mkdirSync(join(w.home, 'mind/locks'), { recursive: true })
+ writeFileSync(lock, 'other')
+ assert.throws(() => saveDayReport(w.home, { base, job: 'dream', section: '# dream run\n', env: w.env, lockWaitMs: 50 }), /another run is writing/)
+ utimesSync(lock, new Date(Date.now() - 60000), new Date(Date.now() - 60000))
+ assert.equal(saveDayReport(w.home, { base, job: 'dream', section: '# dream run\n', env: w.env }).rel, `${base}.md`)
+ assert.equal(readdirSync(join(w.home, 'mind/locks')).length, 0)
+})

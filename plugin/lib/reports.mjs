@@ -9,9 +9,10 @@
 // is never mistaken for a counter.
 import { readState, updateState } from './state.mjs'
 import { createHash } from 'node:crypto'
-import { existsSync, readdirSync } from 'node:fs'
-import { join } from 'node:path'
-import { readText, removeInHome } from './files.mjs'
+import { existsSync, readdirSync, statSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
+import { createExclusiveInHome, readText, removeInHome, writeInHome } from './files.mjs'
+import { resolveWritable } from './guard.mjs'
 import { localDate } from './paths.mjs'
 import { JOB_PREFIX } from './paths.mjs'
 
@@ -74,6 +75,72 @@ export function generatedReportBody(text) {
 }
 
 export const GENERATED_REPORT_MARKER = /^<!-- orca-goals (?:upkeep|report) sha256:/
+
+// Run sections of a day report, newest first.
+export const REPORT_SECTION_SEPARATOR = '\n---\n\n'
+export function reportSections(text) {
+  return String(text ?? '').replace(/^<!-- orca-goals (?:upkeep|report) sha256:[a-f0-9]{64} -->\n/, '').split(/\n---\n\n(?=# )/)
+}
+
+const SLEEP = new Int32Array(new SharedArrayBuffer(4))
+// One writer at a time per job and day, across processes. A lock older than
+// 30 seconds is from a crashed writer and is cleared.
+function withDayLock(home, base, env, fn, { waitMs = 5000, staleMs = 30000 } = {}) {
+  const rel = `mind/locks/report-${basename(base)}.lock`
+  const deadline = Date.now() + waitMs
+  for (;;) {
+    if (createExclusiveInHome(home, rel, String(process.pid), env)) break
+    try {
+      if (Date.now() - statSync(resolveWritable(home, rel, env)).mtimeMs > staleMs) { removeInHome(home, rel, env); continue }
+    } catch (err) { if (err.code === 'ENOENT') continue; throw err }
+    if (Date.now() > deadline) throw new Error('another run is writing this report; retry run_report')
+    Atomics.wait(SLEEP, 0, 0, 20)
+  }
+  try { return fn() } finally { try { removeInHome(home, rel, env) } catch { /* Stale-lock expiry recovers. */ } }
+}
+
+// Write one run's section into the job's day report under the day lock.
+// prior is this run's earlier save ({ rel, section }); its section is replaced
+// in place only while the file is still generated and still holds it. A new
+// section goes on top of the day's newest generated report. An owner-edited
+// or unmarked file is never changed: the section starts a new "~<n>" file.
+// Returns the save for the next call.
+export function saveDayReport(home, { base, job, section, prior = null, env = process.env, lockWaitMs = 5000 }) {
+  return withDayLock(home, base, env, () => {
+    const read = rel => readText(resolveWritable(home, rel, env), null)
+    if (prior) {
+      const body = generatedReportBody(read(prior.rel))
+      if (body !== null && body.includes(prior.section)) {
+        writeInHome(home, prior.rel, markedReport(job, body.replace(prior.section, () => section)), env)
+        return { rel: prior.rel, section }
+      }
+    }
+    const folder = dirname(base)
+    const want = parseReportName(`${basename(base)}.md`)
+    let top = 0
+    let latest = null
+    let names = []
+    try { names = readdirSync(resolveWritable(home, folder, env)) } catch {}
+    for (const f of names) {
+      const r = parseReportName(f)
+      if (!r || r.date !== want.date || r.key !== want.key) continue
+      // On a tie the current "~n" name wins over the legacy "-n" one.
+      const rank = r.n * 2 + (/~\d+\.md$/.test(f) ? 1 : 0)
+      if (!latest || rank > latest.rank) latest = { file: f, rank }
+      top = Math.max(top, r.n)
+    }
+    const previous = latest && !(prior && `${folder}/${latest.file}` === prior.rel) ? generatedReportBody(read(`${folder}/${latest.file}`)) : null
+    if (previous !== null) {
+      const rel = `${folder}/${latest.file}`
+      writeInHome(home, rel, markedReport(job, `${section}${REPORT_SECTION_SEPARATOR}${previous}`), env)
+      return { rel, section }
+    }
+    let rel = top > 0 ? `${base}~${top + 1}.md` : `${base}.md`
+    for (let i = top + 2; existsSync(resolveWritable(home, rel, env)); i++) rel = `${base}~${i}.md`
+    writeInHome(home, rel, markedReport(job, section), env)
+    return { rel, section }
+  }, { waitMs: lockWaitMs })
+}
 export function pruneUpkeepReports(home, env, now = new Date()) {
   let warning = null
   try { pruneReports(home, env, now) }
