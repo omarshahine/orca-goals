@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node
 import { dirname, join, relative } from 'node:path'
 import { atomicWriteAbs, botAgentOf, ensureDirIn, readJson, readText, removeInHome, writeInHome } from './files.mjs'
 import { mirrorsCurrent, writeMirrors } from './mirror.mjs'
-import { CHECKIN_JOB, DEFAULTS, LAUNCH_SETTING_KEYS, launchRecord, SYSTEM_JOBS, WEEKDAYS, checkinName, checkinSpec, createArgs, findJob, jobSpec, launchFor, launchOf, launchSettingsKey, parseAgentModels, reconcileJob, rrule, stableNode } from './jobs.mjs'
+import { CHECKIN_JOB, DEFAULTS, LAUNCH_SETTING_KEYS, launchRecord, SYSTEM_JOBS, WEEKDAYS, checkinName, checkinSpec, createArgs, findJob, jobSpec, launchFor, launchOf, launchSettingsKey, parseAgentModels, recordLaunch, reconcileJob, rrule, stableNode } from './jobs.mjs'
 import { commandLine } from './orca.mjs'
 import { HOST, commandString, pathFor } from './platform.mjs'
 import { JOB_PREFIX, MCP_NAME, botHome, jobName, localDate, userCorePath } from './paths.mjs'
@@ -294,7 +294,7 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
           for (const step of steps) if (step.args) await orca.call(step.args)
           const live = launchOf(found[0], readState(home, env).jobSettings?.[s.settingsKey || s.job])
           const reconciled = steps.findLast(step => step.spec)?.spec || { agent: live.agent || spec.agent || null, model: live.model, effort: live.effort }
-          updateState(home, st => ({ ...st, jobSettings: { ...st.jobSettings, [s.settingsKey || s.job]: {...st.jobSettings?.[s.settingsKey || s.job],...reconciled} }, jobLaunchRequests: { ...st.jobLaunchRequests, [s.settingsKey || s.job]: s.spec } }), env)
+          updateState(home, st => ({ ...recordLaunch(st, s.settingsKey || s.job, {...st.jobSettings?.[s.settingsKey || s.job],...reconciled}), jobLaunchRequests: { ...st.jobLaunchRequests, [s.settingsKey || s.job]: s.spec } }), env)
           if (s.job === 'inbox-delivery') rememberDeliveryTrigger(home, spec.rrule, env)
           if (key) updateState(home, st => ({ ...st, [key]: { ...st[key], automationSeen: true, creating: false } }), env)
           break
@@ -303,7 +303,7 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
         await orca.call(s.args)
         if (s.job === 'inbox-delivery') rememberDeliveryTrigger(home, s.args[s.args.indexOf('--trigger') + 1], env)
         if (key) updateState(home, st => ({ ...st, [key]: { ...st[key], automationSeen: true, creating: false } }), env)
-        updateState(home, (st) => ({ ...st, jobSettings: { ...(st.jobSettings || {}), [s.settingsKey || s.job]: {...st.jobSettings?.[s.settingsKey || s.job],...s.spec, ownerOverride: undefined} } }), env)
+        updateState(home, (st) => recordLaunch(st, s.settingsKey || s.job, {...st.jobSettings?.[s.settingsKey || s.job],...s.spec, ownerOverride: undefined}), env)
         break
       }
       case 'record-skill-schedule':
@@ -313,12 +313,12 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
         rememberDeliveryTrigger(home, s.trigger, env)
         break
       case 'record-job-launch':
-        updateState(home, st => ({ ...st, jobSettings: { ...st.jobSettings, [s.settingsKey || s.job]: { ...st.jobSettings?.[s.settingsKey || s.job], ...s.spec } } }), env)
+        updateState(home, st => recordLaunch(st, s.settingsKey || s.job, { ...st.jobSettings?.[s.settingsKey || s.job], ...s.spec }), env)
         break
       case 'edit-automation':
         await orca.call(s.args)
         if (s.job === 'inbox-delivery' && s.args.includes('--trigger')) rememberDeliveryTrigger(home, s.args[s.args.indexOf('--trigger') + 1], env)
-        updateState(home, (st) => ({ ...st, jobSettings: { ...(st.jobSettings || {}), [s.settingsKey || s.job]: {...st.jobSettings?.[s.settingsKey || s.job],...s.spec, ownerOverride: undefined} } }), env)
+        updateState(home, (st) => recordLaunch(st, s.settingsKey || s.job, {...st.jobSettings?.[s.settingsKey || s.job],...s.spec, ownerOverride: undefined}), env)
         break
       case 'add-mcp':
       case 'remove-mcp':
@@ -509,7 +509,7 @@ async function reconcileUpkeep(job, key, { bot, orca, settings = {}, env = proce
   updateState(home, s => ({ ...s, [key]: { ...s[key], creating: true } }), env)
   await orca.call(createArgs(bot, spec, { disabled: state.paused === true }))
   // Record the launch so a later reconcile can tell it from an owner pin.
-  updateState(home, s => ({ ...s, [key]: { ...s[key], automationSeen: true, creating: false }, jobSettings: { ...s.jobSettings, [job]: { ...s.jobSettings?.[job], ...launchRecord(spec), ownerOverride: undefined } } }), env)
+  updateState(home, s => ({ ...recordLaunch(s, job, { ...s.jobSettings?.[job], ...launchRecord(spec), ownerOverride: undefined }), [key]: { ...s[key], automationSeen: true, creating: false } }), env)
   return true
 }
 
@@ -564,7 +564,7 @@ export async function reconcileLaunches({ bot, orca, settings = {}, env = proces
       if (job === CHECKIN_JOB) requests[settingsKey] = requested
       for (const step of steps) if (['edit-automation', 'record-job-launch'].includes(step.kind)) {
         if (step.kind === 'edit-automation') await orca.call(step.args)
-        updateState(home, s => ({ ...s, jobSettings: { ...s.jobSettings, [settingsKey]: {...s.jobSettings?.[settingsKey],...step.spec, ownerOverride: step.kind === 'record-job-launch' && step.spec.ownerOverride === true || undefined} } }), env)
+        updateState(home, s => recordLaunch(s, settingsKey, {...s.jobSettings?.[settingsKey],...step.spec, ownerOverride: step.kind === 'record-job-launch' && step.spec.ownerOverride === true || undefined}), env)
         if (step.kind === 'edit-automation') changed = true
       }
     }

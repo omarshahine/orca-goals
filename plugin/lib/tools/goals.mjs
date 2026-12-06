@@ -23,7 +23,7 @@ import { join } from 'node:path'
 import { ApprovalError, gate, requireChat } from '../approval.mjs'
 import { botAgentOf, appendAtomicInHome, moveExclusiveInHome, createAtomicExclusiveInHome, createExclusiveInHome, ensureDirIn, readJson, readText, removeInHome, writeInHome } from '../files.mjs'
 import { parseDoc, renderDoc } from '../frontmatter.mjs'
-import { CHECKIN_JOB, SLUG, checkSchedule, checkinName, checkinSpec, launchFor, reconcileJob, launchSettingsKey, stableNode } from '../jobs.mjs'
+import { CHECKIN_JOB, SLUG, checkSchedule, checkinName, checkinSpec, launchFor, reconcileJob, recordLaunch, launchSettingsKey, stableNode } from '../jobs.mjs'
 import { createOrca, execRunner, findOrca } from '../orca.mjs'
 import { botCommandLine } from '../platform.mjs'
 import { localDate } from '../paths.mjs'
@@ -566,7 +566,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
           // Record what was applied, as reconcile does, so a pinned effort
           // can be cleared later when the setting drops it.
           if (st.spec && ['create-automation', 'edit-automation', 'record-job-launch'].includes(st.kind)) {
-            updateState(home, (x) => ({ ...x, jobSettings: { ...(x.jobSettings || {}), [settingsKey]: st.spec }, jobLaunchRequests: { ...x.jobLaunchRequests, [settingsKey]: { agent: spec.agent, model: spec.model, effort: spec.effort } } }), env)
+            updateState(home, (x) => ({ ...recordLaunch(x, settingsKey, st.spec), jobLaunchRequests: { ...x.jobLaunchRequests, [settingsKey]: { agent: spec.agent, model: spec.model, effort: spec.effort } } }), env)
           }
           steps.push(st.kind)
         }

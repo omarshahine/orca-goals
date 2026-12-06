@@ -46,25 +46,80 @@ test('model rejection matching uses whole IDs, keeping sentence punctuation as a
   assert.equal(namesModel("Invalid modelId 'gpt-5': not available", 'gpt-5'), true)
   assert.equal(namesModel('unknown model gpt-5.', 'gpt-5'), true)
   assert.equal(namesModel('unknown model gpt-5: try another', 'gpt-5'), true)
+  // A label or provider prefix right before the ID still names it (round 1).
+  assert.equal(namesModel('Unknown model:gpt-5', 'gpt-5'), true)
+  assert.equal(namesModel('model openai/gpt-5 is not available', 'gpt-5'), true)
+  assert.equal(namesModel('model openai/gpt-5.1 is not available', 'gpt-5'), false)
 })
 
 test('a later successful dispatch with the selected model clears an older rejection (N1)', async () => {
   const settings = { agentModels: 'copilot=selected-model' }
   const w = await enrolled('copilot', settings)
+  const t = Date.now() + 10_000
   const failing = byName(w, 'ideas'), working = byName(w, 'dream')
   const botId = failing.bot.botId
-  const rejection = { status: 'dispatch_failed', startedAt: 1000, error: 'Invalid modelId selected-model' }
-  let success = { status: 'completed', startedAt: 2000 }
+  const rejection = { status: 'dispatch_failed', startedAt: t + 1000, error: 'Invalid modelId selected-model' }
+  let success = { status: 'completed', startedAt: t + 2000 }
   w.orca.automationRuns = async id => id === failing.id ? [rejection] : id === working.id ? [success] : []
   const check = () => rejectedAgentModel({ ...w, agent: 'copilot', settings, automations: w.orca.state.automations, botId })
   assert.equal(working.model, 'selected-model')
   assert.equal(await check(), null, 'a newer success on another job proves the model is accepted')
-  success = { status: 'completed', startedAt: 500 }
+  success = { status: 'completed', startedAt: t + 500 }
   assert.match(await check(), /Launch updates are held/, 'an older success proves nothing')
   // Persisted health without history follows the same rule.
-  w.orca.automationRuns = async id => id === working.id ? [{ status: 'completed', startedAt: 2000 }] : []
-  updateState(w.home, s => ({ ...s, health: { ...s.health, ideas: { status: 'failed_run', dispatchFailed: true, reason: rejection.error, started: 1000 } } }), w.env)
+  w.orca.automationRuns = async id => id === working.id ? [{ status: 'completed', startedAt: t + 2000 }] : []
+  updateState(w.home, s => ({ ...s, health: { ...s.health, ideas: { status: 'failed_run', dispatchFailed: true, reason: rejection.error, started: t + 1000 } } }), w.env)
   assert.equal(await check(), null)
+})
+
+test('a success clears a hold only for the model that run used, not the job\'s current model (round 1)', async () => {
+  const settings = { agentModels: 'copilot=selected-model' }
+  const w = await enrolled('copilot')
+  const t = Date.now() + 10_000
+  const failing = byName(w, 'ideas'), working = byName(w, 'dream')
+  assert.notEqual(working.model, 'selected-model')
+  // The job succeeded on its old model, then the owner switched it in Orca
+  // without a run; the old success says nothing about the new model.
+  w.orca.automationRuns = async id => id === failing.id ? [{ status: 'dispatch_failed', startedAt: t + 1000, error: 'Invalid modelId selected-model' }] : id === working.id ? [{ status: 'completed', startedAt: t + 2000 }] : []
+  working.model = 'selected-model'
+  assert.match(await rejectedAgentModel({ ...w, agent: 'copilot', settings, automations: w.orca.state.automations, botId: failing.bot.botId }), /Launch updates are held/)
+})
+
+test('any later success of the model clears the hold, and a newer timeout does not bring it back (round 1)', async () => {
+  const settings = { agentModels: 'copilot=selected-model' }
+  const w = await enrolled('copilot', settings)
+  const t = Date.now() + 10_000
+  const failing = byName(w, 'ideas'), working = byName(w, 'dream')
+  w.orca.automationRuns = async id => id === failing.id ? [{ status: 'dispatch_failed', startedAt: t + 1000, error: 'Invalid modelId selected-model' }]
+    : id === working.id ? [{ status: 'timed_out', startedAt: t + 3000 }, { status: 'completed', startedAt: t + 2000 }] : []
+  assert.equal(await rejectedAgentModel({ ...w, agent: 'copilot', settings, automations: w.orca.state.automations, botId: failing.bot.botId }), null)
+})
+
+test('equal or missing run times never clear a hold (round 1)', async () => {
+  const settings = { agentModels: 'copilot=selected-model' }
+  const w = await enrolled('copilot', settings)
+  const t = Date.now() + 10_000
+  const failing = byName(w, 'ideas'), working = byName(w, 'dream')
+  const check = () => rejectedAgentModel({ ...w, agent: 'copilot', settings, automations: w.orca.state.automations, botId: failing.bot.botId })
+  const error = 'Invalid modelId selected-model'
+  w.orca.automationRuns = async id => id === failing.id ? [{ status: 'dispatch_failed', startedAt: t, error }] : id === working.id ? [{ status: 'completed', startedAt: t }] : []
+  assert.match(await check(), /held/, 'a success at the same moment is not later')
+  w.orca.automationRuns = async id => id === failing.id ? [{ status: 'dispatch_failed', error }] : id === working.id ? [{ status: 'completed', startedAt: t }] : []
+  assert.match(await check(), /held/, 'a rejection with no time cannot be shown older')
+  w.orca.automationRuns = async id => id === failing.id ? [{ status: 'dispatch_failed', error }] : id === working.id ? [{ status: 'completed' }] : []
+  assert.match(await check(), /held/, 'two missing times are not an ordering')
+})
+
+test('run history is read a few automations at a time (round 1)', async () => {
+  const settings = { agentModels: 'copilot=selected-model' }
+  const w = await enrolled('copilot', settings)
+  const ours = w.orca.state.automations.filter(a => a.name.startsWith('orca-goals: '))
+  assert.ok(ours.length > 3)
+  let inFlight = 0, peak = 0, reads = 0
+  w.orca.automationRuns = async () => { inFlight++; reads++; peak = Math.max(peak, inFlight); await new Promise(r => setTimeout(r, 5)); inFlight--; return [] }
+  await rejectedAgentModel({ ...w, agent: 'copilot', settings, automations: w.orca.state.automations, botId: ours[0].bot.botId })
+  assert.equal(reads, ours.length)
+  assert.ok(peak <= 3, `peak ${peak}`)
 })
 
 test('the newest run decides even when history is listed oldest first (N1)', async () => {
@@ -193,6 +248,16 @@ test('during a hold, missing jobs say the hold must clear and the evidence appea
   assert.ok(!preview.steps.some(step => step.kind === 'create-automation'))
   await apply(preview, { orca: w.orca, pluginRoot, env: w.env })
   assert.match(readState(w.home, w.env).jobModelWarning, /Invalid modelId/, 'the panel keeps the evidence, not a per-job line')
+})
+
+test('a per-job hold step never replaces the panel evidence (round 1)', async () => {
+  const w = await enrolled('copilot')
+  const evidence = 'agentModels for copilot requests rejected-model, which already failed dispatch: Invalid modelId rejected-model.'
+  await apply({ ...w, pluginRoot, steps: [
+    { kind: 'model-warning', note: evidence },
+    { kind: 'model-warning', job: 'study', reason: evidence, note: 'orca-goals: study is not created while launch updates are held.' },
+  ] }, { orca: w.orca, pluginRoot, env: w.env })
+  assert.equal(readState(w.home, w.env).jobModelWarning, evidence)
 })
 
 test('a model hold on Ideas still applies saved delivery times (#91)', async () => {

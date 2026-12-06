@@ -169,6 +169,16 @@ export function launchRecord(spec) {
   return { agent: spec.agent ?? null, model: spec.model ?? null, effort: spec.effort ?? null }
 }
 
+// Record a job's launch and when orca-goals first recorded its current agent
+// and model (launchSince). A run proves a model only when it launched after
+// that time (model-health). A job recorded by an older plugin gets the time of
+// this write, which can only be later than the truth.
+export function recordLaunch(st, key, record, now = Date.now()) {
+  const prev = st.launchSince?.[key]
+  const same = typeof prev?.at === 'number' && (prev.model ?? null) === (record?.model ?? null) && (prev.agent ?? null) === (record?.agent ?? null)
+  return { ...st, jobSettings: { ...st.jobSettings, [key]: record }, launchSince: { ...st.launchSince, [key]: same ? prev : { agent: record?.agent ?? null, model: record?.model ?? null, at: now } } }
+}
+
 // A job created while the bot is paused starts disabled, so Resume is the
 // only way any of its jobs run again (KTD11).
 // --model and --effort only when the agent has a launch (launchFor); without
