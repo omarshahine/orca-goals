@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync, symlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { fakeWorld } from './helpers.mjs'
 import { migrateSettings } from '../scripts/migrate-settings.mjs'
@@ -48,4 +48,16 @@ test('identity migration previews without writing, preserves all settings and is
   writeFileSync(target, '{}')
   assert.throws(() => migrateSettings(w.root, { apply: true }), /refusing to overwrite/)
   assert.equal(readFileSync(target, 'utf8'), '{}')
+})
+
+test('settings migration refuses linked settings and linked plugin directories',{skip:process.platform==='win32'},()=>{
+ const w=fakeWorld(), data=join(w.root,'plugins-data'), source=join(data,'local.orca-goals'), target=join(data,'omarshahine.goals')
+ mkdirSync(source,{recursive:true});writeFileSync(join(w.root,'outside.json'),'{}')
+ symlinkSync(join(w.root,'outside.json'),join(source,'settings.json'))
+ assert.throws(()=>migrateSettings(w.root),/linked|symlink/)
+ const other=fakeWorld(), from=join(other.root,'plugins-data/local.orca-goals')
+ mkdirSync(from,{recursive:true});writeFileSync(join(from,'settings.json'),'{}')
+ symlinkSync(w.root,join(other.root,'plugins-data/omarshahine.goals'))
+ assert.throws(()=>migrateSettings(other.root,{apply:true}),/linked|symlink/)
+ assert.equal(existsSync(join(w.root,'settings.json')),false)
 })

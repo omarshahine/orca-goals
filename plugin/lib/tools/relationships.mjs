@@ -16,7 +16,7 @@ export function relationshipTools({ bot, home, env = process.env, clock = () => 
   if (operation === 'disable') for (const a of found) await cli().call(['automations', 'remove', a.id])
   else if (!found.length) {
    const agent = readJson(join(home, 'bot.json'), {})?.agent || 'claude'
-   const launch = state.upkeepSettings ? null : [state.jobSettings?.relationships, state.jobSettings?.dream].find(x => x?.agent === agent) || null
+   const launch = state.upkeepSettings ? null : [state.jobSettings?.relationships].find(x => x?.agent === agent) || null
    const spec = jobSpec('relationships', { bot, home, nodePath: state.nodePath || stableNode(state.upkeepSettings?.nodePath || '', { platform, env }), agent, launch, platform, settings: state.upkeepSettings || {} })
    updateState(home, s => ({ ...s, relationshipUpkeep: { ...s.relationshipUpkeep, creating: true } }), env)
    await cli().call(createArgs(bot, spec, { disabled: state.paused }))

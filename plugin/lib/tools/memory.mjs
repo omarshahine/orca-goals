@@ -39,7 +39,7 @@ export function memoryTools({ bot, home, env = process.env, clock = () => new Da
    let schedule = found[0]?.rrule
    if (!found.length) {
     const agent = readJson(join(home, 'bot.json'), {})?.agent || 'claude'
-    const launch = state.upkeepSettings ? null : [state.jobSettings?.['memory-upkeep'], state.jobSettings?.dream].find(saved => saved?.agent === agent) || null
+    const launch = state.upkeepSettings ? null : [state.jobSettings?.['memory-upkeep']].find(saved => saved?.agent === agent) || null
     const spec = jobSpec('memory-upkeep', { bot, home, nodePath: state.nodePath || stableNode(state.upkeepSettings?.nodePath || '', { platform, env }), agent, launch, platform, settings: state.upkeepSettings || {} })
     updateState(home, s => ({ ...s, memoryUpkeep: { ...s.memoryUpkeep, creating: true } }), env)
     await cli().call(createArgs(bot, spec, { disabled: state.paused }))

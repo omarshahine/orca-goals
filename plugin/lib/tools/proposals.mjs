@@ -20,11 +20,12 @@
 // Phase 1 kept a skill proposal's status and evidence inside SKILL.md, with no
 // PROPOSAL.md. Those are read as proposals too, and migrated to the two-file
 // layout when they are refreshed or decided.
+import { claudeSessionContext, sessionContext } from '../approval.mjs'
 import { validateSkillDraft } from '../skill-pipeline.mjs'
 import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { createAtomicExclusiveInHome, readText, writeInHome, yamlScalar } from '../files.mjs'
+import { botAgentOf, createAtomicExclusiveInHome, readText, writeInHome, yamlScalar } from '../files.mjs'
 import { resolveWritable } from '../guard.mjs'
 import { workEvidence } from '../work.mjs'
 import { localDate } from '../paths.mjs'
@@ -41,11 +42,21 @@ const MAX_EVIDENCE = 40
 
 function skillWindow(state, now) {
   const cutoff = now.getTime() - 7 * 86400000
-  if (state.skillProposalTimes) return state.skillProposalTimes.filter(p => p.at > cutoff)
+  if (state.skillProposalTimes) {
+    const pending=new Map()
+    return state.skillProposalTimes.filter(p=>p.at>cutoff).filter(p=>{
+      if(state.proposals?.[p.key]?.status!=='proposed')return true
+      const history=state.proposals[p.key].history || []
+      const completed=history.filter(h=>h.status!=='proposed' && h.origin!=='owner-chat' && new Date(`${h.date}T23:59:59`).getTime()>cutoff).length
+      const count=(pending.get(p.key)||0)+1;pending.set(p.key,count)
+      return count<=completed+1
+    })
+  }
   // Legacy dates have no time; use the end of that local day conservatively.
   const seen = new Set(), entries = []
   for (const [key, proposal] of Object.entries(state.proposals || {}).filter(([key]) => key.startsWith('skills/'))) {
-    for (const p of [...(proposal.history || []), proposal]) {
+    for (const p of [...(proposal.history || []).filter(h=>h.status!=='proposed'), proposal]) {
+      if(p.origin==='owner-chat')continue
       const identity = JSON.stringify([key, p.payloadHash || p.rev, p.baseHash])
       const at = new Date(`${p.date}T23:59:59`).getTime()
       if (!seen.has(identity) && Number.isFinite(at) && at > cutoff) { entries.push({ key, at }); seen.add(identity) }
@@ -290,7 +301,7 @@ function terminal(cur, name, payloadHash, baseHash) {
   if (cur.status === 'applied' && (!cur.payloadHash || cur.payloadHash === payloadHash || baseHash === payloadHash)) throw new Error(`the skill "${name}" was already applied; a revision needs a different reviewed payload and a known live base`)
 }
 
-export function proposalTools({ bot, home, env = process.env, clock = () => new Date(), session = {} }) {
+export function proposalTools({ bot, home, env = process.env, clock = () => new Date(), session = {}, orca = null }) {
   const proposal_write = {
     name: 'proposal_write',
     description:
@@ -307,7 +318,7 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
       },
       required: ['kind', 'markdown'],
     },
-    handler: ({ kind, name, description, markdown, evidence, work_ids }) => {
+    handler: ({ kind, name, description, markdown, evidence, work_ids }, ownerChat=false) => {
       const md = str(markdown, 'markdown')
       const d = localDate(clock())
       if (kind === 'soul' || kind === 'user-core') {
@@ -339,15 +350,15 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
           const cur = proposalStatus(home, ref, s)
           terminal(cur, name, payloadHash, baseHash)
           const times = skillWindow(s, clock())
-          const newDraft = !cur || cur.payloadHash !== payloadHash || cur.baseHash !== baseHash
-          if (newDraft && times.length >= 3) throw new Error('rolling 7-day skill proposal limit reached (3); wait for the oldest proposal to age out')
+          const newDraft = !cur || cur.status!=='proposed' && (cur.payloadHash !== payloadHash || cur.baseHash !== baseHash)
+          if (newDraft && !ownerChat && times.length >= 3) throw new Error('rolling 7-day skill proposal limit reached (3); wait for the oldest proposal to age out')
           rev = (cur ? cur.rev : 0) + 1
           const proposals = { ...(s.proposals || {}) }
           const currentLive = readText(join(home, 'skills', name, 'SKILL.md'), null)
           if ((currentLive === null ? null : hash(currentLive)) !== baseHash) throw new Error('live skill changed while preparing the revision; retry against its current content')
-          const history = [...(cur?.history || []), ...(cur && cur.status !== 'proposed' ? [{ status: cur.status, rev: cur.rev, date: cur.date, decided: cur.decided, owner_words: cur.owner_words, baseHash: cur.baseHash, payloadHash: cur.payloadHash }] : [])].slice(-20)
-          proposals[ref.key] = { status: 'proposed', rev, date: d, baseHash, payloadHash, history }
-          return { ...s, proposals, skillProposalTimes: newDraft ? [...times, { key: ref.key, at: clock().getTime() }] : times }
+          const history = [...(cur?.history || []), ...(cur && cur.status !== 'proposed' ? [{ status: cur.status, rev: cur.rev, date: cur.date, origin:cur.origin, decided: cur.decided, owner_words: cur.owner_words, baseHash: cur.baseHash, payloadHash: cur.payloadHash }] : [])].slice(-20)
+          proposals[ref.key] = { status: 'proposed', rev, date: d, origin:ownerChat?'owner-chat':'background', baseHash, payloadHash, history }
+          return { ...s, proposals, skillProposalTimes: newDraft && !ownerChat ? [...times, { key: ref.key, at: clock().getTime() }] : times }
         },
         env,
       )
@@ -426,9 +437,16 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
     const live = readText(join(home, 'skills', args.name, 'SKILL.md'), null)
     const same = current?.status === 'proposed' && current.payloadHash === hash(payload) && current.baseHash === (live === null ? null : hash(live))
     const result = same ? { written: [], decision: enqueueProposal(home, skillRef(args.name).rel, skillRef(args.name).key, env, clock()).id, repeated: true } : proposal_write.handler({ ...args, markdown: body, kind: 'skill' })
-    session.lastProposalId = result.decision
-    return { ...result, stage: 'owner-review', validation }
+    const finish=result=>{session.lastProposalId=result.decision;return {...result,stage:'owner-review',validation}}
+    return result?.then ? result.then(finish) : finish(result)
   } }
+  const write=proposal_write.handler
+  proposal_write.handler=args=>{
+    if(args.kind!=='skill')return write(args)
+    if((botAgentOf(home)||'claude')==='claude')return write(args,claudeSessionContext(home,env).chat===true)
+    if(!env.ORCA_AGENT_SESSION_ID)return write(args)
+    return sessionContext(home,env,{orca,bot}).then(ctx=>write(args,ctx.chat===true))
+  }
   return [proposal_write, proposal_decide, skill_validate, skill_draft]
 }
 
