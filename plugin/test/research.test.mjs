@@ -584,3 +584,46 @@ for (const trigger of ['expired brief','owner-edited brief','publication warning
   assert.equal(readFileSync(brief,'utf8'),ownerText)
  }
 })
+
+async function expiredGapWorld(){
+ const {researchGoals,researchHash}=await import('../lib/research.mjs')
+ const w=world(1),time=new Date('2026-12-06T03:00:00'),file=join(w.home,'goals/goal-0/GOAL.md')
+ writeFileSync(file,readFileSync(file,'utf8').replace('kind: learning','kind: project'))
+ scope(w,'gmail','gmail:thread:fixture','fixture@example.com')
+ const b=w.t.research_begin({});w.t.research_write({batch:b.batch,slug:'goal-0',status:'blocked',summary:'Awaiting source access.'})
+ const goal=researchGoals(w.home,w.env)[0],record=readState(w.home,w.env).research.records['goal-0']
+ const probe={expired:true,at:time.getTime()-31*86400000,inputHash:goal.inputHash,notesHash:goal.notesHash,chains:{},reason:'Connected research source probe expired; research remains due.',binding:researchHash([w.bot,goal.inputHash,goal.notesHash,goal.sources,record.id,record.sourceFingerprints])}
+ updateState(w.home,s=>({...s,research:{...s.research,probes:{'goal-0':probe}}}),w.env)
+ return {...w,time,probe}
+}
+test('fresh reviewed research immediately clears an expired bound gap and its blocked report',async()=>{
+ const {researchProgress}=await import('../lib/research.mjs');const {jobHealth}=await import('../lib/health.mjs');const {runPrecheck}=await import('../lib/precheck.mjs')
+ const w=await expiredGapWorld()
+ assert.equal(researchProgress(w.home,w.env,w.time).blocked,1)
+ assert.match(jobHealth(w.home,'study',null,w.env,w.time.getTime()).reason,/probe expired/)
+ await runPrecheck({...w,job:'study',now:w.time,force:true})
+ w.orca.call=async args=>args.join(' ')==='bot connectors'?{bot:w.bot,services:[{source:'google',signedIn:true,actsAs:'owner'}]}:{account:'fixture@example.com',messages:[{ref:'gmail:msg:one',body:'Fresh evidence.'}]}
+ const t=w.tools(()=>w.time),batch=t.research_begin({})
+ await t.research_source_read({batch:batch.batch,slug:'goal-0',source:0})
+ t.research_write(result(batch.batch,'goal-0',{summary:'Fresh reviewed source evidence.'}))
+ assert.equal(readState(w.home,w.env).research.probes['goal-0'],undefined)
+ const progress=researchProgress(w.home,w.env,w.time)
+ assert.equal(progress.reviewed,1);assert.equal(progress.remaining,0);assert.equal(progress.blocked,0)
+ assert.equal(progress.outcomes[0].reason,'Fresh reviewed source evidence.')
+ assert.doesNotMatch(jobHealth(w.home,'study',null,w.env,w.time.getTime())?.reason || '',/probe expired|research remains due/)
+ assert.notEqual(t.run_report({job:'study',status:'ok',no_change:true,summary:'Reviewed current research.'}).status,'blocked')
+ // A retained stale probe from an older install cannot override the new receipt.
+ updateState(w.home,s=>({...s,research:{...s.research,probes:{'goal-0':w.probe}}}),w.env)
+ assert.equal(researchProgress(w.home,w.env,w.time).blocked,0)
+ assert.doesNotMatch(jobHealth(w.home,'study',null,w.env,w.time.getTime())?.reason || '',/probe expired|research remains due/)
+})
+test('removing a goal immediately removes its expired gap from research and job health',async()=>{
+ const {researchProgress}=await import('../lib/research.mjs');const {jobHealth}=await import('../lib/health.mjs')
+ const w=await expiredGapWorld()
+ assert.equal(researchProgress(w.home,w.env,w.time).blocked,1)
+ assert.match(jobHealth(w.home,'study',null,w.env,w.time.getTime()).reason,/probe expired/)
+ unlinkSync(join(w.home,'goals/goal-0/GOAL.md'))
+ const progress=researchProgress(w.home,w.env,w.time)
+ assert.equal(progress.active,0);assert.equal(progress.blocked,0);assert.equal(progress.remaining,0)
+ assert.doesNotMatch(jobHealth(w.home,'study',null,w.env,w.time.getTime())?.reason || '',/probe expired|research remains due/)
+})

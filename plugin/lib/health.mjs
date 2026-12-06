@@ -1,3 +1,4 @@
+import { researchProbeGaps } from './research.mjs'
 import { isLiveRun } from './run-status.mjs'
 import { signalWarning, signalFailure } from './source-signals.mjs'
 // Local run facts supplement Orca history; a report from yesterday is not
@@ -115,7 +116,7 @@ export function jobHealth(home, key, run = null, env = process.env, now = Date.n
   const backlog = !inProgress && (facts?.status === 'unread_backlog' || state.health?.[key]?.status === 'unread_backlog' || state.health?.[key]?.metrics?.unreadBacklog || hasPendingCoverage(home, key, env))
   const deferred=state.sourceSignals?.deferred?.[key]
   const sourceGap=['memory-upkeep','relationships','ideas'].includes(key) && state.sourceSignals?.enabled && deferred?.revision===state.sourceSignals.revision && deferred?.precheckId===(state.health?.[key]?.id || null) ? deferred : null
-  const probeGaps = key === 'study' ? Object.values(state.research?.probes || {}).filter(probe => probe.expired).map(probe => probe.reason) : []
+  const probeGaps = key === 'study' ? Object.values(researchProbeGaps(home, env, state)).map(probe => probe.reason) : []
   const notes = [...new Set(probeGaps)]
   if (sourceGap) notes.push(sourceGap.reason)
   if (backlog && facts?.status !== 'unread_backlog') notes.push('Unread digest backlog remains')
