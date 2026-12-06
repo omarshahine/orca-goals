@@ -109,7 +109,7 @@ export async function runPrecheck(opts) {
   })
 }
 
-async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Date(), env = process.env, force = false, clock = Date.now, backfill = null, onProgress = null }) {
+async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Date(), env = process.env, force = false, clock = Date.now, backfill = null, onProgress = null, answerBudgetMs = 15000 }) {
   const started = clock()
   const botId = botIdOf(home)
   if (!botId) throw new Error('bot.json has no id')
@@ -134,7 +134,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   const automations = await orca.listAutomations()
   const mirrors = writeMirrors(home, botId, automations, { goalItems: goalItems(home, env), env })
   if (job === 'inbox-delivery') {
-    await recordInboxAnswers({ home, orca, env, now })
+    await recordInboxAnswers({ home, orca, env, now, budgetMs: answerBudgetMs })
     seedDecisionInbox(home, env, now)
     const run = deliveryDue(home, env, now)
     return { run, reason: run ? 'owner decisions ready for delivery' : 'no deliverable owner decisions in this window', mirrors }

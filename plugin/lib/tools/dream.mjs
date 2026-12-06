@@ -208,7 +208,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
           if (entry.linkWarning) suggestionWarnings.push(entry.linkWarning)
         }
       }
-      const muted = suggestionEntry?.goal && readState(home, env).goals?.[suggestionEntry.goal]?.muted
+      const muted = suggestionEntry?.source?.kind !== 'lead' && suggestionEntry?.goal && readState(home, env).goals?.[suggestionEntry.goal]?.muted
       const reservation = message ? prepareDelivery(home, env, now) : null
       const decision = reservation ? 'send' : message || pendingDecisions(home, env, now).length ? 'hold' : 'none'
       const send = reservation ? deliveryCommand(home, bot, reservation, env) : null

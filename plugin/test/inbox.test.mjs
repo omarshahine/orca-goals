@@ -15,6 +15,29 @@ function world() {
   return { ...w, orca }
 }
 
+test('slow owner-answer reads cannot stall a due delivery precheck and save backoff before reading', async () => {
+  const w = world(); let release; let reads = 0
+  const old = enqueueDecision(w.home, { kind: 'repair', subject: 'Old ask', body: 'Old evidence.' }, w.env, early)
+  const next = enqueueDecision(w.home, { kind: 'repair', subject: 'Next old ask', body: 'Other evidence.' }, w.env, early)
+  enqueueDecision(w.home, { kind: 'repair', subject: 'Due card', body: 'Fresh evidence.' }, w.env, early)
+  updateState(w.home, s => ({ ...s, inbox: { ...s.inbox, ...Object.fromEntries([old, next].map(e => [e.id, { ...e, status: 'delivered', item: 1, askEvent: 'slow-ask' }])) } }), w.env)
+  w.orca.itemShow = () => {
+    reads++
+    assert.ok(readState(w.home, w.env).inbox[old.id].answerRetryAt > morning.getTime())
+    return new Promise(resolve => { release = resolve })
+  }
+  const started = performance.now()
+  const result = await runPrecheck({ ...w, job: 'inbox-delivery', now: morning, answerBudgetMs: 100 })
+  assert.equal(result.run, true); assert.ok(performance.now() - started < 2000)
+  assert.equal(reads, 1)
+  const state = readState(w.home, w.env)
+  assert.match(state.inbox[old.id].answerError.message, /budget exceeded/)
+  assert.equal(state.inbox[next.id].answerRetryAt, undefined)
+  release({ item: { number: 1 }, events: [] })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(readState(w.home, w.env).inbox[old.id].answerRetryAt, state.inbox[old.id].answerRetryAt)
+})
+
 test('quiet delivery prechecks record a bound answer without starting a model turn', async () => {
   const w = world()
   const entry = enqueueDecision(w.home, { kind: 'repair', subject: 'Example', body: 'Review evidence.' }, w.env, early)
@@ -45,6 +68,23 @@ test('dismissing a proposal updates the authoritative panel status', async () =>
   const answer = w.orca.comment(posted.item, 'Dismiss', { at: '2026-12-04T08:06:00' }); answer.data.answers = posted.askEvent
   assert.equal((await resolveDecision({ ...w, id: posted.id, now: morning })).status, 'rejected')
   assert.deepEqual(pendingProposals(w.home), [])
+  const { readFileSync } = await import('node:fs'); const { join } = await import('node:path')
+  const entry = readState(w.home, w.env).inbox[posted.id]
+  assert.match(readFileSync(join(w.home, entry.source.path), 'utf8'), /status: rejected/)
+})
+
+test('dismissing a file-only proposal advances its file revision and materializes rejection', async () => {
+  const { mkdirSync, writeFileSync, readFileSync } = await import('node:fs'); const { join } = await import('node:path')
+  const { enqueueProposal } = await import('../lib/inbox.mjs')
+  const w = world(); const rel = 'proposals/soul/2026-12-04-legacy.md'
+  mkdirSync(join(w.home, 'proposals/soul'), { recursive: true })
+  writeFileSync(join(w.home, rel), '---\nstatus: proposed\nrev: 7\n---\nLegacy synthetic convention.\n')
+  const entry = enqueueProposal(w.home, rel, 'soul/2026-12-04-legacy.md', w.env, early)
+  const posted = await deliverInbox({ ...w, now: morning })
+  const answer = w.orca.comment(posted.item, 'Dismiss', { at: '2026-12-04T08:06:00' }); answer.data.answers = posted.askEvent
+  assert.equal((await resolveDecision({ ...w, id: entry.id, now: morning })).status, 'rejected')
+  assert.equal(readState(w.home, w.env).proposals[entry.source.key].rev, 8)
+  assert.match(readFileSync(join(w.home, rel), 'utf8'), /status: rejected\nrev: 8/)
 })
 
 test('extra message fields cannot inject inbox item numbers or source bindings', () => {

@@ -9,6 +9,11 @@ import { botOverview } from '../lib/overview.mjs'
 import { pendingDecisions, prepareDelivery, enqueueDecision, deliverInbox } from '../lib/inbox.mjs'
 import { fakeWorld, fakeOrca, fakeSession, withApproval, BOT_ID } from './helpers.mjs'
 const now = new Date('2026-12-05T10:00:00')
+test('a taken goal slug reports already exists before validating a missing parent', async () => {
+ const w = world(); await create(w, 'existing', 1)
+ w.t.goal_search({ query: 'existing' })
+ await assert.rejects(w.t.goal_create({ title: 'existing', kind: 'project', outcome: 'Result.', item: 2, parent: 'missing' }), /goal existing already exists/)
+})
 function world() {
  const w = fakeWorld(); const orca = fakeOrca(); orca.state.now = now.getTime(); const chat = fakeSession(w)
  const tools = (session = chat) => Object.fromEntries(allTools({ ...w, env: session.env, orca, clock: () => now }).map(t => [t.name, t.handler]))

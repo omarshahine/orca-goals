@@ -22,6 +22,13 @@ function lead(w) {
  return enqueueLead(w.home, value, w.env, now)
 }
 function report(w, goal, message) { return w.t.run_report({ job: 'goal-checkin', goal, status: 'blocked', summary: 'Waiting for cited evidence.', message }) }
+test('legacy global leads do not get a muted heading from an old goal reference', async () => {
+ const w = await world(); const entry = lead(w)
+ updateState(w.home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], goal: 'first' } }, goals: { ...s.goals, first: { ...s.goals.first, muted: true } } }), w.env)
+ const result = report(w, 'first', { kind: 'lead', lead_id: 'example', subject: 'Global lead', body: 'Shared evidence.' })
+ assert.equal(result.delivery_muted, undefined)
+ assert.doesNotMatch(readFileSync(join(w.home, result.report), 'utf8'), /Muted message|own suggestion muted/)
+})
 for (const kind of ['lead', 'proposal']) test(`a shared ${kind} citation saves both goal reports without retargeting its ask`, async () => {
  const w = await world()
  if (kind === 'lead') lead(w)

@@ -66,7 +66,7 @@ function persist(home, action, env) {
     const g = s.goals?.[saved.slug]
     // Keep the open occurrence's failed evidence with the goal, independently
     // of the bounded recent receipt index. Never permit an advanced checkpoint.
-    const failed = saved.status === 'failed' && g
+    const failed = saved.status === 'failed' && g && Object.values(g.checkinSnapshots || {}).some(snapshot => snapshot.cadence?.key === saved.cadence_key)
       ? { ...s.goals, [saved.slug]: { ...g, failedActionCadences: [...new Set([...(g.failedActionCadences || []), saved.cadence_key])] } }
       : s.goals
     return { ...s, goals: failed, actions: boundedActions(home, { ...s.actions, [action.id]: saved }) }
@@ -214,11 +214,13 @@ export function actionTools({ bot, home, env = process.env, clock = () => new Da
         if (!action) throw new Error('no such action receipt')
         if (['confirmed', 'abandoned', 'failed'].includes(action.status)) return persist(home, action, env)
         const client = await account(action.account)
-        // Labels prove current presence, not which actor added them.
-        const since = action.kind === KINDS[0] ? `&since=${encodeURIComponent(action.at)}` : ''
+        // Labels prove current presence, not which actor added them. Comment
+        // filtering looks back ten minutes to tolerate host/server clock skew.
+        const since = action.kind === KINDS[0] ? `&since=${encodeURIComponent(new Date(Date.parse(action.at) - 10 * 60000).toISOString())}` : ''
         const rows = await client.request('GET', `repos/${action.repository}/issues/${action.issue}/${action.kind === KINDS[0] ? 'comments' : 'labels'}?per_page=100${since}`, null, true)
         if (!Array.isArray(rows)) throw new Error('provider verification unavailable; no action was repeated')
-        const comment = action.kind === KINDS[0] && rows.find(x => x.body === `${action.payload.body}\n\n<!-- orca-goals-action:${action.id} -->` && sameName(x.user?.login, action.account))
+        const comments = action.kind === KINDS[0] ? [...new Map(rows.map(row => [row.id, row])).values()] : []
+        const comment = action.kind === KINDS[0] && comments.find(x => x.body === `${action.payload.body}\n\n<!-- orca-goals-action:${action.id} -->` && sameName(x.user?.login, action.account))
         const verified = action.kind === KINDS[0] ? Number.isSafeInteger(comment?.id) : action.payload.labels.every(label => rows.some(x => sameName(x.name, label)))
         if (!verified) return { ...action, reason: 'No exact provider evidence; remains uncertain. Inspect manually; no write was repeated.' }
         return persist(home, { ...action, status: 'confirmed', reason: null, result: action.kind === KINDS[0] ? { comment_id: comment.id, url: comment.html_url } : { labels: action.payload.labels } }, env)

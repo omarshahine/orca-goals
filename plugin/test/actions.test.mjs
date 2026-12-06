@@ -49,6 +49,8 @@ test('failed evidence blocks advancement after its terminal action is pruned', a
   assert.equal(readState(w.home, w.env).actions[failed.id], undefined)
   assert.throws(() => t.goal_checkin_advance({ slug: 'fixture', status: 'advanced', checkpoint: 'Incorrect success', run_id: args.run_id, expected_revision: args.expected_revision }), /failed action/)
   assert.equal(t.goal_checkin_advance({ slug: 'fixture', status: 'blocked', reason: 'Provider refused', next_step: 'Correct the scope', run_id: args.run_id, expected_revision: args.expected_revision }).status, 'blocked')
+  await t.goal_action_recover({ action_id: failed.id })
+  assert.deepEqual(readState(w.home, w.env).goals.fixture.failedActionCadences, [])
 })
 
 test('comment recovery bounds history by the intent time and preserves uncertainty on incomplete reads', async () => {
@@ -59,9 +61,27 @@ test('comment recovery bounds history by the intent time and preserves uncertain
   let recoveryPath
   w.github.request = async (...call) => { if (call[1].includes('/comments')) { recoveryPath = call[1]; throw new Error('response budget exceeded') }; return request(...call) }
   await assert.rejects(t.goal_action_recover({ action_id: uncertain.id }), /budget/)
-  assert.equal(new URL(recoveryPath, 'https://api.github.com').searchParams.get('since'), uncertain.at)
+  assert.equal(new URL(recoveryPath, 'https://api.github.com').searchParams.get('since'), new Date(Date.parse(uncertain.at) - 10 * 60000).toISOString())
   assert.equal(readState(w.home, w.env).actions[uncertain.id].status, 'uncertain')
   w.github.request = request
+  assert.equal((await t.goal_action_recover({ action_id: uncertain.id })).status, 'confirmed')
+  assert.equal(w.writes.length, 1)
+})
+test('comment recovery tolerates a fast host clock and duplicate provider rows without another write', async () => {
+  const w = world(); const t = w.tools(); const approved = await grant(w, t); const args = await action(t, approved.grant.id)
+  const request = w.github.request
+  w.github.request = async (...call) => { const result = await request(...call); if (call[0] === 'POST') throw new Error('lost response'); return result }
+  const uncertain = await t.goal_action_execute(args)
+  const serverTime = new Date(Date.parse(uncertain.at) - 5 * 60000).toISOString()
+  w.comments[0].updated_at = serverTime
+  w.github.request = async (...call) => {
+    if (call[1].includes('/comments')) {
+      const since = new URL(call[1], 'https://api.github.com').searchParams.get('since')
+      return w.comments.filter(c => c.updated_at >= since).flatMap(c => [c, c])
+    }
+    return request(...call)
+  }
+  assert.equal((await t.goal_action_recover({ action_id: uncertain.id })).status, 'confirmed')
   assert.equal((await t.goal_action_recover({ action_id: uncertain.id })).status, 'confirmed')
   assert.equal(w.writes.length, 1)
 })

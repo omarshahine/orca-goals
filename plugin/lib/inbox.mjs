@@ -13,6 +13,7 @@ import { readState, updateState } from './state.mjs'
 import { parseDoc } from './frontmatter.mjs'
 import { pruneClosedGoalHealth } from './health.mjs'
 import { botShell, psq, shq } from './platform.mjs'
+import { materialize, proposalStatus, proposalStatusFile } from './tools/proposals.mjs'
 
 const LEASE_MS = 5 * 60000
 const RECOVERY_ATTEMPTS = 3
@@ -296,29 +297,55 @@ async function recoverPosts(home, orca, env, now) {
 
 // Background polling is bounded independently of retained owner-answer evidence.
 // Direct decision_resolve calls from item mail remain available without a deadline.
-function claimArchivedAnswerScans(home, env, now) {
-  let claimed = []
-  updateState(home, state => {
-    const time = now.getTime(), day = 86400000
-    const eligible = Object.values(state.inbox || {}).filter(e => {
-      const archived = e.ideaArchivedAt ?? Math.max(e.createdAt || 0, Date.parse(e.answer?.at || '') || 0) + IDEA_RETENTION.unansweredMs
-      return e.kind === 'idea' && e.askEvent && ['expired', 'closed'].includes(e.status) && e.answer?.askEvent !== e.askEvent && time - archived <= 30 * day && (!e.lastAnswerScan || time - e.lastAnswerScan >= day)
-    }).sort((a, b) => (a.lastAnswerScan || 0) - (b.lastAnswerScan || 0) || a.id.localeCompare(b.id)).slice(0, 4)
-    claimed = eligible.map(e => e.id)
-    if (!claimed.length) return state
-    const inbox = { ...state.inbox }
-    for (const e of eligible) inbox[e.id] = { ...e, lastAnswerScan: time }
-    return { ...state, inbox }
-  }, env)
-  return new Set(claimed)
+function archivedAnswerScans(home, env, now) {
+  const state = readState(home, env)
+  const time = now.getTime(), day = 86400000
+  const eligible = Object.values(state.inbox || {}).filter(e => {
+    const archived = e.ideaArchivedAt ?? Math.max(e.createdAt || 0, Date.parse(e.answer?.at || '') || 0) + IDEA_RETENTION.unansweredMs
+    return e.kind === 'idea' && e.askEvent && ['expired', 'closed'].includes(e.status) && e.answer?.askEvent !== e.askEvent && time - archived <= 30 * day && (!e.lastAnswerScan || time - e.lastAnswerScan >= day)
+  }).sort((a, b) => (a.lastAnswerScan || 0) - (b.lastAnswerScan || 0) || a.id.localeCompare(b.id)).slice(0, 4)
+  return new Set(eligible.map(e => e.id))
 }
 
-export async function recordInboxAnswers({ home, orca, env = process.env, now = new Date() }) {
-  const archivedScans = claimArchivedAnswerScans(home, env, now)
+export async function recordInboxAnswers({ home, orca, env = process.env, now = new Date(), budgetMs = 15000 }) {
+  const deadline = performance.now() + Math.max(0, Math.min(budgetMs, 15000))
+  // Race each CLI read/write, not the resolver: once a call times out its
+  // continuation must never consume an answer or start another cleanup call.
+  const bounded = new Proxy(orca, { get(target, key) {
+    const value = target[key]
+    if (typeof value !== 'function') return value
+    return async (...args) => {
+      const remaining = deadline - performance.now()
+      if (remaining <= 0) throw new Error('Inbox answer scan budget exceeded')
+      let timer
+      try {
+        return await Promise.race([
+          Promise.resolve().then(() => value.apply(target, args)),
+          new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Inbox answer scan budget exceeded')), remaining) }),
+        ])
+      } finally { clearTimeout(timer) }
+    }
+  } })
+  const archivedScans = archivedAnswerScans(home, env, now)
   // Consume authenticated owner decisions before considering refreshed lead snapshots.
-  for (const entry of Object.values(readState(home, env).inbox || {})) {
+  const entries = Object.values(readState(home, env).inbox || {}).sort((a, b) => (a.answerScanAt || 0) - (b.answerScanAt || 0))
+  for (const entry of entries) {
+    if (performance.now() >= deadline) break
     if ((entry.status === 'delivered' && (!entry.answerRetryAt || entry.answerRetryAt <= now.getTime())) || archivedScans.has(entry.id)) {
-      try { await resolveDecision({ home, id: entry.id, orca, env, now }) }
+      // Save the retry fence before any slow CLI call, including a process kill.
+      let claimed = false
+      updateState(home, s => {
+        claimed = false
+        const current = s.inbox[entry.id]
+        if (!current || current.status !== entry.status || current.askEvent !== entry.askEvent || current.answerRetryAt > now.getTime() || archivedScans.has(entry.id) && current.lastAnswerScan !== entry.lastAnswerScan) return s
+        claimed = true
+        return { ...s, inbox: { ...s.inbox, [entry.id]: { ...current, ...(archivedScans.has(entry.id) ? { lastAnswerScan: now.getTime() } : {}), answerScanAt: now.getTime(), answerRetryAt: now.getTime() + 86400000 } } }
+      }, env)
+      if (!claimed) continue
+      try {
+        await resolveDecision({ home, id: entry.id, orca: bounded, env, now })
+        updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], answerRetryAt: null } } }), env)
+      }
       catch (err) {
         // One inaccessible or changed suggestion must not block unrelated work.
         updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], answerRetryAt: now.getTime() + 86400000, answerError: { message: err.message, at: now.getTime() } } } }), env)
@@ -464,7 +491,8 @@ export async function resolveDecision({ home, id, orca, env = process.env, now =
     if (entry.source?.kind === 'idea' && s.ideas?.[entry.source.id]) next.ideas = { ...s.ideas, [entry.source.id]: { ...s.ideas[entry.source.id], status: snooze ? 'open' : status, answer } }
     if (entry.source?.kind === 'proposal' && status === 'rejected') {
       const key = entry.source.key
-      next.proposals = { ...s.proposals, [key]: { ...s.proposals?.[key], status: 'rejected', rev: (s.proposals?.[key]?.rev || 0) + 1, decided: localDate(now), owner_words: answer.answer, approval: answer } }
+      const current = proposalStatus(home, proposalStatusFile(entry.source.path), s)
+      next.proposals = { ...s.proposals, [key]: { ...current, status: 'rejected', rev: (current?.rev || 0) + 1, decided: localDate(now), owner_words: answer.answer, approval: answer } }
     }
     if (entry.source?.kind === 'lead') {
       const lead = s.leads[entry.source.id]
@@ -480,6 +508,7 @@ export async function resolveDecision({ home, id, orca, env = process.env, now =
     }
     return next
   }, env)
+  if (entry.source?.kind === 'proposal' && status === 'rejected') materialize(home, proposalStatusFile(entry.source.path), env)
   let cleanup = null
   if (entry.source?.kind === 'retirement' && status === 'confirmed') {
     try {
