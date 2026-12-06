@@ -231,6 +231,12 @@ function checkinEvents(home, slug, state, warnings) {
   const cursor = goalRecord(state, slug)?.checkinReceiptAuditCursor || 0
   const selected = Array.isArray(index) ? [...index.slice(-500), ...index.slice(cursor, cursor + 500)] : null
   const files = new Set(selected ? selected.map(id => `${id}.json`) : readdirSync(dir))
+  // Recheck known damaged receipts even after the bounded cursor moves on.
+  // A repair or owner move-aside clears the warning on the next recovery.
+  for (const warning of goalRecord(state, slug)?.checkinRecoveryWarnings || []) {
+    const damaged = /^Damaged check-in receipt: ([A-Za-z0-9_-]{1,80}\.json)$/.exec(warning)
+    if (damaged) files.add(damaged[1])
+  }
   if (Array.isArray(index)) {
     // Audit a bounded directory page too, retaining stray/damaged-receipt warnings
     // in small homes without parsing the entire historical journal each time.

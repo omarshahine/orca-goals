@@ -623,4 +623,22 @@ test('receipt recovery migrates once, bounds later reads, and keeps old exact re
  updateState(w.home, st => ({ ...st, goals: { fixture: { ...st.goals.fixture, checkinReceiptAuditCursor: index.indexOf(historical), checkinCommit: { ...st.goals.fixture.checkinCommit, complete: false } } } }), w.env)
  recoverCheckin(w.home, 'fixture', w.env)
  assert.ok(readState(w.home, w.env).goals.fixture.checkinRecoveryWarnings.some(warning => warning.includes(historical)), 'the rotating audit must detect damage outside both the recent window and directory page')
+ const recoverAgain = () => {
+  updateState(w.home, st => ({ ...st, goals: { fixture: { ...st.goals.fixture, checkinReceiptAuditCursor: 0, checkinCommit: { ...st.goals.fixture.checkinCommit, complete: false } } } }), w.env)
+  recoverCheckin(w.home, 'fixture', w.env)
+ }
+ recoverAgain()
+ assert.ok(readState(w.home, w.env).goals.fixture.checkinRecoveryWarnings.some(warning => warning.includes(historical)), 'damage must remain visible outside the next audit page')
+ const damaged = join(directory, `${historical}.json`)
+ const moved = `${damaged}.aside`
+ fs.renameSync(damaged, moved)
+ recoverAgain()
+ assert.ok(!readState(w.home, w.env).goals.fixture.checkinRecoveryWarnings.some(warning => warning.includes(historical)), 'moving the damaged receipt aside clears its warning')
+ fs.renameSync(moved, damaged)
+ updateState(w.home, st => ({ ...st, goals: { fixture: { ...st.goals.fixture, checkinReceiptAuditCursor: index.indexOf(historical), checkinCommit: { ...st.goals.fixture.checkinCommit, complete: false } } } }), w.env)
+ recoverCheckin(w.home, 'fixture', w.env)
+ writeFileSync(damaged, JSON.stringify({ ...original, id: historical }))
+ recoverAgain()
+ assert.ok(!readState(w.home, w.env).goals.fixture.checkinRecoveryWarnings.some(warning => warning.includes(historical)), 'repairing the receipt clears its warning')
+
 })

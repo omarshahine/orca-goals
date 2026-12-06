@@ -323,13 +323,19 @@ export function finishCoverageState(s, job, batchId, owner = 'library', allowSup
   const current = coverage.jobs[job]
   if (!allowSuperseded && current.pending !== batchId) throw new Error('coverage batch was superseded; read the current batch')
   if (!allowSuperseded && batch.revision !== current.revision) throw new Error('coverage batch is stale; read the current batch')
-  if (batch.chunks.some(c => allowSuperseded ? !coverage.runReceipts?.[batchId]?.[owner]?.[c.id] : coverage.receipts?.[job]?.[c.id]?.owner !== owner || coverage.receipts[job][c.id].batch !== batchId)) return { state: s, complete: false }
+  if (batch.chunks.some(c => !coverage.runReceipts?.[batchId]?.[owner]?.[c.id] && (allowSuperseded || coverage.receipts?.[job]?.[c.id]?.owner !== owner || coverage.receipts[job][c.id].batch !== batchId))) return { state: s, complete: false }
   const offsets = { ...current.offsets }
   for (const chunk of batch.chunks.flatMap(ranges)) {
-    if (allowSuperseded ? (offsets[chunk.source] || 0) < chunk.from : (offsets[chunk.source] || 0) !== chunk.from) throw new Error('noncontiguous coverage receipt')
+    if ((offsets[chunk.source] || 0) < chunk.from) throw new Error('noncontiguous coverage receipt')
     offsets[chunk.source] = Math.max(offsets[chunk.source] || 0, chunk.to)
   }
-  return { complete: true, advanced: true, state: { ...s, coverage: { ...coverage, jobs: { ...coverage.jobs, [job]: { ...current, revision: current.revision + 1, offsets, pending: current.pending === batchId ? null : current.pending } }, batches: { ...coverage.batches, [batchId]: { ...batch, finished: true } } } } }
+  // A bound older run may advance overlapping ranges while a legacy live
+  // reader is still working. Keep that live batch on the merged revision;
+  // its own receipts still prove the full ranges and offsets never retreat.
+  const revision = current.revision + 1
+  const live = current.pending !== batchId && coverage.batches[current.pending]
+  const batches = { ...coverage.batches, ...(live ? { [live.id]: { ...live, revision } } : {}), [batchId]: { ...batch, finished: true } }
+  return { complete: true, advanced: true, state: { ...s, coverage: { ...coverage, jobs: { ...coverage.jobs, [job]: { ...current, revision, offsets, pending: current.pending === batchId ? null : current.pending } }, batches } } }
 }
 export function finishCoverage(home, job, batchId, env = process.env, owner = 'library') {
   let complete = false
