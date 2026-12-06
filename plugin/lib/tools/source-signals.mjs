@@ -49,7 +49,7 @@ export function sourceSignalTools({ bot, home, session = {}, env = process.env, 
      if (contractId && s.healthRuns?.[contractId] && s.health?.[job]?.id !== contractId) return {...s,healthRuns:{...s.healthRuns,[contractId]:{...s.healthRuns[contractId],sourceSignalDeferred:deferred}}}
      return (s.health?.[job]?.id || null)===precheckId ? {...s,sourceSignals:{...s.sourceSignals,deferred:{...s.sourceSignals.deferred,[job]:deferred}}}:s
     },env)
-    const batch=writeCoverageDigest(home,job,clock().getTime()-2*86400000,{sessions:[],now:clock(),env,name:job,source:'local-only; connected collection skipped'}).coverage
+    const batch=writeCoverageDigest(home,job,clock().getTime()-2*86400000,{sessions:[],now:clock(),env,name:job,detached:true,source:'local-only; connected collection skipped'}).coverage
     const response={skipped:true,reads:0,batch,warning:invocation.gap}
     session.sourceSignalResult={job,revision:c.revision,precheckId,result:response}
     return response
@@ -70,7 +70,7 @@ export function sourceSignalTools({ bot, home, session = {}, env = process.env, 
     return (s.health?.[job]?.id || null) === precheckId ? {...s,sourceSignals:{...s.sourceSignals,deferred:{...s.sourceSignals.deferred,[job]:null},checked:{...s.sourceSignals.checked,[job]:checked}}} : s
    },env)
    let batch = null
-   if (!result.off && !result.busy) batch = writeCoverageDigest(home,job,clock().getTime()-2*86400000,{sessions:[],now:clock(),env,name:job,source:'approved-source'}).coverage
+   if (!result.off && !result.busy) batch = writeCoverageDigest(home,job,clock().getTime()-2*86400000,{sessions:[],now:clock(),env,name:job,detached:true,source:'approved-source'}).coverage
    else { try { batch = coverageBatch(home,job,null,env).id } catch {} }
    const response = {...result,batch,warning:signalWarning(readState(home,env))}
    session.sourceSignalResult = {job,revision:c?.revision,precheckId,result:response}

@@ -102,7 +102,7 @@ export default function activate(orca, deps = {}) {
     // Bound entries even when automations are repeatedly replaced.
     for (const [key, value] of historyCache) if (value.until <= Date.now()) historyCache.delete(key)
     if (historyCache.size > 256) historyCache.delete(historyCache.keys().next().value)
-    entry.promise.then(rows => { if (rows === null && historyCache.get(id) === entry) historyCache.delete(id) }, () => { if (historyCache.get(id) === entry) historyCache.delete(id) })
+    entry.promise.then(() => { if (historyCache.get(id) === entry) historyCache.delete(id) }, () => { if (historyCache.get(id) === entry) historyCache.delete(id) })
     return entry.promise
   }
   async function readHistory(id) {

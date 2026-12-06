@@ -291,12 +291,14 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
               delete next.pendingStudyLeads
             }
             let studyBlocked = false
+            let studyDueChecked
             if (advanceLegacy && next.pendingJobInputs?.[job]) {
               if (status === 'ok') next.jobInputs = { ...next.jobInputs, [job]: next.pendingJobInputs[job] }
               if (job === 'study' && ['ok', 'blocked'].includes(status) && (status !== 'blocked' || !session.toolErrors)) {
                 const current = studyInputs(home, env, now)
                 studyBlocked = current.due
-                next.studyDueChecked = { fingerprint: current.dueFingerprint, goalFingerprint: next.pendingJobInputs[job], blocked: studyBlocked }
+                studyDueChecked = { fingerprint: current.dueFingerprint, goalFingerprint: next.pendingJobInputs[job], blocked: studyBlocked }
+                next.studyDueChecked = studyDueChecked
               }
               next.pendingJobInputs = { ...next.pendingJobInputs }
               delete next.pendingJobInputs[job]
@@ -316,7 +318,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
             if (unreadBacklog) metrics.unreadBacklog = true
             else delete metrics.unreadBacklog
             const healthStatus = status !== 'ok' ? status : unverifiedContext ? 'unverified' : reportFacts?.sourceSignalDeferred ? 'history_gap' : research?.expected && research.remaining ? research.blocked ? 'blocked' : budgetDeferred === research.remaining ? 'unread_backlog' : 'unverified' : research?.expected && research.blocked ? 'blocked' : !verified && !no_change ? 'unverified' : studyBlocked ? 'blocked' : unreadBacklog ? 'unread_backlog' : !verified ? 'no_change' : verified
-            const completed = { ...(reportFacts || next.health?.[key] || { started: now.getTime() }), finished: now.getTime(), status: healthStatus, reason: research?.expected && (research.remaining || research.blocked) ? `${research.reason} ${summary.trim()}` : summary.trim(), report: rel, metrics, inputProgress: { committed: status === 'ok' || Boolean(dueReviewBlock), watermark: inputs.activity, studyDueChecked: next.studyDueChecked, jobInputs: next.jobInputs?.[job] }, retries: session.toolRetries || session.toolErrors || 0 }
+            const completed = { ...(reportFacts || next.health?.[key] || { started: now.getTime() }), finished: now.getTime(), status: healthStatus, reason: research?.expected && (research.remaining || research.blocked) ? `${research.reason} ${summary.trim()}` : summary.trim(), report: rel, metrics, inputProgress: { committed: status === 'ok' || Boolean(dueReviewBlock), watermark: inputs.activity, studyDueChecked, jobInputs: next.jobInputs?.[job] }, retries: session.toolRetries || session.toolErrors || 0 }
             if (!live) {
               // Only the run's completed input progress is shared. A newer run
               // retains its pending work and live health.

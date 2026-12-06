@@ -4,12 +4,24 @@ import { signalWarning, signalFailure } from './source-signals.mjs'
 // evidence that today's automation completed its contract.
 import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
-import { readText } from './files.mjs'
+import { readText, readJson, removeInHome } from './files.mjs'
+import { readdirSync, statSync } from 'node:fs'
 import { activeCoverageGaps, hasPendingCoverage } from './coverage.mjs'
 import { readState, updateState } from './state.mjs'
 
 export const healthKey = (job, goal) => goal ? `${job} ${goal}` : job
 export const runCorrelationPath = runId => `mind/run-correlations/${createHash('sha256').update(runId).digest('hex')}.json`
+export function pruneRunCorrelations(home, env = process.env, now = Date.now()) {
+  let files
+  try { files = readdirSync(join(home, 'mind/run-correlations')) } catch (error) { if (error.code === 'ENOENT') return; throw error }
+  for (const file of files) {
+    if (!/^[a-f0-9]{64}\.json$/.test(file)) continue
+    const rel = `mind/run-correlations/${file}`
+    const receipt = readJson(join(home, rel), null)
+    const at = receipt?.at ?? statSync(join(home, rel)).mtimeMs
+    if (now - at > 7 * 86400000) removeInHome(home, rel, env)
+  }
+}
 const required = { dream: ['dreams/alignment/latest.md', 'USER.md'], study: ['goals/STUDYING.md'] }
 
 export function pruneClosedGoalHealth(state) {

@@ -324,8 +324,9 @@ export async function recordInboxAnswers({ home, orca, env = process.env, now = 
     if (entry.source?.kind === 'retirement' && entry.status === 'confirmed' && (entry.cleanup?.pending || entry.cleanup?.error || entry.cleanupError) && !(entry.cleanup?.retryAt > now.getTime())) {
       try { await cleanupRetirement({ home, entry, orca, env, now }) }
       catch (err) {
-        // A state failure for one cleanup must not block unrelated delivery.
-        try { updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], cleanup: { ...s.inbox[entry.id].cleanup, pending: true, retryAt: now.getTime() + RETRY_MS }, cleanupError: `Retirement cleanup retry failed: ${err.message}` } } }), env) } catch {}
+        // Keep a retry warning when storage permits; otherwise surface the outage.
+        try { updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], cleanup: { ...s.inbox[entry.id].cleanup, pending: true, retryAt: now.getTime() + RETRY_MS }, cleanupError: `Retirement cleanup retry failed: ${err.message}` } } }), env) }
+        catch (writeError) { throw new Error(`Retirement cleanup retry could not be recorded: ${writeError.message}`, { cause: err }) }
       }
     }
   }
@@ -360,16 +361,16 @@ export async function recordInboxAnswers({ home, orca, env = process.env, now = 
         const current = s.inbox[entry.id]
         if (!current || current.status !== entry.status || current.askEvent !== entry.askEvent || current.answerRetryAt > now.getTime() || archivedScans.has(entry.id) && current.lastAnswerScan !== entry.lastAnswerScan) return s
         claimed = true
-        return { ...s, inbox: { ...s.inbox, [entry.id]: { ...current, ...(archivedScans.has(entry.id) ? { lastAnswerScan: now.getTime() } : {}), answerScanAt: now.getTime(), answerRetryAt: now.getTime() + RETRY_MS } } }
+        return { ...s, inbox: { ...s.inbox, [entry.id]: { ...current, answerScanAt: now.getTime(), answerRetryAt: now.getTime() + Math.max(1, Math.ceil(deadline - performance.now())) } } }
       }, env)
       if (!claimed) continue
       try {
         await resolveDecision({ home, id: entry.id, orca, itemOrca, env, now })
-        updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], answerRetryAt: null } } }), env)
+        updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], ...(archivedScans.has(entry.id) ? { lastAnswerScan: now.getTime() } : {}), answerRetryAt: null } } }), env)
       }
       catch (err) {
         // One inaccessible or changed suggestion must not block unrelated work.
-        updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], ...(budgetExceeded && archivedScans.has(entry.id) ? { lastAnswerScan: entry.lastAnswerScan ?? null } : {}), answerRetryAt: now.getTime() + (budgetExceeded ? RETRY_MS : 86400000), answerError: { message: err.message, at: now.getTime() } } } }), env)
+        updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], ...(archivedScans.has(entry.id) ? { lastAnswerScan: budgetExceeded ? entry.lastAnswerScan ?? null : now.getTime() } : {}), answerRetryAt: now.getTime() + (budgetExceeded ? RETRY_MS : 86400000), answerError: { message: err.message, at: now.getTime() } } } }), env)
       }
     }
   }

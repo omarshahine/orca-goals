@@ -25,6 +25,7 @@ export function allTools(opts) {
   session.coverageOwner ||= randomUUID()
   session.failedTools ||= new Set()
   const canonical = value => Array.isArray(value) ? value.map(canonical) : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value
+  const targetKey = (tool, args) => `${tool.name}:validation:${JSON.stringify(canonical(Object.fromEntries(['slug', 'id', 'job', 'goal', 'bank', 'scope', 'operation'].filter(key => args?.[key] !== undefined).map(key => [key, args[key]]))))}`
   const inputKey = (tool, args, allowValidation = true) => {
     const missing = allowValidation && (tool.inputSchema.required || []).some(key => args?.[key] == null || typeof args[key] === 'string' && !args[key].trim())
     return `${tool.name}:${missing ? 'validation' : createHash('sha256').update(JSON.stringify(canonical(args ?? {}))).digest('hex')}`
@@ -35,13 +36,13 @@ export function allTools(opts) {
     handler(args) {
       const failed = err => {
         session.toolRetries = (session.toolRetries || 0) + 1
-        if (tool.name !== 'run_report') session.failedTools.add(err.code === 'validation_error' ? `${tool.name}:validation` : inputKey(tool, args, !err.code))
+        if (tool.name !== 'run_report') session.failedTools.add(err.code === 'validation_error' ? targetKey(tool, args) : inputKey(tool, args, !err.code))
         session.toolErrors = session.failedTools.size
         throw err
       }
       const succeeded = result => {
         if (tool.name === 'run_report') session.failedTools.clear()
-        else { session.failedTools.delete(inputKey(tool, args, false)); session.failedTools.delete(`${tool.name}:validation`) }
+        else { session.failedTools.delete(inputKey(tool, args, false)); session.failedTools.delete(targetKey(tool, args)) }
         session.toolErrors = session.failedTools.size
         return result
       }

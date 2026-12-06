@@ -473,4 +473,5 @@ test('Run now exposes a successful dispatch when both correlation writes fail', 
   await assert.rejects(runNow({ ...w, job: 'study', orca }), /run started, but its report correlation could not be saved/)
  } finally { fsOps.link = link; fsOps.rename = rename }
  assert.equal(dispatches, 1)
+ assert.equal(existsSync(join(w.home, runCorrelationPath('pending:study-job'))), false, 'failed post-dispatch correlation must release its pending marker')
 })
