@@ -233,7 +233,8 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
       const body = JSON.stringify({ text: safeText }) + '\n'
       const archive = digest(JSON.stringify(safeText))
       bodies.set(archive, body)
-      entries[id] = { id, title: typeof session.title === 'string' ? redactHashes(session.title, privacy.rules, false, privacy.fingerprint).slice(0, 240) : null, role: message.role, chat: session.kind === 'legacy-digest' ? null : session.id, reference: session.reference || `chat:${session.id}`, onlyJob, ...(session.sourceSignal ? { sourceSignal: true, signalBotId: session.signalBotId } : {}), capturedFor: job, at: eventAt ?? activityAt ?? archiveAt ?? 0, eventAt, activityAt, archiveAt, timeBasis, order, length: safeText.length, provenance: label, classifierVersion: CLASSIFIER_VERSION, provenanceExplicit: message.provenanceExplicit ?? Boolean(message.provenance && message.classifierVersion === undefined), hash: archive, hashEncoding: 'json-string', archive, bytes: Buffer.byteLength(body), retainedAt: now }
+      const blankPrefix = previous.sources?.[id]?.length === safeText.length ? previous.sources[id].blankPrefix : undefined
+      entries[id] = { ...(blankPrefix ? { blankPrefix } : {}), id, title: typeof session.title === 'string' ? redactHashes(session.title, privacy.rules, false, privacy.fingerprint).slice(0, 240) : null, role: message.role, chat: session.kind === 'legacy-digest' ? null : session.id, reference: session.reference || `chat:${session.id}`, onlyJob, ...(session.sourceSignal ? { sourceSignal: true, signalBotId: session.signalBotId } : {}), capturedFor: job, at: eventAt ?? activityAt ?? archiveAt ?? 0, eventAt, activityAt, archiveAt, timeBasis, order, length: safeText.length, provenance: label, classifierVersion: CLASSIFIER_VERSION, provenanceExplicit: message.provenanceExplicit ?? Boolean(message.provenance && message.classifierVersion === undefined), hash: archive, hashEncoding: 'json-string', archive, bytes: Buffer.byteLength(body), retainedAt: now }
     }
   }
   const collected = sessions.collected || sessions.map(s => ({ chat: s.id, activity: s.lastActivityAt || s.messages.reduce((at, m) => Math.max(at, m.at || 0), 0), limited: s.limited === true, gapReason: s.gapReason }))
@@ -353,15 +354,28 @@ export function scrubCoverage(home, values = [], env = process.env, { hashes: re
       const original = source.text
       const mask = text => redactHashes(redact(text, values, true), allHashes, true, currentPrivacy.fingerprint)
       const stale = (metadata.classifierVersion ?? 0) < CLASSIFIER_VERSION
-      // A version 2 owner record already holds only the owner's words (the
-      // envelope was stripped or blanked), so it is never blanked again, and
-      // an owner label is kept: owner text that looks like a note must not
-      // be taken for an envelope. Other labels are classified again.
+      // A version 2 record was labeled by the envelope classifier and the
+      // turn rule, whose trigger may sit before the collection window and is
+      // never cached, so its label is kept: an owner record is never parsed
+      // or blanked again (owner text that looks like a note must stay owner
+      // input), and a context-reply stays one. Only the version 3 NO_REPLY
+      // rule applies to its bot replies, and a non-owner user label is
+      // checked again so owner input is never dropped.
       const envelopeStale = (metadata.classifierVersion ?? 0) < 2
-      const classified = stale && (envelopeStale || metadata.role !== 'user' || metadata.provenance !== 'human-request')
+      const reclassify = stale && (envelopeStale || metadata.role === 'user' && metadata.provenance !== 'human-request')
+      const noReply = stale && !envelopeStale && !metadata.provenanceExplicit && metadata.role !== 'user' && ['bot-response', 'context-reply'].includes(metadata.provenance) && NO_REPLY_END.test(original.trim())
+      const classified = reclassify
         ? classifyMessage({ role: metadata.role, text: original, ...(metadata.provenanceExplicit ? { provenance: metadata.provenance } : {}) }, { kind: metadata.provenance === 'legacy-context' ? 'legacy-digest' : undefined, title: metadata.title })
+        : noReply ? { provenance: 'automation-prompt', quiet: false }
         : { provenance: provenance({ role: metadata.role, text: original, provenance: metadata.provenance }, {}), quiet: false }
-      if (stale) staleIds.add(id)
+      if (stale && envelopeStale) staleIds.add(id)
+      // Where the envelope was blanked, so only that span is collapsed for
+      // reading. A version 2 upgrade blanked it as a leading run of spaces;
+      // records written since are stored without it.
+      const ownEnvelope = envelopeStale && metadata.role === 'user' ? splitEnvelope(original) : null
+      const blankPrefix = ownEnvelope?.owner ? ownEnvelope.ownerStart
+        : stale && !envelopeStale && metadata.role === 'user' ? leadingBlank(original)
+        : metadata.blankPrefix || 0
       if (metadata.role === 'user' && (classified.quiet || ['system-context', 'agent-mail'].includes(classified.provenance))) quietUsers.add(id)
       // An owner record cached with Orca's envelope keeps its length and
       // offsets, but the envelope is blanked so only the owner's words remain
@@ -374,7 +388,7 @@ export function scrubCoverage(home, values = [], env = process.env, { hashes: re
       }
       const safe = mask(blank(original, metadata.role))
       const title = redactHashes(redact(metadata.title || '', values, true), allHashes, true, currentPrivacy.fingerprint)
-      sources[id] = { ...metadata, classifierVersion: CLASSIFIER_VERSION, provenance: classified.provenance }
+      sources[id] = { ...metadata, classifierVersion: CLASSIFIER_VERSION, provenance: classified.provenance, ...(blankPrefix ? { blankPrefix } : {}) }
       const nextBlob = typeof blob.text === 'string' ? { ...blob, ...(typeof blob.title === 'string' ? { title: mask(blob.title) } : {}), text: safe } : { ...blob, title: mask(blob.title || ''), messages: blob.messages.map((m, i) => typeof m.text === 'string' ? { ...m, text: mask(blank(m.text, i === metadata.index ? metadata.role : m.role)) } : m) }
       if (JSON.stringify(nextBlob) === JSON.stringify(blob) && title === (metadata.title || '')) continue
       const body = JSON.stringify(nextBlob) + '\n'
@@ -453,30 +467,26 @@ export function activeCoverageGaps(state, job, now = Date.now()) {
 }
 
 // Orca notes that the version 2 relabel blanked in place keep their length,
-// so receipts and offsets stay valid. A whitespace run of BLANK_RUN or more
-// characters reads as one character and costs one against the chunk, batch
-// and session budgets; owner words are never cut or reordered.
-const BLANK_RUN = 32
-const SPACE = /\s/
-export function collapseBlanks(text) {
-  return text.replace(/\s{32,}/g, run => run.includes('\n') ? '\n' : ' ')
+// so receipts and offsets stay valid. The source records that blanked span
+// as blankPrefix; it reads as one space and costs one character against the
+// chunk, batch and session budgets. A range never ends inside it. Any other
+// whitespace, such as code indentation, is read and counted as written.
+export function leadingBlank(text) {
+  let n = 0
+  while (n < text.length && text[n] === ' ') n++
+  return n >= 32 ? n : 0
 }
-// The end offset of the longest range from `from` whose collapsed text has at
-// most `room` characters, and that collapsed size. A long blank run is taken
-// whole or not at all, so a range never ends inside one.
-export function visibleEnd(text, from, room) {
+export function collapseBlanks(text, from = 0, blank = 0) {
+  return from < blank ? ' ' + text.slice(blank - from) : text
+}
+// The end offset of the longest range from `from` with at most `room`
+// visible characters, and that visible size.
+export function visibleEnd(text, from, room, blank = 0) {
   let i = from
   let size = 0
-  while (i < text.length && size < room) {
-    if (!SPACE.test(text[i])) { size++; i++; continue }
-    let j = i
-    while (j < text.length && SPACE.test(text[j])) j++
-    if (j - i >= BLANK_RUN) { size++; i = j; continue }
-    const take = Math.min(j - i, room - size)
-    size += take
-    i += take
-  }
-  return { to: i, size }
+  if (i < blank && room >= 1) { i = blank; size = 1 }
+  const to = Math.min(text.length, i + Math.max(0, room - size))
+  return { to, size: size + to - i }
 }
 // A chunk's budget size; batches made before blank collapsing have none.
 export const chunkSizeOf = chunk => chunk.size ?? chunk.to - chunk.from
@@ -547,11 +557,12 @@ export function prepareCoverage(home, job, { sinceMs = 0, env = process.env, max
       }
       let used = packed ? chunkSizeOf(packed) : chunkSize
       // Keep a short message whole when it can fit in a fresh chunk.
-      const rest = visibleEnd(text, from, Infinity).size
+      // Looks one character past a fresh chunk, so selection stays linear.
+      const rest = visibleEnd(text, from, chunkSize + 1, chosen.blankPrefix).size
       if (rest <= chunkSize && rest > chunkSize - used) used = chunkSize
       if (used === chunkSize && chunks.length >= maxChunks) break
       const room = used < chunkSize - 1 ? chunkSize - used : chunkSize
-      let { to, size } = visibleEnd(text, from, room)
+      let { to, size } = visibleEnd(text, from, room, chosen.blankPrefix)
       if (to < text.length && /[\uD800-\uDBFF]/.test(text[to - 1])) { to--; size-- }
       const id = digest(`${job}:${chosen.id}:${from}:${to}`)
       const range = { id, source: chosen.id, from, to, size, at: chosen.at, timeBasis: chosen.timeBasis, provenance: chosen.provenance, chat: chosen.chat, reference: chosen.reference }
@@ -585,7 +596,7 @@ export function readCoverageChunk(home, job, batchId, chunkId, env = process.env
   const state = readState(home, env)
   const messages = ranges(chunk).map(range => {
     const source = sourceText(home, state.coverage.sources[range.source])
-    return { ...range, title: source.title, eventAt: source.eventAt, activityAt: source.activityAt, archiveAt: source.archiveAt, text: collapseBlanks(source.text.slice(range.from, range.to)) }
+    return { ...range, title: source.title, eventAt: source.eventAt, activityAt: source.activityAt, archiveAt: source.archiveAt, text: collapseBlanks(source.text.slice(range.from, range.to), range.from, state.coverage.sources[range.source].blankPrefix) }
   })
   return { ...messages[0], ...chunk, batch: batch.id, messages, text: messages.map(m => m.text).join(''), units: 'UTF-16 string offsets' }
 }

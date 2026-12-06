@@ -54,22 +54,66 @@ test('blanked envelope space in cached owner records does not use up chunk and b
   assert.equal(hasPendingCoverage(w.home, 'memory-upkeep', w.env), false)
 })
 
-test('owner text keeps its words and order, and long owner text still splits at the chunk size', () => {
-  const text = `Line one.${' '.repeat(40)}Line two.\n\n    indented${'\n'.repeat(35)}end`
-  const { to, size } = visibleEnd(text, 0, Infinity)
-  assert.equal(to, text.length)
-  assert.equal(size, text.length - 39 - 34)
-  // A long blank run is taken whole or not at all.
-  assert.deepEqual(visibleEnd(text, 0, 9), { to: 9, size: 9 })
-  assert.deepEqual(visibleEnd(text, 0, 10), { to: 49, size: 10 })
+test('only the blanked span collapses: owner and source indentation stay as written', () => {
+  const code = `def f():\n${' '.repeat(36)}return 1\n${'\n'.repeat(40)}done`
+  assert.deepEqual(visibleEnd(code, 0, Infinity), { to: code.length, size: code.length })
+  // A blanked span reads as one character and is taken whole.
+  const blanked = `${' '.repeat(100)}Owner words.`
+  assert.deepEqual(visibleEnd(blanked, 0, 5, 100), { to: 104, size: 5 })
+  assert.deepEqual(visibleEnd(blanked, 0, 4000, 100), { to: blanked.length, size: 13 })
   const w = fakeWorld()
   const long = Array.from({ length: 900 }, (_, i) => `word${i}`).join(' ')
-  archiveSources(w.home, [{ id: 'fixture-owner', title: 'Home', lastActivityAt: at, messages: [{ role: 'user', at, text: long }] }], w.env, null, { now: now.getTime() })
+  archiveSources(w.home, [{ id: 'fixture-owner', title: 'Home', lastActivityAt: at, messages: [{ role: 'user', at, text: code }, { role: 'assistant', at: at + 1, text: `Here it is:\n${' '.repeat(48)}x = 1` }, { role: 'user', at: at + 2, text: long }] }], w.env, null, { now: now.getTime() })
+  maintainCoverage(w.home, w.env, { now: now.getTime() })
   const batch = prepareCoverage(w.home, 'dream', { env: w.env, now: now.getTime() })
   const parts = batch.chunks.flatMap(c => readCoverageChunk(w.home, 'dream', batch.id, c.id, w.env).messages)
-  assert.equal(parts.map(p => p.text).join(''), long)
-  assert.ok(batch.chunks.length > 1)
+  const bySource = new Map()
+  for (const p of parts) bySource.set(p.source, (bySource.get(p.source) || '') + p.text)
+  assert.ok([...bySource.values()].includes(code))
+  assert.ok([...bySource.values()].includes(`Here it is:\n${' '.repeat(48)}x = 1`))
+  assert.ok([...bySource.values()].includes(long))
   assert.ok(batch.chunks.every(c => chunkSizeOf(c) <= 4000))
+})
+
+test('an install upgraded to version 2 gets its blanked spans recorded and collapsed', () => {
+  const w = fakeWorld()
+  const texts = Array.from({ length: 20 }, (_, i) => `${' '.repeat(3900)}\n\nOwner fixture request ${i}.`)
+  archiveSources(w.home, [{ id: 'fixture-home', title: 'Home', lastActivityAt: at, messages: texts.map((text, i) => ({ role: 'user', at: at - 20 + i, text })) }], w.env, null, { now: now.getTime() })
+  updateState(w.home, s => { for (const source of Object.values(s.coverage.sources)) { source.classifierVersion = 2; delete source.blankPrefix } return s }, w.env)
+  maintainCoverage(w.home, w.env, { now: now.getTime() })
+  assert.ok(Object.values(readState(w.home, w.env).coverage.sources).every(s => s.blankPrefix === 3900))
+  const batch = prepareCoverage(w.home, 'study', { env: w.env, now: now.getTime() })
+  assert.equal(batch.backlog.messages, 0)
+  const text = batch.chunks.map(c => readCoverageChunk(w.home, 'study', batch.id, c.id, w.env).text).join('')
+  for (let i = 0; i < 20; i++) assert.match(text, new RegExp(`Owner fixture request ${i}\\.`))
+  assert.doesNotMatch(text, / {32}/)
+})
+
+test('chunk selection does not rescan the rest of a long source for every chunk', () => {
+  // Sizing a range costs the same however much text follows it.
+  const long = 'a'.repeat(1_000_000)
+  const started = performance.now()
+  for (let i = 0; i < 200; i++) assert.equal(visibleEnd(long, i * 4000, Infinity).to, long.length)
+  const elapsed = performance.now() - started
+  assert.ok(elapsed < 500, `${Math.round(elapsed)} ms`)
+  const w = fakeWorld()
+  archiveSources(w.home, [{ id: 'fixture-long', title: 'Home', lastActivityAt: at, messages: [{ role: 'user', at, text: 'b'.repeat(300_000) }] }], w.env, null, { now: now.getTime() })
+  const batch = prepareCoverage(w.home, 'dream', { env: w.env, now: now.getTime(), maxChunks: 64 })
+  assert.equal(batch.chunks.length, 64)
+  assert.ok(batch.chunks.every(c => chunkSizeOf(c) === 4000))
+})
+
+test('the upgrade keeps a cached context-reply whose trigger is not in the cache', () => {
+  const w = fakeWorld()
+  archiveSources(w.home, [{ id: 'fixture-home', title: 'Home', lastActivityAt: at, messages: [{ role: 'assistant', at, text: 'Recorded the worker result on the item.' }] }], w.env, null, { now: now.getTime() })
+  // An unfinished batch holds it, so retention keeps it in the cache.
+  prepareCoverage(w.home, 'study', { env: w.env, now: now.getTime() })
+  updateState(w.home, s => { for (const source of Object.values(s.coverage.sources)) { source.provenance = 'context-reply'; source.classifierVersion = 2; source.provenanceExplicit = false } return s }, w.env)
+  maintainCoverage(w.home, w.env, { now: now.getTime() })
+  const sources = Object.values(readState(w.home, w.env).coverage.sources)
+  assert.deepEqual(sources.map(s => s.provenance), ['context-reply'])
+  const batch = prepareCoverage(w.home, 'dream', { env: w.env, now: now.getTime() })
+  assert.equal(batch.chunks.length, 0)
 })
 
 test('bot replies that end with NO_REPLY are left out; owner words never are', () => {
