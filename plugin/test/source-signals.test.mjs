@@ -352,7 +352,7 @@ test('adding a scope preserves pending input and a resumable cursor for unchange
 test('only the matching live automation session can complete a source-due precheck',async()=>{
  const w=world();w.enable();await runPrecheck({...w,job:'memory-upkeep',now})
  const tools=Object.fromEntries(allTools({...w,clock:()=>now}).map(t=>[t.name,t.handler]))
- await assert.rejects(tools.source_signal_collect({job:'memory-upkeep'}),/automation session/)
+ assert.equal((await tools.source_signal_collect({job:'memory-upkeep'})).skipped,true)
  assert.equal(readState(w.home,w.env).sourceSignals.checked,undefined)
  assert.equal(w.reads.length,0)
  const bound=bindRun(w,'memory-upkeep'), original=w.orca.automationRuns
@@ -432,5 +432,41 @@ test('Orca UI manual runs create their own forced precheck with no stored forced
   for(const chunk of batch.chunks){tools.digest_read({job,batch:batch.id,chunk:chunk.id});tools.digest_consume({job,batch:batch.id,chunk:chunk.id})}
   await tools.run_report({job,status:'ok',no_change:true,summary:'Reviewed synthetic source input.',coverage_batch:batch.id})
   assert.notEqual(readState(w.home,w.env).health[job].status,'blocked')
+ }
+})
+
+test('missing caller metadata skips app reads, preserves local work and retries the next run',async()=>{
+ for(const missing of ['session','history']){
+  const w=world();w.enable()
+  const {archiveSources}=await import('../lib/coverage.mjs')
+  archiveSources(w.home,[{id:'fixture-local-chat',messages:[{role:'user',at:now.getTime(),text:'A synthetic local observation.'}]}],w.env,'memory-upkeep',{now:now.getTime()})
+  await runPrecheck({...w,job:'memory-upkeep',now})
+  const bound=bindRun(w,'memory-upkeep')
+  if(missing==='session') delete bound.env.ORCA_AGENT_SESSION_ID
+  else w.orca.automationRuns=async()=>{throw new Error('fixture transport unavailable')}
+  let appCalls=0; const originalCall=w.orca.call
+  w.orca.call=async args=>{if(args.join(' ')==='bot connectors' || args[0]==='gmail')appCalls++;return originalCall(args)}
+  const tools=Object.fromEntries(allTools({...bound,clock:()=>now}).map(t=>[t.name,t.handler]))
+  const result=await tools.source_signal_collect({job:'memory-upkeep'})
+  assert.equal(result.skipped,true);assert.equal(result.reads,0)
+  assert.match(result.warning,missing==='session'?/ORCA_AGENT_SESSION_ID.*MCP/:/run history.*access/i)
+  assert.equal(w.reads.length,0)
+  assert.equal(appCalls,0,'neither bot inventory nor provider reads run without caller metadata')
+  const batch=tools.digest_read({job:'memory-upkeep'})
+  assert.ok(batch.chunks.length)
+  for(const chunk of batch.chunks){tools.digest_read({job:'memory-upkeep',batch:batch.id,chunk:chunk.id});tools.digest_consume({job:'memory-upkeep',batch:batch.id,chunk:chunk.id})}
+  await tools.run_report({job:'memory-upkeep',status:'ok',no_change:true,summary:'Reviewed local evidence; connected collection skipped.',coverage_batch:batch.id})
+  const health=jobHealth(w.home,'memory-upkeep',null,w.env,now.getTime())
+  assert.equal(health.status,'history_gap');assert.match(health.reason,/source collection skipped/i)
+  assert.equal(readState(w.home,w.env).sourceSignals.checked,undefined)
+  // A prior successful poll in this period must not suppress the deferred retry.
+  updateState(w.home,s=>({...s,sourceSignals:{...s.sourceSignals,checked:{'memory-upkeep':{at:now.getTime(),revision:s.sourceSignals.revision,precheckId:'earlier-success'}},progress:{[createHash('sha256').update(JSON.stringify(scope)).digest('hex')]:{status:'complete',cursor:null,nextPollAt:now.getTime()+3600000}}}}),w.env)
+  const later=new Date(now.getTime()+60000)
+  assert.equal((await runPrecheck({...w,job:'memory-upkeep',now:later})).run,true)
+  const {completionCheck}=await import('../lib/health.mjs')
+  assert.throws(()=>completionCheck(w.home,'memory-upkeep',null,true,w.env),/source_signal_collect/,'a previous run’s skipped phase cannot satisfy the next run')
+  await finish(w,'memory-upkeep',later)
+  assert.equal(w.reads.length,1)
+  assert.doesNotMatch(jobHealth(w.home,'memory-upkeep',null,w.env,later.getTime()).reason,/source collection skipped/i)
  }
 })

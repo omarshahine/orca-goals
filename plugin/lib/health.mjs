@@ -66,7 +66,9 @@ export function completionCheck(home, job, goal, noChange, env = process.env) {
   const facts = readState(home, env).health?.[healthKey(job, goal)]
   if (!facts || facts.status !== 'awaiting_report') return false
   const signals = readState(home,env).sourceSignals
-  if (facts.metrics?.sourceSignalDue && signals?.enabled && (signals.checked?.[job]?.precheckId !== facts.id || signals.checked?.[job]?.revision !== signals.revision)) throw new Error('run source_signal_collect in this bot turn before reporting source polling complete')
+  const deferred=signals?.deferred?.[job]
+  const skipped=deferred?.precheckId===facts.id && deferred?.revision===signals?.revision
+  if (facts.metrics?.sourceSignalDue && signals?.enabled && !skipped && (signals.checked?.[job]?.precheckId !== facts.id || signals.checked?.[job]?.revision !== signals.revision)) throw new Error('run source_signal_collect in this bot turn before reporting source polling complete')
   const current = artifactSnapshot(home, job, env)
   // Research coverage is checked separately; its ledger records activity, not a mandatory learning-file rewrite.
   const missing = Object.keys(current).filter(rel => rel !== 'mind/research/ledger' && (current[rel] === null || current[rel] === facts.artifacts?.[rel]))
@@ -79,7 +81,10 @@ export function jobHealth(home, key, run = null, env = process.env, now = Date.n
   const state = readState(home, env)
   const facts = warningHealth(home, key, run, env, now)
   const backlog = facts?.status === 'unread_backlog' || state.health?.[key]?.status === 'unread_backlog' || state.health?.[key]?.metrics?.unreadBacklog || hasPendingCoverage(home, key, env)
+  const deferred=state.sourceSignals?.deferred?.[key]
+  const sourceGap=['memory-upkeep','relationships','ideas'].includes(key) && state.sourceSignals?.enabled && deferred?.revision===state.sourceSignals.revision && deferred?.precheckId===(state.health?.[key]?.id || null) ? deferred : null
   const notes = []
+  if (sourceGap) notes.push(sourceGap.reason)
   if (backlog && facts?.status !== 'unread_backlog') notes.push('Unread digest backlog remains')
   if (backlog && activeCoverageGaps(state, key, now).length) notes.push('Source history or retained cache coverage is incomplete')
   if (['memory-upkeep','relationships','ideas'].includes(key) && state.sourceSignals?.enabled) {
@@ -87,7 +92,7 @@ export function jobHealth(home, key, run = null, env = process.env, now = Date.n
     if (warning) notes.push(warning)
   }
   if (state.reportRetentionWarning) notes.push(state.reportRetentionWarning)
-  return notes.length ? { ...facts, status: ['memory-upkeep','relationships','ideas'].includes(key) && signalFailure(state) && (!facts || ['ok','no_change','quiet_skip'].includes(facts.status)) ? 'source_failure' : facts?.status || (backlog ? 'unread_backlog' : 'source_failure'), reason: [facts?.reason, ...notes].filter(Boolean).join('; '), ...(backlog ? { unreadBacklog: true } : {}) } : facts
+  return notes.length ? { ...facts, status: ['memory-upkeep','relationships','ideas'].includes(key) && signalFailure(state) && (!facts || ['ok','no_change','quiet_skip'].includes(facts.status)) ? 'source_failure' : sourceGap && (!facts || ['ok','no_change','quiet_skip'].includes(facts.status)) ? 'history_gap' : facts?.status || (backlog ? 'unread_backlog' : 'source_failure'), reason: [facts?.reason, ...notes].filter(Boolean).join('; '), ...(backlog ? { unreadBacklog: true } : {}) } : facts
 }
 
 function warningHealth(home, key, run, env, now) {

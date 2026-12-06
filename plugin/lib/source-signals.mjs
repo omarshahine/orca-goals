@@ -41,7 +41,7 @@ export function signalDue(home, job, env = process.env, now = new Date(), force 
  if (s[settings[job]]?.enabled === false) return false
  const checked = c.checked?.[job]
  const nextPeriod = checked && (job === 'ideas' ? localDate(new Date(checked.at)) !== localDate(now) : Math.floor(checked.at/HOUR) !== Math.floor(now.getTime()/HOUR))
- return force || checked?.revision !== c.revision || nextPeriod || c.scopes.some(scope => {
+ return force || c.deferred?.[job]?.revision === c.revision || checked?.revision !== c.revision || nextPeriod || c.scopes.some(scope => {
   const p = c.progress?.[hash(scope)]
   return !p || p.cursor != null && p.nextPollAt <= now.getTime() || ['blocked','unavailable'].includes(p.status) && p.nextPollAt <= now.getTime()
  })
@@ -52,7 +52,7 @@ export function signalFailure(state) {
 }
 export function signalStatus(home, env) {
  const c = readState(home, env).sourceSignals
- return { enabled: c?.enabled === true && c.botId === readJson(join(home,'bot.json'),{})?.id, warning: c?.error || null, revision: c?.revision || 0, scopes: c?.scopes || [], consumers: SIGNAL_JOBS, checked: c?.checked || {}, progress: c?.progress || {} }
+ return { enabled: c?.enabled === true && c.botId === readJson(join(home,'bot.json'),{})?.id, warning: c?.error || null, revision: c?.revision || 0, scopes: c?.scopes || [], consumers: SIGNAL_JOBS, checked: c?.checked || {}, deferred: c?.deferred || {}, progress: c?.progress || {} }
 }
 // Revoke unread cached evidence as well as future reads. Existing owner artifacts survive.
 function purgeSignals(s, keep = new Set()) {
