@@ -43,18 +43,20 @@ const MAX_EVIDENCE = 40
 function skillWindow(state, now) {
   const cutoff = now.getTime() - 7 * 86400000
   if (state.skillProposalTimes) {
-    const pending=new Set()
+    const pending=new Map()
     return state.skillProposalTimes.filter(p=>p.at>cutoff).filter(p=>{
       if(state.proposals?.[p.key]?.status!=='proposed')return true
-      if(pending.has(p.key))return false
-      pending.add(p.key);return true
+      const history=state.proposals[p.key].history || []
+      const completed=history.filter(h=>h.status!=='proposed' && h.origin!=='owner-chat' && new Date(`${h.date}T23:59:59`).getTime()>cutoff).length
+      const count=(pending.get(p.key)||0)+1;pending.set(p.key,count)
+      return count<=completed+1
     })
   }
   // Legacy dates have no time; use the end of that local day conservatively.
   const seen = new Set(), entries = []
   for (const [key, proposal] of Object.entries(state.proposals || {}).filter(([key]) => key.startsWith('skills/'))) {
-    if(proposal.origin==='owner-chat')continue
-    for (const p of [...(proposal.status==='proposed'?[]:proposal.history || []), proposal]) {
+    for (const p of [...(proposal.history || []).filter(h=>h.status!=='proposed'), proposal]) {
+      if(p.origin==='owner-chat')continue
       const identity = JSON.stringify([key, p.payloadHash || p.rev, p.baseHash])
       const at = new Date(`${p.date}T23:59:59`).getTime()
       if (!seen.has(identity) && Number.isFinite(at) && at > cutoff) { entries.push({ key, at }); seen.add(identity) }
@@ -354,7 +356,7 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
           const proposals = { ...(s.proposals || {}) }
           const currentLive = readText(join(home, 'skills', name, 'SKILL.md'), null)
           if ((currentLive === null ? null : hash(currentLive)) !== baseHash) throw new Error('live skill changed while preparing the revision; retry against its current content')
-          const history = [...(cur?.history || []), ...(cur && cur.status !== 'proposed' ? [{ status: cur.status, rev: cur.rev, date: cur.date, decided: cur.decided, owner_words: cur.owner_words, baseHash: cur.baseHash, payloadHash: cur.payloadHash }] : [])].slice(-20)
+          const history = [...(cur?.history || []), ...(cur && cur.status !== 'proposed' ? [{ status: cur.status, rev: cur.rev, date: cur.date, origin:cur.origin, decided: cur.decided, owner_words: cur.owner_words, baseHash: cur.baseHash, payloadHash: cur.payloadHash }] : [])].slice(-20)
           proposals[ref.key] = { status: 'proposed', rev, date: d, origin:ownerChat?'owner-chat':'background', baseHash, payloadHash, history }
           return { ...s, proposals, skillProposalTimes: newDraft && !ownerChat ? [...times, { key: ref.key, at: clock().getTime() }] : times }
         },

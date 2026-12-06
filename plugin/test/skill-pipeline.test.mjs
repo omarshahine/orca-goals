@@ -97,3 +97,9 @@ test('only a verified Orca owner chat bypasses the background draft cap',async()
  assert.equal((await tools().skill_draft({...draft,name:'owner-request'})).stage,'owner-review')
  assert.equal(readState(w.home,w.env).skillProposalTimes.length,3)
 })
+
+test('pending-revision compaction keeps completed background opportunities in the rolling cap',()=>{
+ const {t,home,env}=world()
+ updateState(home,s=>({...s,proposals:{'skills/earlier':{status:'proposed',date:'2026-12-05',history:[{status:'applied',date:'2026-12-03'},{status:'rejected',date:'2026-12-04'}]}},skillProposalTimes:[3,4,5].map(day=>({key:'skills/earlier',at:Date.parse(`2026-12-0${day}T10:00:00Z`)}))}),env)
+ assert.throws(()=>t.skill_draft(draft),/rolling/)
+})
