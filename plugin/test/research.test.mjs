@@ -18,6 +18,54 @@ function world(count = 3) {
  return { ...w, orca, tools, t: tools() }
 }
 const result = (batch, slug, extra = {}) => ({ batch, slug, status: 'brief', summary: 'Reviewed current evidence.', brief: '# Research brief\n\nA useful result.', next_question: 'What evidence should we check next?', valid_until: '2026-12-07', evidence: [{ citation: `[goal:${slug}]`, text: 'The agreed goal outcome.' }], ...extra })
+test('research validity includes the seventh local day in an eastern timezone', () => {
+ const before = process.env.TZ; process.env.TZ = 'Pacific/Kiritimati'
+ try {
+  const w = world(1); const time = new Date('2026-12-05T00:01:00+14:00'); const t = w.tools(() => time)
+  const b = t.research_begin({})
+  t.research_write(result(b.batch, 'goal-0', { valid_until: '2026-12-12' }))
+  assert.equal(readState(w.home,w.env).research.records['goal-0'].valid_until,'2026-12-12')
+ } finally { if (before === undefined) delete process.env.TZ; else process.env.TZ = before }
+})
+
+test('persistent publication failure isolates one goal and remains visible in research health', async () => {
+ const { fsOps } = await import('../lib/platform.mjs'); const { researchProgress } = await import('../lib/research.mjs')
+ const w = world(2); const b = w.t.research_begin({}); const link = fsOps.link
+ fsOps.link = (from,to) => { if (String(to).includes('/goals/goal-0/hidden_files/research/')) throw new Error('synthetic archive failure'); return link(from,to) }
+ try {
+  assert.throws(() => w.t.research_write(result(b.batch,'goal-0')), /synthetic archive failure/)
+  w.t.research_write(result(b.batch,'goal-1'))
+  assert.equal(w.t.research_begin({}).goals.length,0)
+  const health = researchProgress(w.home,w.env,now)
+  assert.equal(health.reviewed,1); assert.equal(health.blocked,1)
+  assert.match(health.outcomes.find(g=>g.slug==='goal-0').reason,/synthetic archive failure/)
+ } finally { fsOps.link = link }
+ w.t.research_begin({})
+ assert.equal(readState(w.home,w.env).research.records['goal-0'].pending,false)
+ assert.equal(researchProgress(w.home,w.env,now).blocked,0)
+})
+
+test('bounded source probes rotate past the prior budget boundary', async () => {
+ const { reuseResearch } = await import('../lib/research.mjs'); const w = world(25)
+ for (let round=0;round<5;round++) {
+  const t=w.tools();const selected=t.research_begin({})
+  for(const g of selected.goals)t.research_write({batch:selected.batch,slug:g.slug,status:'no_change',summary:'Reviewed synthetic input.'})
+ }
+ for(let i=0;i<25;i++) {
+  const path=join(w.home,`goals/goal-${i}/GOAL.md`)
+  writeFileSync(path,readFileSync(path,'utf8').replace('quiz: off',`quiz: off\nresearch_sources: ${JSON.stringify(JSON.stringify([{service:"gmail",resource:`gmail:thread:fixture-${i}`,account:"fixture@example.com"}]))}`))
+ }
+ // Bind the changed goal inputs as previously reviewed, so probes are eligible.
+ const { researchGoals } = await import('../lib/research.mjs')
+ const goals=researchGoals(w.home,w.env)
+ updateState(w.home,s=>({...s,research:{...s.research,records:Object.fromEntries(goals.map(g=>[g.slug,{...s.research.records[g.slug],inputHash:g.inputHash}]))}}),w.env)
+ w.orca.call=async()=>({})
+ await reuseResearch(w.home,w.env,new Date('2026-12-06T03:00:00'),{bot:w.bot,orca:w.orca})
+ const first=readState(w.home,w.env).research.probeCursor
+ assert.ok(first>0 && first<25)
+ await reuseResearch(w.home,w.env,new Date('2026-12-07T03:00:00'),{bot:w.bot,orca:w.orca})
+ assert.notEqual(readState(w.home,w.env).research.probeCursor,first)
+})
 test('all active goal kinds receive research outcomes without touching action checkpoints', () => {
  const w = world(); updateState(w.home, s => ({ ...s, actions: { receipt: { status: 'confirmed', slug: 'goal-0', used: 1 } }, actionGrants: { exact: { slug: 'goal-0', used: 1 } } }), w.env)
  const before = structuredClone(readState(w.home, w.env).goals); const actionState = structuredClone(readState(w.home, w.env))
@@ -108,7 +156,7 @@ test('Study cannot report healthy success while active research goals remain unr
  const batch = w.t.research_begin({}); w.t.research_write(result(batch.batch, 'goal-0'))
  w.t.run_report({ job: 'study', status: 'ok', no_change: true, summary: 'One goal reviewed.' })
  assert.equal(readState(w.home, w.env).health.study.metrics.researchRemaining, 0)
- assert.notEqual(readState(w.home, w.env).health.study.status, 'unverified')
+ assert.notEqual(readState(w.home, w.env).health.study.status, 'unread_backlog')
  await runPrecheck({ ...w, orca: w.orca, job: 'study', now, force: true })
  w.t.study_write({ goals: [] })
  assert.doesNotThrow(() => w.t.run_report({ job: 'study', status: 'ok', summary: 'Manual learning update; research was already reviewed today.' }))
@@ -180,7 +228,7 @@ test('a large queue records explicit deferrals and a new session starts with uns
  }
  assert.equal(seen.size, 20); assert.equal(w.t.research_begin({}).goals.length, 0)
  const report = w.t.run_report({ job: 'study', status: 'ok', no_change: true, summary: 'Bounded review finished; later goals deferred.' })
- assert.equal(readState(w.home, w.env).health.study.status, 'unverified')
+ assert.equal(readState(w.home, w.env).health.study.status, 'unread_backlog')
  assert.equal(readState(w.home, w.env).health.study.metrics.researchRemaining, 5)
  assert.equal((readFileSync(join(w.home, report.report), 'utf8').match(/: deferred:/g) || []).length, 5)
  assert.ok(w.tools().research_begin({}).goals.every(g => !seen.has(g.slug)))
@@ -188,7 +236,7 @@ test('a large queue records explicit deferrals and a new session starts with uns
 test('overlapping research writers and expired sessions cannot replace a later outcome', () => {
  const w = world(1); const first = w.t.research_begin({})
  assert.throws(() => w.tools().research_begin({}), /already running/)
- const later = w.tools(() => new Date(now.getTime() + 6 * 60000)); const second = later.research_begin({})
+ const later = w.tools(() => new Date(now.getTime() + 31 * 60000)); const second = later.research_begin({})
  assert.throws(() => w.t.research_write(result(first.batch, 'goal-0')), /stale research batch/)
  later.research_write(result(second.batch, 'goal-0'))
  assert.equal(readState(w.home, w.env).research.records['goal-0'].status, 'brief')

@@ -34,9 +34,10 @@ export function researchDue(home, env = process.env, now = new Date()) {
  const state = readState(home, env); const r = ledger(state); const day = localDate(now)
  return researchGoals(home, env).filter(g => { const old = r.records[g.slug]; return !old || old.day !== day || old.inputHash !== g.inputHash || old.notesHash !== g.notesHash || old.pending || old.status === 'deferred' }).sort((a,b) => (r.records[a.slug]?.attemptedAt || 0) - (r.records[b.slug]?.attemptedAt || 0) || a.slug.localeCompare(b.slug))
 }
-export function recoverResearch(home, env = process.env) {
+export function recoverResearch(home, env = process.env, throwSlug = null) {
  for (const [slug, rec] of Object.entries(ledger(readState(home, env)).records)) {
   if (!rec.pending) continue
+  try {
   const warnings = []; const rel = briefPath(slug); let proposed = null; let generatedHash = rec.generatedHash || null; let baseHash = rec.baseHash; let ownerBase = rec.ownerBase || false; let notesHash = rec.snapshot.notesHash
   const receipt = `goals/${slug}/hidden_files/research/${rec.id}.json`
   // Never recreate a deleted goal, including during restart recovery.
@@ -82,8 +83,15 @@ export function recoverResearch(home, env = process.env) {
   const result = { slug, status: rec.status, brief: generatedHash ? rel : null, proposed, warnings, receipt }
   updateState(home, s => {
    const r = ledger(s); if (r.records[slug]?.id !== rec.id) return s
-   return { ...s, research: { ...r, records: { ...r.records, [slug]: { ...r.records[slug], pending: false, publication: null, notesHash, generatedHash, baseHash, ownerBase, result } } } }
+   return { ...s, research: { ...r, records: { ...r.records, [slug]: { ...r.records[slug], pending: false, recoveryError: null, publication: null, notesHash, generatedHash, baseHash, ownerBase, result } } } }
   }, env)
+  } catch (error) {
+   updateState(home, s => {
+    const r = ledger(s); if (r.records[slug]?.id !== rec.id) return s
+    return { ...s, research: { ...r, records: { ...r.records, [slug]: { ...r.records[slug], recoveryError: error.message } } } }
+   }, env)
+   if (slug === throwSlug) throw error
+  }
  }
 }
 export function beginResearch(home, session, limit, env, now, refresh = false) {
@@ -105,14 +113,14 @@ export function beginResearch(home, session, limit, env, now, refresh = false) {
  }
  if (session.researchDay !== localDate(now)) { session.researchAttempted = new Set(); session.researchDay = localDate(now) }
  session.researchOwner ||= randomUUID()
- const due = refresh ? researchGoals(home, env) : researchDue(home, env, now); let selected = []
+ const due = (refresh ? researchGoals(home, env) : researchDue(home, env, now)).filter(g => !ledger(readState(home, env)).records[g.slug]?.recoveryError); let selected = []
  updateState(home, s => {
   const r = ledger(s); const batch = r.batch
   if (batch?.until > now.getTime() && batch.owner !== session.researchOwner && batch.selected.some(g => !batch.done[g.slug])) throw new Error('research batch is already running; retry after its lease expires')
-  if (batch?.owner === session.researchOwner && batch.until > now.getTime() && batch.selected.some(g => !batch.done[g.slug])) { selected = batch.selected.filter(g => !batch.done[g.slug]); return s }
+  if (batch?.owner === session.researchOwner && batch.until > now.getTime() && batch.selected.some(g => !batch.done[g.slug])) { selected = batch.selected.filter(g => !batch.done[g.slug]); return { ...s, research: { ...r, batch: { ...batch, until: now.getTime() + 30 * 60000 } } } }
   selected = due.filter(g => !session.researchAttempted.has(g.slug)).slice(0, Math.min(limit, Math.max(0, 20 - session.researchAttempted.size)))
   if (!selected.length) return s
-  const next = { id: randomUUID(), owner: session.researchOwner, day: localDate(now), until: now.getTime() + 5 * 60000, selected, done: {} }
+  const next = { id: randomUUID(), owner: session.researchOwner, day: localDate(now), until: now.getTime() + 30 * 60000, selected, done: {} }
   return { ...s, research: { ...r, expectedDay: localDate(now), batch: next } }
  }, env)
  const r = ledger(readState(home, env))
@@ -135,7 +143,8 @@ export function writeResearch(home, session, args, env, now) {
  if (brief !== null && status !== 'brief' || note && !['brief','progress'].includes(status)) throw new Error('briefs and progress notes need their explicit research outcome')
  if (note && !cited.length) throw new Error('notes require cited evidence')
  const until = args.valid_until || localDate(now)
- if (!/^\d{4}-\d{2}-\d{2}$/.test(until) || !Number.isFinite(Date.parse(until)) || new Date(until).toISOString().slice(0,10) !== until || until < localDate(now) || Date.parse(until) > now.getTime() + 7 * 86400000) throw new Error('research validity must be today through seven days ahead')
+ const maximumDate = new Date(now); maximumDate.setDate(maximumDate.getDate() + 7)
+ if (!/^\d{4}-\d{2}-\d{2}$/.test(until) || !Number.isFinite(Date.parse(until)) || new Date(until).toISOString().slice(0,10) !== until || until < localDate(now) || until > localDate(maximumDate)) throw new Error('research validity must be today through seven days ahead')
  const signature = researchHash([status, summary, cited, note, question, brief, until]); let id
  updateState(home, s => {
   const r = ledger(s); const b = r.batch
@@ -160,10 +169,10 @@ export function writeResearch(home, session, args, env, now) {
    record.generatedHash = readText(join(home, briefPath(slug)), null) === null ? null : snapshot.briefHash
   }
   if (record.note) record.notesAfterHash = researchHash(readText(join(home, 'goals', slug, 'notes.md'), null) + `\n- ${record.day}: ${record.note} <!-- research:${id} -->\n`)
-  return { ...s, research: { ...r, records: { ...r.records, [slug]: record }, expectedDay: localDate(now), batch: { ...b, until: now.getTime() + 5 * 60000, done: { ...b.done, [slug]: signature } } } }
+  return { ...s, research: { ...r, records: { ...r.records, [slug]: record }, expectedDay: localDate(now), batch: { ...b, until: now.getTime() + 30 * 60000, done: { ...b.done, [slug]: signature } } } }
  }, env)
  session.researchAttempted.add(slug)
- recoverResearch(home, env)
+ recoverResearch(home, env, slug)
  return ledger(readState(home, env)).records[slug].result
 }
 
@@ -171,8 +180,8 @@ export function researchProgress(home, env = process.env, now = new Date(), stat
  const r = ledger(state); const day = localDate(now); const goals = researchGoals(home, env)
  const current = goals.map(g => r.records[g.slug]).filter((record, index) => record?.day === day && record.inputHash === goals[index].inputHash && record.notesHash === goals[index].notesHash && record.status !== 'deferred' && !record.pending)
  const due = goals.length - current.length
- const blocked = current.filter(record => record.status === 'blocked' || record.result?.warnings?.length).length
- const outcomes = goals.map(g => { const old = r.records[g.slug]; const covered = old?.day === day && old.inputHash === g.inputHash && old.notesHash === g.notesHash && !old.pending && old.status !== 'deferred'; return { slug: g.slug, status: covered ? old.status : 'deferred', reason: covered || old?.day === day && old.status === 'deferred' ? old.summary : 'Awaiting a fair bounded research batch.' } })
+ const blocked = goals.filter(g => { const record = r.records[g.slug]; return record?.recoveryError || record?.day === day && (record.status === 'blocked' || record.result?.warnings?.length) }).length
+ const outcomes = goals.map(g => { const old = r.records[g.slug]; const covered = old?.day === day && old.inputHash === g.inputHash && old.notesHash === g.notesHash && !old.pending && old.status !== 'deferred'; return { slug: g.slug, status: covered ? old.status : 'deferred', reason: old?.recoveryError || (covered || old?.day === day && old.status === 'deferred' ? old.summary : 'Awaiting a fair bounded research batch.') } })
  return { outcomes, expected: r.expectedDay === day && goals.length > 0, active: goals.length, reviewed: current.length, remaining: due, blocked, reason: `${current.length}/${goals.length} active goals researched; ${due} still due; ${blocked} blocked or publication-conflicted.` }
 }
 
@@ -199,7 +208,11 @@ export function normalizeResearchSource(result, prior = null) {
 }
 export async function reuseResearch(home, env, now, { bot, orca } = {}) {
  const goals = researchGoals(home, env); const day = localDate(now); const initial = ledger(readState(home, env)); const probes = {}; const deadline = Date.now() + 15000; let reads = 0
- for (const g of goals) {
+ const start = (initial.probeCursor || 0) % Math.max(1, goals.length)
+ const probeGoals = [...goals.slice(start), ...goals.slice(0, start)]; let visited = 0
+ for (const g of probeGoals) {
+  if (reads >= 20 || Date.now() >= deadline) break
+  visited++
   const old = initial.records[g.slug]
   if (!old || old.pending || old.inputHash !== g.inputHash || old.notesHash !== g.notesHash || old.status === 'deferred') continue
   if (g.sources.length && orca) {
@@ -231,6 +244,6 @@ export async function reuseResearch(home, env, now, { bot, orca } = {}) {
    const due = old?.generatedHash && old.status !== 'blocked' && old.valid_until < day
    if (old && !old.pending && old.inputHash === g.inputHash && old.notesHash === g.notesHash && old.status !== 'deferred' && unchangedSources && !due && (!old.generatedHash || old.generatedHash === g.briefHash) && !old.result?.warnings?.length) records[g.slug] = { ...old, day, sourceFingerprints: fingerprints || {}, attemptedAt: now.getTime() }
   }
-  return { ...s, research: { ...r, expectedDay: goals.length ? day : r.expectedDay, records } }
+  return { ...s, research: { ...r, expectedDay: goals.length ? day : r.expectedDay, probeCursor: (start + visited) % Math.max(1, goals.length), records } }
  }, env)
 }

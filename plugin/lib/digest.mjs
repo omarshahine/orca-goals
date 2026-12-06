@@ -75,6 +75,11 @@ export function isOwnRun(title) {
   return typeof title === 'string' && title.startsWith(JOB_PREFIX)
 }
 
+// Recovery only needs existence, never transcript contents.
+export function transcriptIds(home, env = process.env) {
+  try { return readdirSync(claudeProjectDir(home, env)).filter(f => f.endsWith('.jsonl')).map(f => f.slice(0, -6)) } catch { return [] }
+}
+
 export function collect(home, sinceMs, env = process.env, options = {}) {
   const dir = claudeProjectDir(home, env)
   let files = []
@@ -218,6 +223,7 @@ export async function collectFromOrca(
   const results = new Array(todo.length).fill(null)
   let next = 0
   let done = 0
+  let deadlineReached = false
   const read = async (c) => {
     const cached = cachedSession?.(c.id, `orca:${c.lastActivityAt}`, sinceMs)
     if (cached) return { r: { entries: cached.messages.map(m => ({ ...m, kind: 'message' })), limited: cached.limited }, cached: true }
@@ -225,7 +231,7 @@ export async function collectFromOrca(
     if (left <= 0) return { late: true }
     let timer
     const late = new Promise((resolve) => {
-      timer = setTimeout(() => resolve({ late: true }), Math.min(left, 2147483647))
+      timer = setTimeout(() => { deadlineReached = true; resolve({ late: true }) }, Math.min(left, 2147483647))
     })
     try {
       return await Promise.race([orca.agentRead(c.id, limit).then((r) => ({ r }), (err) => ({ err })), late])
@@ -236,7 +242,7 @@ export async function collectFromOrca(
   const lane = async () => {
     while (next < todo.length) {
       const i = next++
-      if (deadline - clock() <= 0) {
+      if (deadlineReached || deadline - clock() <= 0) {
         results[i] = { late: true }
         continue
       }

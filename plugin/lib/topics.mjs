@@ -175,16 +175,17 @@ export function changeTopics(home, requests, env, now, { legacy = false, hooks =
    const prior = Object.hasOwn(bucket,id) ? bucket[id] : null
    if(prior && !args.id && normalName(prior.topic) !== normalName(args.topic)) throw new Error('topic name collides; supply its stable id or a unique id')
    try {
-   let next
+   let next; let oldArchive
    if(args.archive) {
     if(!prior || args.revision !== prior.revision) throw new Error('stale topic revision; read the topic again')
     next = {...prior,status:'archived',archiveReason:one(args.reason,'archive reason'),archived:localDate(now),revision:prior.revision+1}
    } else {
-    const archivedEvidence=evidenceArchive(home,prior,env).evidence
+    oldArchive=evidenceArchive(home,prior,env)
+    const archivedEvidence=oldArchive.evidence
     try { next = updateTopic(prior,{...args,id},now,legacy,archivedEvidence) } catch(error) { if(legacy) error.message=`${args.where || args.slug}: ${error.message}`;throw error }
    }
    if(next.evidence.length>50) {
-    const overflow=next.evidence.slice(0,-50);const oldArchive=evidenceArchive(home,prior,env)
+    const overflow=next.evidence.slice(0,-50);oldArchive ||= evidenceArchive(home,prior,env)
     let pending=prior?.evidenceIndex ? [...(prior.evidencePending || []),...overflow] : [...oldArchive.evidence,...overflow]
     const slices=prior?.evidenceIndex ? [...oldArchive.slices] : []
     while(pending.length>=100) {

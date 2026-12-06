@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { discoverNativeMemory, publishMemory } from './memory.mjs'
 import { collectWork } from './work.mjs'
 import { cadenceCompleted, cadenceOccurrence } from './cadence.mjs'
-import { collect, collectFromOrca, readBudget, readConcurrency, prune, automationOf, humanInRun } from './digest.mjs'
+import { collect, transcriptIds, collectFromOrca, readBudget, readConcurrency, prune, automationOf, humanInRun } from './digest.mjs'
 import { appendInHome, botAgentOf, readJson, readText, writeInHome } from './files.mjs'
 import { hasPendingCoverage, maintainCoverage, writeCoverageDigest, cachedSession, acknowledgeStudyContext } from './coverage.mjs'
 import { writeMirrors } from './mirror.mjs'
@@ -78,14 +78,14 @@ function pendingBackfill(state, job, watermark, home) {
   return typeof text === 'string' ? { ...bf, text } : null
 }
 
-function emptyStudy(home, env) {
-  if (readState(home,env).learningTopics) return publishLearning(home,env,new Date())
+function emptyStudy(home, env, now) {
+  if (readState(home,env).learningTopics) return publishLearning(home,env,now)
   const rel = 'goals/STUDYING.md'
   const markdown = renderStudying([], new Map(), '').replace(', updated .', '.')
   const current=readText(join(home,rel),null)
   if (current !== null && current !== markdown) {
     if (!current.startsWith('<!-- Written by orca-goals')) return
-    changeTopics(home,[],env,new Date()); return publishLearning(home,env,new Date())
+    changeTopics(home,[],env,now); return publishLearning(home,env,now)
   }
   if (current !== markdown) writeInHome(home, rel, markdown, env)
 }
@@ -175,14 +175,21 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   const agent = botAgentOf(home) || 'claude'
   // Recovery can force a reread only while its source still exists.
   if (Object.keys(state.coverage?.recovery || {}).length) {
-    const liveChats = new Set((agent === 'claude' ? collect(home, 0, env, { includeWorkOutcomes: job === 'skill-review' }) : chats).map(c => c.id))
-    updateState(home, s => ({ ...s, coverage: { ...s.coverage, recovery: Object.fromEntries(Object.entries(s.coverage?.recovery || {}).filter(([, g]) => {
+    const liveChats = new Set(agent === 'claude' ? transcriptIds(home, env) : chats.map(c => c.id))
+    updateState(home, s => {
+     const lost = []
+     const recovery = Object.fromEntries(Object.entries(s.coverage?.recovery || {}).filter(([, g]) => {
+      let exists
       if (g.reference?.startsWith('digest:backfill-')) {
-        const name = g.reference.slice('digest:backfill-'.length)
-        return ['dream', 'study', 'skill-review', 'memory-upkeep', 'relationships', 'ideas'].includes(name) && Boolean(readText(join(home, backfillRel(name)), null))
-      }
-      return liveChats.has(g.chat)
-    })) } }), env)
+       const name = g.reference.slice('digest:backfill-'.length)
+       exists = ACTIVITY_JOBS.includes(name) && Boolean(readText(join(home, backfillRel(name)), null))
+      } else exists = liveChats.has(g.chat)
+      if (!exists) lost.push(g)
+      return exists
+     }))
+     const retention = lost.length ? { ...s.coverage.retention, at: now.getTime(), evictedMessages: (s.coverage.retention?.evictedMessages || 0) + lost.length, evictedBytes: s.coverage.retention?.evictedBytes || 0, jobs: [...new Set([...(s.coverage.retention?.jobs || []), ...lost.flatMap(g => g.onlyJob ? [g.onlyJob] : ACTIVITY_JOBS)])] } : s.coverage.retention
+     return { ...s, coverage: { ...s.coverage, recovery, retention } }
+    }, env)
     state = readState(home, env)
   }
   if (backfill && agent === 'claude') throw new Error('backfill is for bots read through Orca (Codex, Copilot); a Claude bot reads its transcripts directly')
@@ -201,7 +208,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   const sourceSignalDue = signalDue(home,job,env,now,force)
   const pendingCoverage = hasPendingCoverage(home, job, env)
   if (job !== 'skill-review' && activity <= watermark && !force && !backfill && !pendingCoverage && !dueWork && !sourceSignalDue) {
-    if (study && !study.goals.length) emptyStudy(home, env)
+    if (study && !study.goals.length) emptyStudy(home, env, now)
     return { run: false, reason: quietReason, blocked: Boolean(dueBlocked || researchBlocked), mirrors }
   }
 
@@ -264,7 +271,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
     const relevant = Object.values(coverage.sources).some(s => (!s.onlyJob || s.onlyJob === 'study') && (s.onlyJob || s.at > progress.since) && (progress.offsets[s.id] || 0) < s.length && ['human-request', 'bot-response', 'legacy-context', 'external-source'].includes(s.provenance))
     if (!relevant && !Object.values(coverage.recovery || {}).some(g => !g.onlyJob || g.onlyJob === 'study') && !sessions?.skipped && !sessions?.deferred) {
       acknowledgeStudyContext(home, digest.coverage, env)
-      if (!study.goals.length) emptyStudy(home, env)
+      if (!study.goals.length) emptyStudy(home, env, now)
       updateState(home, s => ({ ...s, watermarks: { ...s.watermarks, study: Math.max(s.watermarks.study || 0, activity) } }), env)
       return { run: false, reason: quietReason, blocked: Boolean(dueBlocked || researchBlocked), mirrors, sessions: sessionMetrics }
     }

@@ -6,6 +6,8 @@ import { allTools } from '../lib/tools/index.mjs'
 import { readState, updateState } from '../lib/state.mjs'
 import { studyInputs } from '../lib/study-inputs.mjs'
 import { fakeWorld } from './helpers.mjs'
+import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 // Calendar fixtures use local noon; exact event-ordering tests supply UTC clocks.
 const now=new Date(2026,11,5,12)
 const topic=(over={})=>({topic:'Actors',band:'learning',last_evidence:'Owner explained isolation [chat:fixture 2026-12-04]',next_review:'2026-12-08',prompts:['Explain isolation.','Give an example.'],...over})
@@ -20,6 +22,20 @@ function legacy(w) {
  const md='# Studying\n\n## Fixture learning (`goals/learn`)\n\n### Actors\n\n- Mastery: learning\n- Last evidence: Owner explained isolation [chat:fixture 2026-12-04]\n- Next review: 2026-12-08\n- Retrieval prompts:\n  1. Explain isolation.\n  2. Give an example.\n\n### Tasks\n\n- Mastery: solid\n- Last evidence: Owner implemented cancellation [item:42]\n- Next review: 2026-12-09\n- Retrieval prompts:\n  1. Explain cancellation.\n  2. Show cleanup.\n'
  writeFileSync(join(w.home,'goals/STUDYING.md'),md);return md
 }
+test('overflow updates read each sealed evidence slice only once per transform', () => {
+ const w=world();let revision=0
+ for(let i=0;i<151;i++) {
+  const saved=w.t.topic_upsert({slug:'learn',id:'actors',revision,...topic({last_evidence:`Observation ${i} [chat:fixture message=${i} 2026-12-04]`})})
+  revision=saved.revision
+ }
+ const original=fs.readFileSync;let reads=0
+ fs.readFileSync=(path,...args)=>{if(String(path).endsWith('.evidence.json'))reads++;return original(path,...args)}
+ syncBuiltinESMExports()
+ try {
+  w.t.topic_upsert({slug:'learn',id:'actors',revision,last_evidence:'Observation 152 [chat:fixture message=152 2026-12-04]'})
+ } finally {fs.readFileSync=original;syncBuiltinESMExports()}
+ assert.equal(reads,1)
+})
 test('legacy topic migration preserves evidence, dates and prompts, with omitted topics retained',()=>{
  const w=world(); const original=legacy(w)
  w.t.study_write({goals:[{slug:'learn',topics:[topic()]}]})
