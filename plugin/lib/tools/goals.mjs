@@ -1,6 +1,6 @@
 import { refreshGoalIdeas } from '../idea-lifecycle.mjs'
 // Goal tools (R12 to R16, R30, F3): goal_search, goal_create, goal_link_item,
-// goal_checkin_schedule, goal_checkin_save_pending, goal_checkin_advance and
+// goal_checkin_schedule, goal_checkin_begin, goal_checkin_save_pending, goal_checkin_advance and
 // goal_close. A goal is a folder goals/<slug>/ linked one-to-one to an Orca
 // item of the same bot. The bot creates the item; these tools store the link.
 //
@@ -536,6 +536,12 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
 
   session.checkins ||= new Map()
   const bindCheckin = (g, cadence = null) => {
+    const previous = session.checkins.get(g.slug)
+    if (previous) {
+      const rec = goalRecord(readState(home, env), g.slug)
+      const hash = createHash('sha256').update(readText(join(home, 'goals', g.slug, 'GOAL.md'), '') || '').digest('hex')
+      if ((previous.revision !== g.checkpointRevision && rec?.checkinCommit?.id !== previous.run_id) || previous.goalHash !== hash || (!rec?.checkinSnapshots?.[previous.run_id] && rec?.checkinCommit?.id !== previous.run_id)) session.checkins.delete(g.slug)
+    }
     if (!session.checkins.has(g.slug)) {
       const snapshot = { ...(cadence ? { cadence } : {}), revision: g.checkpointRevision, run_id: randomUUID(), goalHash: createHash('sha256').update(readText(join(home, 'goals', g.slug, 'GOAL.md'), '') || '').digest('hex') }
       updateState(home, st => {
@@ -563,12 +569,22 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       const sessionId = env.ORCA_AGENT_SESSION_ID
       if (!sessionId) return { cadence: true, warning: 'Run now cannot be resolved: Orca session id unavailable in this MCP server. Continuing only the scheduled cadence; use an ad hoc owner-chat check-in for an additional result.' }
       const botId = botIdOf(home)
-      const automation = (await cli().listAutomations()).find(a => a.bot?.botId === botId && a.name === checkinName(slug))
-      if (!automation) throw new Error('check-in automation unavailable; retry or use an ad hoc owner-chat check-in')
-      const runs = await cli().automationRuns(automation.id)
-      if (!runs?.length) return { cadence: true, warning: 'Run history unavailable or empty. No manual run is verified; continuing the scheduled cadence.' }
-      const run = runs.find(r => r.chatSessionId === sessionId && r.automationId === automation.id)
-      if (!run) return { cadence: true, warning: 'Run now cannot be resolved: Orca session id does not match this automation history. Continuing only the scheduled cadence.' }
+      const fallback = detail => ({ cadence: true, warning: `${detail}. No manual run is verified; continuing the scheduled cadence.` })
+      let automation
+      try { automation = (await cli().listAutomations()).find(a => a.bot?.botId === botId && a.name === checkinName(slug)) }
+      catch { return fallback('Automation listing unavailable') }
+      if (!automation) return fallback('Check-in automation unavailable')
+      let run
+      for (let attempt = 0; attempt < 3; attempt++) {
+        let runs
+        try { runs = await cli().automationRuns(automation.id) }
+        catch { return fallback('Run history unavailable') }
+        if (runs === null) return fallback('Run history unsupported')
+        run = runs?.find(r => r.chatSessionId === sessionId && r.automationId === automation.id)
+        if (run) break
+        if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 100))
+      }
+      if (!run) return fallback('Run history has no matching session after dispatch visibility retries')
       if (['scheduled', 'manual', 'event'].includes(run.trigger)) session.actionCheckins.set(slug, { sessionId, runId: run.id, automationId: automation.id })
       if (run.trigger !== 'manual') return { cadence: true }
       // Direct Orca Run now also has a unique, authenticated manual run id.
@@ -768,7 +784,15 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       )
       publishGoalStatus(home, g.slug, env)
     } else updateState(home, pruneClosedGoalHealth, env)
-    return { slug: g.slug, status: 'closed', ...refreshGoalIdeas(home, env, clock()), ...hierarchyView(readState(home, env), g.slug), ...await removeGoalAutomations({ home, slug: g.slug, item: g.item, orca: cli() }) }
+    const cleanup = await removeGoalAutomations({ home, slug: g.slug, item: g.item, orca: cli() })
+    if (!cleanup.error) updateState(home, st => {
+      const inbox = { ...st.inbox }
+      for (const [id, entry] of Object.entries(inbox)) {
+        if (entry.status === 'confirmed' && entry.source?.kind === 'retirement' && entry.source.slug === g.slug) inbox[id] = { ...entry, cleanup, cleanupError: null }
+      }
+      return { ...st, inbox }
+    }, env)
+    return { slug: g.slug, status: 'closed', ...refreshGoalIdeas(home, env, clock()), ...hierarchyView(readState(home, env), g.slug), ...cleanup }
   }
 
   const goal_close = {

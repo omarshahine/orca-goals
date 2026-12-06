@@ -24,6 +24,6 @@ export function cadenceCompleted(record, occurrence) {
   // Legacy successful/blocked checkpoints predate cadence marks. Treat the
   // last recorded local day as handled, once, without inventing a result.
   const legacyThrough = Object.hasOwn(record, 'legacyCadenceThrough') ? record.legacyCadenceThrough : record.lastCheckin
-  if (occurrence && !occurrence.manual && !result && !record.setupId && legacyThrough && !(record.cadenceRevision > 0)) return legacyThrough >= localDate(new Date(occurrence.at))
+  if (occurrence && !occurrence.manual && !result && legacyThrough && !(record.cadenceRevision > 0)) return legacyThrough >= localDate(new Date(occurrence.at))
   return Boolean(occurrence && result && result.scope === occurrence.scope && (result.key === occurrence.key || result.at >= occurrence.at))
 }

@@ -93,7 +93,19 @@ export default function activate(orca, deps = {}) {
   const env = deps.env || process.env
   let historyReads = 0
   const historyWaiters = []
-  async function historyFor(id) {
+  const historyCache = new Map()
+  function historyFor(id) {
+    const cached = historyCache.get(id)
+    if (cached && cached.until > Date.now()) return cached.promise
+    const entry = { until: Date.now() + 5000, promise: readHistory(id) }
+    historyCache.set(id, entry)
+    // Bound entries even when automations are repeatedly replaced.
+    for (const [key, value] of historyCache) if (value.until <= Date.now()) historyCache.delete(key)
+    if (historyCache.size > 256) historyCache.delete(historyCache.keys().next().value)
+    entry.promise.then(rows => { if (rows === null && historyCache.get(id) === entry) historyCache.delete(id) }, () => { if (historyCache.get(id) === entry) historyCache.delete(id) })
+    return entry.promise
+  }
+  async function readHistory(id) {
     if (historyReads >= 3) await new Promise(resolve => historyWaiters.push(resolve))
     else historyReads++
     try { return await cli.automationRuns(id) }
@@ -182,6 +194,7 @@ export default function activate(orca, deps = {}) {
   for (const job of RUN_JOBS) orca.commands.register(`${job}-now`, () => eachBot(orca, async (bot) => {
     await runtimeReady
     requireRuntime(bot)
+    historyCache.clear()
     return `started ${await runNow({ bot, job, orca: cli, env })}`
   }, env))
   orca.commands.register('refresh-status', async () => {
@@ -255,6 +268,7 @@ export default function activate(orca, deps = {}) {
     const job = input && input.job
     if (!RUN_JOBS.includes(job)) throw Object.assign(new Error(`unknown job: ${job}`), { code: 'bad_job' })
     requireRuntime(bot)
+    historyCache.clear()
     return { started: await runNow({ bot, job, orca: cli, env }) }
   })
 

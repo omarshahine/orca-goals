@@ -65,7 +65,7 @@ export function createOrca(runner = execRunner()) {
       historySupported = true
       return Array.isArray(r) ? r : r.runs || []
     } catch (err) {
-      if (/unknown_command|unknown_option|unsupported|not_found/.test(err.code || '')) {
+      if (/unknown_command|unknown_option|unsupported/.test(err.code || '')) {
         historySupported = false
         return null
       }
