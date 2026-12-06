@@ -1,4 +1,3 @@
-import { pendingCoverageState } from '../coverage.mjs'
 // Dreaming tools (R3, R5, R6, R7, R22, R29): user_update, dream_write and
 // run_report. Each tool enforces its own rule. proposal_write lives in
 // proposals.mjs.
@@ -12,7 +11,7 @@ import { localDate } from '../paths.mjs'
 import { REFLECTION_FRAMING, normalizeUserFraming, ownerReflectionLines, writeReflection } from '../reflection.mjs'
 import { parseReportName, reportBase, markedUpkeepReport, pruneUpkeepReports } from '../reports.mjs'
 import { readState, updateState } from '../state.mjs'
-import { finishCoverageState, acknowledgeStudyReads } from '../coverage.mjs'
+import { finishCoverageState, acknowledgeStudyReads, compactConsumedDigest, pendingCoverageState } from '../coverage.mjs'
 import { studyInputs } from '../study-inputs.mjs'
 import { completionCheck, jobHealth, healthKey, pruneClosedGoalHealth } from '../health.mjs'
 import { researchProgress } from '../research.mjs'
@@ -296,10 +295,12 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
             }
             const research = job === 'study' ? researchProgress(home, env, now, next) : null
             if (research?.expected) Object.assign(metrics, { researchActive: research.active, researchReviewed: research.reviewed, researchRemaining: research.remaining, researchBlocked: research.blocked })
+            const budgetDeferred = research && session.researchDay === localDate(now) && session.researchAttempted?.size >= 20 ? research.outcomes.filter(g => g.status === 'deferred' && !session.researchAttempted.has(g.slug)).length : 0
+            if (research?.expected) metrics.researchBudgetDeferred = budgetDeferred
             const unreadBacklog = pendingCoverageState(next, job)
             if (unreadBacklog) metrics.unreadBacklog = true
             else delete metrics.unreadBacklog
-            const healthStatus = status !== 'ok' ? status : research?.expected && research.remaining ? 'unverified' : research?.expected && research.blocked ? 'blocked' : !verified && !no_change ? 'unverified' : studyBlocked ? 'blocked' : unreadBacklog ? 'unread_backlog' : !verified ? 'no_change' : verified
+            const healthStatus = status !== 'ok' ? status : research?.expected && research.remaining ? research.blocked ? 'blocked' : budgetDeferred === research.remaining ? 'unread_backlog' : 'unverified' : research?.expected && research.blocked ? 'blocked' : !verified && !no_change ? 'unverified' : studyBlocked ? 'blocked' : unreadBacklog ? 'unread_backlog' : !verified ? 'no_change' : verified
             return pruneClosedGoalHealth({ ...next, health: { ...(next.health || {}), [key]: { ...(next.health?.[key] || { started: now.getTime() }), finished: now.getTime(), status: healthStatus, reason: research?.expected && (research.remaining || research.blocked) ? `${research.reason} ${summary.trim()}` : summary.trim(), report: rel, metrics, retries: session.toolRetries || session.toolErrors || 0 } } })
           },
           env,
@@ -314,6 +315,9 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
 
       const outcome = jobHealth(home, healthKey(job, goal), null, env, now.getTime())?.status
       if (status === 'ok' && pendingCoverageState(readState(home, env), job)) saveReport(lines.join('\n').replace('- status: ok', `- status: ${outcome}`) + '\nUnread digest input remains for continuation.\n')
+      if (status === 'ok' && coverage_batch) {
+        try { compactConsumedDigest(home, job, coverage_batch, env) } catch { /* Retention is best effort after the committed report. */ }
+      }
       const retention = pruneUpkeepReports(home, env, now)
       if (coverage_batch) for (const id of effects) session.reportEffects.add(id)
       session.toolErrors = 0
