@@ -83,6 +83,75 @@ export function scrubContext(home, rules = [], env = process.env, values = []) {
   }
 }
 
+const UNICODE_TOKEN_WORD = /[\p{L}\p{N}]/u
+const URL_TOKEN_STOP = /[\s<>"'`(),;]/u
+// Bits: identifier word, email local-part, email domain.
+function tokenClass(code) {
+  if (code >= 48 && code <= 57 || code >= 65 && code <= 90 || code >= 97 && code <= 122) return 7
+  if (code === 95) return 3
+  if (code === 43) return 2
+  if (code === 45 || code === 46) return 6
+  return code > 127 && UNICODE_TOKEN_WORD.test(String.fromCodePoint(code)) ? 7 : 0
+}
+const tokenWidth = code => code > 0xffff ? 2 : 1
+function urlAt(text, at) {
+  if (text.charCodeAt(at) !== 104) return false
+  const prefix = text.startsWith('https://', at) ? 8 : text.startsWith('http://', at) ? 7 : 0
+  return prefix > 0 && at + prefix < text.length && !URL_TOKEN_STOP.test(text[at + prefix])
+}
+function urlEnd(text, at) {
+  while (at < text.length && !URL_TOKEN_STOP.test(text[at])) at++
+  return at
+}
+
+// An email candidate run is inspected once, then either emitted as an email
+// or partitioned once into identifiers. Failed candidates never restart a
+// suffix scan. The token shapes match the former URL/email/identifier regex.
+function* wholeTokens(text) {
+  let at = 0
+  while (at < text.length) {
+    if (urlAt(text, at)) {
+      const to = urlEnd(text, at)
+      yield { from: at, to }
+      at = to
+      continue
+    }
+    let code = text.codePointAt(at)
+    if (!(tokenClass(code) & 2)) { at += tokenWidth(code); continue }
+    const from = at
+    let end = at
+    while (end < text.length && tokenClass(code = text.codePointAt(end)) & 2) end += tokenWidth(code)
+    if (text[end] === '@' && tokenClass(text.codePointAt(end + 1)) & 4) {
+      let to = end + 1
+      while (to < text.length && tokenClass(code = text.codePointAt(to)) & 4) to += tokenWidth(code)
+      yield { from, to }
+      at = to
+      continue
+    }
+    let cursor = from
+    let consumedUrl = false
+    while (cursor < end) {
+      if (urlAt(text, cursor)) {
+        const to = urlEnd(text, cursor)
+        yield { from: cursor, to }
+        at = to
+        consumedUrl = true
+        break
+      }
+      code = text.codePointAt(cursor)
+      if (!(tokenClass(code) & 1)) { cursor += tokenWidth(code); continue }
+      const start = cursor
+      while (cursor < end && tokenClass(code = text.codePointAt(cursor)) & 1) cursor += tokenWidth(code)
+      while ((text[cursor] === '-' || text[cursor] === '.') && tokenClass(text.codePointAt(cursor + 1)) & 1) {
+        cursor++
+        while (cursor < end && tokenClass(code = text.codePointAt(cursor)) & 1) cursor += tokenWidth(code)
+      }
+      yield { from: start, to: cursor }
+    }
+    if (!consumedUrl) at = end
+  }
+}
+
 export function redactHashes(text, hashes = [], preserveLength = false, fingerprint = null) {
   text = String(text)
   if (!hashes.length) return redact(text, [], preserveLength)
@@ -94,14 +163,23 @@ export function redactHashes(text, hashes = [], preserveLength = false, fingerpr
   const embeddedMatches = []
   // Keep URLs, emails and punctuation-bearing IDs whole. Other words split
   // at punctuation boundaries, so a bare hash never requires substring scans.
-  const tokens = /https?:\/\/[^\s<>"'`(),;]+|[\p{L}\p{N}_+.-]+@[\p{L}\p{N}.-]+|[\p{L}\p{N}_]+(?:[-.][\p{L}\p{N}_]+)*/gu
-  if (unknown.length) for (const token of text.matchAll(tokens)) {
-    const hashesByFormat = new Map()
-    if (unknown.some(r => {
-      const format = `${r.algorithm || 'sha256'}:${r.input || ''}`
-      if (!hashesByFormat.has(format)) hashesByFormat.set(format, r.algorithm === 'hmac-sha256' ? fingerprint(token[0], r) : scrubHash(token[0]))
-      return hashesByFormat.get(format) === r.hash
-    })) tokenMatches.push({ from: token.index, to: token.index + token[0].length })
+  const tokenResults = new Map()
+  if (unknown.length) for (const token of wholeTokens(text)) {
+    const value = text.slice(token.from, token.to)
+    let found = tokenResults.get(value)
+    if (found === undefined) {
+      const hashesByFormat = new Map()
+      found = unknown.some(r => {
+        const format = `${r.algorithm || 'sha256'}:${r.input || ''}`
+        if (!hashesByFormat.has(format)) hashesByFormat.set(format, r.algorithm === 'hmac-sha256' ? fingerprint(value, r) : scrubHash(value))
+        return hashesByFormat.get(format) === r.hash
+      })
+      // Invocation-local only: repeated short tokens avoid repeated crypto,
+      // without retaining plaintext between scans or growing an unbounded map.
+      if (tokenResults.size >= 1024) tokenResults.delete(tokenResults.keys().next().value)
+      tokenResults.set(value, found)
+    }
+    if (found) tokenMatches.push(token)
   }
   for (let start = 0; start < text.length; start++) {
     for (const length of lengths) {
