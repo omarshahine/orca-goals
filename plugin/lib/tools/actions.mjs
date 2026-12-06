@@ -66,7 +66,7 @@ function persist(home, action, env) {
     const g = s.goals?.[saved.slug]
     // Keep the open occurrence's failed evidence with the goal, independently
     // of the bounded recent receipt index. Never permit an advanced checkpoint.
-    const failed = saved.status === 'failed' && g && Object.values(g.checkinSnapshots || {}).some(snapshot => snapshot.cadence?.key === saved.cadence_key)
+    const failed = saved.status === 'failed' && g && Object.values(g.checkinSnapshots || {}).some(snapshot => snapshot.revision === (g.checkpointRevision || 0) && snapshot.cadence?.key === saved.cadence_key)
       ? { ...s.goals, [saved.slug]: { ...g, failedActionCadences: [...new Set([...(g.failedActionCadences || []), saved.cadence_key])] } }
       : s.goals
     return { ...s, goals: failed, actions: boundedActions(home, { ...s.actions, [action.id]: saved }) }

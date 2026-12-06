@@ -48,6 +48,7 @@ test('failed evidence blocks advancement after its terminal action is pruned', a
   await t.goal_action_recover({ action_id: failed.id })
   assert.equal(readState(w.home, w.env).actions[failed.id], undefined)
   assert.throws(() => t.goal_checkin_advance({ slug: 'fixture', status: 'advanced', checkpoint: 'Incorrect success', run_id: args.run_id, expected_revision: args.expected_revision }), /failed action/)
+  updateState(w.home, s => ({ ...s, goals: { ...s.goals, fixture: { ...s.goals.fixture, checkinSnapshots: { ...s.goals.fixture.checkinSnapshots, shadow: { ...s.goals.fixture.checkinSnapshots[args.run_id] } } } } }), w.env)
   assert.equal(t.goal_checkin_advance({ slug: 'fixture', status: 'blocked', reason: 'Provider refused', next_step: 'Correct the scope', run_id: args.run_id, expected_revision: args.expected_revision }).status, 'blocked')
   await t.goal_action_recover({ action_id: failed.id })
   assert.deepEqual(readState(w.home, w.env).goals.fixture.failedActionCadences, [])
