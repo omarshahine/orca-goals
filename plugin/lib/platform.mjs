@@ -94,6 +94,12 @@ export function resolveNode({ explicit = '', platform = HOST.platform, env = pro
       ? [p.join(`${env.SYSTEMDRIVE || env.SystemDrive || 'C:'}\\`, 'Program Files', 'nodejs', 'node.exe'), ...(env.NVM_SYMLINK ? [p.join(env.NVM_SYMLINK, 'node.exe')] : [])]
       : ['/opt/homebrew/bin/node', '/usr/local/bin/node', '/usr/bin/node']
   for (const c of fixed) if (exists(c)) return c
+  // WinGet's Links directory and Volta expose stable native shims. Prefer
+  // them to the versioned executable running enrollment after an update.
+  if (platform === 'win32') {
+    const shims = [env.VOLTA_HOME && p.join(env.VOLTA_HOME, 'bin', 'node.exe'), env.LOCALAPPDATA && p.join(env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links', 'node.exe')].filter(Boolean)
+    for (const c of shims) if (exists(c) && executable(c)) return c
+  }
   if (isNodeExe(execPath, platform) && exists(execPath)) return execPath
   const exe = platform === 'win32' ? 'node.exe' : 'node'
   for (const d of pathDirs(env, platform)) {

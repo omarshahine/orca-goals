@@ -1,3 +1,4 @@
+import { rejectedAgentModel } from '../model-health.mjs'
 import { validationError } from '../validation.mjs'
 import { refreshGoalIdeas } from '../idea-lifecycle.mjs'
 // Goal tools (R12 to R16, R30, F3): goal_search, goal_create, goal_link_item,
@@ -22,7 +23,7 @@ import { join } from 'node:path'
 import { ApprovalError, gate, requireChat } from '../approval.mjs'
 import { botAgentOf, appendAtomicInHome, moveExclusiveInHome, createAtomicExclusiveInHome, createExclusiveInHome, ensureDirIn, readJson, readText, removeInHome, writeInHome } from '../files.mjs'
 import { parseDoc, renderDoc } from '../frontmatter.mjs'
-import { CHECKIN_JOB, SLUG, checkSchedule, checkinName, checkinSpec, launchFor, reconcileJob, stableNode } from '../jobs.mjs'
+import { CHECKIN_JOB, SLUG, checkSchedule, checkinName, checkinSpec, launchFor, reconcileJob, launchSettingsKey, stableNode } from '../jobs.mjs'
 import { createOrca, execRunner, findOrca } from '../orca.mjs'
 import { botCommandLine } from '../platform.mjs'
 import { localDate } from '../paths.mjs'
@@ -555,13 +556,17 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
         const botId = botIdOf(home)
         // A job created while the bot is paused starts disabled (KTD11).
         const paused = readState(home, env).paused === true
-        const applied = (readState(home, env).jobSettings || {})[CHECKIN_JOB]
-        for (const st of reconcileJob({ bot, botId, automations: await cli().listAutomations(), job: CHECKIN_JOB, spec, applied, paused })) {
+        const settingsKey = launchSettingsKey(CHECKIN_JOB, spec.name)
+        const applied = readState(home, env).jobSettings?.[settingsKey] ?? readState(home, env).jobSettings?.[CHECKIN_JOB]
+        const automations = await cli().listAutomations()
+        const warning = await rejectedAgentModel({ home, agent, settings: readState(home, env).upkeepSettings || {}, orca: cli(), automations, botId, env })
+        for (const st of reconcileJob({ bot, botId, automations, job: CHECKIN_JOB, spec, applied, paused, previousRequest: readState(home, env).jobLaunchRequests?.[settingsKey] ?? readState(home, env).jobLaunchRequests?.[CHECKIN_JOB], launchWarning: warning })) {
+          if (st.kind === 'model-warning') throw new Error(st.note)
           if (st.args && st.kind !== 'duplicate-automation') await cli().call(st.args)
           // Record what was applied, as reconcile does, so a pinned effort
           // can be cleared later when the setting drops it.
-          if (st.spec && (st.kind === 'create-automation' || st.kind === 'edit-automation')) {
-            updateState(home, (x) => ({ ...x, jobSettings: { ...(x.jobSettings || {}), [CHECKIN_JOB]: st.spec } }), env)
+          if (st.spec && ['create-automation', 'edit-automation', 'record-job-launch'].includes(st.kind)) {
+            updateState(home, (x) => ({ ...x, jobSettings: { ...(x.jobSettings || {}), [settingsKey]: st.spec }, jobLaunchRequests: { ...x.jobLaunchRequests, [settingsKey]: { agent: spec.agent, model: spec.model, effort: spec.effort } } }), env)
           }
           steps.push(st.kind)
         }

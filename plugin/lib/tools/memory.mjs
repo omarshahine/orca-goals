@@ -1,3 +1,4 @@
+import { rejectedAgentModel } from '../model-health.mjs'
 import { publishRelationships, relationshipPublicationFingerprint } from '../relationships.mjs'
 import { defaultOrca, gate } from '../approval.mjs'
 import { searchMemory, explainMemory, updateMemory, previewMemoryUpdate, parseMemoryClaim, MEMORY_BANKS } from '../memory.mjs'
@@ -31,7 +32,8 @@ export function memoryTools({ bot, home, env = process.env, clock = () => new Da
  async function syncUpkeep(operation) {
    if (operation === 'enable' && !readText(join(home, 'mind/VERSION'), null)) throw new Error('bot is not enrolled; enroll before enabling upkeep')
    const state = readState(home, env); const botId = readJson(join(home, 'bot.json'), {})?.id
-   const found = findJob(await cli().listAutomations(), botId, jobName('memory-upkeep'))
+   const automations = await cli().listAutomations()
+   const found = findJob(automations, botId, jobName('memory-upkeep'))
    if (operation === 'disable') {
     for (const a of found) await cli().call(['automations', 'remove', a.id])
     updateState(home, s => ({ ...s, memoryUpkeepError: null, memoryUpkeep: { ...s.memoryUpkeep, automationSeen: true, creating: false } }), env)
@@ -40,6 +42,11 @@ export function memoryTools({ bot, home, env = process.env, clock = () => new Da
    let schedule = found[0]?.rrule
    if (!found.length) {
     const agent = readJson(join(home, 'bot.json'), {})?.agent || 'claude'
+    const warning = await rejectedAgentModel({ home, agent, settings: state.upkeepSettings || {}, orca: cli(), automations, botId, env })
+    if (warning) {
+     updateState(home, s => ({ ...s, memoryUpkeepError: warning, memoryUpkeep: { ...s.memoryUpkeep, creating: true } }), env)
+     throw new Error(warning)
+    }
     const launch = state.upkeepSettings ? null : [state.jobSettings?.['memory-upkeep']].find(saved => saved?.agent === agent) || null
     const spec = jobSpec('memory-upkeep', { bot, home, nodePath: state.nodePath || stableNode(state.upkeepSettings?.nodePath || '', { platform, env }), agent, launch, platform, settings: state.upkeepSettings || {} })
     updateState(home, s => ({ ...s, memoryUpkeep: { ...s.memoryUpkeep, creating: true } }), env)

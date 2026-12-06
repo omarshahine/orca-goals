@@ -149,8 +149,26 @@ function warningHealth(home, key, run, env, now) {
 
 function runHealth(home, key, run, env, now) {
   const state = readState(home, env)
-  const bound = run?.id && Object.values(state.healthRuns || {}).find(f => f.key === key && f.automationRun === run.id)
+  const boundEntry = run?.id && Object.entries(state.healthRuns || {}).find(([, facts]) => facts.key === key && facts.automationRun === run.id)
+  const bound = boundEntry?.[1]
   const facts = bound || state.health?.[key] || null
+  const dispatchTime = run?.precheckResult?.completedAt ?? run?.startedAt ?? run?.createdAt
+  const dispatchAt = typeof dispatchTime === 'number' ? dispatchTime : Date.parse(dispatchTime) || 0
+  let dispatchPrecheck = null
+  if (run?.status === 'dispatch_failed') {
+    try { dispatchPrecheck = JSON.parse(run.precheckResult?.stdout?.trim().split('\n').at(-1)).precheck?.id } catch {}
+  }
+  if (run?.status === 'dispatch_failed' && (!facts || bound || dispatchAt >= facts.started || dispatchPrecheck && dispatchPrecheck === facts.id)) {
+    const error = typeof run.error === 'string' ? run.error : run.error?.message || 'Automation dispatch failed; check the agentModels setting against the agent’s available models'
+    const failed = { started: dispatchAt, finished: dispatchAt, status: 'failed_run', reason: error, dispatchFailed: true }
+    if (facts?.status !== failed.status || facts?.started !== dispatchAt || facts?.reason !== error) updateState(home, s => {
+      const entryId = boundEntry?.[0] || (facts?.id && s.healthRuns?.[facts.id]?.key === key ? facts.id : null)
+      const latest = s.health?.[key]
+      const updateLatest = !latest || facts?.id && latest.id === facts.id || dispatchAt >= latest.started
+      return { ...s, ...(entryId ? { healthRuns: { ...s.healthRuns, [entryId]: { ...s.healthRuns[entryId], ...failed, automationRun: run.id || s.healthRuns[entryId].automationRun } } } : {}), ...(updateLatest ? { health: { ...s.health, [key]: failed } } : {}) }
+    }, env)
+    return failed
+  }
   if (key === 'memory-upkeep' && state.memoryUpkeepError && (!facts || ['ok', 'no_change', 'quiet_skip', 'unread_backlog'].includes(facts.status))) return { ...facts, status: 'source_failure', reason: state.memoryUpkeepError }
   if (key === 'ideas' && state.ideasUpkeepError && (!facts || ['ok', 'no_change', 'quiet_skip', 'unread_backlog'].includes(facts.status))) return { ...facts, status: 'source_failure', reason: state.ideasUpkeepError }
   if (key === 'study' && Object.keys(state.learningArchiveErrors || {}).length && (!facts || ['ok','no_change','quiet_skip','unread_backlog','blocked'].includes(facts.status))) return {...facts,status:'source_failure',reason:Object.values(state.learningArchiveErrors)[0]}
