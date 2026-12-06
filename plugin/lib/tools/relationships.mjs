@@ -1,3 +1,4 @@
+import { rejectedAgentModel } from '../model-health.mjs'
 import { defaultOrca, gate } from '../approval.mjs'
 import { readRelationships, updateRelationships, controlRelationship, relationshipBinding } from '../relationships.mjs'
 import { readState, updateState } from '../state.mjs'
@@ -12,10 +13,16 @@ export function relationshipTools({ bot, home, env = process.env, clock = () => 
  async function sync(operation) {
   if (operation === 'enable' && !readText(join(home, 'mind/VERSION'), null)) throw new Error('bot is not enrolled')
   const state = readState(home, env); const botId = readJson(join(home, 'bot.json'), {})?.id
-  const found = findJob(await cli().listAutomations(), botId, jobName('relationships'))
+  const automations = await cli().listAutomations()
+  const found = findJob(automations, botId, jobName('relationships'))
   if (operation === 'disable') for (const a of found) await cli().call(['automations', 'remove', a.id])
   else if (!found.length) {
    const agent = readJson(join(home, 'bot.json'), {})?.agent || 'claude'
+   const warning = await rejectedAgentModel({ home, agent, settings: state.upkeepSettings || {}, orca: cli(), automations, botId, env })
+   if (warning) {
+    updateState(home, s => ({ ...s, relationshipUpkeepError: warning, relationshipUpkeep: { ...s.relationshipUpkeep, creating: true } }), env)
+    throw new Error(warning)
+   }
    const launch = state.upkeepSettings ? null : [state.jobSettings?.relationships].find(x => x?.agent === agent) || null
    const spec = jobSpec('relationships', { bot, home, nodePath: state.nodePath || stableNode(state.upkeepSettings?.nodePath || '', { platform, env }), agent, launch, platform, settings: state.upkeepSettings || {} })
    updateState(home, s => ({ ...s, relationshipUpkeep: { ...s.relationshipUpkeep, creating: true } }), env)

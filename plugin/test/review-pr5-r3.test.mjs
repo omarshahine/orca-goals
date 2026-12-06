@@ -76,7 +76,7 @@ test('P2: a check-in created from chat records its launch; dropping the effort l
   await withApproval(() => t.goal_checkin_schedule({ slug: 'learn-rust', schedule: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0' }), orca, 7, '2026-11-30T10:06:00')
   const job = orca.state.automations.find((a) => a.name === 'orca-goals: goal-checkin learn-rust')
   assert.deepEqual([job.model, job.effort], ['gpt-6.1-sol', 'high'])
-  assert.deepEqual(readState(w.home).jobSettings['goal-checkin'], { agent: 'copilot', model: 'gpt-6.1-sol', effort: 'high' })
+  assert.deepEqual(readState(w.home).jobSettings['goal-checkin learn-rust'], { agent: 'copilot', model: 'gpt-6.1-sol', effort: 'high' })
   const p = await enroll('copilot=gpt-6.1-sol')
   const steps = p.steps.filter((s) => s.id === job.id).map((s) => s.args.slice(3))
   assert.deepEqual(steps, [['--agent', 'bot'], ['--model', 'gpt-6.1-sol']])
