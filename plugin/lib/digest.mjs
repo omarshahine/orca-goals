@@ -7,7 +7,7 @@ import { isMaintenanceRun } from './maintenance.mjs'
 // chats active since the watermark and `orca agent read` for each one's newest
 // messages. Tool calls, tool output, thinking and attachments are dropped
 // either way. orca-goals' own runs are skipped.
-import { provenance } from './coverage.mjs'
+import { classifyMessage, provenance, UNREAD_PROVENANCE } from './coverage.mjs'
 import { readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { ensureDirIn, writeInHome } from './files.mjs'
@@ -317,8 +317,9 @@ export function layoutDigest(sessions, { date, sinceMs, source = 'transcripts', 
     size += head.length
     for (let j = 0; j < s.messages.length; j++) {
       const m = s.messages[j]
-      if (['automation-prompt', 'system-context', 'agent-mail'].includes(provenance(m, s))) continue
-      const line = `- ${m.at ? `${new Date(m.at).toISOString()} ` : ''}${m.role === 'user' ? 'the owner' : 'Bot'}: ${redact(m.text).replace(/\n+/g, ' ')}`
+      const classified = classifyMessage(m, s)
+      if (UNREAD_PROVENANCE.includes(classified.provenance)) continue
+      const line = `- ${m.at ? `${new Date(m.at).toISOString()} ` : ''}${m.role === 'user' ? 'the owner' : 'Bot'}: ${redact(classified.text).replace(/\n+/g, ' ')}`
       if (size + line.length > MAX_DIGEST) {
         out.push('', '[digest cut at size limit]')
         return { text: out.join('\n') + '\n', omittedFrom: omittedAfter(sessions, i, j, source), read: readBefore(sessions, i, source) }

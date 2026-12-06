@@ -6,7 +6,7 @@ The jobs use the bot's own agent and the tools it already has. They do not conne
 
 ## Background jobs
 
-Times are defaults in the host's time zone. Before each job, a cheap local precheck decides whether there is new work. Quiet runs skip without starting a model session. Scheduled Memory upkeep, Relationships and Ideas also skip input that is empty or only automation chatter, and move past it so real owner messages are not stuck behind it. A scheduled run does not promise a new file or message every time.
+Times are defaults in the host's time zone. Before each job, a cheap local precheck decides whether there is new work. Quiet runs skip without starting a model session. Scheduled Memory upkeep, Relationships and Ideas also skip input that is empty or only automation chatter, and move past it so real owner messages are not stuck behind it. Chatter means Orca's runtime notes around a chat turn (open-chat lists, Needs-you reminders, memory-change notices), agent and worker mail, Orca routine prompts such as Look around and Tidy-up, compacted-session summaries, memory-file copies, and bot replies to any of these. When Orca wraps your message in its notes, only your own words are kept. Bot replies to you stay. Scheduled Relationships also skips when the only new input is bot replies, because only your own messages and connected-source records can name a person. A scheduled run does not promise a new file or message every time.
 
 | Job | Default schedule | Writes | Default model |
 | --- | --- | --- | --- |

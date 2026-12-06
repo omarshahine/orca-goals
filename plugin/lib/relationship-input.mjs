@@ -1,12 +1,18 @@
-// Conservative quiet gate: uncertain text stays available for the model.
-// Only clearly empty/chatter-only batches skip; names need no provider account.
+// Cheap candidate gate for Relationships: true when some input could become a
+// person or group page. Only these can: an owner's own chat message
+// (human-request) that names someone, a connected-source record with a
+// source-qualified identity, and legacy digest text of unknown provenance.
+// Bot replies, agent mail and unknown speakers never qualify for a page, so
+// they alone never start a model session. Within qualifying text, names are
+// not guessed by capitalization or language: anything beyond a bare
+// acknowledgement reaches the model.
+const CANDIDATES = new Set(['human-request', 'external-source', 'legacy-context'])
+const TRIVIAL = /^(?:NO_REPLY|ok|okay|thanks|thank you|hello|hi|yes|no|done|\[Image #\d+\])[.!\s]*$/i
+
 export function relationshipInput(messages) {
   return messages.some(m => {
-    if (!['human-request', 'bot-response', 'external-source', 'legacy-context', 'unknown-context'].includes(m.provenance)) return false
+    if (!CANDIDATES.has(m.provenance)) return false
     const text = m.text.trim()
-    if (!text || /^(?:NO_REPLY|ok|okay|thanks|thank you|hello|hi|yes|no)[.!\s]*$/i.test(text)) return false
-    // Do not guess name capitalization or language. Ambiguous speech may name
-    // someone and must reach the model; only classified chatter can skip.
-    return true
+    return Boolean(text) && !TRIVIAL.test(text)
   })
 }
