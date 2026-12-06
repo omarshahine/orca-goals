@@ -35,7 +35,11 @@ test('persistent publication failure isolates one goal and remains visible in re
  try {
   assert.throws(() => w.t.research_write(result(b.batch,'goal-0')), /synthetic archive failure/)
   w.t.research_write(result(b.batch,'goal-1'))
-  assert.equal(w.t.research_begin({}).goals.length,0)
+  const { default:fs } = await import('node:fs'); const { syncBuiltinESMExports } = await import('node:module')
+  const readdir = fs.readdirSync
+  fs.readdirSync = (path,...args) => { if (String(path).replaceAll('\\','/').endsWith('/goals/goal-0/hidden_files/research')) throw new Error('failed goal archive cannot be listed'); return readdir(path,...args) }
+  syncBuiltinESMExports()
+  try { assert.equal(w.t.research_begin({}).goals.length,0) } finally { fs.readdirSync=readdir;syncBuiltinESMExports() }
   const health = researchProgress(w.home,w.env,now)
   assert.equal(health.reviewed,1); assert.equal(health.blocked,1)
   assert.match(health.outcomes.find(g=>g.slug==='goal-0').reason,/synthetic archive failure/)

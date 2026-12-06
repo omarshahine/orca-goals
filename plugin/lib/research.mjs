@@ -100,6 +100,7 @@ export function beginResearch(home, session, limit, env, now, refresh = false) {
  recoverResearch(home, env)
  if (ledger(readState(home, env)).enabled === false) return { batch: null, day: localDate(now), goals: [], remaining: 0, reason: 'nightly research is switched off' }
  for (const g of researchGoals(home, env)) {
+  if (ledger(readState(home, env)).records[g.slug]?.recoveryError) continue
   const dir = `goals/${g.slug}/hidden_files/research`; let receipts = []
   try { receipts = readdirSync(resolveWritable(home, dir, env)).filter(f => /^[a-f0-9]{32}\.json$/.test(f)).sort((a,b) => {
    const read = f => { try { return JSON.parse(readText(resolveWritable(home, `${dir}/${f}`, env))).attemptedAt || 0 } catch { return Infinity } }
