@@ -9,7 +9,7 @@ try {
   const input = JSON.parse(readFileSync(0, 'utf8'))
   const values = input.values || []
   const hashes = input.hashes || []
-  if (typeof input.home !== 'string' || !Array.isArray(values) || values.some(v => typeof v !== 'string' || v.length < 4) || !Array.isArray(hashes) || hashes.some(h => typeof h === 'string' ? !/^[a-f0-9]{64}$/.test(h) : !h || !/^[a-f0-9]{64}$/.test(h.hash) || !Number.isInteger(h.length) || h.length < 4) || !values.length && !hashes.length) throw new Error()
+  if (typeof input.home !== 'string' || !Array.isArray(values) || values.some(v => typeof v !== 'string' || v.length < 4) || !Array.isArray(hashes) || hashes.some(h => typeof h === 'string' ? !/^[a-f0-9]{64}$/.test(h) : !h || !/^[a-f0-9]{64}$/.test(h.hash) || !((Number.isInteger(h.length) && h.length >= 4) || h.algorithm === 'hmac-sha256' && h.input === 'sha256' && h.length === undefined)) || !values.length && !hashes.length) throw new Error()
   if (input.apply === undefined) console.log(JSON.stringify(previewCoverageScrub(input.home, values, process.env, hashes)))
   else {
     if (typeof input.apply !== 'string' || !/^[a-f0-9]{64}$/.test(input.apply)) throw new Error()

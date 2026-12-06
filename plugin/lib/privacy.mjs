@@ -1,8 +1,9 @@
 // Deterministic local redaction. Never persist the original matched values.
-import { readdirSync } from 'node:fs'
+import { readdirSync, readFileSync, openSync, writeFileSync, closeSync, linkSync, unlinkSync, constants } from 'node:fs'
 import { join } from 'node:path'
-import { createHash } from 'node:crypto'
-import { readText, writeInHome } from './files.mjs'
+import { createHash, createHmac, randomBytes } from 'node:crypto'
+import { readText, writeInHome, ensureDirIn, parentIdentity } from './files.mjs'
+import { resolveWritable } from './guard.mjs'
 
 export function redact(text, literals = [], preserveLength = false) {
   const hide = value => preserveLength ? '*'.repeat(value.length) : '[REDACTED]'
@@ -24,18 +25,82 @@ export function redact(text, literals = [], preserveLength = false) {
 }
 
 export const scrubHash = value => createHash('sha256').update(value).digest('hex')
-export function redactHashes(text, hashes = [], preserveLength = false) {
+export const SCRUB_KEY_PATH = 'mind/privacy/scrub.key'
+
+function localScrubKey(home, env, requireExisting) {
+  let path = resolveWritable(home, SCRUB_KEY_PATH, env)
+  try {
+    const key = readFileSync(path)
+    if (key.length !== 32) throw new Error('Invalid local scrub key')
+    return key
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err
+    if (requireExisting) throw new Error('Local scrub key is missing; restore it before reading or writing scrubbed coverage')
+  }
+  const dir = ensureDirIn(home, 'mind/privacy', env)
+  path = resolveWritable(home, SCRUB_KEY_PATH, env)
+  const identity = parentIdentity(home, SCRUB_KEY_PATH, env)
+  const tmp = join(dir, `.scrub-key-${process.pid}-${randomBytes(12).toString('hex')}`)
+  const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW || 0), 0o600)
+  try { writeFileSync(fd, randomBytes(32)) } finally { closeSync(fd) }
+  try {
+    resolveWritable(home, SCRUB_KEY_PATH, env)
+    if (parentIdentity(home, SCRUB_KEY_PATH, env) !== identity) throw new Error('Privacy directory changed during key publication')
+    try { linkSync(tmp, path) } catch (err) { if (err.code !== 'EEXIST') throw err }
+  } finally { unlinkSync(tmp) }
+  const key = readFileSync(resolveWritable(home, SCRUB_KEY_PATH, env))
+  if (key.length !== 32) throw new Error('Invalid local scrub key')
+  return key
+}
+
+export function scrubContext(home, rules = [], env = process.env, values = []) {
+  if (!rules.length && !values.length) return { rules: [], fingerprint: null }
+  const key = localScrubKey(home, env, rules.some(r => r?.algorithm === 'hmac-sha256'))
+  const sign = (value, input) => createHmac('sha256', key).update(`orca-goals-scrub-v1\0${input}\0`).update(value).digest('hex')
+  const migrated = rules.map(rule => {
+    if (rule?.algorithm === 'hmac-sha256') {
+      if (!['text', 'sha256'].includes(rule.input)) throw new Error('Invalid scrub fingerprint format')
+      return rule
+    }
+    if (rule?.algorithm !== undefined) throw new Error('Unsupported scrub fingerprint format')
+    const hash = typeof rule === 'string' ? rule : rule.hash
+    return { algorithm: 'hmac-sha256', input: 'sha256', hash: sign(hash, 'sha256'), ...(typeof rule !== 'string' && rule.length ? { length: rule.length } : {}) }
+  })
+  for (const value of values) migrated.push({ algorithm: 'hmac-sha256', input: 'text', hash: sign(value, 'text'), length: value.length })
+  return {
+    rules: [...new Map(migrated.map(r => [`${r.input}:${r.hash}:${r.length || ''}`, r])).values()],
+    fingerprint: (value, rule) => sign(rule.input === 'sha256' ? scrubHash(value) : value, rule.input),
+  }
+}
+
+export function redactHashes(text, hashes = [], preserveLength = false, fingerprint = null) {
   text = String(text)
-  const denied = new Set(hashes.filter(h => typeof h === 'string'))
-  const rules = hashes.filter(h => h && typeof h === 'object' && Number.isInteger(h.length) && h.length >= 4)
+  if (!hashes.length) return redact(text, [], preserveLength)
+  if (hashes.some(r => r?.algorithm === 'hmac-sha256') && !fingerprint) throw new Error('A local scrub key is required')
+  const rules = hashes.map(r => typeof r === 'string' ? { hash: r } : r)
+  const lengths = [...new Set(rules.filter(r => r.length).map(r => r.length))].sort((a, b) => b - a)
+  const unknown = rules.filter(r => !r.length)
+  const matched = []
+  for (let start = 0; start < text.length; start++) {
+    const candidates = [...lengths]
+    // Legacy hash-only requests carry no length. Preserve their exact matching
+    // semantics, including embedded values, until an owner supplies a length.
+    if (unknown.length) for (let length = text.length - start; length >= 4; length--) if (!candidates.includes(length)) candidates.push(length)
+    for (const length of candidates) {
+      if (start + length > text.length) continue
+      const value = text.slice(start, start + length)
+      const found = rules.some(r => (!r.length || r.length === length) && (r.algorithm === 'hmac-sha256' ? fingerprint(value, r) : scrubHash(value)) === r.hash)
+      if (!found) continue
+      const last = matched.at(-1)
+      if (last && start <= last.to) last.to = Math.max(last.to, start + length)
+      else matched.push({ from: start, to: start + length })
+      break
+    }
+  }
   let out = '', cursor = 0
-  for (const match of text.matchAll(/[^\s<>"'`(),;]+/g)) {
-    if (match.index < cursor) continue
-    const rule = rules.find(r => scrubHash(text.slice(match.index, match.index + r.length)) === r.hash)
-    const length = rule?.length || (denied.has(scrubHash(match[0])) ? match[0].length : 0)
-    if (!length) continue
-    out += text.slice(cursor, match.index) + (preserveLength ? '*'.repeat(length) : '[REDACTED]')
-    cursor = match.index + length
+  for (const range of matched) {
+    out += text.slice(cursor, range.from) + (preserveLength ? '*'.repeat(range.to - range.from) : '[REDACTED]')
+    cursor = range.to
   }
   return redact(out + text.slice(cursor), [], preserveLength)
 }
@@ -43,6 +108,7 @@ export function redactHashes(text, hashes = [], preserveLength = false) {
 // Owner scrub requests can be supplied locally without placing their values in
 // command arguments. Only plugin-generated digest files are rewritten.
 export function scrubDigests(home, env = process.env, literals = [], hashes = [], owned = {}, { preview = false, explicit = literals.length > 0, changes = [] } = {}) {
+  const context = scrubContext(home, hashes, env)
   let changed = 0
   let names = []
   try { names = readdirSync(join(home, 'mind/digest')) } catch { return 0 }
@@ -54,7 +120,7 @@ export function scrubDigests(home, env = process.env, literals = [], hashes = []
     // Routine upkeep may only rewrite the exact published digest. An explicit
     // owner scrub authorizes targeted redaction of older generated digests too.
     if (!explicit && owned[rel] !== scrubHash(before)) continue
-    const after = redactHashes(redact(before, literals, true), hashes, true)
+    const after = redactHashes(redact(before, literals, true), context.rules, true, context.fingerprint)
     if (after !== before) {
       if (!preview) writeInHome(home, rel, after, env)
       changes.push({ rel, beforeHash: scrubHash(before), hash: scrubHash(after), ranges: maskRanges(before, after) })

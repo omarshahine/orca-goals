@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { fakeWorld } from './helpers.mjs'
 import { archiveSources, prepareCoverage, readCoverageChunk, consumeCoverageChunk, finishCoverage, maintainCoverage, scrubCoverage, writeCoverageDigest } from '../lib/coverage.mjs'
@@ -12,7 +13,7 @@ import { redact, scrubHash } from '../lib/privacy.mjs'
 const now = new Date()
 const sessions = text => [{ id: 'fixture-chat', title: 'Fixture', messages: [{ role: 'user', at: now.getTime(), text }] }]
 const source = w => Object.values(readState(w.home, w.env).coverage.sources)[0]
-const command = (w, input) => spawnSync(process.execPath, ['plugin/scripts/scrub-digests.mjs'], { input: JSON.stringify({ home: w.home, ...input }), encoding: 'utf8', env: { ...process.env, ...w.env } })
+const command = (w, input) => spawnSync(process.execPath, [fileURLToPath(new URL('../scripts/scrub-digests.mjs', import.meta.url))], { input: JSON.stringify({ home: w.home, ...input }), encoding: 'utf8', env: { ...process.env, ...w.env } })
 
 test('P1: normal conversation never authorizes a scrub; the explicit command previews and binds apply', () => {
   const w = fakeWorld()
