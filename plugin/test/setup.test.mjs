@@ -14,6 +14,20 @@ import { BOT_ID, fakeWorld, fakeOrca, fakeSession } from './helpers.mjs'
 const now = new Date('2026-12-04T10:00:00')
 const plan = () => ({ title: 'Review example issues', kind: 'project', request: 'Check my assigned issues every day and figure out the next steps.', action: 'Read assigned issues and prepare a short next-action plan.', scope: 'Assigned issues in example/project; do not post comments or change assignments.', cadence: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0', done_means: 'A concise triage summary with an actionable next step for each issue.', stop_condition: 'Stop when the owner cancels or the project is archived.', evidence: ['[chat:example 2026-12-04] The owner requested daily triage.'] })
 
+test('capture exposes typed match arrays for candidates and goals while retaining legacy fields', () => {
+  const w = world(); const first = w.t.goal_capture(plan())
+  assert.deepEqual(first.matches, [])
+  const candidate = w.t.goal_capture(plan())
+  assert.equal(candidate.existing, true)
+  assert.equal(candidate.matches[0].kind, 'candidate')
+  assert.equal(candidate.matches[0].id, first.id)
+  updateState(w.home, s => ({ ...s, goals: { [first.plan.slug]: { title: first.plan.title, status: 'active', item: 1 } } }), w.env)
+  const goal = w.t.goal_capture(plan())
+  assert.ok(Array.isArray(goal.existing))
+  assert.equal(goal.matches[0].kind, 'goal')
+  assert.equal(goal.matches[0].slug, first.plan.slug)
+})
+
 test('closed objectives can restart under a fresh identity and duplicate candidates are marked', async () => {
   const w = world(); const first = w.t.goal_capture(plan())
   assert.equal(w.t.goal_capture(plan()).existing, true)

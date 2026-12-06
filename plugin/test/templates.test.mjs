@@ -8,6 +8,12 @@ const read = (p) => readFileSync(new URL(`../templates/${p}`, import.meta.url), 
 const dreamNames = dreamTools({ bot: 'X', home: '/nonexistent' }).map((t) => t.name)
 const serverNames = allTools({ bot: 'X', home: '/nonexistent' }).map((t) => t.name)
 
+test('Study no-active-goals guidance precedes its terminal NO_REPLY instruction', () => {
+  const text = read('jobs/study.md')
+  const guidance = text.indexOf('If there are no active goals')
+  assert.ok(guidance >= 0 && guidance < text.indexOf('NO_REPLY'))
+})
+
 test('standing-goal guardrails precede the terminal NO_REPLY instruction in every applicable job', () => {
   for (const job of ['dream', 'study', 'goal-checkin', 'skill-review', 'inbox-delivery']) {
     const text = read(`jobs/${job}.md`)

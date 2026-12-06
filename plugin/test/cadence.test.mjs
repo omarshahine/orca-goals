@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, writeFileSync, readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { runNow } from '../lib/enroll.mjs'
 import { allTools } from '../lib/tools/index.mjs'
 import { readState, updateState } from '../lib/state.mjs'
 import { runPrecheck } from '../lib/precheck.mjs'
-import { deliverInbox, resolveDecision, recordInboxAnswers } from '../lib/inbox.mjs'
+import { deliverInbox, resolveDecision, recordInboxAnswers, enqueueDecision } from '../lib/inbox.mjs'
 import { fakeWorld, fakeOrca, fakeSession, BOT_ID } from './helpers.mjs'
 
 function world() {
@@ -147,11 +147,53 @@ test('a quiet inbox precheck retries failed cleanup on an already confirmed reti
   assert.equal(readState(w.home, w.env).inbox[entry.id].cleanup.pending, true)
   assert.equal(w.orca.state.automations.length, 1)
   w.orca.call = call
+  w.setTime('2026-12-05T10:06:00')
   const precheck = await runPrecheck({ ...w, job: 'inbox-delivery', now: w.time() })
   assert.equal(precheck.run, false)
   assert.equal(w.orca.state.automations.length, 0)
   assert.equal(readState(w.home, w.env).inbox[entry.id].cleanup.pending, false)
   assert.equal(readState(w.home, w.env).inbox[entry.id].cleanupError, null)
+})
+
+test('permanently failed retirement cleanup backs off without blocking another due card', async () => {
+  const w = world(); const { entry, delivered } = await retirement(w)
+  ownerAnswer(w, delivered, 'Approve')
+  w.orca.listAutomations = async () => { throw new Error('Temporary listing failure') }
+  await resolveDecision({ ...w, id: entry.id, now: w.time() })
+  updateState(w.home, s => ({ ...s, goals: {} }), w.env)
+  const repair = enqueueDecision(w.home, { kind: 'repair', subject: 'Unrelated card', body: 'Independent evidence.' }, w.env, w.time())
+  w.orca.listAutomations = async () => []
+  w.setTime('2026-12-05T10:06:00')
+  await recordInboxAnswers({ ...w, now: w.time() })
+  const failed = readState(w.home, w.env).inbox[entry.id]
+  assert.ok(failed.cleanup.retryAt > w.time().getTime())
+  const versions = () => readdirSync(join(w.home, 'mind/state')).length
+  const count = versions()
+  await recordInboxAnswers({ ...w, now: w.time() })
+  assert.equal(versions(), count)
+  assert.equal((await runPrecheck({ ...w, job: 'inbox-delivery', now: w.time() })).run, true)
+  assert.equal(readState(w.home, w.env).inbox[repair.id].status, 'pending')
+})
+
+test('a cleanup state-write failure is isolated from the answer scan and other delivery', async () => {
+  const { fsOps } = await import('../lib/platform.mjs')
+  const w = world(); const { entry, delivered } = await retirement(w)
+  ownerAnswer(w, delivered, 'Approve')
+  const list = w.orca.listAutomations
+  w.orca.listAutomations = async () => { throw new Error('Temporary listing failure') }
+  await resolveDecision({ ...w, id: entry.id, now: w.time() })
+  w.orca.listAutomations = list; w.setTime('2026-12-05T10:06:00')
+  enqueueDecision(w.home, { kind: 'repair', subject: 'Other card', body: 'Independent evidence.' }, w.env, w.time())
+  const link = fsOps.link; let injected = false
+  fsOps.link = (from, to) => {
+    const state = String(to).endsWith('.json') && JSON.parse(readFileSync(from, 'utf8')).state
+    if (!injected && state?.inbox?.[entry.id]?.cleanup?.pending) { injected = true; throw new Error('Synthetic cleanup state failure') }
+    return link(from, to)
+  }
+  try { await recordInboxAnswers({ ...w, now: w.time() }) } finally { fsOps.link = link }
+  assert.equal(injected, true)
+  assert.match(readState(w.home, w.env).inbox[entry.id].cleanupError, /Synthetic cleanup state failure/)
+  assert.equal((await runPrecheck({ ...w, job: 'inbox-delivery', now: w.time() })).run, true)
 })
 
 test('Not now snoozes retirement and continued quiet checks do not duplicate it', async () => {
