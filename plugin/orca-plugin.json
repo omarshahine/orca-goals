@@ -309,8 +309,8 @@
       },
       {
         "key": "skillReviewDay",
-        "title": "Skill review day",
-        "description": "DAILY for new bots; existing schedules are preserved on upgrade. Change day/time after reconciliation to opt in, or edit the Orca automation.",
+        "title": "Skill review frequency or weekday",
+        "description": "DAILY runs every day; MO through SU run weekly on that weekday. New bots default to DAILY. Existing weekly schedules stay weekly until the owner opts in to daily or changes this setting.",
         "type": "string",
         "default": "DAILY",
         "enum": [

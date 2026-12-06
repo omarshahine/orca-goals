@@ -42,6 +42,8 @@ Compatible new Ideas can share one item post, with a separate question and answe
 - Learning-topic records and `goals/STUDYING.md`: mastery bands, next-review dates, retrieval prompts, prerequisites and misconceptions. Research reading cannot prove the owner mastered a topic. The owner’s `quiz: on` flag is required before quizzing in chat.
 - `goals/LEADS.md`: inferred standing-goal leads with confidence, cited evidence and confirm/reject conditions. A lead never creates or runs a goal by itself.
 
+Quiet research probes stop at 20 reads or 15 seconds. If they cannot check an entire source chain, the goal stays due and can run every night, even when its observed prefix is unchanged. Unknown completeness survives continuation. Durable probe state across nights is tracked in [issue 64](https://github.com/omarshahine/orca-goals/issues/64). An older fingerprint format gets one verification run before quiet reuse; a prefix is never treated as proof about an unread tail.
+
 Research is on by default. The owner can switch only this phase off through `research_control` and its item question; learning review and check-ins keep their own controls. Research uses fair batches and leaves deferred goals due. Partial source reads can continue with `research_source_read` and `next: true` within the selected batch/session. Earlier citations remain available; a remainder alone cannot masquerade as complete. Source work is bounded to 32 calls, 256,000 characters and 1,000 returned records per session. If less than the normal 64,000-character read allowance remains, collection stops with its cursor and a continue-next-session reason, without marking unread records omitted. Over-budget, omitted, changed, unknown-completeness or unavailable input stays blocked/deferred; a new session starts that selected source again.
 
 Study does not execute action adapters or advance a goal’s action/check-in checkpoint. Paused, closed and deleted goals are excluded. Owner notes and instructions remain protected. A due review with nothing actionable stays visibly blocked until its evidence, topics or schedule changes, rather than producing an empty nightly update.
@@ -62,7 +64,7 @@ Unread digest input is reported as backlog and remains available for continuatio
 
 **Reads:** recent conversation/work evidence, live skills and earlier proposals. **Writes:** proposed skills under `proposals/skills/`, never directly into `skills/`.
 
-Repeated work on at least two different days can justify a draft. An already available skill-creator may help draft; otherwise the bot drafts locally. `skill_validate` supplies static feedback and `skill_draft` queues the validated proposal through the existing owner-decision flow. The rolling allowance is three new/changed proposals in seven days. Static checks are a review aid, not a safety guarantee.
+Repeated work on at least two different days can justify a draft. An already available skill-creator may help draft; otherwise the bot drafts locally. `skill_validate` supplies static feedback and `skill_draft` queues the validated proposal through the existing owner-decision flow. Background review may introduce three new skill proposals in a rolling seven days. Revisions of a pending draft reuse its slot. Drafts requested in a verified owner chat are outside that background allowance; this grants no application or publishing permission. Static checks are a review aid, not a safety guarantee.
 
 The owner reviews and explicitly requests application of the exact proposed content. Same-name revisions bind the live content hash; owner edits make an older review stale. Existing `proposal_write` and `proposal_decide` interfaces remain available. No skill is installed, published or applied automatically.
 
@@ -130,7 +132,7 @@ node plugin/scripts/migrate-settings.mjs --user-data "<Orca user-data directory>
 node plugin/scripts/migrate-settings.mjs --user-data "<Orca user-data directory>" --apply
 ```
 
-Migration copies saved plugin settings to `omarshahine.goals`, preserves the source and refuses conflicting destination settings. It does not move bot data, approvals, automations or the MCP registration. Then install from Git and review the new plugin identity’s request.
+Migration copies saved plugin settings to `omarshahine.goals`, preserves the source and refuses conflicting destination settings, symbolic links in settings paths. Preview is read-only, and an interrupted exclusive copy can be retried. It does not move bot data, approvals, automations or the MCP registration. Then install from Git and review the new plugin identity’s request.
 
 ## Settings
 
@@ -144,7 +146,7 @@ Migration copies saved plugin settings to `omarshahine.goals`, preserves the sou
 | Dream time | `04:00` | Daily, in the host's time zone |
 | Study time | `04:30` | Daily, in the host's time zone |
 | Use daily Skill review on existing bots | `false` | Explicitly migrate weekly jobs to daily when reconciling, including legacy weekday settings |
-| Skill review day | `DAILY` | Daily for new enrollment, or a weekday (`MO`–`SU`); existing schedules stay intact on upgrade |
+| Skill review frequency or weekday | `DAILY` | Daily for new enrollment, or a weekday (`MO`–`SU`); existing schedules stay intact on upgrade |
 | Skill review time | `05:00` | In the host's time zone |
 
 Each Claude job has its own model and effort settings. They start as `default`, which resolves to an intentional Background override first, otherwise to the values below:
@@ -156,7 +158,7 @@ Each Claude job has its own model and effort settings. They start as `default`, 
 
 An explicit per-job ID or effort wins over the global override, even when it equals a listed default. The old plain `sonnet` global value and its medium effort are treated as legacy defaults. Clear a per-job value to use the corresponding Background fallback. Clear both model values to run on the bot's own agent, model and effort. Other agents keep their Other agent models behavior; Claude job settings do not apply to them.
 
-On activation or reconcile, the old plain `sonnet` default moves to these per-job defaults. Other existing model choices, including versioned Sonnet IDs and direct automation edits, stay intact until the owner changes that job's settings. Existing schedules stay intact. Use the palette's Pause, Resume and Run now commands as needed.
+On activation or reconcile, a recorded plugin-applied plain `sonnet` default from before per-job requests moves to these per-job defaults. A direct owner pin to plain `sonnet` is preserved when the saved plugin launch was different. Other existing model choices, including versioned Sonnet IDs and direct automation edits, stay intact until the owner changes that job's settings. Existing schedules stay intact. Use the palette's Pause, Resume and Run now commands as needed.
 
 ## Optional connected-source signals
 
@@ -236,7 +238,7 @@ orca plugin validate plugin
 orca plugin check plugin
 ```
 
-The Orca suite includes panel tests. On Windows, use double quotes around the Node test glob. Tests use synthetic homes and fake source responses; they do not enroll or connect a real bot. See [the design](docs/design.md) for storage and approval contracts. Licensed under [MIT](LICENSE).
+The Orca suite includes panel tests. The real historical upgrade proof requires full Git history; a shallow checkout reports that single proof as skipped until the history is fetched. CI fetches the full history and runs it. On Windows, use double quotes around the Node test glob. The privacy guard accepts the exact public hosting-service and agent noreply mailboxes used by web merges and co-author trailers, plus GitHub users.noreply identities. Personal and unapproved noreply addresses remain blocked. Tests use synthetic homes and fake source responses; they do not enroll or connect a real bot. See [the design](docs/design.md) for storage and approval contracts. Licensed under [MIT](LICENSE).
 
 ## Scope and further detail
 

@@ -1,14 +1,25 @@
 #!/usr/bin/env node
 // One-time identity migration, run by the owner before installing the Git
 // plugin. Orca's settings:own API cannot read another qualified plugin key.
-import { existsSync, readFileSync, mkdirSync, writeFileSync, linkSync, unlinkSync } from 'node:fs'
+import { lstatSync, realpathSync, existsSync, readFileSync, mkdirSync, writeFileSync, linkSync, unlinkSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual, parseArgs } from 'node:util'
 import { fileURLToPath } from 'node:url'
 
 export function migrateSettings(userData, { apply = false } = {}) {
-  const root = resolve(userData)
+  const root = existsSync(userData) ? realpathSync(userData) : resolve(userData)
+  const check=parts=>{
+    let at=root
+    for(const [index,part] of parts.entries()){
+      at=join(at,part);let st
+      try{st=lstatSync(at)}catch(e){if(e.code==='ENOENT')break;throw e}
+      if(st.isSymbolicLink())throw new Error('refusing symlink settings or plugin directories')
+      if(index<parts.length-1 ? !st.isDirectory() : !st.isFile())throw new Error('settings path must use regular files and directories')
+    }
+  }
+  check(['plugins-data','local.orca-goals','settings.json'])
+  check(['plugins-data','omarshahine.goals','settings.json'])
   const source = join(root, 'plugins-data', 'local.orca-goals', 'settings.json')
   const directory = join(root, 'plugins-data', 'omarshahine.goals')
   const target = join(directory, 'settings.json')
@@ -29,6 +40,7 @@ export function migrateSettings(userData, { apply = false } = {}) {
   }
   if (!apply) return { migrated: false, source, target, keys: Object.keys(settings), next: 'Run again with --apply before installing the Git plugin.' }
   mkdirSync(directory, { recursive: true, mode: 0o700 })
+  check(['plugins-data','omarshahine.goals','settings.json'])
   const temp = join(directory, `.migration-${randomUUID()}.json`)
   try {
     writeFileSync(temp, JSON.stringify(settings, null, 2) + '\n', { flag: 'wx', mode: 0o600 })

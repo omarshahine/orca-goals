@@ -166,3 +166,28 @@ test('a depleted session preserves an ordinary unread record instead of omitting
  assert.equal(stopped.omitted.length, 0)
  assert.throws(() => w.t.research_write(outcome(batch, [prior.records[0].citation])), /source unavailable or incomplete/)
 })
+
+test('unknown completeness from an earlier page survives a later complete remainder',()=>{
+ const first=normalizeResearchSource({status:'partial',reason:'page budget',unknownCompleteness:true,scopeHash:'fixture',records:[{id:'one',contentHash:'a'}],nextCursor:100})
+ const last=normalizeResearchSource({status:'partial',reason:'resumed remainder only',scopeHash:'fixture',records:[{id:'two',contentHash:'b'}],nextCursor:null},first)
+ assert.notEqual(last.status,'complete');assert.equal(last.unknownCompleteness,true)
+})
+test('ranged observations of the same source id remain distinct',()=>{
+ const chain=normalizeResearchSource({status:'unknown',records:[{id:'file',range:{offset:0},contentHash:'a'},{id:'file',range:{offset:100},contentHash:'b'}],nextCursor:null})
+ assert.equal(chain.observations.length,2);assert.equal(chain.changed,false)
+})
+test('an unconvertible legacy fingerprint causes one verification run, then quiet reuse',async()=>{
+ const w=world(2), batch=w.t.research_begin({}).batch
+ const source=await w.t.research_source_read({batch,slug:'project',source:0})
+ w.t.research_write({...outcome(batch,source.records.map(r=>r.citation)),valid_until:'2026-12-10'})
+ updateState(w.home,s=>({...s,research:{...s.research,records:{...s.research.records,project:{...s.research.records.project,sourceFingerprints:{0:'legacy-format'}}}}}),w.env)
+ const tomorrow=new Date(now.getTime()+86400000)
+ await reuseResearch(w.home,w.env,tomorrow,{bot:w.bot,orca:w.orca})
+ assert.notEqual(readState(w.home,w.env).research.records.project.day,localDate(tomorrow))
+ const t=Object.fromEntries(allTools({...w,clock:()=>tomorrow}).map(t=>[t.name,t.handler])), next=t.research_begin({}).batch
+ const again=await t.research_source_read({batch:next,slug:'project',source:0})
+ t.research_write({...outcome(next,again.records.map(r=>r.citation)),valid_until:'2026-12-10'})
+ const later=new Date(tomorrow.getTime()+86400000)
+ await reuseResearch(w.home,w.env,later,{bot:w.bot,orca:w.orca})
+ assert.equal(readState(w.home,w.env).research.records.project.day,localDate(later))
+})

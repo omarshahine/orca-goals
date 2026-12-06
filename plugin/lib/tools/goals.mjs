@@ -343,9 +343,9 @@ export function checkinLaunch(home, env = process.env) {
   const requested = state.jobLaunchRequests?.[CHECKIN_JOB]
   if (requested?.agent === agent) return { agent, launch: { model: requested.model, effort: requested.effort } }
   const rec = [js[CHECKIN_JOB], js.dream].find((r) => r && typeof r === 'object' && (r.agent ?? 'claude') === agent)
-  if (!rec) return { agent, launch: launchFor(agent, {}) }
+  if (!rec) return { agent, launch: launchFor(agent, state.upkeepSettings || {}, CHECKIN_JOB) }
   if (rec.agent === agent) return { agent, launch: { model: rec.model ?? null, effort: rec.effort ?? null } }
-  return { agent, launch: launchFor(agent, { model: rec.model, effort: rec.effort }) }
+  return { agent, launch: launchFor(agent, { model: rec.model, effort: rec.effort }, CHECKIN_JOB) }
 }
 
 // Close and retirement share the complete live-list cleanup, including custom

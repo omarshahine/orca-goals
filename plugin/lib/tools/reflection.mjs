@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 // Structured deltas supplement the Markdown interfaces; omitted claims survive.
 import { join } from 'node:path'
 import { createAtomicExclusiveInHome, readText, writeInHome } from '../files.mjs'
@@ -105,6 +106,8 @@ export function reflectionTools({ home, env = process.env, clock = () => new Dat
         const reflectionImports = target === 'user' ? { ...s.reflectionImports, user: importHash } : s.reflectionImports
         const recentArchived = [...(old.recentArchived || [])]
         for (const c of incoming) {
+          const contradicted=Object.values(entries).find(x=>x.supersededBy && canonical(x.text)===canonical(c.text))
+          if(contradicted && !(c.kind==='correction' && c.supersedes.includes(contradicted.supersededBy)))throw new Error(`claim ${contradicted.id} was superseded by ${contradicted.supersededBy}; a restatement needs an explicit new correction of its replacement`)
           const equivalent = Object.values(entries).find(x => !x.supersededBy && canonical(x.text) === canonical(c.text))
           const id = equivalent?.id || c.id; const prior = entries[id]
           if (prior?.supersededBy) throw new Error(`claim ${id} was superseded by ${prior.supersededBy}; restatement requires a new claim id with cited new evidence`)
@@ -126,7 +129,7 @@ export function reflectionTools({ home, env = process.env, clock = () => new Dat
           }
         }
         for (const c of Object.values(entries)) if (c.valid_until && c.valid_until < today && !c.expiredAt) { c.expiredAt = c.valid_until; delta.expired.push(c.id) }
-        const candidates = Object.values(entries).filter(c => c.kind !== 'correction' || c.expiredAt || c.supersededBy).sort((a, b) => Number(Boolean(b.expiredAt || b.supersededBy)) - Number(Boolean(a.expiredAt || a.supersededBy)) || a.date.localeCompare(b.date) || a.id.localeCompare(b.id))
+        const candidates = Object.values(entries).filter(c => c.kind !== 'correction' || c.expiredAt || c.supersededBy).sort((a, b) => Number(Boolean(b.expiredAt))-Number(Boolean(a.expiredAt)) || Number(Boolean(b.expiredAt || b.supersededBy)) - Number(Boolean(a.expiredAt || a.supersededBy)) || a.date.localeCompare(b.date) || a.id.localeCompare(b.id))
         for (const c of candidates) {
           if (!c.expiredAt && Object.keys(entries).length <= 1000) break
           const path = `mind/reflection/archive/${target}/${c.id}-${reflectionHash(JSON.stringify(c))}.json`
@@ -138,7 +141,7 @@ export function reflectionTools({ home, env = process.env, clock = () => new Dat
           delete entries[c.id]
         }
         ledger = { ...old, capacityWarning: Object.keys(entries).length > 1000, claims: entries, recentArchived: recentArchived.slice(-20), max_chars: max_chars ?? old.max_chars }
-        if (JSON.stringify(ledger) === JSON.stringify(old)) return { ...s, reflectionImports }
+        if (isDeepStrictEqual(ledger, {...old,capacityWarning:old.capacityWarning ?? false})) return { ...s, reflectionImports }
         ledger.rev++
         return { ...s, reflectionImports, reflection: { ...s.reflection, [target]: ledger } }
       }, env)

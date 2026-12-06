@@ -71,3 +71,17 @@ test('a report delete failure cannot undo a committed report or block another jo
  assert.equal(readState(w.home, w.env).reportRetentionWarning, null)
  assert.doesNotMatch(jobHealth(w.home, 'dream', null, w.env, now.getTime()).reason, /retention deferred/i)
 })
+
+test('unrun jobs show an incomplete source warning without claiming a failed run',()=>{
+ const w=fakeWorld()
+ updateState(w.home,s=>({...s,sourceSignals:{enabled:true,revision:1,scopes:[{service:'docs',resource:'fixture'}],progress:{}}}),w.env)
+ assert.equal(jobHealth(w.home,'memory-upkeep',null,w.env,now.getTime()).status,'history_gap')
+})
+test('in-progress collection does not present its pending digest as an unread backlog',()=>{
+ const w=fakeWorld()
+ archiveSources(w.home,[{id:'fixture-chat',messages:[{role:'user',at:now.getTime(),text:'A local request.'}]}],w.env,'dream',{now:now.getTime()})
+ prepareCoverage(w.home,'dream',{env:w.env,now:now.getTime()})
+ updateState(w.home,s=>({...s,health:{dream:{id:'fixture',status:'awaiting_report',started:now.getTime(),reason:'Working'}}}),w.env)
+ const health=jobHealth(w.home,'dream',null,w.env,now.getTime())
+ assert.equal(health.status,'awaiting_report');assert.doesNotMatch(health.reason,/backlog/i)
+})

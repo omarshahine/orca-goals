@@ -75,7 +75,7 @@ test('owner controls require a bound answer and enrollment honors the per-bot of
  await tools.memory_control({ item: 7, operation: 'enable' })
  assert.equal(readState(w.home, w.env).memoryUpkeep.enabled, true)
  assert.equal((await tools.memory_control({ item: 7, operation: 'enable' })).enabled, true)
- assert.equal(orca.state.automations.find(a => a.name === 'orca-goals: memory-upkeep').model, 'fixture-model')
+ assert.equal(orca.state.automations.find(a => a.name === 'orca-goals: memory-upkeep').model, 'claude-sonnet-5-5')
  assert.equal(orca.state.automations.filter(a => a.name === 'orca-goals: memory-upkeep').length, 1)
  assert.match(orca.state.automations.find(a => a.name === 'orca-goals: memory-upkeep').rrule, /FREQ=HOURLY/)
  const disable = await tools.memory_control({ item: 7, operation: 'disable' })

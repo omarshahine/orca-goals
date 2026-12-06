@@ -1,12 +1,13 @@
+import { allTools } from '../lib/tools/index.mjs'
 import assert from 'node:assert/strict'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import { apply, plan, reconcileLaunches } from '../lib/enroll.mjs'
-import { DEFAULTS, JOB_SETTINGS, checkinSpec, createArgs, launchFor } from '../lib/jobs.mjs'
+import { reconcileJob, launchOf, DEFAULTS, JOB_DEFAULTS, JOB_SETTINGS, checkinSpec, createArgs, launchFor } from '../lib/jobs.mjs'
 import { checkinLaunch } from '../lib/tools/goals.mjs'
-import { updateState } from '../lib/state.mjs'
+import { readState, updateState } from '../lib/state.mjs'
 import activate, { deactivate } from '../worker.mjs'
 import { BOT_ID, fakeHost, fakeOrca, fakeWorld } from './helpers.mjs'
 
@@ -51,7 +52,7 @@ test('reconcile migrates plain sonnet for every job, preserves owner pins and re
   const w = fakeWorld(); const orca = fakeOrca()
   await enroll(w, orca)
   for (const a of orca.state.automations) { a.model = 'sonnet'; a.effort = 'medium' }
-  updateState(w.home, s => ({ ...s, jobLaunchRequests: undefined }), w.env)
+  updateState(w.home, s => ({ ...s, jobLaunchRequests: undefined,jobSettings:Object.fromEntries([...Object.keys(s.jobSettings),'goal-checkin'].map(job=>[job,{...s.jobSettings[job],agent:'claude',model:'sonnet',effort:'medium'}])) }), w.env)
   orca.state.automations.push({ id: 'checkin', name: 'orca-goals: goal-checkin example', bot: { botId: BOT_ID }, model: 'sonnet', effort: 'medium', enabled: true })
   await reconcileLaunches({ bot: w.bot, orca, env: w.env })
   for (const a of orca.state.automations) {
@@ -86,6 +87,7 @@ test('enroll reconcile preserves direct owner edits and applies per-job changes 
   assert.deepEqual(checkinLaunch(w.home, w.env), { agent: 'claude', launch: { model: 'checkin-choice', effort: 'medium' } })
   const p = await enroll(w, orca, { dreamModel: 'new-choice', dreamEffort: 'low', goalCheckinModel: 'checkin-choice', goalCheckinEffort: 'medium' })
   assert.equal(p.steps.some(s => s.kind === 'edit-automation'), false)
+  assert.equal(p.steps.some(s=>s.kind==='record-skill-schedule'),false,'unchanged skill schedules do not write another state revision')
 })
 
 test('activation migrates old defaults without changing owner schedules, prompts, pause or unrelated jobs', async () => {
@@ -93,6 +95,7 @@ test('activation migrates old defaults without changing owner schedules, prompts
   await enroll(w, cli)
   const a = cli.state.automations[0]
   Object.assign(a, { model: 'sonnet', effort: 'medium', rrule: 'FREQ=DAILY;BYHOUR=13;BYMINUTE=0', prompt: 'Owner prompt', enabled: false })
+  updateState(w.home,s=>({...s,jobLaunchRequests:undefined,jobSettings:{...s.jobSettings,dream:{agent:'claude',model:'sonnet',effort:'medium'}}}),w.env)
   cli.state.automations[1].model = 'owner-choice'
   cli.state.automations.push({ id: 'unrelated', name: 'Other job', model: 'sonnet', bot: { botId: BOT_ID } })
   const { host, requests } = fakeHost({ bots: w.bot })
@@ -176,4 +179,72 @@ test('older Orca listings without launch data or applied records receive the job
     const job = a.name.slice('orca-goals: '.length)
     assert.deepEqual({ model: a.model, effort: a.effort }, expected(job))
   }
+})
+
+test('legacy listings recover the applied agent and preserve owner plain-sonnet pins',()=>{
+ const a={id:'one',name:'orca-goals: dream',model:'sonnet',bot:{botId:BOT_ID,agentSetup:{}}}
+ assert.equal(launchOf(a,{agent:'claude',model:'sonnet'}).agent,'claude')
+ const spec={agent:'codex',model:null,effort:null,name:a.name,prompt:'p',precheck:'c',rrule:'daily'}
+ const steps=reconcileJob({bot:'ExampleBot',botId:BOT_ID,automations:[a],job:'dream',spec,applied:{agent:'claude',model:'sonnet'}})
+ assert.ok(steps.some(s=>s.args?.includes('--agent')))
+ const direct=reconcileJob({bot:'ExampleBot',botId:BOT_ID,automations:[{...a,bot:{botId:BOT_ID,agentSetup:{agent:'claude'}}}],job:'dream',spec:{...spec,agent:'claude',...expected('dream')},applied:{agent:'claude',model:'custom-model'}})
+ assert.ok(direct.every(s=>!s.args?.includes('claude-opus-5-5')),'an owner sonnet pin is preserved')
+})
+test('new check-ins use their job default when no saved launch exists and keep the saved fallback',()=>{
+ const w=fakeWorld(),previous=JOB_DEFAULTS.goalCheckin
+ JOB_DEFAULTS.goalCheckin={model:'checkin-default',effort:'low'}
+ try{
+  assert.deepEqual(checkinLaunch(w.home,w.env).launch,{model:'checkin-default',effort:'low'})
+  updateState(w.home,s=>({...s,jobSettings:{dream:{agent:'claude',model:'dream-custom',effort:'low'}}}),w.env)
+  assert.deepEqual(checkinLaunch(w.home,w.env).launch,{model:'dream-custom',effort:'low'})
+ }finally{JOB_DEFAULTS.goalCheckin=previous}
+})
+
+test('check-in reconciliation uses the updated applied launch for later rows',async()=>{
+ const w=fakeWorld(),orca=fakeOrca({automations:[1,2].map(i=>({id:`check-${i}`,name:`orca-goals: goal-checkin example-${i}`,bot:{botId:BOT_ID,agentSetup:{agent:'claude'}},model:'chosen-model',prompt:'p',precheck:'c',rrule:'daily',enabled:true}))})
+ mkdirSync(join(w.home,'mind'),{recursive:true});writeFileSync(join(w.home,'mind/VERSION'),'fixture-runtime')
+ updateState(w.home,s=>({...s,jobSettings:{'goal-checkin':{agent:'claude',model:'chosen-model',effort:'high'}},jobLaunchRequests:{'goal-checkin':{agent:'claude',model:'chosen-model',effort:null}}}),w.env)
+ await reconcileLaunches({...w,orca,settings:{goalCheckinModel:'chosen-model',goalCheckinEffort:''}})
+ const clears=orca.calls.filter(a=>a[0]==='automations' && a[1]==='edit' && a.includes('--agent'))
+ assert.equal(clears.length,1,'the second listing already has the desired model and needs no repeated clear')
+})
+test('upkeep control recovery uses reading defaults when only a Dream launch is stored',async()=>{
+ const w=fakeWorld(),orca=fakeOrca()
+ mkdirSync(join(w.home,'mind'),{recursive:true});writeFileSync(join(w.home,'mind/VERSION'),'fixture-runtime')
+ updateState(w.home,s=>({...s,jobSettings:{dream:{agent:'claude',model:'dream-custom',effort:'high'}}}),w.env)
+ const tools=Object.fromEntries(allTools({...w,orca}).map(t=>[t.name,t.handler]))
+ await tools.memory_control({operation:'enable',item:7});await tools.relationship_control({operation:'enable',item:7})
+ for(const job of ['memory-upkeep','relationships']){
+  const a=orca.state.automations.find(a=>a.name===`orca-goals: ${job}`)
+  assert.deepEqual({model:a.model,effort:a.effort},expected(job))
+ }
+})
+
+test('an explicit modern sonnet request keeps a direct owner effort pin',()=>{
+ const requested={agent:'claude',model:'sonnet',effort:'high'}
+ const a={id:'one',name:'orca-goals: dream',bot:{botId:BOT_ID,agentSetup:{agent:'claude'}},model:'sonnet',effort:'low',prompt:'p',precheck:'c',rrule:'daily'}
+ const steps=reconcileJob({bot:'ExampleBot',botId:BOT_ID,automations:[a],job:'dream',spec:{...requested,name:a.name,prompt:a.prompt,precheck:a.precheck,rrule:a.rrule},applied:requested,previousRequest:requested})
+ assert.ok(steps.every(s=>!s.args?.includes('--effort')))
+})
+
+test('model reconciliation preserves the skill schedule baseline used for explicit daily opt-in',async()=>{
+ const w=fakeWorld(),orca=fakeOrca()
+ await enroll(w,orca,{skillReviewDay:'MO'})
+ const previous=readState(w.home,w.env).jobSettings['skill-review'].requestedSchedule
+ await reconcileLaunches({...w,orca,settings:{skillReviewModel:'chosen-review-model'}})
+ assert.equal(readState(w.home,w.env).jobSettings['skill-review'].requestedSchedule,previous)
+ const p=await plan({...w,orca,pluginRoot,nodePath:process.execPath,settings:{skillReviewDay:'DAILY',skillReviewModel:'chosen-review-model'}})
+ assert.ok(p.steps.some(s=>s.job==='skill-review' && s.kind==='edit-automation' && s.args.includes('--trigger') && s.args.some(a=>String(a).startsWith('FREQ=DAILY'))))
+})
+
+test('stale enrollment reconciliation keeps the existing skill schedule baseline',async()=>{
+ const w=fakeWorld(),orca=fakeOrca(),settings={skillReviewDay:'MO'}
+ await enroll(w,orca,settings)
+ const automation=orca.state.automations.find(a=>a.name==='orca-goals: skill-review')
+ orca.state.automations=orca.state.automations.filter(a=>a!==automation)
+ const stale=await plan({...w,orca,settings,pluginRoot,nodePath:process.execPath})
+ orca.state.automations.push(automation)
+ const previous=readState(w.home,w.env).jobSettings['skill-review'].requestedSchedule
+ await apply(stale,{orca,pluginRoot,env:w.env})
+ assert.equal(readState(w.home,w.env).jobSettings['skill-review'].requestedSchedule,previous)
 })

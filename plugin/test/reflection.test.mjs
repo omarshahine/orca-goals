@@ -424,3 +424,25 @@ test('a forced USER shrink archives every removed claim with its complete citati
   assert.equal(archive, before)
   for (const line of before.split('\n').filter(line => /\[chat:/.test(line) && !after.includes(line))) assert.ok(archive.includes(line))
 })
+
+test('expired reflection claims archive even behind older superseded claims',()=>{
+ const w=world(), claim=(id,extra)=>({...fact({id}),kind:'observation',evidence:[],history:[],...extra})
+ updateState(w.home,s=>({...s,reflection:{dream:{rev:1,created:'2026-12-01',max_chars:8000,recentArchived:[],capacityWarning:false,claims:{old:claim('old',{date:'2026-12-01',supersededBy:'replacement'}),expired:claim('expired',{valid_until:'2026-12-03'})}}}}),w.env)
+ w.tools().reflection_update({target:'dream',claims:[]})
+ const ledger=readState(w.home,w.env).reflection.dream
+ assert.equal(ledger.claims.expired,undefined);assert.ok(ledger.claims.old)
+ assert.ok(ledger.recentArchived.some(c=>c.id==='expired'))
+})
+test('superseded reflection text cannot resurface under a different id',()=>{
+ const w=world(), t=w.tools()
+ t.reflection_update({target:'user',claims:[fact({id:'old'})]})
+ t.reflection_update({target:'user',claims:[fact({id:'replacement',text:'Prefers detailed updates.',kind:'correction',supersedes:['old']})]})
+ assert.throws(()=>t.reflection_update({target:'user',claims:[fact({id:'another-id'})]}),/superseded/)
+})
+test('introducing a false capacity warning does not increment a legacy reflection revision',()=>{
+ const w=world(),t=w.tools();t.reflection_update({target:'dream',claims:[fact({id:'one'})]})
+ updateState(w.home,s=>{delete s.reflection.dream.capacityWarning;return s},w.env)
+ const rev=readState(w.home,w.env).reflection.dream.rev
+ t.reflection_update({target:'dream',claims:[]})
+ assert.equal(readState(w.home,w.env).reflection.dream.rev,rev)
+})
