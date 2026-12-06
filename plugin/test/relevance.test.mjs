@@ -308,3 +308,20 @@ test('Study excludes own-run chats before spending its Orca read budget', async 
  assert.ok(!orca.calls.some(c => c[0] === 'agent' && c[2].includes('bbbbbbbb')))
  assert.equal(result.sessions.deferred, 0)
 })
+
+
+test('recovered validation errors do not repeat a blocked due review', async () => {
+ const w = world(); learning(w)
+ const orca = fakeOrca({ chats: [structuredClone(chat)] })
+ orca.state.reads[chat.id] = { entries: [{ kind: 'message', role: 'user', text: 'Waiting for fixture evidence.' }] }
+ const first = await runPrecheck({ ...w, job: 'study', orca, now })
+ const tools = Object.fromEntries(allTools({ ...w, clock: () => now }).map(t => [t.name, t.handler]))
+ const batch = tools.digest_read({ job: 'study' })
+ for (const chunk of batch.chunks) tools.digest_read({ job: 'study', batch: batch.id, chunk: chunk.id })
+ assert.throws(() => tools.goal_search({ query: '' }), /query/)
+ tools.goal_search({ query: 'fixture' })
+ tools.run_report({ job: 'study', status: 'blocked', summary: 'Waiting for evidence after successful retry', coverage_batch: first.digest.coverage })
+ const retry = await runPrecheck({ ...w, job: 'study', orca, now: new Date(now.getTime() + 86400000) })
+ assert.equal(retry.run, false)
+ assert.doesNotMatch(retry.reason, /^due learning review$/)
+})

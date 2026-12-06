@@ -300,7 +300,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
             if (unreadBacklog) metrics.unreadBacklog = true
             else delete metrics.unreadBacklog
             const healthStatus = status !== 'ok' ? status : research?.expected && research.remaining ? 'unverified' : research?.expected && research.blocked ? 'blocked' : !verified && !no_change ? 'unverified' : studyBlocked ? 'blocked' : unreadBacklog ? 'unread_backlog' : !verified ? 'no_change' : verified
-            return pruneClosedGoalHealth({ ...next, health: { ...(next.health || {}), [key]: { ...(next.health?.[key] || { started: now.getTime() }), finished: now.getTime(), status: healthStatus, reason: research?.expected && (research.remaining || research.blocked) ? `${research.reason} ${summary.trim()}` : summary.trim(), report: rel, metrics, retries: session.toolErrors || 0 } } })
+            return pruneClosedGoalHealth({ ...next, health: { ...(next.health || {}), [key]: { ...(next.health?.[key] || { started: now.getTime() }), finished: now.getTime(), status: healthStatus, reason: research?.expected && (research.remaining || research.blocked) ? `${research.reason} ${summary.trim()}` : summary.trim(), report: rel, metrics, retries: session.toolRetries || session.toolErrors || 0 } } })
           },
           env,
         )
@@ -316,6 +316,8 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       if (status === 'ok' && pendingCoverageState(readState(home, env), job)) saveReport(lines.join('\n').replace('- status: ok', `- status: ${outcome}`) + '\nUnread digest input remains for continuation.\n')
       const retention = pruneUpkeepReports(home, env, now)
       if (coverage_batch) for (const id of effects) session.reportEffects.add(id)
+      session.toolErrors = 0
+      session.toolRetries = 0
       return { report: rel, status: outcome, ...(retention.warning ? { health_note: retention.warning } : {}), message: decision, ...(suggestionWarnings.length ? { suggestion_warnings: suggestionWarnings } : {}), ...(muted ? { delivery_muted: true } : {}), ...(send ? { ...send, deliveryToken: reservation.token } : {}), forget: forgets }
     },
   }

@@ -1,6 +1,6 @@
 import { refreshGoalIdeas } from '../idea-lifecycle.mjs'
 // Goal tools (R12 to R16, R30, F3): goal_search, goal_create, goal_link_item,
-// goal_checkin_schedule, goal_checkin_save_pending, goal_checkin_advance and
+// goal_checkin_schedule, goal_checkin_begin, goal_checkin_save_pending, goal_checkin_advance and
 // goal_close. A goal is a folder goals/<slug>/ linked one-to-one to an Orca
 // item of the same bot. The bot creates the item; these tools store the link.
 //
@@ -563,12 +563,22 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       const sessionId = env.ORCA_AGENT_SESSION_ID
       if (!sessionId) return { cadence: true, warning: 'Run now cannot be resolved: Orca session id unavailable in this MCP server. Continuing only the scheduled cadence; use an ad hoc owner-chat check-in for an additional result.' }
       const botId = botIdOf(home)
-      const automation = (await cli().listAutomations()).find(a => a.bot?.botId === botId && a.name === checkinName(slug))
-      if (!automation) throw new Error('check-in automation unavailable; retry or use an ad hoc owner-chat check-in')
-      const runs = await cli().automationRuns(automation.id)
-      if (!runs?.length) return { cadence: true, warning: 'Run history unavailable or empty. No manual run is verified; continuing the scheduled cadence.' }
-      const run = runs.find(r => r.chatSessionId === sessionId && r.automationId === automation.id)
-      if (!run) return { cadence: true, warning: 'Run now cannot be resolved: Orca session id does not match this automation history. Continuing only the scheduled cadence.' }
+      const fallback = detail => ({ cadence: true, warning: `${detail}. No manual run is verified; continuing the scheduled cadence.` })
+      let automation
+      try { automation = (await cli().listAutomations()).find(a => a.bot?.botId === botId && a.name === checkinName(slug)) }
+      catch { return fallback('Automation listing unavailable') }
+      if (!automation) return fallback('Check-in automation unavailable')
+      let run
+      for (let attempt = 0; attempt < 3; attempt++) {
+        let runs
+        try { runs = await cli().automationRuns(automation.id) }
+        catch { return fallback('Run history unavailable') }
+        if (runs === null) return fallback('Run history unsupported')
+        run = runs?.find(r => r.chatSessionId === sessionId && r.automationId === automation.id)
+        if (run) break
+        if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 100))
+      }
+      if (!run) return fallback('Run history has no matching session after dispatch visibility retries')
       if (['scheduled', 'manual', 'event'].includes(run.trigger)) session.actionCheckins.set(slug, { sessionId, runId: run.id, automationId: automation.id })
       if (run.trigger !== 'manual') return { cadence: true }
       // Direct Orca Run now also has a unique, authenticated manual run id.
@@ -661,6 +671,11 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       if (run_id !== undefined && expected_revision === undefined) throw new Error('run_id requires expected_revision')
       const revision = expected_revision ?? bound.revision
       const id = run_id ?? bound.run_id
+      const stale = message => {
+        // Reject this result first; a later legacy attempt may bind fresh state.
+        if (run_id === undefined) session.checkins.delete(g.slug)
+        throw new Error(message)
+      }
       if (!Number.isSafeInteger(revision) || revision < 0) throw new Error('expected_revision must be a nonnegative integer')
       if (typeof id !== 'string' || !/^[a-f0-9-]{1,80}$/.test(id)) throw new Error('invalid run_id')
       if (!['advanced', 'blocked'].includes(status)) throw new Error('status must be advanced or blocked')
@@ -691,13 +706,13 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
           return st
         }
         const snapshot = rec.checkinSnapshots?.[id]
-        if (!snapshot || snapshot.revision !== revision) throw new Error('stale check-in snapshot; begin again')
+        if (!snapshot || snapshot.revision !== revision) stale('stale check-in snapshot; begin again')
         expectedGoalHash = snapshot.goalHash
-        if (createHash('sha256').update(readText(join(home, 'goals', g.slug, 'GOAL.md'), '') || '').digest('hex') !== expectedGoalHash) throw new Error('GOAL.md changed during check-in; begin again')
-        if ((rec.checkpointRevision || 0) !== revision) throw new Error('stale check-in revision; begin again before reviewing inputs')
+        if (createHash('sha256').update(readText(join(home, 'goals', g.slug, 'GOAL.md'), '') || '').digest('hex') !== expectedGoalHash) stale('GOAL.md changed during check-in; begin again')
+        if ((rec.checkpointRevision || 0) !== revision) stale('stale check-in revision; begin again before reviewing inputs')
         if (rec.checkinCommit && !rec.checkinCommit.complete) throw new Error('recover the previous check-in before committing another result')
         const occurrence = snapshot.cadence
-        if (occurrence && !occurrence.manual && occurrence.scope !== JSON.stringify([rec.checkin, rec.cadenceRevision || 0])) throw new Error('stale cadence; begin again')
+        if (occurrence && !occurrence.manual && occurrence.scope !== JSON.stringify([rec.checkin, rec.cadenceRevision || 0])) stale('stale cadence; begin again')
         if (cadenceCompleted(rec, occurrence)) throw new Error('stale cadence: this occurrence already has a result')
         if (status === 'advanced' && snapshot.cadence && (rec.failedActionCadences?.includes(snapshot.cadence.key) || Object.values(st.actions || {}).some(a => a.slug === g.slug && a.cadence_key === snapshot.cadence.key && ['uncertain', 'failed'].includes(a.status)))) throw new Error('recover or owner-abandon uncertain actions, or report this cadence blocked after a failed action, before advancing the checkpoint')
         const unsaved = ids.filter(input => inputState(home, g.slug, input) === 'unsaved')
@@ -725,7 +740,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
         return withGoal(st, g.slug, next)
       }, env, { ...stateHooks, beforeCommit: attempt => {
         stateHooks.beforeCommit?.(attempt)
-        if (expectedGoalHash && createHash('sha256').update(readText(join(home, 'goals', g.slug, 'GOAL.md'), '') || '').digest('hex') !== expectedGoalHash) throw new Error('GOAL.md changed during check-in; begin again')
+        if (expectedGoalHash && createHash('sha256').update(readText(join(home, 'goals', g.slug, 'GOAL.md'), '') || '').digest('hex') !== expectedGoalHash) stale('GOAL.md changed during check-in; begin again')
       } })
       recoverCheckin(home, g.slug, env)
       session.checkins.delete(g.slug)
@@ -768,7 +783,15 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       )
       publishGoalStatus(home, g.slug, env)
     } else updateState(home, pruneClosedGoalHealth, env)
-    return { slug: g.slug, status: 'closed', ...refreshGoalIdeas(home, env, clock()), ...hierarchyView(readState(home, env), g.slug), ...await removeGoalAutomations({ home, slug: g.slug, item: g.item, orca: cli() }) }
+    const cleanup = await removeGoalAutomations({ home, slug: g.slug, item: g.item, orca: cli() })
+    if (!cleanup.error) updateState(home, st => {
+      const inbox = { ...st.inbox }
+      for (const [id, entry] of Object.entries(inbox)) {
+        if (entry.status === 'confirmed' && entry.source?.kind === 'retirement' && entry.source.slug === g.slug) inbox[id] = { ...entry, cleanup, cleanupError: null }
+      }
+      return { ...st, inbox }
+    }, env)
+    return { slug: g.slug, status: 'closed', ...refreshGoalIdeas(home, env, clock()), ...hierarchyView(readState(home, env), g.slug), ...cleanup }
   }
 
   const goal_close = {
