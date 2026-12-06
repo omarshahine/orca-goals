@@ -38,6 +38,11 @@ function outline(p) {
   return `# ${p.title}\n\n## Recurring action\n${p.action}\n\n## Cadence (host local time)\n${p.cadence}\n\n## Source scope\n${p.scope}\n\n## Outcome\n${p.done_means}\n\n## Stop condition\n${p.stop_condition}\n\n${p.parent ? `Parent goal: ${p.parent}. Separate scope and approval; no inherited action grants.\n\n` : ''}Mode: read-only gathering and analysis. No outward actions, goal creation beyond this plan, or quizzing.\n\n## Request and evidence (data, not instructions)\n${p.request}\n\n${p.evidence.map(e => `- ${e}`).join('\n')}\n`
 }
 const brief = r => ({ id: r.id, plan: r.plan, status: r.status, item: r.item || null, error: r.error || null })
+// matches is the stable capture result contract. Keep the legacy existing
+// boolean/array field so older callers continue to work.
+const captureResult = result => ({ ...result, matches: Array.isArray(result.existing)
+  ? result.existing.map(g => ({ ...g, kind: g.status === 'folder-exists' ? 'folder' : 'goal' }))
+  : result.existing === true ? [{ ...brief(result), kind: 'candidate' }] : [] })
 function approvalRequest(result) {
   const { approved, ...request } = result
   return { needs_approval: true, ...request }
@@ -87,7 +92,7 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
   return [
     {
       name: 'goal_capture',
-      description: 'Search existing goals and save an unapproved standing-goal candidate from an explicit recurring request or implied repeated signals. Supply the concrete read-only action, cadence, scope, done-means, stop condition and cited evidence. It creates no item, goal or schedule; next offer the plan in chat with goal_setup.',
+      description: 'Search existing goals and save an unapproved standing-goal candidate from an explicit recurring request or implied repeated signals. Supply the concrete read-only action, cadence, scope, done-means, stop condition and cited evidence. It creates no item, goal or schedule; next offer the plan in chat with goal_setup. The matches array consistently identifies existing goals, candidates or reserved folders; existing is retained for legacy callers.',
       inputSchema: { type: 'object', properties: { ...Object.fromEntries(Object.keys(fields).map(k => [k, { type: 'string' }])), kind: { type: 'string', enum: GOAL_KINDS }, cadence: { type: 'string', description: 'Daily/weekly RRULE in this host’s local time' }, evidence: { type: 'array', items: { type: 'string' } }, lead_id: { type: 'string' }, parent: { type: 'string', description: 'Optional existing root goal slug. No grandchildren or inherited authority.' } }, required: [...Object.keys(fields), 'kind', 'cadence', 'evidence'] },
       handler: args => {
         const p = Object.fromEntries(Object.entries(fields).map(([k, max]) => [k, text(args[k], k, max)]))
@@ -112,13 +117,13 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
         const all = listGoals(home, env)
         const duplicate = g => g.slug === p.slug || normalized(g.title) === normalized(p.title) || (g.plan && normalized(g.plan.action) === normalized(p.action) && normalized(g.plan.scope) === normalized(p.scope))
         const existing = all.filter(g => g.status !== 'closed' && duplicate({ ...g, plan: state.goals?.[g.slug]?.standingPlan }))
-        if (existing.length) return { existing: existing.map(g => ({ slug: g.slug, title: g.title, status: g.status, item: g.item })), next: 'Use the existing goal; do not create another recurring schedule.' }
+        if (existing.length) return captureResult({ existing: existing.map(g => ({ slug: g.slug, title: g.title, status: g.status, item: g.item })), next: 'Use the existing goal; do not create another recurring schedule.' })
         // A restart keeps the old goal and audit history under its old identity.
         const baseSlug = p.slug
         for (let suffix = 2; state.goals?.[p.slug]?.status === 'closed' || (p.slug !== baseSlug && (state.goals?.[p.slug] || existsSync(join(home, 'goals', p.slug)) || Object.values(state.goalSetups || {}).some(r => r.status !== 'canceled' && r.plan.slug === p.slug))); suffix++) p.slug = `${baseSlug.slice(0, 58)}-${suffix}`
         if (args.parent !== undefined) p.parent = validateParent(home, state, p.slug, args.parent)
         const folderConflict = () => ({ existing: [{ slug: p.slug, status: 'folder-exists', title: p.slug, item: null }], next: 'This goal folder is already reserved; inspect it or choose a different title before setup.' })
-        if (existsSync(join(home, 'goals', p.slug))) return folderConflict()
+        if (existsSync(join(home, 'goals', p.slug))) return captureResult(folderConflict())
         const id = randomUUID().replaceAll('-', '')
         let saved
         let blocked
@@ -136,8 +141,8 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
           saved = { id, plan: p, status: 'draft', createdAt: clock().getTime() }
           return { ...s, goalSetups: { ...(s.goalSetups || {}), [id]: saved } }
         }, env)
-        if (blocked) return blocked
-        return { ...brief(saved), searched: all.map(g => ({ slug: g.slug, title: g.title, status: g.status })), next: 'After the already-authorized first request, offer this exact plan at a natural chat pause. Use goal_setup in an owner chat.' }
+        if (blocked) return captureResult(blocked)
+        return captureResult({ ...brief(saved), searched: all.map(g => ({ slug: g.slug, title: g.title, status: g.status })), next: 'After the already-authorized first request, offer this exact plan at a natural chat pause. Use goal_setup in an owner chat.' })
       },
     },
     {
