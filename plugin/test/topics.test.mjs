@@ -393,3 +393,18 @@ test('missing and damaged slices isolate one legacy topic, expose health and rec
   assert.ok(w.t.topic_read({slug:'learn',id:'actors'}).topics[0].evidence.some(e=>e.source.includes('chat:new')))
  }
 })
+
+
+test('renaming a migrated overdue topic preserves its identity and reschedule guard', () => {
+ const w = world()
+ legacy(w)
+ w.t.study_write({ goals: [] })
+ const prior = w.t.topic_read({ slug: 'learn' }).topics.find(t => t.topic === 'Actors')
+ const overdue = w.t.topic_upsert({ slug: 'learn', id: prior.id, revision: prior.revision, next_review: '2026-12-05' })
+ const renamed = w.t.topic_upsert({ slug: 'learn', id: prior.id, revision: overdue.revision, topic: 'Actor isolation' })
+ const current = w.t.topic_read({ slug: 'learn' }).topics.find(t => t.id === prior.id)
+ assert.equal(current.topic, 'Actor isolation')
+ assert.equal(current.nextReview, '2026-12-05')
+ assert.deepEqual(current.evidence, prior.evidence)
+ assert.throws(() => w.t.topic_upsert({ slug: 'learn', id: current.id, revision: renamed.revision, next_review: '2026-12-10' }), /new evidence/)
+})

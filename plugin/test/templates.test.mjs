@@ -90,3 +90,18 @@ test('standing-goal capture instruction covers recurring chores, safe approval a
   }
   for (const phrase of ['already-authorized first request', 'scope', 'stop condition', 'read-only', 'Approve and Not now', 'bare chat yes', 'candidate', 'same candidate id']) assert.ok(text.includes(phrase), phrase)
 })
+
+
+test('background job templates bind report context before collecting inputs', () => {
+ for (const job of ['dream', 'study', 'memory-upkeep', 'relationships', 'ideas']) {
+  const text = read(`jobs/${job}.md`)
+  assert.match(text, /Call `run_context`/)
+  const context = text.indexOf('Call `run_context`')
+  const sources = text.indexOf('source_signal_collect')
+  const digest = text.indexOf('digest_read')
+  assert.ok(digest >= 0)
+  assert.ok(context < digest, `${job}: context must precede the first digest instruction`)
+  if (['memory-upkeep', 'relationships', 'ideas'].includes(job)) assert.ok(sources >= 0)
+  if (sources >= 0) assert.ok(context < sources, `${job}: context must precede source collection instructions`)
+ }
+})

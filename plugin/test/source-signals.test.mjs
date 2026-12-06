@@ -470,3 +470,99 @@ test('missing caller metadata skips app reads, preserves local work and retries 
   assert.doesNotMatch(jobHealth(w.home,'memory-upkeep',null,w.env,later.getTime()).reason,/source collection skipped/i)
  }
 })
+
+
+test('manual run context collects against its isolated snapshot without completing scheduled source health', async () => {
+ const w = world(); w.enable()
+ const job = 'memory-upkeep'
+ const scheduled = await runPrecheck({ ...w, job, now })
+ const tools = Object.fromEntries(allTools({ ...bindRun(w, job, { manual: true }), clock: () => now }).map(t => [t.name, t.handler]))
+ const context = await tools.run_context({ job })
+ assert.notEqual(context.precheck_id, scheduled.precheck.id)
+ const collected = await tools.source_signal_collect({ job })
+ assert.ok(collected.batch)
+ const batch = tools.digest_read({ job })
+ for (const chunk of batch.chunks) { tools.digest_read({ job, batch: batch.id, chunk: chunk.id }); tools.digest_consume({ job, batch: batch.id, chunk: chunk.id }) }
+ const result = tools.run_report({ job, status: 'ok', no_change: true, summary: 'Reviewed manual source input', coverage_batch: batch.id })
+ assert.notEqual(result.status, 'unverified')
+ const state = readState(w.home, w.env)
+ assert.equal(state.health[job].id, scheduled.precheck.id)
+ assert.equal(state.health[job].status, 'awaiting_report')
+ assert.equal(state.healthRuns[context.precheck_id].sourceSignalChecked.precheckId, context.precheck_id)
+ assert.notEqual(state.sourceSignals.checked?.[job]?.precheckId, scheduled.precheck.id)
+})
+
+
+test('a bound manual turn with unavailable history can finish local work with its own source gap', async () => {
+ const w = world(); w.enable()
+ const job = 'memory-upkeep'
+ const scheduled = await runPrecheck({ ...w, job, now })
+ const tools = Object.fromEntries(allTools({ ...bindRun(w, job, { manual: true }), clock: () => now }).map(t => [t.name, t.handler]))
+ const context = await tools.run_context({ job })
+ w.orca.automationRuns = async () => null
+ const collected = await tools.source_signal_collect({ job })
+ assert.equal(collected.skipped, true)
+ assert.equal(w.reads.length, 0)
+ const batch = tools.digest_read({ job })
+ for (const c of batch.chunks) { tools.digest_read({ job, batch: batch.id, chunk: c.id }); tools.digest_consume({ job, batch: batch.id, chunk: c.id }) }
+ const report = tools.run_report({ job, status: 'ok', no_change: true, summary: collected.warning, coverage_batch: batch.id })
+ assert.equal(report.status, 'history_gap')
+ const state = readState(w.home, w.env)
+ assert.equal(state.health[job].id, scheduled.precheck.id)
+ assert.equal(state.health[job].status, 'awaiting_report')
+ assert.equal(state.healthRuns[context.precheck_id].sourceSignalDeferred.precheckId, context.precheck_id)
+ assert.ok(state.healthRuns[context.precheck_id].finished)
+})
+
+for (const path of ['Orca UI', 'panel']) test(`${path} Run now collects fresh chat input once before source collection`, async () => {
+ const { runNow } = await import('../lib/enroll.mjs')
+ for (const job of SIGNAL_JOBS) {
+  const w = world(); w.enable()
+  writeFileSync(join(w.home, 'bot.json'), JSON.stringify({ id: BOT_ID, name: w.bot, agent: 'codex' }))
+  const scheduled = await runPrecheck({ ...w, job, now })
+  const before = readState(w.home, w.env)
+  const chat = 'aaaaaaaa-0000-4000-8000-000000000002'
+  w.orca.state.chats.push({ id: chat, title: 'New chat', lastActivityAt: now.getTime() - 1000 })
+  w.orca.state.reads[chat] = { entries: [{ kind: 'message', role: 'user', text: 'Fresh chat input for this manual turn.' }] }
+  const bound = bindRun(w, job, { manual: true })
+  let forced
+  if (path === 'panel') {
+   w.orca.runAutomation = async id => ({ run: (await w.orca.automationRuns(id))[0] })
+   await runNow({ ...w, job })
+   forced = readState(w.home, w.env).health[job].id
+  }
+  const tools = Object.fromEntries(allTools({ ...bound, clock: () => now }).map(t => [t.name, t.handler]))
+  const context = await tools.run_context({ job })
+  let state = readState(w.home, w.env)
+  const facts = state.healthRuns[context.precheck_id]
+  assert.equal(facts.metrics.force, true)
+  assert.equal(facts.metrics.read, 1, 'context binds an actual chat precheck, not an empty forced snapshot')
+  assert.equal(w.orca.calls.filter(c => c[0] === 'agent' && c[1] === 'read').length, 1)
+  if (path === 'panel') assert.equal(context.precheck_id, forced, 'panel context reuses the dispatched forced precheck')
+  else {
+   assert.notEqual(context.precheck_id, scheduled.precheck.id)
+   assert.deepEqual(state.health[job], before.health[job])
+   assert.equal(state.coverage.jobs[job].pending, before.coverage.jobs[job].pending)
+   assert.deepEqual(state.pendingActivity, before.pendingActivity)
+  }
+  assert.equal((await tools.run_context({ job })).precheck_id, context.precheck_id)
+  const collected = await tools.source_signal_collect({ job })
+  state = readState(w.home, w.env)
+  assert.equal(state.healthRuns[context.precheck_id].id, context.precheck_id)
+  assert.equal(state.healthRuns[context.precheck_id].sourceSignalChecked?.precheckId || state.sourceSignals.checked?.[job]?.precheckId, context.precheck_id)
+  assert.equal(w.orca.calls.filter(c => c[0] === 'agent' && c[1] === 'read').length, 1, 'source collection must not repeat the chat precheck')
+  assert.equal((await tools.source_signal_collect({ job })).batch, collected.batch)
+  const batch = tools.digest_read({ job })
+  const texts = batch.chunks.flatMap(chunk => {
+   const read = tools.digest_read({ job, batch: batch.id, chunk: chunk.id })
+   tools.digest_consume({ job, batch: batch.id, chunk: chunk.id })
+   return read.messages.map(message => message.text)
+  })
+  assert.match(texts.join('\n'), /Fresh chat input for this manual turn/)
+  await tools.run_report({ job, status: 'ok', no_change: true, summary: 'Reviewed fresh chat and source input.', coverage_batch: batch.id })
+  state = readState(w.home, w.env)
+  assert.ok(state.healthRuns[context.precheck_id].finished)
+  if (path === 'panel') assert.notEqual(state.health[job].status, 'awaiting_report')
+  else assert.equal(state.health[job].id, scheduled.precheck.id)
+ }
+})

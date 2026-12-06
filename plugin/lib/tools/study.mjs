@@ -1,3 +1,4 @@
+import { validationError } from '../validation.mjs'
 // Studying tools (R9, R10, R11, R25, R30): study_write, lead_upsert and
 // lead_decide. STUDYING.md and LEADS.md are projections the tools render;
 // leads themselves live in the bot's versioned state (mind/state/), so two
@@ -19,14 +20,14 @@ export const CONFIDENCE = ['low', 'medium', 'high']
 const one = (s) => String(s).trim().replace(/\s*\n+\s*/g, ' ')
 
 function text(v, name, max = 4000) {
-  if (typeof v !== 'string' || !v.trim()) throw new Error(`${name} is required`)
-  if (v.length > max) throw new Error(`${name} is too long`)
+  if (typeof v !== 'string' || !v.trim()) throw validationError(`${name} is required`)
+  if (v.length > max) throw validationError(`${name} is too long`)
   return one(v)
 }
 
 function cited(v, name) {
   const t = text(v, name, 2000)
-  if (!CITATION.test(t)) throw new Error(`${name} needs its source, like [chat:<id> YYYY-MM-DD], [digest:YYYY-MM-DD] or [item:<n>]: ${t}`)
+  if (!CITATION.test(t)) throw validationError(`${name} needs its source, like [chat:<id> YYYY-MM-DD], [digest:YYYY-MM-DD] or [item:<n>]: ${t}`)
   return t
 }
 
@@ -134,20 +135,20 @@ export function studyTools({ home, env = process.env, clock = () => new Date(), 
       required: ['goals'],
     },
     handler: ({ goals }) => {
-      if (!Array.isArray(goals)) throw new Error('goals must be a list')
+      if (!Array.isArray(goals)) throw validationError('goals must be a list')
       const seen = new Set(); const requests = []
       const active = activeLearning(home,env)
       for(const g of goals) {
-        if(!g || typeof g.slug !== 'string' || !SLUG.test(g.slug)) throw new Error('each entry needs a goal slug')
-        if(!active.some(x=>x.slug===g.slug)) throw new Error(`${g.slug} is not an active learning goal; Studying covers learning goals only`)
-        if(seen.has(g.slug)) throw new Error(`${g.slug} is listed twice`)
+        if(!g || typeof g.slug !== 'string' || !SLUG.test(g.slug)) throw validationError('each entry needs a goal slug')
+        if(!active.some(x=>x.slug===g.slug)) throw validationError(`${g.slug} is not an active learning goal; Studying covers learning goals only`)
+        if(seen.has(g.slug)) throw validationError(`${g.slug} is listed twice`)
         seen.add(g.slug)
-        if(!Array.isArray(g.topics)) throw new Error(`${g.slug}: topics must be a list`)
+        if(!Array.isArray(g.topics)) throw validationError(`${g.slug}: topics must be a list`)
         const topicIds = new Set()
         for(const t of g.topics) {
-          if(!t || typeof t !== 'object') throw new Error('bad topic')
+          if(!t || typeof t !== 'object') throw validationError('bad topic')
           const id=t.id ?? topicId(t.topic || '')
-          if(topicIds.has(id)) throw new Error('topic is listed twice')
+          if(topicIds.has(id)) throw validationError('topic is listed twice')
           topicIds.add(id); requests.push({...t,slug:g.slug,where:`${g.slug} topic ${requests.filter(r=>r.slug===g.slug).length+1}`})
         }
       }
@@ -160,7 +161,7 @@ export function studyTools({ home, env = process.env, clock = () => new Date(), 
     name:'topic_read', description:'Read durable learning topics, revisions, evidence history, prerequisites and misconceptions. Omitted topics are retained. Archived or inactive goal topics are history, never active review. Results are bounded; use next_offset for another page.',
     inputSchema:{type:'object',properties:{slug:{type:'string'},id:{type:'string'},include_archived:{type:'boolean'},offset:{type:'integer',minimum:0},limit:{type:'integer',minimum:1,maximum:25}},required:['slug']},
     handler:({slug,id,include_archived=false,offset=0,limit=20})=>{
-      if(typeof slug !== 'string' || !SLUG.test(slug) || typeof include_archived !== 'boolean' || !Number.isInteger(offset) || offset<0 || !Number.isInteger(limit) || limit<1 || limit>25) throw new Error('invalid topic read page')
+      if(typeof slug !== 'string' || !SLUG.test(slug) || typeof include_archived !== 'boolean' || !Number.isInteger(offset) || offset<0 || !Number.isInteger(limit) || limit<1 || limit>25) throw validationError('invalid topic read page')
       const bucket=learningLedger(home,env).goals[slug]?.topics || {}
       const selected=id === undefined ? Object.values(bucket) : [findTopic(bucket,id)].filter(Boolean)
       const all=selected.filter(t=>include_archived || t.status==='active').sort((a,b)=>a.id.localeCompare(b.id)); const topics=[]; let bytes=0; let cursor=offset
@@ -205,10 +206,10 @@ export function studyTools({ home, env = process.env, clock = () => new Date(), 
     handler: ({ id, statement, kind, confidence, evidence, confirm_if, reject_if }) => {
       const st = text(statement, 'statement', 300)
       const leadId = id === undefined ? slugify(st) : id
-      if (typeof leadId !== 'string' || !SLUG.test(leadId)) throw new Error('id must be kebab-case')
-      if (!['learning', 'project', 'habit'].includes(kind)) throw new Error('kind must be learning, project or habit')
-      if (!CONFIDENCE.includes(confidence)) throw new Error(`confidence must be one of ${CONFIDENCE.join(', ')}`)
-      if (!Array.isArray(evidence) || evidence.length === 0) throw new Error('evidence needs at least one cited line')
+      if (typeof leadId !== 'string' || !SLUG.test(leadId)) throw validationError('id must be kebab-case')
+      if (!['learning', 'project', 'habit'].includes(kind)) throw validationError('kind must be learning, project or habit')
+      if (!CONFIDENCE.includes(confidence)) throw validationError(`confidence must be one of ${CONFIDENCE.join(', ')}`)
+      if (!Array.isArray(evidence) || evidence.length === 0) throw validationError('evidence needs at least one cited line')
       const ev = evidence.slice(0, 20).map((e, i) => cited(e, `evidence ${i + 1}`))
       const confirmIf = text(confirm_if, 'confirm_if', 1000)
       const rejectIf = text(reject_if, 'reject_if', 1000)
@@ -258,8 +259,8 @@ export function studyTools({ home, env = process.env, clock = () => new Date(), 
     },
     handler: async ({ id, decision, item }) => {
       await requireChat(home, env, { orca: orca || (orca = defaultOrca(env)) })
-      if (typeof id !== 'string' || !SLUG.test(id)) throw new Error('id must be a lead id from LEADS.md')
-      if (decision !== 'yes' && decision !== 'no') throw new Error('decision must be yes or no')
+      if (typeof id !== 'string' || !SLUG.test(id)) throw validationError('id must be a lead id from LEADS.md')
+      if (decision !== 'yes' && decision !== 'no') throw validationError('decision must be yes or no')
       const recs = leadRecords(readState(home, env))
       if (!Object.hasOwn(recs, id)) throw new Error(`no lead ${id}; read goals/LEADS.md`)
       const lead = recs[id]

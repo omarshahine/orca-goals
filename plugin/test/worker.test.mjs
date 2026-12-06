@@ -183,6 +183,9 @@ test('Task details handler enforces bot scope and exposes real history or explic
  history = [{ id: 'real-run', status: 'failed', startedAt: '2026-12-05T10:00:00Z', error: 'Visible failure' }]
  const remote = await requests['mind.task.details']({ bot: w.bot, id: 'detail-job' })
  assert.equal(remote.historyAvailable, true); assert.equal(remote.history[0].id, 'real-run'); assert.equal(remote.history[0].error, 'Visible failure')
+ history = [{ id: 'external-run', status: 'running' }]
+ const fresh = await requests['mind.task.details']({ bot: w.bot, id: 'detail-job' })
+ assert.equal(fresh.history[0].id, 'external-run')
  await assert.rejects(requests['mind.task.details']({ bot: 'Not enrolled', id: 'detail-job' }), /not a bot/)
  await assert.rejects(requests['mind.task.details']({ bot: w.bot, id: 'other-job' }), /no plugin task/)
 })

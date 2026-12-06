@@ -1,3 +1,4 @@
+import { validationError } from '../validation.mjs'
 import { readResearchSource } from '../research-source.mjs'
 import { defaultOrca, gate, requireChat } from '../approval.mjs'
 import { beginResearch, writeResearch } from '../research.mjs'
@@ -5,7 +6,7 @@ export function researchTools({ home, env = process.env, clock = () => new Date(
  const cli = () => orca || (orca = defaultOrca(env))
  return [
   { name: 'research_control', description: 'Enable or disable the nightly research phase for this bot through an owner-bound item question. Defaults on for enrolled bots. This changes no learning review, check-in, schedule, source permission or enrollment.', inputSchema: { type: 'object', properties: { enabled: { type: 'boolean' }, item: { type: 'integer', minimum: 1 } }, required: ['enabled','item'] }, handler: async ({ enabled, item }) => {
-   if (typeof enabled !== 'boolean') throw new Error('enabled must be boolean')
+   if (typeof enabled !== 'boolean') throw validationError('enabled must be boolean')
    await requireChat(home, env, { bot, orca: cli() })
    const result = await gate({ home, env, clock, orca: cli(), item, verb: 'research', target: 'nightly', params: { enabled }, describe: `${enabled ? 'enable' : 'disable'} nightly read-only research for this bot. Existing learning reviews, check-ins, schedules and source permissions stay unchanged. No enrollment or automation is created.`, commit: (s, evidence) => ({ ...s, research: { schema: 1, records: {}, ...s.research, enabled, approval: evidence } }) })
    if (!result.approved) { const { approved, ...request } = result; return { needs_approval: true, ...request } }

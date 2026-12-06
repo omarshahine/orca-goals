@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { archiveSources, prepareCoverage, readCoverageChunk, consumeCoverageChunk, finishCoverage } from '../lib/coverage.mjs'
+import { archiveSources, prepareCoverage, readCoverageChunk, consumeCoverageChunk, finishCoverage, finishCoverageState } from '../lib/coverage.mjs'
 import { fakeWorld } from './helpers.mjs'
 const old = Date.parse('2026-12-01T09:00:00Z')
 const fresh = Date.parse('2026-12-04T09:00:00Z')
@@ -624,4 +624,26 @@ for (const status of ['failed', 'blocked']) test(`${status} reports never label 
   assert.doesNotMatch(text, /## Processed source coverage/)
   assert.deepEqual(readState(w.home, w.env).coverage.jobs.dream.offsets, {})
   assert.equal(readState(w.home, w.env).coverage.batches[batch.id].finished, undefined)
+})
+
+
+for (const liveReceiptsFirst of [false, true]) test(`a superseded owned finish preserves an unowned live finish (live receipts first: ${liveReceiptsFirst})`, async () => {
+ const { readState, updateState } = await import('../lib/state.mjs')
+ const w = fakeWorld()
+ archiveSources(w.home, [sources()[0]], w.env)
+ const older = prepareCoverage(w.home, 'dream', { env: w.env, maxChunks: 1 })
+ const live = prepareCoverage(w.home, 'dream', { env: w.env, maxChunks: 2 })
+ const receiptLive = () => { for (const c of live.chunks) consumeCoverageChunk(w.home, 'dream', live.id, c.id, w.env) }
+ if (liveReceiptsFirst) receiptLive()
+ for (const c of older.chunks) consumeCoverageChunk(w.home, 'dream', older.id, c.id, w.env, 'bound-owner', true)
+ updateState(w.home, s => finishCoverageState(s, 'dream', older.id, 'bound-owner', true).state, w.env)
+ const afterOlder = readState(w.home, w.env).coverage.jobs.dream
+ assert.equal(afterOlder.pending, live.id)
+ if (!liveReceiptsFirst) receiptLive()
+ assert.equal(finishCoverage(w.home, 'dream', live.id, w.env).complete, true)
+ const final = readState(w.home, w.env).coverage.jobs.dream
+ assert.equal(final.pending, null)
+ for (const chunk of live.chunks) assert.ok(final.offsets[chunk.source] >= chunk.to, 'the live batch advances every fully receipted range')
+ for (const [id, offset] of Object.entries(afterOlder.offsets)) assert.ok(final.offsets[id] >= offset)
+ assert.equal(finishCoverage(w.home, 'dream', live.id, w.env).complete, true)
 })
