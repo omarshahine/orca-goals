@@ -7,7 +7,7 @@ import { isMaintenanceRun } from './maintenance.mjs'
 // chats active since the watermark and `orca agent read` for each one's newest
 // messages. Tool calls, tool output, thinking and attachments are dropped
 // either way. orca-goals' own runs are skipped.
-import { classifyMessage, provenance, UNREAD_PROVENANCE } from './coverage.mjs'
+import { provenance, sessionLabels, UNREAD_PROVENANCE } from './coverage.mjs'
 import { readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { ensureDirIn, writeInHome } from './files.mjs'
@@ -33,12 +33,19 @@ function textOf(content) {
     .join('\n')
 }
 
+// Whether this assistant entry ended the bot's turn; unknown stays absent.
+function endTurnOf(d) {
+  const reason = d.message?.stop_reason
+  return typeof reason === 'string' ? { endTurn: reason === 'end_turn' } : {}
+}
+
 // Parse one session file. Returns { id, title, messages: [{ at, role, text }] }.
 export function readSession(path, sinceMs, { fullText = false, includeToolOutcomes = false } = {}) {
   const id = basename(path).replace(/\.jsonl$/, '')
   let title = null
   const messages = []
   const toolNames = new Map()
+  const prior = []
   let raw
   try {
     raw = readFileSync(path, 'utf8')
@@ -57,7 +64,18 @@ export function readSession(path, sinceMs, { fullText = false, includeToolOutcom
     if (d.type !== 'user' && d.type !== 'assistant') continue
     if (d.isMeta || d.isSidechain) continue
     const at = Date.parse(d.timestamp)
-    if (!Number.isFinite(at) || at <= sinceMs) continue
+    if (Number.isFinite(at) && at <= sinceMs) {
+      // Before the window: keep the latest user turn and the replies after
+      // it, so the turn state (whose turn a reply answers) carries across.
+      const earlier = textOf(d.message?.content)
+      if (earlier.trim()) {
+        const entry = { at, role: d.type, text: earlier, ...(d.type === 'assistant' ? endTurnOf(d) : {}) }
+        if (d.type === 'user') prior.length = 0
+        if (prior.length < 50) prior.push(entry)
+      }
+      continue
+    }
+    if (!Number.isFinite(at)) continue
     if (includeToolOutcomes && Array.isArray(d.message?.content)) for (const block of d.message.content) {
       if (block.type === 'tool_use' && typeof block.id === 'string') toolNames.set(block.id, typeof block.name === 'string' && /^[A-Za-z0-9_.:-]{1,100}$/.test(block.name) ? block.name : 'Tool')
       if (block.type === 'tool_result') messages.push({ at, role: 'assistant', provenance: 'tool-outcome', text: `Tool outcome: ${toolNames.get(block.tool_use_id) || 'Tool'} ${block.is_error ? 'failed' : 'returned'} (output omitted; not proof of task completion).` })
@@ -65,9 +83,9 @@ export function readSession(path, sinceMs, { fullText = false, includeToolOutcom
     const rawText = textOf(d.message?.content)
     const text = fullText ? rawText : rawText.trim()
     if (!text.trim()) continue
-    messages.push({ at, role: d.type, text: fullText ? text : cut(text) })
+    messages.push({ at, role: d.type, text: fullText ? text : cut(text), ...(d.type === 'assistant' ? endTurnOf(d) : {}) })
   }
-  return { id, title, messages }
+  return { id, title, messages, prior }
 }
 
 export { isMaintenanceRun } from './maintenance.mjs'
@@ -273,7 +291,7 @@ export async function collectFromOrca(
     collected.push({ chat: c.id, activity: c.lastActivityAt, limited: r?.limited === true })
     const messages = entries
       .filter((e) => e && e.kind === 'message' && (e.role === 'user' || e.role === 'assistant') && typeof e.text === 'string' && e.text.trim())
-      .map((e) => ({ at: null, role: e.role, text: fullText ? e.text : cut(e.text.trim()), ...(res.cached ? { provenance: e.provenance, onlyJob: e.onlyJob, order: e.order } : {}) }))
+      .map((e) => ({ at: null, role: e.role, text: fullText ? e.text : cut(e.text.trim()), ...(res.cached ? { provenance: e.provenance, onlyJob: e.onlyJob, order: e.order, sourceId: e.sourceId } : {}) }))
     if (messages.length === 0) continue
     sessions.push({ id: c.id, title: typeof c.title === 'string' ? c.title : null, lastActivityAt: c.lastActivityAt, messages, limited: r?.limited === true, automationPrompt: automationOf(c.title, automations)?.prompt || null })
   }
@@ -315,10 +333,11 @@ export function layoutDigest(sessions, { date, sinceMs, source = 'transcripts', 
     const head = `## ${redact(s.title || 'Untitled chat')} (chat:${s.id}${s.lastActivityAt ? `, last active ${new Date(s.lastActivityAt).toISOString()}` : ''})`
     out.push(head, '')
     size += head.length
+    const labels = sessionLabels(s)
     for (let j = 0; j < s.messages.length; j++) {
       const m = s.messages[j]
-      const classified = classifyMessage(m, s)
-      if (UNREAD_PROVENANCE.includes(classified.provenance)) continue
+      const classified = labels[j]
+      if (!classified || UNREAD_PROVENANCE.includes(classified.provenance)) continue
       const line = `- ${m.at ? `${new Date(m.at).toISOString()} ` : ''}${m.role === 'user' ? 'the owner' : 'Bot'}: ${redact(classified.text).replace(/\n+/g, ' ')}`
       if (size + line.length > MAX_DIGEST) {
         out.push('', '[digest cut at size limit]')

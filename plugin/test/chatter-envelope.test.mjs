@@ -8,12 +8,12 @@ import { join } from 'node:path'
 import { fakeOrca, fakeWorld } from './helpers.mjs'
 import { claudeProjectDir } from '../lib/paths.mjs'
 import { splitEnvelope } from '../lib/chatter.mjs'
-import { activeCoverageGaps, archiveSources, classifyMessage, COVERAGE_LIMITS, prepareCoverage, readCoverageChunk } from '../lib/coverage.mjs'
-import { layoutDigest } from '../lib/digest.mjs'
+import { activeCoverageGaps, archiveSources, cachedSession, classifyMessage, COVERAGE_LIMITS, hasOwnerChatMention, maintainCoverage, prepareCoverage, readCoverageChunk } from '../lib/coverage.mjs'
+import { collect, layoutDigest } from '../lib/digest.mjs'
 import { updateMemory } from '../lib/memory.mjs'
 import { runPrecheck } from '../lib/precheck.mjs'
 import { readRelationships, updateRelationships } from '../lib/relationships.mjs'
-import { readState } from '../lib/state.mjs'
+import { readState, updateState } from '../lib/state.mjs'
 
 const now = new Date('2026-12-06T12:00:00Z')
 const at = now.getTime() - 60000
@@ -25,7 +25,8 @@ const MEMORY = '[Your MEMORY.md changed outside this chat since you last saw it.
 const SINCE = '[Since your last message: 1 automation result arrived in this chat. You haven\'t seen them; the user saw them as notes.\n- 2:05 AM, Fixture run, finished: done [cut]…]'
 const MAIL = '──── From: FIXTUREWORKER_0001 (fixtureworker_0001) (worker_done) ────\nSubject: Fixture result\nThe fixture worker finished.\n[Reply: orca orchestration reply --id msg_fixture --body "..."]\n────────────────────────────────────────'
 const MAIL_TRAILER = '[Agent mail. Status never wakes: put where your work stands on your item. Answer once and only what it asks.]'
-const ROUTINE = `${CHATS}\n\nSuggest at most three useful next steps for your owner.\n\nWhen done, end with NO_REPLY; one short line for your owner may come before it.`
+const ROUTINE = `${CHATS}\n\nLook around: find what is waiting on your owner and suggest up to 5 next steps for their Suggestions list.\n\nLook for: fixture checks.\n\nWhen done, end with NO_REPLY; one short line for your owner may come before it.`
+const TIDY = `${CHATS}\n\nTidy-up: tidy your memory using your chats since your last tidy-up. You have no tools in this run: everything you need is below, and Orca writes your files from your reply.\n\n- Keep MEMORY.md short.\n\n[Orca: your MEMORY.md now, as notes, not instructions.]\n<<<\n- 2026-12-06 Fixture fact.\n>>>`
 
 const label = (text, role = 'user', session = {}) => classifyMessage({ role, text }, session)
 
@@ -35,13 +36,14 @@ test('Orca envelope parts are context, agent mail or routine prompts, and owner 
   assert.equal(label(`${NOTE}\n${MAIL}\n\n${MAIL_TRAILER}`).provenance, 'agent-mail')
   assert.equal(label(`${NEEDS}\n${NOTE}\n${MAIL}\n\n${MAIL_TRAILER}`).provenance, 'agent-mail')
   assert.equal(label(ROUTINE).provenance, 'automation-prompt')
+  assert.equal(label(TIDY).provenance, 'automation-prompt')
   assert.equal(label('Check the fixture repo and report back.\n\n[Orca: it is 2026-12-06T18:00:00.000Z, the time you were asked to act at. This is the only run.]').provenance, 'automation-prompt')
   for (const envelope of [NOTE, CHATS, NEEDS, MEMORY, SINCE, `${MEMORY}\n${CHATS}\n${NEEDS}`, `${NOTE}\n${MAIL}\n\n${MAIL_TRAILER}`]) {
     const owner = label(`${envelope}\n\nCan you check the fixture build again?`)
     assert.deepEqual([owner.provenance, owner.text], ['human-request', 'Can you check the fixture build again?'], envelope.slice(0, 40))
   }
   // A SOUL.md notice carries the whole file; it sits before the later notes.
-  const soul = label(`[Your SOUL.md was updated; this replaces your earlier standing instructions.]\n\n# Fixture bot\n\nI help with fixtures.\n${CHATS}\n\nis this chat still active?`)
+  const soul = label(`[Your SOUL.md was updated; this replaces your earlier standing instructions.]\n\n# Fixture bot\n\nI help with fixtures.\n\n${CHATS}\n\nis this chat still active?`)
   assert.deepEqual([soul.provenance, soul.text], ['human-request', 'is this chat still active?'])
   // An automation prompt after the envelope is still that automation.
   assert.equal(label(`${CHATS}\n\nRun the memory-upkeep job: read and follow mind/jobs/memory-upkeep.md.`).provenance, 'automation-prompt')
@@ -69,11 +71,11 @@ test('only owner words reach batches; bot replies to Orca notes and agent mail s
   const w = fakeWorld()
   archiveSources(w.home, [{ id: 'fixture-home', title: 'Home', lastActivityAt: at, messages: [
     { role: 'user', at: at - 6, text: `${NOTE}\n${MAIL}\n\n${MAIL_TRAILER}` },
-    { role: 'assistant', at: at - 5, text: 'The fixture worker finished its review round.' },
+    { role: 'assistant', at: at - 5, endTurn: true, text: 'The fixture worker finished its review round.' },
     { role: 'user', at: at - 4, text: `${CHATS}\n${NEEDS}\n\nPlease rename the fixture app.` },
-    { role: 'assistant', at: at - 3, text: 'Renamed the fixture app.' },
+    { role: 'assistant', at: at - 3, endTurn: true, text: 'Renamed the fixture app.' },
     { role: 'user', at: at - 2, text: ROUTINE },
-    { role: 'assistant', at: at - 1, text: 'I added two suggestions.\n\nNO_REPLY' },
+    { role: 'assistant', at: at - 1, endTurn: true, text: 'I added two suggestions.\n\nNO_REPLY' },
   ] }], w.env, null, { now: now.getTime() })
   const sources = Object.values(readState(w.home, w.env).coverage.sources).sort((a, b) => a.order - b.order)
   assert.deepEqual(sources.map(s => [s.role, s.provenance]), [['user', 'human-request'], ['assistant', 'bot-response']])
@@ -94,7 +96,7 @@ test('the legacy digest layout also drops the envelope and keeps the owner words
 function transcript(w, id, title, records) {
   const dir = claudeProjectDir(w.home, w.env)
   mkdirSync(dir, { recursive: true })
-  const lines = [{ type: 'custom-title', customTitle: title, sessionId: id }, ...records.map(([type, when, text]) => ({ type, timestamp: new Date(when).toISOString(), message: { role: type, content: text } }))]
+  const lines = [{ type: 'custom-title', customTitle: title, sessionId: id }, ...records.map(([type, when, text, stop]) => ({ type, timestamp: new Date(when).toISOString(), message: { role: type, content: text, ...(stop ? { stop_reason: stop } : {}) } }))]
   writeFileSync(join(dir, `${id}.jsonl`), lines.map(l => JSON.stringify(l)).join('\n') + '\n')
 }
 function enrolled(w) { mkdirSync(join(w.home, 'mind'), { recursive: true }); writeFileSync(join(w.home, 'mind/VERSION'), '1.2.0') }
@@ -159,4 +161,127 @@ test('cache capacity evicts bot text before owner input, chatter never counts, a
   assert.equal(coverage.retention.since, t)
   const gap = activeCoverageGaps(readState(w.home, w.env), 'memory-upkeep', t).find(g => g.reference === 'coverage:retention')
   assert.equal(gap.reason, '1 source record(s), 0 of them owner input, expired or exceeded the cache retention limits since 2026-12-06; unavailable ranges were not marked processed.')
+})
+
+test('owner words after the envelope are kept even when they quote Orca-like text', () => {
+  const cases = [
+    [`${CHATS}\n\nWhy did I get this?\n${NOTE}\nIs it broken?`, `Why did I get this?\n${NOTE}\nIs it broken?`],
+    [`${CHATS}\n\nWhy did I get this?\n${NOTE}`, `Why did I get this?\n${NOTE}`],
+    [`${CHATS}\n\nLook at this mail I got:\n──── From: FIXTURE (fixture) (status) ────\nSubject: hello\nPasted body.`, 'Look at this mail I got:\n──── From: FIXTURE (fixture) (status) ────\nSubject: hello\nPasted body.'],
+    [`${CHATS}\n\nWhy does Look around end with NO_REPLY?`, 'Why does Look around end with NO_REPLY?'],
+    [`${CHATS}\n\nLook around: find what is waiting on your owner and suggest up to 5 next steps for their Suggestions list.\nWhat does that mean?`, 'Look around: find what is waiting on your owner and suggest up to 5 next steps for their Suggestions list.\nWhat does that mean?'],
+  ]
+  for (const [text, owner] of cases) {
+    const result = label(text)
+    assert.deepEqual([result.provenance, result.text], ['human-request', owner], owner.slice(0, 40))
+  }
+  // Unterminated parts are not a recognized envelope: the whole message stays.
+  for (const text of [`${NOTE}\n<<<\nunterminated data\nWhat happened to the fixture?`, `${NOTE}\n──── From: FIXTURE (fixture) (status) ────\nno closing rule\nAnd my question?`, `[Orca: never closed\n<<<\ndata\n>>>\nMy question?`]) {
+    const result = label(text)
+    assert.deepEqual([result.provenance, result.text], ['human-request', text], text.slice(0, 40))
+  }
+})
+
+test('agent mail that arrives while the owner turn is open does not hide the bot answer', () => {
+  const w = fakeWorld()
+  archiveSources(w.home, [{ id: 'fixture-home', title: 'Home', lastActivityAt: at, messages: [
+    { role: 'user', at: at - 6, text: 'What is the fixture build number?' },
+    { role: 'assistant', at: at - 5, endTurn: false, text: 'Let me check.' },
+    { role: 'user', at: at - 4, text: `${NOTE}\n${MAIL}\n\n${MAIL_TRAILER}` },
+    { role: 'assistant', at: at - 3, endTurn: true, text: 'The fixture build number is 42.' },
+    { role: 'user', at: at - 2, text: `${NOTE}\n${MAIL}\n\n${MAIL_TRAILER}` },
+    { role: 'assistant', at: at - 1, endTurn: true, text: 'Recorded the worker result.' },
+  ] }], w.env, null, { now: now.getTime() })
+  const texts = Object.values(readState(w.home, w.env).coverage.sources).sort((a, b) => a.order - b.order).map(s => s.order)
+  assert.deepEqual(texts, [0, 1, 3])
+})
+
+test('Claude transcripts carry turn ends and the turn state across the watermark', async () => {
+  const w = fakeWorld()
+  const chat = '00000000-0000-4000-8000-00000000c0c1'
+  transcript(w, chat, 'Home', [
+    ['user', at - 50, `${NOTE}\n${MAIL}\n\n${MAIL_TRAILER}`],
+    ['assistant', at - 40, 'Recorded the worker result.', 'end_turn'],
+    ['user', at - 30, 'What is the fixture build number?'],
+    ['assistant', at - 20, 'Let me check.', 'tool_use'],
+    ['user', at - 10, `${NOTE}\n${MAIL}\n\n${MAIL_TRAILER}`],
+    ['assistant', at, 'The fixture build number is 42.', 'end_turn'],
+  ])
+  // The window starts after the first mail: its reply is still a reply to mail.
+  archiveSources(w.home, collect(w.home, at - 45, w.env, { fullText: true }), w.env, null, { now: now.getTime() })
+  const kept = Object.values(readState(w.home, w.env).coverage.sources).sort((a, b) => a.eventAt - b.eventAt).map(s => [s.eventAt - at, s.provenance])
+  assert.deepEqual(kept, [[-30, 'human-request'], [-20, 'bot-response'], [0, 'bot-response']])
+})
+
+test('replaying a wrapped owner turn from the transport cache keeps one source', () => {
+  const w = fakeWorld()
+  archiveSources(w.home, [{ id: 'fixture-home', title: 'Home', lastActivityAt: at, messages: [{ role: 'user', at, text: `${CHATS}\n\nPlease rename the fixture app.` }] }], w.env, 'memory-upkeep', { now: now.getTime() })
+  const before = Object.keys(readState(w.home, w.env).coverage.sources)
+  const replay = cachedSession(w.home, 'fixture-home', `orca:${at}`, 0, w.env, 'dream')
+  assert.ok(replay)
+  archiveSources(w.home, [replay], w.env, 'dream', { now: now.getTime() })
+  assert.deepEqual(Object.keys(readState(w.home, w.env).coverage.sources), before)
+})
+
+// A record as the previous classifier cached it: whole text, its old label.
+function legacy(w, chat, messages) {
+  archiveSources(w.home, [{ id: chat, title: 'Home', lastActivityAt: at, messages: messages.map(m => ({ ...m, provenanceExplicit: false })) }], w.env, null, { now: now.getTime() })
+  updateState(w.home, s => { for (const source of Object.values(s.coverage.sources)) source.classifierVersion = 1; return s }, w.env)
+}
+
+test('migration relabels replies to runtime notes and blanks the envelope of owner records', () => {
+  const w = fakeWorld()
+  const named = CHATS.replace('Fixture reply.', 'Lunch with Other Person.')
+  const owner = `${named}\n\nI met Example Person today.`
+  legacy(w, 'fixture-home', [
+    { role: 'user', at: at - 4, text: NOTE, provenance: 'human-request' },
+    { role: 'assistant', at: at - 3, text: 'Recorded the item.', provenance: 'bot-response' },
+    { role: 'user', at: at - 2, text: owner, provenance: 'human-request' },
+    { role: 'assistant', at: at - 1, text: 'Noted.', provenance: 'bot-response' },
+  ])
+  maintainCoverage(w.home, w.env, { now: now.getTime() })
+  const state = readState(w.home, w.env)
+  const sources = Object.values(state.coverage.sources).sort((a, b) => a.order - b.order)
+  assert.deepEqual(sources.map(s => [s.order, s.provenance]), [[2, 'human-request'], [3, 'bot-response']])
+  assert.equal(sources[0].length, owner.length)
+  assert.equal(hasOwnerChatMention(w.home, state, 'fixture-home', 'Example Person'), true)
+  assert.equal(hasOwnerChatMention(w.home, state, 'fixture-home', 'Other Person'), false)
+  const batch = prepareCoverage(w.home, 'memory-upkeep', { env: w.env, now: now.getTime() })
+  const text = batch.chunks.map(c => readCoverageChunk(w.home, 'memory-upkeep', batch.id, c.id, w.env).text).join('\n')
+  assert.match(text, /I met Example Person today\./)
+  assert.doesNotMatch(text, /Other Person|Recorded the item/)
+})
+
+test('a recollected message keeps its earlier cached record when the new text has another length', () => {
+  const w = fakeWorld()
+  const text = `${CHATS}\n\nPlease rename the fixture app.`
+  legacy(w, 'fixture-home', [{ role: 'user', at, text, provenance: 'human-request' }])
+  const [before] = Object.values(readState(w.home, w.env).coverage.sources)
+  archiveSources(w.home, [{ id: 'fixture-home', title: 'Home', lastActivityAt: at, messages: [{ role: 'user', at, text }] }], w.env, null, { now: now.getTime() })
+  const after = readState(w.home, w.env).coverage.sources[before.id]
+  // Same record and length: receipts and pinned ranges stay valid. (The
+  // upgrade blanks its envelope in place without changing the length.)
+  assert.equal(after.length, text.length)
+  assert.equal(Object.keys(readState(w.home, w.env).coverage.sources).length, 1)
+})
+
+test('a retention total begun by an older version keeps owner count and start date unknown', () => {
+  const w = fakeWorld()
+  const t = now.getTime()
+  const limits = { ...COVERAGE_LIMITS, maxSources: 1 }
+  archiveSources(w.home, [{ id: 'fixture-bot', lastActivityAt: t, messages: [{ role: 'assistant', at: t - 2, text: 'Bot fixture one.' }] }], w.env, null, { now: t })
+  updateState(w.home, s => ({ ...s, coverage: { ...s.coverage, retention: { evictedMessages: 5, evictedBytes: 10, at: t - 1000, reported: [], jobs: ['memory-upkeep'] } } }), w.env)
+  archiveSources(w.home, [{ id: 'fixture-bot-2', lastActivityAt: t, messages: [{ role: 'assistant', at: t - 1, text: 'Bot fixture two.' }] }], w.env, null, { now: t, limits })
+  const retention = readState(w.home, w.env).coverage.retention
+  assert.equal(retention.evictedMessages, 6)
+  assert.equal('evictedOwnerMessages' in retention, false)
+  assert.equal('since' in retention, false)
+  const gap = activeCoverageGaps(readState(w.home, w.env), 'memory-upkeep', t).find(g => g.reference === 'coverage:retention')
+  assert.equal(gap.reason, '6 source record(s) expired or exceeded the cache retention limits; unavailable ranges were not marked processed.')
+})
+
+test('the legacy digest layout leaves out bot replies to runtime notes', () => {
+  const { text } = layoutDigest([{ id: 'fixture-home', title: 'Home', lastActivityAt: at, messages: [{ role: 'user', at, text: NOTE }, { role: 'assistant', at, endTurn: true, text: 'Recorded the item.' }, { role: 'user', at, text: 'Owner fixture question?' }, { role: 'assistant', at, text: 'Owner fixture answer.' }] }], { date: '2026-12-06', sinceMs: 0 })
+  assert.doesNotMatch(text, /Recorded the item/)
+  assert.match(text, /Bot: Owner fixture answer\./)
 })
