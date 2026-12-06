@@ -6,6 +6,8 @@ Its one purpose: notice work you did more than once this week that would go fast
 
 ## Read
 
+For a direct manual run with no digest batch or no selected chunks, call `work_read` once. If it also has no work evidence, finish immediately with an ok, no_change `run_report` and a short empty-input summary. Do not retry missing batches or inspect live skills and proposals without work to review. A coverage gap is not proof of empty input; report the visible limitation.
+
 Before your first tool call, discover the orca-goals tools and load each tool's input schema, including `skill_draft`, `skill_validate`, `proposal_write` and `run_report`. Never guess their arguments. A no-proposal completion is `run_report({"job":"skill-review","status":"ok","summary":"No repeated work warranted a skill.","no_change":true})`.
 
 The Markdown digest is a bounded batch of available source text. Call `digest_read({"job":"skill-review"})` to get its current batch id and selected chunk ids, then expand each chunk with `digest_read` using job, batch and chunk. Read and process each full chunk before recording its receipt with `digest_consume`. Pass that batch id as `coverage_batch` to the final `run_report`. Receipts commit processing coverage only on a successful report; collection and an old success report do not prove consumption. Receipts belong to this session and batch issue. After failure or a superseding/reissued batch, read and process the current chunks again before receipting them. Identical untimed replies remain ambiguous; they do not prove a new owner event or repeated intention.

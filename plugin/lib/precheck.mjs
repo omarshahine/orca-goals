@@ -1,4 +1,5 @@
 import { signalDue } from './source-signals.mjs'
+import { relationshipInput } from './relationship-input.mjs'
 import { createHash } from 'node:crypto'
 import { pruneUpkeepReports } from './reports.mjs'
 import { maintainIdeas } from './idea-lifecycle.mjs'
@@ -11,7 +12,7 @@ import { collectWork } from './work.mjs'
 import { cadenceCompleted, cadenceOccurrence } from './cadence.mjs'
 import { collect, collectFromOrca, readBudget, readConcurrency, prune, automationOf, humanInRun } from './digest.mjs'
 import { appendInHome, botAgentOf, readJson, readText, writeInHome } from './files.mjs'
-import { hasPendingCoverage, maintainCoverage, writeCoverageDigest, cachedSession, acknowledgeStudyContext } from './coverage.mjs'
+import { hasPendingCoverage, maintainCoverage, writeCoverageDigest, cachedSession, acknowledgeStudyContext, coverageBatch, readCoverageChunk } from './coverage.mjs'
 import { writeMirrors } from './mirror.mjs'
 import { JOB_PREFIX, localDate } from './paths.mjs'
 import { readState, updateState } from './state.mjs'
@@ -262,6 +263,14 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   if ((bf && !state.coverage?.jobs?.[job] || legacyRecovery) && legacyText) available.push({ id: `legacy-backfill-${job}`, kind: 'legacy-digest', reference: `digest:backfill-${job}`, onlyJob: job, title: 'Legacy pending backfill (unverified provenance)', archiveTime: bf?.at || now.getTime(), limited: true, messages: [{ at: null, role: 'context', text: legacyText }] })
   const digest = writeCoverageDigest(home, job, since, { now, env, name: OWN_DIGEST.has(job) ? job : null, extendHistory: Boolean(backfill), detached, source: agent === 'claude' ? 'transcripts' : 'orca', sessions: available })
   prune(home, now, env)
+  // New activity metadata can outlive the actual readable input. Keep forced
+  // manual review available; scheduled jobs need evidence or due source work.
+  if (!force && !backfill && !sourceSignalDue && !digest.chunks && !digest.gaps && !sessions?.skipped && !sessions?.deferred && !dueWork && !work.some(e => !(state.workReviewed || []).includes(e.id)) && ['memory-upkeep', 'relationships', 'ideas'].includes(job)) return { run: false, reason: 'no job input', mirrors, sessions: sessionMetrics }
+  if (job === 'relationships' && !force && !backfill && !sourceSignalDue && !sessions?.skipped && !sessions?.deferred) {
+    const batch = coverageBatch(home, job, digest.coverage, env)
+    const messages = batch.chunks.flatMap(c => readCoverageChunk(home, job, batch.id, c.id, env).messages)
+    if (!batch.gaps.length && !relationshipInput(messages)) return { run: false, reason: 'no identity-bearing relationship input', mirrors, sessions: sessionMetrics }
+  }
   if (job === 'ideas' && !force && !backfill && !sourceSignalDue) {
     const coverage = readState(home, env).coverage
     const progress = coverage.jobs.ideas

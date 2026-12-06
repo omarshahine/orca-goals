@@ -62,7 +62,7 @@ export function parseMemoryClaim(value, i, day) {
   if (until !== null && (!/^\d{4}-\d{2}-\d{2}$/.test(until) || !Number.isFinite(Date.parse(until)) || new Date(until).toISOString().slice(0, 10) !== until || until < parsed.date)) throw new Error('invalid claim validity date')
   const contradicts = value.contradicts ?? []
   if (!Array.isArray(contradicts) || contradicts.length > 100 || contradicts.some(id => typeof id !== 'string' || !/^[\w-]{1,64}$/.test(id))) throw new Error('invalid contradictory claim ids')
-  return { ...parsed, id: value.id ?? reflectionHash(JSON.stringify([value.bank, value.scope, canonical(value.text)])).slice(0, 24), bank: value.bank, scope: value.scope.trim(), valid_until: until, contradicts }
+  return { ...parsed, ...(value.scope.trim().startsWith('owner-chat:') ? { uncertain: true } : {}), id: value.id ?? reflectionHash(JSON.stringify([value.bank, value.scope, canonical(value.text)])).slice(0, 24), bank: value.bank, scope: value.scope.trim(), valid_until: until, contradicts }
 }
 export function searchMemory(home, { query = '', bank = null, scope = null, limit = 50 } = {}, env = process.env, now = new Date()) {
   if (typeof query !== 'string' || query.length > 500 || !Number.isInteger(limit) || limit < 1 || limit > 100 || bank !== null && !MEMORY_BANKS.includes(bank)) throw new Error('invalid memory search')
