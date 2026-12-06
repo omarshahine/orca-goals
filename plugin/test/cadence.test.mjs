@@ -26,6 +26,17 @@ function finish(w, tools, no_change = false) {
   assert.notEqual(begin.completed, true)
   return tools.goal_checkin_advance({ slug: 'fixture', status: 'advanced', checkpoint: 'Checked fixtures', no_change, expected_revision: begin.revision, run_id: begin.run_id })
 }
+test('successive check-ins remove superseded receipt indexes after publishing the new reference', () => {
+  const w = world()
+  for (let day = 4; day <= 7; day++) {
+    w.setTime(`2026-12-${String(day).padStart(2, '0')}T10:00:00`)
+    finish(w, w.tools())
+    const record = readState(w.home, w.env).goals.fixture
+    const files = readdirSync(join(w.home, 'mind/checkin-index/fixture'))
+    assert.deepEqual(files, [record.checkinReceiptIndexFile.split('/').at(-1)])
+    assert.equal(JSON.parse(readFileSync(join(w.home, record.checkinReceiptIndexFile))).length, day - 3)
+  }
+})
 test('one result per daily cadence, including duplicate starts and the next day', async () => {
   const w = world()
   const a = w.tools(); const b = w.tools()

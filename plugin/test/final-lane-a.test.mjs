@@ -38,6 +38,15 @@ test('a newer cleared Study checkpoint wins over retained older blocked input', 
   } }), cleared)
 })
 
+test('a newer blocked Study report without coverage wins over an older committed clear', () => {
+  const cleared = { blocked: false, fingerprint: 'same', goalFingerprint: 'same' }
+  const blocked = { ...cleared, blocked: true }
+  assert.deepEqual(latestStudyCheckpoint({ studyDueChecked: blocked, health: { study: { id: 'current', started: 2, status: 'blocked' } }, healthRuns: {
+    old: { key: 'study', started: 1, inputProgress: { committed: true, studyDueChecked: cleared } },
+    current: { key: 'study', started: 2, inputProgress: { committed: false, studyDueChecked: blocked } },
+  } }), blocked)
+})
+
 test('relationship memory writes bind the invocation snapshot after live health changes', () => {
   const w = fakeWorld(); const session = { reportContracts: new Map([['relationships', 'older']]) }
   recordPrecheck(w.home, 'relationships', null, { id: 'older', status: 'awaiting_report', started: 1 }, w.env)

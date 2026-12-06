@@ -313,7 +313,8 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
 
 // A backfill window: "30d", "48h" or an ISO date. Returns the start in ms.
 export function latestStudyCheckpoint(state) {
-  const runs = Object.values(state.healthRuns || {}).filter(run => run.key === 'study' && run.inputProgress?.committed && run.inputProgress.studyDueChecked).sort((a, b) => (b.started || 0) - (a.started || 0))
+  // A blocked report can checkpoint its due input without a coverage commit.
+  const runs = Object.values(state.healthRuns || {}).filter(run => run.key === 'study' && run.inputProgress?.studyDueChecked).sort((a, b) => (b.started || 0) - (a.started || 0))
   return runs[0]?.inputProgress.studyDueChecked || state.studyDueChecked
 }
 

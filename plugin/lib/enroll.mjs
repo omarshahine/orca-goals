@@ -367,22 +367,21 @@ export async function runNow({ bot, job, goal = null, orca, env = process.env })
   const pendingPath = runCorrelationPath(`pending:${a.id}`)
   const facts = readState(home, env).healthRuns?.[r.precheck.id] || { ...r.precheck, key: goal ? `${job} ${goal}` : job, inputs: r.inputs }
   writeInHome(home, pendingPath, JSON.stringify({ precheck: r.precheck.id, at: Date.now() }), env)
-  let dispatched
-  try { dispatched = await orca.runAutomation(a.id) }
-  catch (error) { removeInHome(home, pendingPath, env); throw error }
-  if (dispatched?.run?.id) {
-    try { writeInHome(home, runCorrelationPath(dispatched.run.id), JSON.stringify({ run: dispatched.run.id, key: goal ? `${job} ${goal}` : job, precheck: r.precheck.id, facts, at: Date.now() }), env) }
-    catch { throw new Error(`${name}: run started, but its report correlation could not be saved; inspect automation history before retrying`) }
-    try { updateState(home, s => s.healthRuns?.[r.precheck.id] ? { ...s, healthRuns: { ...s.healthRuns, [r.precheck.id]: { ...s.healthRuns[r.precheck.id], automationRun: dispatched.run.id } } } : s, env) }
-    catch {
-      // Keep the dispatched run bound to its original live precheck even when
-      // the versioned state commit fails. This receipt uses an independent write.
+  try {
+    const dispatched = await orca.runAutomation(a.id)
+    if (dispatched?.run?.id) {
       try { writeInHome(home, runCorrelationPath(dispatched.run.id), JSON.stringify({ run: dispatched.run.id, key: goal ? `${job} ${goal}` : job, precheck: r.precheck.id, facts, at: Date.now() }), env) }
       catch { throw new Error(`${name}: run started, but its report correlation could not be saved; inspect automation history before retrying`) }
+      try { updateState(home, s => s.healthRuns?.[r.precheck.id] ? { ...s, healthRuns: { ...s.healthRuns, [r.precheck.id]: { ...s.healthRuns[r.precheck.id], automationRun: dispatched.run.id } } } : s, env) }
+      catch {
+        // Keep the dispatched run bound to its original live precheck even when
+        // the versioned state commit fails. This receipt uses an independent write.
+        try { writeInHome(home, runCorrelationPath(dispatched.run.id), JSON.stringify({ run: dispatched.run.id, key: goal ? `${job} ${goal}` : job, precheck: r.precheck.id, facts, at: Date.now() }), env) }
+        catch { throw new Error(`${name}: run started, but its report correlation could not be saved; inspect automation history before retrying`) }
+      }
     }
-  }
-  removeInHome(home, pendingPath, env)
-  return a.id
+    return a.id
+  } finally { removeInHome(home, pendingPath, env) }
 }
 
 // Unenroll (the uninstall path): remove the bot's orca-goals automations, its

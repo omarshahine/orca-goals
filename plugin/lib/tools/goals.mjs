@@ -305,14 +305,20 @@ export function recoverCheckin(home, slug, env) {
   const indexFile = `mind/checkin-index/${slug}/${createHash('sha256').update(indexText).digest('hex')}.json`
   if (!existsSync(join(home, indexFile))) createAtomicExclusiveInHome(home, indexFile, indexText, env)
   publishGoalStatus(home, slug, env)
+  let previousIndex
   updateState(home, s => {
+    previousIndex = null
     const r = goalRecord(s, slug)
     if (r?.checkinCommit?.id !== commit.id) return s
+    previousIndex = r.checkinReceiptIndexFile
     const { checkinReceiptIndex, ...record } = r
     let next = withGoal(s, slug, { ...record, checkinReceiptIndexFile: indexFile, checkinReceiptAuditCursor: ((r.checkinReceiptAuditCursor || 0) + 500) % Math.max(1, receiptIndex.length), checkinRecoveryWarnings: [...warnings], checkinCommit: { ...r.checkinCommit, complete: true } })
     if (warnings.size && r.status !== 'closed') next = { ...next, health: { ...next.health, [`goal-checkin ${slug}`]: { ...next.health?.[`goal-checkin ${slug}`], started: next.health?.[`goal-checkin ${slug}`]?.started ?? Date.now(), status: 'source_failure', reason: [...warnings].join('; ') } } }
     return next
   }, env)
+  // Publish the new reference first; retries and concurrent recovery can safely
+  // observe an already-removed predecessor. Historical journal receipts stay.
+  if (previousIndex && previousIndex !== indexFile && /^mind\/checkin-index\/[a-z0-9-]+\/[a-f0-9]{64}\.json$/.test(previousIndex) && goalRecord(readState(home, env), slug)?.checkinReceiptIndexFile !== previousIndex) removeInHome(home, previousIndex, env)
 }
 
 // The starter GOAL.md body. The enrolled runtime copy of templates/GOAL.md
