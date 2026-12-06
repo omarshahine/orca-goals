@@ -233,6 +233,11 @@ export async function reuseResearch(home, env, now, { bot, orca } = {}) {
      if (['timeout', 'rate_limited'].includes(result.reason)) break
     } while (true)
    }
+   // Retry with a fresh budget, but never pin a goal that was already first.
+   if ((reads >= 20 || Date.now() >= deadline) && g.sources.some((_, index) => typeof probes[g.slug][index] !== 'string')) {
+    if (visited > 1) visited--
+    break
+   }
   }
  }
  updateState(home, s => {

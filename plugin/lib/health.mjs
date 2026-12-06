@@ -24,8 +24,7 @@ export function artifactSnapshot(home, job, env = process.env) {
     return { 'mind/ideas/ledger': ideas ? createHash('sha256').update(JSON.stringify(ideas)).digest('hex') : null }
   }
   if (job === 'relationships') {
-    const state = readState(home, env)
-    const bank = state.relationships || state.memoryBank ? [state.relationships || null, state.memoryBank || null] : null
+    const bank = readState(home, env).relationships
     return { 'mind/relationships/ledger': bank ? createHash('sha256').update(JSON.stringify(bank)).digest('hex') : null }
   }
   if (job === 'memory-upkeep') {
@@ -61,7 +60,7 @@ export async function trackedPrecheck(opts, run) {
   }
 }
 
-export function completionCheck(home, job, goal, noChange, env = process.env) {
+export function completionCheck(home, job, goal, noChange, env = process.env, memoryPrecheck = null) {
   const facts = readState(home, env).health?.[healthKey(job, goal)]
   if (!facts || facts.status !== 'awaiting_report') return false
   const signals = readState(home,env).sourceSignals
@@ -69,9 +68,10 @@ export function completionCheck(home, job, goal, noChange, env = process.env) {
   const skipped=deferred?.precheckId===facts.id && deferred?.revision===signals?.revision
   if (facts.metrics?.sourceSignalDue && signals?.enabled && !skipped && (signals.checked?.[job]?.precheckId !== facts.id || signals.checked?.[job]?.revision !== signals.revision)) throw new Error('run source_signal_collect in this bot turn before reporting source polling complete')
   const current = artifactSnapshot(home, job, env)
+  const ownMemoryWrite = job === 'relationships' && typeof memoryPrecheck === 'string' && memoryPrecheck === facts.id
   const missing = Object.keys(current).filter(rel => (current[rel] === null || current[rel] === facts.artifacts?.[rel]))
-  if (missing.length && !noChange) throw new Error(`required writes missing or unchanged: ${missing.join(', ')}; use no_change: true only after checking that no update is needed`)
-  const changed = Object.keys(current).some(rel => current[rel] !== null && current[rel] !== facts.artifacts?.[rel])
+  if (missing.length && !noChange && !ownMemoryWrite) throw new Error(`required writes missing or unchanged: ${missing.join(', ')}; use no_change: true only after checking that no update is needed`)
+  const changed = ownMemoryWrite || Object.keys(current).some(rel => current[rel] !== null && current[rel] !== facts.artifacts?.[rel])
   return noChange && !changed ? 'no_change' : 'ok'
 }
 
