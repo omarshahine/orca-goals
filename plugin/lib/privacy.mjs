@@ -48,7 +48,7 @@ function localScrubKey(home, env, requireExisting) {
     resolveWritable(home, SCRUB_KEY_PATH, env)
     if (parentIdentity(home, SCRUB_KEY_PATH, env) !== identity) throw new Error('Privacy directory changed during key publication')
     try { retryTransient(() => linkSync(tmp, path)) } catch (err) { if (err.code !== 'EEXIST') throw err }
-  } finally { unlinkSync(tmp) }
+  } finally { retryTransient(() => unlinkSync(tmp)) }
   const key = retryTransient(() => readFileSync(resolveWritable(home, SCRUB_KEY_PATH, env)))
   if (key.length !== 32) throw new Error('Invalid local scrub key')
   return key
