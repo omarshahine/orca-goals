@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { mkdirSync, writeFileSync, readFileSync } from 'node:fs'
+import { mkdirSync, writeFileSync, readFileSync, chmodSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
 import { enrollmentSettings, previewStep, savedSettingsPath } from '../lib/enroll-settings.mjs'
 import { apply, plan, reconcileLaunches } from '../lib/enroll.mjs'
 import { jobHealth } from '../lib/health.mjs'
+import { rejectedAgentModel } from '../lib/model-health.mjs'
 import { resolveNode } from '../lib/platform.mjs'
 import { readState, updateState } from '../lib/state.mjs'
 import { allTools } from '../lib/tools/index.mjs'
@@ -32,6 +33,10 @@ test('enrollment loads owner settings and reports only explicit overrides withou
   assert.deepEqual(JSON.parse(readFileSync(file)), saved)
   assert.throws(() => enrollmentSettings(join(w.root, 'missing')), error => error.message.includes(join(w.root, 'missing')) && error.message.includes('host using only defaults'))
   writeFileSync(file, '{bad'); assert.throws(() => enrollmentSettings(file), /Cannot read saved/)
+  assert.throws(() => enrollmentSettings(file, {}, { allowMissing: true }), /Cannot read saved/, 'malformed defaults never become an empty settings object')
+  const absent = enrollmentSettings(join(w.root, 'absent'), {}, { allowMissing: true })
+  assert.deepEqual(absent.settings, {})
+  assert.ok(absent.warning.includes(join(w.root, 'absent')))
   assert.equal(savedSettingsPath({ env: { ORCA_USER_DATA_PATH: '/profile' }, platform: 'darwin' }), '/profile/plugins-data/omarshahine.goals/settings.json')
   assert.equal(savedSettingsPath({ env: { APPDATA: 'C:\\Data' }, platform: 'win32' }), 'C:\\Data\\orca\\plugins-data\\omarshahine.goals\\settings.json')
 })
@@ -252,4 +257,36 @@ test('round 2: a temporary model hold does not create a permanent owner override
   await reconcileLaunches({ ...w, settings })
   assert.ok(w.orca.state.automations.every(a => a.model === 'rejected-model' && a.effort === 'high'))
   assert.equal(readState(w.home, w.env).jobModelWarning, null)
+})
+
+
+test('round 3: a newer failed or timed-out dispatched run supersedes an older model rejection', async () => {
+  const w = await enrolled('copilot')
+  const automation = w.orca.state.automations[0]
+  const settings = { agentModels: 'copilot=selected-model' }
+  const rejection = { status: 'dispatch_failed', startedAt: 1000, error: 'Invalid modelId selected-model' }
+  updateState(w.home, s => ({ ...s, health: { dream: { started: 1000, status: 'failed_run', dispatchFailed: true, reason: rejection.error } } }), w.env)
+  for (const status of ['failed', 'timed_out']) {
+    w.orca.automationRuns = async id => id === automation.id ? [{ status, startedAt: 2000, error: 'The job failed after dispatch' }, rejection] : []
+    assert.equal(await rejectedAgentModel({ ...w, agent: 'copilot', settings, automations: [automation], botId: automation.bot.botId }), null)
+    await reconcileLaunches({ ...w, settings })
+    assert.ok(w.orca.state.automations.every(a => a.model === 'selected-model'))
+  }
+})
+
+test('round 3: plain enrollment uses defaults when profile settings are absent and names the missing path', { skip: process.platform === 'win32' ? 'POSIX synthetic CLI' : false }, () => {
+  const w = fakeWorld()
+  const fake = join(w.root, 'fake-orca')
+  writeFileSync(fake, `#!${process.execPath}\nconst a=process.argv.slice(2); const result=a[0]==='automations'&&a[1]==='list'?{automations:[]}:a[0]==='bot'&&a[1]==='tools'?{own:[]}:{};process.stdout.write(JSON.stringify({ok:true,result}));\n`)
+  chmodSync(fake, 0o755)
+  const profile = join(w.root, 'empty-profile')
+  const missing = savedSettingsPath({ env: { ORCA_USER_DATA_PATH: profile } })
+  const result = spawnSync(process.execPath, [join(pluginRoot, 'scripts/enroll.mjs'), '--bot', w.bot, '--node', process.execPath], { env: { ...process.env, ...w.env, ORCA_USER_DATA_PATH: profile, ORCA_GOALS_ORCA_BIN: fake }, encoding: 'utf8' })
+  assert.equal(result.status, 0, result.stderr)
+  assert.ok(result.stderr.includes(missing))
+  assert.match(result.stderr, /No saved plugin settings.*using defaults/)
+  assert.match(result.stdout, /Settings diff.*nodePath/)
+  assert.match(result.stdout, /create-automation/)
+  const explicit = spawnSync(process.execPath, [join(pluginRoot, 'scripts/enroll.mjs'), '--settings', missing, '--bot', w.bot], { env: { ...process.env, ...w.env }, encoding: 'utf8' })
+  assert.equal(explicit.status, 1, 'a misspelled explicit settings path still fails closed')
 })

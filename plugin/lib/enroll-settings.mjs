@@ -1,4 +1,5 @@
-// Read only the plugin's own saved settings. Never fall back after a failed read.
+// Read only the plugin's saved settings. Only an absent default-profile file
+// may use defaults; unreadable or malformed files must never be treated as empty.
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { pathFor } from './platform.mjs'
@@ -11,16 +12,21 @@ export function savedSettingsPath({ env = process.env, platform = process.platfo
   return p.join(profile, 'plugins-data', 'omarshahine.goals', 'settings.json')
 }
 
-export function enrollmentSettings(file, overrides = {}) {
-  let saved
+export function enrollmentSettings(file, overrides = {}, { allowMissing = false } = {}) {
+  let saved, warning
   try { saved = JSON.parse(readFileSync(file, 'utf8')) }
-  catch { throw new Error(`Cannot read saved plugin settings at ${file}; use --settings <file> with an exported settings object (a host using only defaults can pass a file containing {})`) }
+  catch (error) {
+    if (allowMissing && error.code === 'ENOENT') {
+      saved = {}
+      warning = `No saved plugin settings found at ${file}; using defaults.`
+    } else throw new Error(`Cannot read saved plugin settings at ${file}; use --settings <file> with an exported settings object (a host using only defaults can pass a file containing {})`)
+  }
   if (!saved || typeof saved !== 'object' || Array.isArray(saved)) throw new Error('Saved plugin settings must be a JSON object')
   const keys = [...Object.keys(DEFAULTS), 'skillReviewDaily']
   const baseline = Object.fromEntries(keys.filter(key => Object.hasOwn(saved, key)).map(key => [key, saved[key]]))
   const settings = { ...baseline, ...overrides }
   const diff = Object.fromEntries(Object.entries(overrides).filter(([key, value]) => value !== (baseline[key] ?? DEFAULTS[key])).map(([key, value]) => [key, { before: baseline[key] ?? DEFAULTS[key], after: value }]))
-  return { settings, diff }
+  return { settings, diff, ...(warning ? { warning } : {}) }
 }
 
 export function previewStep(step) {

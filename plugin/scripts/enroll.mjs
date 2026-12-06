@@ -29,7 +29,7 @@ const { values } = parseArgs({
   },
 })
 if (values.help) {
-  console.log('usage: enroll.mjs --bot <Name> [--bot <Name>] [--apply] [--unenroll]\nReads saved plugin settings. --settings <file> selects an exported settings object ({} for a host using only defaults).\nOverrides: --model, --effort, --agent-models, --node, --dream-time, --study-time. Preview shows the settings diff and all planned record values. Saved settings are never written.')
+  console.log('usage: enroll.mjs --bot <Name> [--bot <Name>] [--apply] [--unenroll]\nReads saved plugin settings; an absent default-profile file warns and uses defaults. --settings <file> selects an exported settings object ({} for a host using only defaults).\nOverrides: --model, --effort, --agent-models, --node, --dream-time, --study-time. Preview shows the settings diff and all planned record values. Saved settings are never written.')
   process.exit(0)
 }
 if (!values.bot?.length) {
@@ -40,7 +40,8 @@ const overrides = Object.fromEntries(Object.entries({ model: values.model, effor
 let settings = {}
 if (!values.unenroll) {
   try {
-    const loaded = enrollmentSettings(values.settings || savedSettingsPath(), overrides)
+    const loaded = enrollmentSettings(values.settings ?? savedSettingsPath(), overrides, { allowMissing: values.settings === undefined })
+    if (loaded.warning) console.error(`Warning: ${loaded.warning}`)
     settings = loaded.settings
     console.log(`Settings diff (saved → requested): ${JSON.stringify(loaded.diff)}`)
   } catch (error) { console.error(error.message); process.exit(1) }

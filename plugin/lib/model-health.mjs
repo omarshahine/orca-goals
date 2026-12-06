@@ -14,7 +14,7 @@ export async function rejectedAgentModel({ home, agent, settings, orca, automati
     if (orca.automationRuns) {
       try { history = await orca.automationRuns(automation.id) } catch { /* Retain persisted rejection evidence when history is unavailable. */ }
     }
-    const latest = history?.find(run => ['dispatch_failed', 'completed', 'succeeded', 'success'].includes(run.status))
+    const latest = history?.find(run => ['dispatch_failed', 'completed', 'succeeded', 'success', 'failed', 'timed_out'].includes(run.status))
     if (latest && latest.status !== 'dispatch_failed') continue
     const saved = state.health?.[key]
     const failure = latest || (saved?.dispatchFailed ? { error: saved.reason } : null)
