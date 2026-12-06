@@ -6,11 +6,13 @@ import { pathToFileURL } from 'node:url'
 // These are the only identity-bearing public identifiers approved for this repo.
 const publicIdentifiers = ['https://github.com/omarshahine/orca-goals', 'omarshahine.goals']
 publicIdentifiers.push(publicIdentifiers[0].split('/').slice(-2).join('/'))
+const serviceNoreply=new Set(['noreply@github.com','noreply@anthropic.com','noreply@openai.com'])
 export function scanText(text, denylist = []) {
   for (const identifier of publicIdentifiers) text = text.replaceAll(identifier, '')
   const findings = []
   const add = (rule, offset) => findings.push({ rule, line: text.slice(0, offset).split('\n').length })
   for (const match of text.matchAll(/[A-Z0-9][A-Z0-9.!#$%&'*+/=?^_`{|}~-]*@([A-Z0-9-]+(?:\.[A-Z0-9-]+)+)/gi)) {
+    if (serviceNoreply.has(match[0].toLowerCase())) continue
     if (/^\d+(?:\.\d+)+$/.test(match[1])) continue
     if (!/^(example\.(com|org|net)|(?:users\.)?noreply\.github\.com)$/i.test(match[1])) add('email', match.index)
   }

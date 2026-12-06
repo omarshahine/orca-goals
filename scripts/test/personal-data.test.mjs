@@ -148,3 +148,30 @@ test('a new feature branch at the default tip introduces no historical commits',
  collectPushText({before:'0'.repeat(40),after:tip,ref:'refs/heads/feature',repository:{default_branch:'main'}},args=>{calls.push(args);return args[0]==='rev-parse'?tip:''})
  assert.ok(calls.some(a=>a[0]==='log' && a.includes(`${tip}..${tip}`)))
 })
+
+test('hosted web-merge and agent noreply identities pass while personal mailboxes fail',()=>{
+ const address=(local,domain)=>[local,domain].join('@')
+ const hosted=[`GitHub <${address('noreply','github.com')}>`,`Example Contributor <${address('123+example-contributor','users.noreply.github.com')}>`,`Co-authored-by: Claude <${address('noreply','anthropic.com')}>`,`Co-authored-by: Codex <${address('noreply','openai.com')}>`].join('\n')
+ assert.deepEqual(scanText(hosted),[])
+ for(const email of [address('person','github.com'),address('person','private.test'),address('noreply','unknown.test'),address('noreply','github.com.invalid.test')])assert.equal(scanText(email)[0].rule,'email')
+})
+test('main accepts a hosted merge committer and agent trailers but rejects a personal author',()=>{
+ const root=mkdtempSync(join(tmpdir(),'hosted-identity-')),logs=[]
+ const address=(local,domain)=>[local,domain].join('@')
+ const git=(args,env={})=>execFileSync('git',args,{cwd:root,encoding:'utf8',stdio:['ignore','pipe','pipe'],env:{...process.env,...env}})
+ git(['init','-q','-b','main']);writeFileSync(join(root,'safe.txt'),'safe');git(['add','safe.txt'])
+ const service={GIT_COMMITTER_NAME:'GitHub',GIT_COMMITTER_EMAIL:address('noreply','github.com')}
+ const message=`Synthetic web merge\n\nCo-authored-by: Claude <${address('noreply','anthropic.com')}>\nCo-authored-by: Codex <${address('noreply','openai.com')}>`
+ git(['-c','user.name=Example Contributor','-c',`user.email=${address('123+example-contributor','users.noreply.github.com')}`,'commit','-qm',message],service)
+ const first=git(['rev-parse','HEAD']).trim(),payload=join(root,'event.json')
+ const check=(before,after)=>{
+  git(['update-ref','refs/remotes/origin/main',after])
+  writeFileSync(payload,JSON.stringify({before,after,ref:'refs/heads/main',repository:{default_branch:'main'}}))
+  return main({cwd:root,env:{GITHUB_ACTIONS:'true',GITHUB_EVENT_NAME:'push',GITHUB_EVENT_PATH:payload},log:s=>logs.push(s),error:s=>logs.push(s)})
+ }
+ assert.equal(check('0'.repeat(40),first),0)
+ writeFileSync(join(root,'safe.txt'),'another safe change');git(['add','safe.txt'])
+ git(['-c','user.name=Example Contributor','-c',`user.email=${address('person','private.test')}`,'commit','-qm','Synthetic personal-author fixture'],service)
+ assert.equal(check(first,git(['rev-parse','HEAD']).trim()),1)
+ assert.ok(logs.some(l=>l.includes('email')))
+})

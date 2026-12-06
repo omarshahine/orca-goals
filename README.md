@@ -238,7 +238,7 @@ orca plugin validate plugin
 orca plugin check plugin
 ```
 
-The Orca suite includes panel tests. The real historical upgrade proof requires full Git history; a shallow checkout reports that single proof as skipped until the history is fetched. CI fetches the full history and runs it. On Windows, use double quotes around the Node test glob. Tests use synthetic homes and fake source responses; they do not enroll or connect a real bot. See [the design](docs/design.md) for storage and approval contracts. Licensed under [MIT](LICENSE).
+The Orca suite includes panel tests. The real historical upgrade proof requires full Git history; a shallow checkout reports that single proof as skipped until the history is fetched. CI fetches the full history and runs it. On Windows, use double quotes around the Node test glob. The privacy guard accepts the exact public hosting-service and agent noreply mailboxes used by web merges and co-author trailers, plus GitHub users.noreply identities. Personal and unapproved noreply addresses remain blocked. Tests use synthetic homes and fake source responses; they do not enroll or connect a real bot. See [the design](docs/design.md) for storage and approval contracts. Licensed under [MIT](LICENSE).
 
 ## Scope and further detail
 
