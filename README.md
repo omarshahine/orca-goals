@@ -6,7 +6,7 @@ The jobs use the bot's own agent and the tools it already has. They do not conne
 
 ## Background jobs
 
-Times are defaults in the host's time zone. Before each job, a cheap local precheck decides whether there is new work. Quiet runs skip without starting a model session. A scheduled run does not promise a new file or message every time.
+Times are defaults in the host's time zone. Before each job, a cheap local precheck decides whether there is new work. Quiet runs skip without starting a model session. Scheduled Memory upkeep, Relationships and Ideas also skip input that is empty or only automation chatter, and move past it so real owner messages are not stuck behind it. A scheduled run does not promise a new file or message every time.
 
 | Job | Default schedule | Writes | Default model |
 | --- | --- | --- | --- |
@@ -29,7 +29,7 @@ It does not replace Orca's own memory upkeep. It never writes `MEMORY.md`, `memo
 
 Reads recent chats and cited memory-bank claims. Writes person and group pages and indexes under `mind/relationships/`.
 
-People you explicitly name in chat can get a low-confidence page with the original chat citation, even with connected sources off. A chat mention is an unverified identity; matching names in other chats or services stay separate. Scheduled runs skip clearly empty or chatter-only input.
+People you explicitly name in chat can get a low-confidence page with the original chat citation, even with connected sources off. A chat mention is an unverified identity; matching names in other chats or services stay separate. A page only counts a name from your own message, not from a bot reply, agent mail or pasted outside text.
 
 People from different sources stay separate even when names match. No evidence means no invented person, group or membership. Merges, corrections, exclusions and restores go through an approval question. Deleted or edited pages are protected. The job never contacts anyone. `relationship_control` includes a per-bot off switch.
 
@@ -44,6 +44,8 @@ Accept starts a discussion. It does not start an action or a goal. Dismiss keeps
 Reads recent chats, cited memory, the current owner portrait and the last reflection. Writes `USER.md`, dated files under `dreams/alignment/` and `dreams/alignment/latest.md`. The reflection covers the owner portrait, how to work together, current friction, relationship guidance and interactions to repair.
 
 Claims keep citations and dates. Your edits and deletions win. Proposed instruction changes, memory removals and repairs go to your decision inbox. Dreaming never edits core memory or identity files. Unread chat input stays visible as backlog, so a new portrait is not proof that everything was read.
+
+A nightly Dream update builds on the previous reflection instead of replacing it. Carried-over lines keep their citations, fit the size budget (newest first) and drop out after 14 days. Each complete earlier version is archived under `mind/reflection/archive/dream-documents/`.
 
 ### Studying and research
 
@@ -110,7 +112,9 @@ node plugin/scripts/run-now.mjs --bot ExampleBot --job dream
 node plugin/scripts/run-now.mjs --bot ExampleBot --job goal-checkin --goal example-goal
 ```
 
-Enrollment previews the reconcile plan before `--apply`. Run now uses the panel's forced precheck and refuses an already in-flight job or another preparing plugin request. When history is unavailable on an older build or a history request fails, Run now proceeds with a visible warning that in-flight runs could not be checked. A schedule can still start after that history check; direct Orca automation Run now bypasses this guard.
+Enrollment previews the reconcile plan before `--apply`. Any job name works with `--job`. Run now uses the panel's forced precheck and refuses an already in-flight job or another preparing plugin request. When history is unavailable on an older build or a history request fails, Run now proceeds with a visible warning that in-flight runs could not be checked. A schedule can still start after that history check; direct Orca automation Run now bypasses this guard.
+
+If a manual run cannot read every chat in time, it keeps the chats it has, says which input is unread, and its health shows a history gap. A job launch that fails to dispatch shows as `dispatch_failed` with the error in job health, instead of waiting forever for a report.
 
 Quiet scheduled skips retain `quiet_skip` in plugin health and structured run history. Orca currently requires a nonzero precheck exit to skip, and displays its generic “Precheck exited with code 1” message. Removing that message requires an Orca precheck-result API change; exit 0 would incorrectly start the model.
 
@@ -192,6 +196,7 @@ What existing installs keep:
 - Weekly Skill review, until you opt in to daily.
 - One delivery post per day, until you change it.
 - Model choices you set yourself. An old plain `sonnet` default moves to the per-job defaults.
+- Saved plugin settings. Enrollment and reconcile read them and never write them; CLI flags apply to one run only.
 
 What upgrade adds:
 
@@ -199,6 +204,13 @@ What upgrade adds:
 - Nightly research for all active goals, on by default. Turn it off with `research_control`.
 
 Opt-in only: connected-source reading, goal research sources, goal action grants and daily Skill review on existing bots.
+
+What migrates automatically on the first update after upgrading to 1.2.0:
+
+- Coverage moves out of each state snapshot into shared files under `mind/coverage/state/`. The state schema becomes 2, and only three full snapshots are kept (was ten). An older runtime refuses schema 2 with an "upgrade the runtime" error instead of dropping coverage.
+- Cached chat labels are reclassified with the new chatter filter. Owner messages an earlier version labeled as automation or agent mail become owner input again. Batches in progress keep their sources and receipts.
+- Stored scrub rules move from plain SHA-256 to per-home HMAC fingerprints without needing the original values.
+- Older carried-over Dream lines get a 14-day expiry.
 
 ### Moving from a development folder
 
@@ -232,7 +244,9 @@ Per-job `default` means Background model and effort if you set them, otherwise t
 
 ## Troubleshooting
 
-- **Job health** shows quiet skips, unread backlog, history gaps, failed reads, timeouts, blocked work and missing reports. Reports live under `mind/reports/`.
+- **Job health** shows quiet skips, unread backlog, history gaps, failed reads, timeouts, failed dispatches, blocked work and missing reports. Reports live under `mind/reports/`. Continuation checkpoints from one run share one report file, newest first.
+- **Rejected model:** if the agent rejects an `agentModels` value, health shows the first provider error and activation holds model changes on every job until you correct the value or a later run of that job dispatches. Scheduled changes you approved still apply. Missing jobs, including ones you re-enable from chat, are created after the hold clears.
+- **Quiet skip message:** Orca shows "Precheck exited with code 1" for every quiet skip. Plugin health shows `quiet_skip` for these runs.
 - **Older chats:** for Codex and Copilot bots, the first Dream and Study look back 48 hours and Skill review seven days. To prepare older context, run `node plugin/bin/precheck.mjs --bot ExampleBot --job dream --backfill --since 30d` on the bot's host, then Run now. Claude bots read local transcripts and do not support this flag.
 - **Missing session ID:** if a gated tool says the session ID is missing, check that the agent passes `ORCA_AGENT_SESSION_ID` to MCP servers. Approval stays unavailable until it does.
 - **Damaged check-in receipt:** move the named file out of `goals/<slug>/hidden_files/checkins/`, then let a fresh check-in run.
@@ -244,6 +258,10 @@ Per-job `default` means Background model and effort if you set them, otherwise t
 The plugin reads enrolled bots' configuration, memory, skills, goal files and recent chats. It reads connected sources only within scopes you approved. The agent running a job sees what it reads, under that agent's provider settings. There is no analytics service.
 
 In each bot home it writes `USER.md`, `dreams/`, `goals/`, `proposals/`, read-only automation mirrors in `cron.d/`, and runtime, digests, reports, banks, Ideas and state in `mind/`. The shared `~/.orca-goals/USER-CORE.md` is created once and then belongs to you. It never writes `SOUL.md`, `MEMORY.md`, `memory/`, `skills/`, `AGENTS.md`, `CLAUDE.md` or `bot.json`; it proposes changes instead. Keep bot homes and their backups private, because digests can contain personal information.
+
+Collected chat and source text passes through a credential filter before it is cached or written to a digest. It masks credential-bearing URLs, common API key formats, bearer tokens, labelled secrets and grouped license codes. It is a pattern filter, not a guarantee. Automation prompts, injected context, agent mail and `NO_REPLY` replies are left out of digests. Your own messages stay in, even when they start like a job prompt.
+
+To remove a specific value from generated digests and the cache, use the local `plugin/scripts/scrub-digests.mjs` command. It previews first and applies only with that preview's fingerprint. Chat never triggers a scrub. Rules are kept only as fingerprints keyed to the bot home. See the [plugin README](plugin/README.md#digest-privacy-and-storage) for input format and matching rules. Original transcripts and owner memory files are not changed.
 
 ## Uninstall
 
@@ -258,6 +276,8 @@ Uninstalling without unenrolling leaves the bot jobs and MCP registrations behin
 - Connected sources are checked in scheduled bot turns, not by a cheap headless read or an instant wake. Orca has no bot-scoped headless connector API yet.
 - Orca has no reliable "conversation idle" signal, so delivery uses time windows and daily limits.
 - Action adapters cover GitHub issue comments and labels only.
+- Orca shows a generic exit-code message for quiet skips. A clearer message needs an Orca precheck-result API.
+- Small review follow-ups are tracked in [issue 86](https://github.com/omarshahine/orca-goals/issues/86) and [issue 91](https://github.com/omarshahine/orca-goals/issues/91).
 
 ## Development
 

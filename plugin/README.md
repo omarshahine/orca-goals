@@ -4,9 +4,12 @@ This folder holds the manifest, trusted worker, bot runtime, MCP tools, job temp
 
 Job templates live in `templates/jobs/`: Memory upkeep, Relationships, Ideas, Dream, Study, Skill review, Inbox delivery and Goal check-ins. Enrollment copies the runtime and templates into each bot's `mind/` directory.
 
+Headless scripts live in `scripts/`: `enroll.mjs` previews and applies enrollment, `run-now.mjs` starts a job with the panel's guarded Run now, and `scrub-digests.mjs` removes an exact value from generated digests (see below).
+
 See the [project README](../README.md) for what each job does, install and upgrade steps, settings, privacy and uninstall. See the [design](../docs/design.md) for storage and approval contracts.
 
 From the repository root, run `node --test plugin/test/`, `orca plugin test plugin`, `orca plugin validate plugin` and `orca plugin check plugin`.
+
 ## Digest privacy and storage
 
 Collected source text is redacted locally before it enters the coverage cache or a new digest. The filter covers credential-bearing URLs, common API key formats, bearer tokens, labelled credentials and grouped license codes. It is a pattern filter, not a guarantee that arbitrary prose contains no secrets.
