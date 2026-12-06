@@ -12,7 +12,8 @@ import { reportBase, saveDayReport, pruneUpkeepReports } from '../reports.mjs'
 import { readState, updateState } from '../state.mjs'
 import { finishCoverageState, acknowledgeStudyReads, compactConsumedDigest, pendingCoverageState } from '../coverage.mjs'
 import { studyInputs } from '../study-inputs.mjs'
-import { completionCheck, jobHealth, healthKey, runInputs, retainHealthRuns, pruneClosedGoalHealth } from '../health.mjs'
+import { importDreamDocument } from './reflection.mjs'
+import { artifactSnapshot, completionCheck, jobHealth, healthKey, runInputs, retainHealthRuns, pruneClosedGoalHealth } from '../health.mjs'
 import { researchProgress } from '../research.mjs'
 import { deliveryCommand, linkDecisionGoal, enqueueDecision, enqueueLead, pendingDecisions, prepareDelivery, seedLeadInbox } from '../inbox.mjs'
 
@@ -114,12 +115,19 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       const d = checkDate(date, clock())
       validateDream(md, ownerReflectionLines(home, 'dream', env))
       const body = md.endsWith('\n') ? md : md + '\n'
+      // Archive and import the outgoing dream before replacing it, so its
+      // claims carry over in the structured store (reflection_update).
+      importDreamDocument(home, env, localDate(clock()))
       const previous = readText(resolveWritable(home, 'dreams/alignment/latest.md', env), '') || ''
       const unchanged = previous.replace(/^<!-- orca-goals: copy of [^\n]+ -->\n/, '') === body
       const result = writeReflection(home, 'dream', unchanged ? previous : `<!-- orca-goals: copy of ${d}.md -->\n${body}`, env)
       if (result.unchanged || result.superseded) return { ...result, written: [] }
       writeInHome(home, `dreams/alignment/${d}.md`, readText(resolveWritable(home, 'dreams/alignment/latest.md', env), '').replace(/^<!-- orca-goals: copy of [^\n]+ -->\n/, ''), env)
-      return { ...result, written: [`dreams/alignment/${d}.md`, 'dreams/alignment/latest.md'] }
+      // The published dream is committed; a failed import is retried by the
+      // next dream_write or reflection_update and only reported here.
+      let warning = null
+      try { importDreamDocument(home, env, localDate(clock())) } catch (err) { warning = `Dream written; its reflection store import is deferred: ${String(err.message).slice(0, 300)}` }
+      return { ...result, written: [`dreams/alignment/${d}.md`, 'dreams/alignment/latest.md'], ...(warning ? { warning } : {}) }
     },
   }
 
@@ -170,7 +178,10 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       const reportFacts = facts
       const inputs = facts?.inputs || state.healthRuns?.[inputId]?.inputs || runInputs(state, job)
       const reportId = inputId
-      const verified = status === 'ok' && !unverifiedContext && completionCheck(home, job, goal, no_change, env, reportFacts ?? null, session.relationshipMemoryPrecheck)
+      // A continuation proves its own batch: its required writes are checked
+      // against the artifacts as the previous batch's report left them.
+      const checkFacts = continuation && reportFacts ? { ...reportFacts, status: 'awaiting_report', artifacts: closedHere.artifacts ?? reportFacts.artifacts } : reportFacts
+      const verified = status === 'ok' && !unverifiedContext && completionCheck(home, job, goal, no_change, env, checkFacts ?? null, session.relationshipMemoryPrecheck)
       const ownedCoverage = session.ownedCoverage?.has(coverage_batch) === true
       let ownOutcome
       if (status === 'ok' && coverage_batch && !finishCoverageState(readState(home, env), job, coverage_batch, session.coverageOwner, ownedCoverage).complete) throw new Error('read and consume every selected digest chunk before reporting this coverage batch complete')
@@ -351,7 +362,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       }
 
       session.closedContracts ||= new Map()
-      if (closedRun) session.closedContracts.set(key, closedRun)
+      if (closedRun) session.closedContracts.set(key, { ...closedRun, artifacts: artifactSnapshot(home, job, env) })
       else session.closedContracts.delete(key)
       // A continuation batch authorizes one committed report.
       if (coverage_batch) session.continuationBatches?.delete(`${job}:${coverage_batch}`)

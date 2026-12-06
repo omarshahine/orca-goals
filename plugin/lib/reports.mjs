@@ -90,7 +90,11 @@ function parseSections(body) {
     return m ? { id: m[1], text: piece.slice(m[0].length) } : { id: null, text: piece }
   })
 }
-const joinSections = sections => sections.map(s => s.id ? `<!-- orca-goals run ${s.id} -->\n${s.text}` : s.text).join(REPORT_SECTION_SEPARATOR)
+// A section without a run marker (a report body from a runtime before
+// sections) gets its own marker when it is written back. Unmarked, it would
+// parse as the tail of the section above it, and that run's later rewrite of
+// its own section would drop it.
+const joinSections = sections => sections.map(s => `<!-- orca-goals run ${s.id || randomUUID()} -->\n${s.text}`).join(REPORT_SECTION_SEPARATOR)
 export function reportSections(text) {
   return parseSections(String(text ?? '').replace(/^<!-- orca-goals (?:upkeep|report) sha256:[a-f0-9]{64} -->\n/, '')).map(s => s.text)
 }

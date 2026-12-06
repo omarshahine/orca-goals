@@ -367,7 +367,9 @@ test('reconcile reads Orca\'s listing (precheck object, agentSetup) and makes no
   }
   assert.equal(precheckOf(listed), spec.precheck)
   assert.deepEqual(launchOf(listed), { agent: 'claude', model: 'opus', effort: 'medium', listed: true })
-  assert.deepEqual(reconcileJob({ bot: 'AlphaBot', botId: BOT_ID, automations: [listed], job: 'dream', spec }), [])
+  // No edit; a job with no launch record only gets its record written.
+  assert.deepEqual(reconcileJob({ bot: 'AlphaBot', botId: BOT_ID, automations: [listed], job: 'dream', spec }).map(step => [step.kind, Boolean(step.args)]), [['record-job-launch', false]])
+  assert.deepEqual(reconcileJob({ bot: 'AlphaBot', botId: BOT_ID, automations: [listed], job: 'dream', spec, applied: { agent: 'claude', model: 'opus', effort: 'medium' } }), [])
 })
 
 test('reconcile moves a job pinned to Claude onto a Copilot bot\'s own model, and onto a named one', () => {

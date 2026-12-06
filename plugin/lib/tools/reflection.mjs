@@ -48,7 +48,9 @@ function importMarkdownClaims(markdown, entries, fallbackDate = null) {
     if (!text || Object.values(entries).some(c => canonical(c.text) === canonical(text))) continue
     const id = reflectionHash(canonical(text)).slice(0, 24)
     if (entries[id]) continue
-    const until = fallbackDate ? new Date(Date.parse(fallbackDate) + 14 * 86400000).toISOString().slice(0, 10) : null
+    // A line dated after the dream's publication date expires 14 days after
+    // its own date, never before it (#91).
+    const until = fallbackDate ? new Date(Date.parse(sourceDate > fallbackDate ? sourceDate : fallbackDate) + 14 * 86400000).toISOString().slice(0, 10) : null
     entries[id] = { id, text, date: sourceDate, source: citations[0], speaker: 'unknown (imported Markdown)', kind: 'observation', section, valid_until: until, ...(fallbackDate ? { importedAt: fallbackDate } : {}), supersedes: [], evidence: citations.map(source => ({ date: sourceDate, source, speaker: 'unknown (imported Markdown)' })), history: [], legacyLine: line }
   }
 }
@@ -71,6 +73,37 @@ function render(ledger, target, max) {
     lines.push('')
   }
   return { body: lines.join('\n'), omitted }
+}
+
+function writeReflectionDetail(home, target, ledger, env) {
+  const detail = ['# Reflection evidence', '', `Archive: mind/reflection/archive/${target}/ (immutable complete claims; recent entries below).`, '', ...(ledger.recentArchived || []).map(a => `- ${a.id}: ${a.status} [memory:${a.path}]`), '', ...Object.values(ledger.claims).map(c => `## ${c.id}\n\n${c.text}\n\n- Speaker: ${c.speaker}\n- Kind: ${c.kind}\n- Source: ${c.date} ${c.source}\n- Status: ${c.supersededBy ? `superseded by ${c.supersededBy}` : c.expiredAt ? `expired ${c.expiredAt}` : 'active'}\n\n${(c.history || []).map(h => `- Previously ${h.date}: ${h.text} ${h.source}`).join('\n')}\n${c.evidence.map(e => `- ${e.date} ${e.source} (${e.speaker})`).join('\n')}\n`) ].join('\n')
+  if (readText(join(home, `mind/reflection/${target}.md`), null) !== detail) writeInHome(home, `mind/reflection/${target}.md`, detail, env)
+}
+
+// The complete-Markdown Dream path (dream_write) keeps the structured store
+// too: the published dream is archived and its cited lines are imported, so
+// claims carry over to later structured updates. Before this, a bot that only
+// ever used dream_write (for example one upgraded straight from 1.1.0) had no
+// reflection.dream store, no mind/reflection/dream.md and no dream archive.
+// Imports only add claims; they never render or rewrite the Markdown file.
+export function importDreamDocument(home, env = process.env, today) {
+  const markdown = readText(join(home, reflectionPath('dream')), null)
+  if (markdown === null) return null
+  const importHash = reflectionHash(markdown)
+  let ledger = null
+  updateState(home, s => {
+    if (importHash === s.reflectionImports?.dream && s.reflection?.dream) return s
+    createAtomicExclusiveInHome(home, `mind/reflection/archive/dream-documents/${importHash}.md`, markdown, env)
+    const old = s.reflection?.dream || { rev: 0, created: today, max_chars: 8000, claims: {} }
+    const entries = structuredClone(old.claims)
+    importMarkdownClaims(markdown, entries, /^<!-- orca-goals: copy of (\d{4}-\d{2}-\d{2})\.md -->\r?\n/.exec(markdown)?.[1] || today)
+    const reflectionImports = { ...s.reflectionImports, dream: importHash }
+    if (s.reflection?.dream && isDeepStrictEqual(entries, old.claims)) return { ...s, reflectionImports }
+    ledger = { ...old, claims: entries, rev: old.rev + 1 }
+    return { ...s, reflectionImports, reflection: { ...s.reflection, dream: ledger } }
+  }, env)
+  if (ledger) writeReflectionDetail(home, 'dream', ledger, env)
+  return ledger
 }
 
 export function reflectionTools({ home, env = process.env, clock = () => new Date(), session = {} }) {
@@ -150,8 +183,7 @@ export function reflectionTools({ home, env = process.env, clock = () => new Dat
         ledger.rev++
         return { ...s, reflectionImports, reflection: { ...s.reflection, [target]: ledger } }
       }, env)
-      const detail = ['# Reflection evidence', '', `Archive: mind/reflection/archive/${target}/ (immutable complete claims; recent entries below).`, '', ...(ledger.recentArchived || []).map(a => `- ${a.id}: ${a.status} [memory:${a.path}]`), '', ...Object.values(ledger.claims).map(c => `## ${c.id}\n\n${c.text}\n\n- Speaker: ${c.speaker}\n- Kind: ${c.kind}\n- Source: ${c.date} ${c.source}\n- Status: ${c.supersededBy ? `superseded by ${c.supersededBy}` : c.expiredAt ? `expired ${c.expiredAt}` : 'active'}\n\n${(c.history || []).map(h => `- Previously ${h.date}: ${h.text} ${h.source}`).join('\n')}\n${c.evidence.map(e => `- ${e.date} ${e.source} (${e.speaker})`).join('\n')}\n`) ].join('\n')
-      if (readText(join(home, `mind/reflection/${target}.md`), null) !== detail) writeInHome(home, `mind/reflection/${target}.md`, detail, env)
+      writeReflectionDetail(home, target, ledger, env)
       const rendered = render(ledger, target, ledger.max_chars)
       if (target === 'user') validateUser(rendered.body); else validateDream(rendered.body)
       const result = writeReflection(home, target, rendered.body, env, ledger.rev)
