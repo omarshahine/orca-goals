@@ -96,10 +96,23 @@ Approval gates cover goal setup, pause, stop, completion and retirement; action 
 
 Open the **Background mind on this host** panel from the status bar's **Mind** item or the palette. It shows goals, learning state, pending decisions, the Feed and job health for the selected bots on this host.
 
-- **Run now** buttons start Dream, Study and Skill review. The palette has the same three commands. Other jobs can be started from Orca's own automation Run now.
+- **Run now** buttons start Dream, Study and Skill review. The palette has the same three commands. Other jobs can be started from Orca's own automation Run now. Direct manual Dream, Study, Skill review and Memory upkeep collect fresh digest inputs when their job calls `run_context`.
 - **Pause** and **Resume** stop or restart all of a bot's background jobs.
 - Task details show the schedule, the next run, up to 20 recent runs, health, delivery decisions and goal grants.
 - If a bot's runtime is out of date, the panel says so. Run **orca-goals: Enroll or reconcile bots** to fix it.
+
+For headless use, run these from a checkout of the plugin on the bot's host:
+
+```sh
+node plugin/scripts/enroll.mjs --bot ExampleBot
+node plugin/scripts/enroll.mjs --bot ExampleBot --apply
+node plugin/scripts/run-now.mjs --bot ExampleBot --job dream
+node plugin/scripts/run-now.mjs --bot ExampleBot --job goal-checkin --goal example-goal
+```
+
+Enrollment previews the reconcile plan before `--apply`. Run now uses the panel's forced precheck and refuses an already in-flight job or another preparing plugin request. When history is unavailable on an older build or a history request fails, Run now proceeds with a visible warning that in-flight runs could not be checked. A schedule can still start after that history check; direct Orca automation Run now bypasses this guard.
+
+Quiet scheduled skips retain `quiet_skip` in plugin health and structured run history. Orca currently requires a nonzero precheck exit to skip, and displays its generic “Precheck exited with code 1” message. Removing that message requires an Orca precheck-result API change; exit 0 would incorrectly start the model.
 
 The panel shows only bots on the host where it runs. It cannot follow the bot chat you have open (see [known gaps](#known-gaps)).
 

@@ -312,7 +312,8 @@ for (const manualFirst of [false, true]) test(`overlapping reports use authentic
  for (const file of artifacts) writeFileSync(join(w.home, file), '# Scheduled update B\n')
  const orca = fakeOrca({ automations: [{ id: 'dream-job', name: 'orca-goals: dream', bot: { botId: BOT_ID } }] })
  const runs = [{ id: 'scheduled-run', automationId: 'dream-job', chatSessionId: 'scheduled-session', trigger: 'scheduled', status: 'dispatched', precheckResult: { stdout: JSON.stringify({ precheck: scheduled.precheck }) } }]
- orca.automationRuns = async () => runs
+ let historyReads = 0
+ orca.automationRuns = async () => historyReads++ ? runs : [] // Schedule starts after the plugin guard.
  orca.runAutomation = async () => {
   const run = { id: 'manual-run', automationId: 'dream-job', chatSessionId: 'manual-session', trigger: 'manual', status: 'dispatched' }
   runs.push(run)
@@ -440,7 +441,7 @@ test('a dispatched Run now stays successful if invocation correlation cannot be 
   fsOps.link = () => { throw new Error('Correlation persistence unavailable') }
   return { run }
  }
- orca.automationRuns = async () => [run]
+ orca.automationRuns = async () => dispatches ? [run] : []
  try { assert.equal(await runNow({ ...w, job: 'study', orca }), 'study-job') }
  finally { fsOps.link = link }
  assert.equal(dispatches, 1)

@@ -212,3 +212,14 @@ test('a slow in-flight history remains shared beyond the former cache TTL', asyn
  try {second=requests['mind.overview']({});await new Promise(setImmediate);assert.equal(calls,1)}
  finally {Date.now=realNow;for(const release of releases)release();await Promise.all([first,second])}
 })
+
+for (const unavailable of ['unsupported', 'error']) test(`Run now exposes ${unavailable} history warnings in panel and command results`, async () => {
+ const w = fakeWorld(); mkdirSync(join(w.home, 'mind'), { recursive: true }); writeFileSync(join(w.home, 'mind/VERSION'), 'legacy-runtime')
+ const cli = fakeOrca({ automations: [{ id: 'existing-dream', name: 'orca-goals: dream', bot: { botId: BOT_ID }, enabled: true }] })
+ cli.automationRuns = async () => { if (unavailable === 'unsupported') return null; throw new Error('History unavailable') }
+ const { host, requests, handlers } = fakeHost({ bots: w.bot })
+ activate(host, { cli, env: w.env }); deactivate()
+ const result = await requests['mind.run']({ bot: w.bot, job: 'dream' })
+ assert.equal(result.started, 'existing-dream'); assert.match(result.warnings.join(' '), /in-flight runs could not be checked/)
+ assert.match(await handlers['dream-now'](), /started existing-dream; .*in-flight runs could not be checked/)
+})

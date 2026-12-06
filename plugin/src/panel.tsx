@@ -65,8 +65,8 @@ async function act(key: string, run: () => Promise<string>): Promise<void> {
 
 const runJob = (bot: string, job: 'dream' | 'study' | 'skill-review', label: string) =>
   act(`${bot}:${job}`, async () => {
-    await plugin.request('mind.run', { bot, job }, { timeoutMs: 60000 })
-    return `${label} started for ${bot}. Its files appear here when the run finishes.`
+    const result = await plugin.request('mind.run', { bot, job }, { timeoutMs: 60000 })
+    return `${label} started for ${bot}. Its files appear here when the run finishes.${result.warnings?.length ? ` ${result.warnings.join(' ')}` : ''}`
   })
 
 const pause = (bot: string, paused: boolean) =>
