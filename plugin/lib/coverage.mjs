@@ -9,6 +9,7 @@ import { JOB_PREFIX, localDate } from './paths.mjs'
 import { readState, updateState } from './state.mjs'
 const digest = text => createHash('sha256').update(text).digest('hex')
 export const COVERAGE_LIMITS = { maxSources: 2048, maxBytes: 32 * 1024 * 1024, maxBatches: 16, maxCollections: 4096, maxConsumed: 8192, consumedKeepMs: 90 * 86400000, keepMs: 14 * 86400000 }
+export const CLASSIFIER_VERSION = 1
 const JOBS = new Set(['dream', 'study', 'skill-review', 'memory-upkeep', 'relationships', 'ideas'])
 function jobName(job) { if (!JOBS.has(job)) throw validationError('unknown coverage job'); return job }
 const ranges = chunk => chunk.ranges || [chunk]
@@ -115,7 +116,11 @@ export function maintainCoverage(home, env = process.env, { now = Date.now(), li
 export function archiveSources(home, sessions, env = process.env, job = null, { now = Date.now(), limits = COVERAGE_LIMITS, admit = null } = {}) {
   if (job !== null) jobName(job)
   collectGarbage(home, env)
-  const previous = readState(home, env).coverage || {}
+  let previous = readState(home, env).coverage || {}
+  if (Object.values(previous.sources || {}).some(source => (source.classifierVersion ?? 0) < CLASSIFIER_VERSION)) {
+    scrubCoverage(home, [], env)
+    previous = readState(home, env).coverage || {}
+  }
   const privacy = scrubContext(home, previous.scrubHashes || [], env)
   const entries = {}
   const bodies = new Map()
@@ -144,7 +149,7 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
       const body = JSON.stringify({ text: safeText }) + '\n'
       const archive = digest(JSON.stringify(safeText))
       bodies.set(archive, body)
-      entries[id] = { id, title: typeof session.title === 'string' ? redactHashes(session.title, privacy.rules, false, privacy.fingerprint).slice(0, 240) : null, role: message.role, chat: session.kind === 'legacy-digest' ? null : session.id, reference: session.reference || `chat:${session.id}`, onlyJob, ...(session.sourceSignal ? { sourceSignal: true, signalBotId: session.signalBotId } : {}), capturedFor: job, at: eventAt ?? activityAt ?? archiveAt ?? 0, eventAt, activityAt, archiveAt, timeBasis, order, length: safeText.length, provenance: provenance(message, session), hash: archive, hashEncoding: 'json-string', archive, bytes: Buffer.byteLength(body), retainedAt: now }
+      entries[id] = { id, title: typeof session.title === 'string' ? redactHashes(session.title, privacy.rules, false, privacy.fingerprint).slice(0, 240) : null, role: message.role, chat: session.kind === 'legacy-digest' ? null : session.id, reference: session.reference || `chat:${session.id}`, onlyJob, ...(session.sourceSignal ? { sourceSignal: true, signalBotId: session.signalBotId } : {}), capturedFor: job, at: eventAt ?? activityAt ?? archiveAt ?? 0, eventAt, activityAt, archiveAt, timeBasis, order, length: safeText.length, provenance: provenance(message, session), classifierVersion: CLASSIFIER_VERSION, provenanceExplicit: message.provenanceExplicit ?? Boolean(message.provenance && message.classifierVersion === undefined), hash: archive, hashEncoding: 'json-string', archive, bytes: Buffer.byteLength(body), retainedAt: now }
     }
   }
   const collected = sessions.collected || sessions.map(s => ({ chat: s.id, activity: s.lastActivityAt || s.messages.reduce((at, m) => Math.max(at, m.at || 0), 0), limited: s.limited === true, gapReason: s.gapReason }))
@@ -258,7 +263,10 @@ export function scrubCoverage(home, values = [], env = process.env, { hashes: re
       const mask = text => redactHashes(redact(text, values, true), allHashes, true, currentPrivacy.fingerprint)
       const safe = mask(original)
       const title = redactHashes(redact(metadata.title || '', values, true), allHashes, true, currentPrivacy.fingerprint)
-      sources[id] = { ...metadata, provenance: provenance({ role: metadata.role, text: original, provenance: metadata.provenance }, {}) }
+      const stale = (metadata.classifierVersion ?? 0) < CLASSIFIER_VERSION
+      sources[id] = { ...metadata, classifierVersion: CLASSIFIER_VERSION, provenance: stale
+        ? provenance({ role: metadata.role, text: original, ...(metadata.provenanceExplicit ? { provenance: metadata.provenance } : {}) }, { kind: metadata.provenance === 'legacy-context' ? 'legacy-digest' : undefined, title: metadata.title })
+        : provenance({ role: metadata.role, text: original, provenance: metadata.provenance }, {}) }
       const nextBlob = typeof blob.text === 'string' ? { ...blob, ...(typeof blob.title === 'string' ? { title: mask(blob.title) } : {}), text: safe } : { ...blob, title: mask(blob.title || ''), messages: blob.messages.map(m => typeof m.text === 'string' ? { ...m, text: mask(m.text) } : m) }
       if (JSON.stringify(nextBlob) === JSON.stringify(blob) && title === (metadata.title || '')) continue
       const body = JSON.stringify(nextBlob) + '\n'
@@ -299,7 +307,7 @@ export function cachedSession(home, id, version, sinceMs, env = process.env, job
     const messages = cache.sources.filter(key => !coverage.sources[key]?.onlyJob || coverage.sources[key].onlyJob === job).map(key => {
       const metadata = coverage.sources[key]
       const source = sourceText(home, metadata)
-      return { at: metadata.eventAt, role: metadata.role, text: source.text, provenance: metadata.provenance, onlyJob: metadata.onlyJob, order: metadata.order }
+      return { at: metadata.eventAt, role: metadata.role, text: source.text, provenance: metadata.provenance, classifierVersion: metadata.classifierVersion, provenanceExplicit: metadata.provenanceExplicit, onlyJob: metadata.onlyJob, order: metadata.order }
     }).sort((a, b) => a.order - b.order).filter(m => m.at === null || m.at > sinceMs)
     return { id, title: cache.title, lastActivityAt: cache.activity, limited: cache.limited, messages, transportVersion: version, collectionSince: sinceMs }
   } catch { return null }
