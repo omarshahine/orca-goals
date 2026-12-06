@@ -1,3 +1,4 @@
+import { validationError } from '../validation.mjs'
 import { refreshGoalIdeas } from '../idea-lifecycle.mjs'
 // Goal tools (R12 to R16, R30, F3): goal_search, goal_create, goal_link_item,
 // goal_checkin_schedule, goal_checkin_begin, goal_checkin_save_pending, goal_checkin_advance and
@@ -16,7 +17,7 @@ import { refreshGoalIdeas } from '../idea-lifecycle.mjs'
 // - goal_create, goal_checkin_schedule and goal_close need the owner's own comment
 //   on the goal's Orca item (lib/approval.mjs) and work only in a chat with them.
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, lstatSync, readdirSync } from 'node:fs'
+import { existsSync, lstatSync, opendirSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { ApprovalError, gate, requireChat } from '../approval.mjs'
 import { botAgentOf, appendAtomicInHome, moveExclusiveInHome, createAtomicExclusiveInHome, createExclusiveInHome, ensureDirIn, readJson, readText, removeInHome, writeInHome } from '../files.mjs'
@@ -54,19 +55,19 @@ function tokens(s) {
 }
 
 function text(v, name, max = 20000) {
-  if (typeof v !== 'string' || !v.trim()) throw new Error(`${name} is required`)
-  if (v.length > max) throw new Error(`${name} is too long`)
+  if (typeof v !== 'string' || !v.trim()) throw validationError(`${name} is required`)
+  if (v.length > max) throw validationError(`${name} is too long`)
   return v.trim()
 }
 
 function itemNumber(v) {
   const n = typeof v === 'string' && /^\d+$/.test(v) ? Number(v) : v
-  if (!Number.isInteger(n) || n < 1) throw new Error('item must be the Orca item number (a positive integer)')
+  if (!Number.isInteger(n) || n < 1) throw validationError('item must be the Orca item number (a positive integer)')
   return n
 }
 
 function checkSlug(slug) {
-  if (typeof slug !== 'string' || !SLUG.test(slug)) throw new Error('slug must be kebab-case, like learn-swift-concurrency')
+  if (typeof slug !== 'string' || !SLUG.test(slug)) throw validationError('slug must be kebab-case, like learn-swift-concurrency')
   return slug
 }
 
@@ -226,8 +227,26 @@ function activeGoal(home, slug, env) {
 function checkinEvents(home, slug, state, warnings) {
   const dir = join(home, 'goals', slug, 'hidden_files/checkins')
   const events = new Map()
-  for (const file of readdirSync(dir)) {
+  const index = goalRecord(state, slug)?.checkinReceiptIndex
+  const cursor = goalRecord(state, slug)?.checkinReceiptAuditCursor || 0
+  const selected = Array.isArray(index) ? [...index.slice(-500), ...index.slice(cursor, cursor + 500)] : null
+  const files = new Set(selected ? selected.map(id => `${id}.json`) : readdirSync(dir))
+  // Recheck known damaged receipts even after the bounded cursor moves on.
+  // A repair or owner move-aside clears the warning on the next recovery.
+  for (const warning of goalRecord(state, slug)?.checkinRecoveryWarnings || []) {
+    const damaged = /^Damaged check-in receipt: ([A-Za-z0-9_-]{1,80}\.json)$/.exec(warning)
+    if (damaged) files.add(damaged[1])
+  }
+  if (Array.isArray(index)) {
+    // Audit a bounded directory page too, retaining stray/damaged-receipt warnings
+    // in small homes without parsing the entire historical journal each time.
+    const page = opendirSync(dir)
+    try { for (let n = 0; n < 500; n++) { const entry = page.readSync(); if (!entry) break; files.add(entry.name) } }
+    finally { page.closeSync() }
+  }
+  for (const file of files) {
     if (!/^[A-Za-z0-9_-]{1,80}\.json$/.test(file)) continue
+    if (!existsSync(join(dir, file))) continue // Preserve owner removal/move-aside of historical receipts.
     const event = readJson(join(dir, file), null)
     if (!event || `${event.id}.json` !== file || !Array.isArray(event.inputs) || !event.inputs.every(id => typeof id === 'string') || !['advanced', 'blocked'].includes(event.result?.status) || !Number.isSafeInteger(event.result?.revision)) { warnings.add(`Damaged check-in receipt: ${file}`); continue }
     events.set(event.id, event)
@@ -261,18 +280,22 @@ export function recoverCheckin(home, slug, env) {
     // An existing claim is never replayed: an absent line may be an owner deletion.
     if (!(readText(join(home, rel), '') || '').includes(marker)) warnings.add(`Run ${commit.id}: note retained only in ${receipt}; notes.md left unchanged`)
   }
+  let receiptIndex
   const stamp = /^<!-- orca-goals state version \d+ -->\n/
   publish(home, `goals/${slug}/hidden_files/log.md`, state => {
     const before = (readText(join(home, 'goals', slug, 'hidden_files/log.md'), '# Check-in log\n\n') || '').replace(stamp, '')
     const lines = before.split('\n').filter(line => !/<!-- checkin:[A-Za-z0-9_-]+ -->/.test(line))
-    for (const event of checkinEvents(home, slug, state, warnings)) lines.push(`- ${event.at} ${event.result.status}: ${event.result.status === 'blocked' ? `${event.reason} Next: ${event.nextStep}` : `${event.result.checkpoint} (inputs: ${event.inputs.length})`} <!-- checkin:${event.id} -->`.replace(/[\r\n]+/g, ' '))
+    const events = checkinEvents(home, slug, state, warnings)
+    const previous = goalRecord(state, slug)?.checkinReceiptIndex
+    receiptIndex = [...new Set([...(Array.isArray(previous) ? previous : []), ...events.map(event => event.id)])]
+    for (const event of events) lines.push(`- ${event.at} ${event.result.status}: ${event.result.status === 'blocked' ? `${event.reason} Next: ${event.nextStep}` : `${event.result.checkpoint} (inputs: ${event.inputs.length})`} <!-- checkin:${event.id} -->`.replace(/[\r\n]+/g, ' '))
     return (lines.length > 520 ? [lines[0], '', ...lines.slice(-500)] : lines).join('\n')
   }, env)
   publishGoalStatus(home, slug, env)
   updateState(home, s => {
     const r = goalRecord(s, slug)
     if (r?.checkinCommit?.id !== commit.id) return s
-    let next = withGoal(s, slug, { ...r, checkinRecoveryWarnings: [...warnings].slice(0, 10), checkinCommit: { ...r.checkinCommit, complete: true } })
+    let next = withGoal(s, slug, { ...r, checkinReceiptIndex: receiptIndex, checkinReceiptAuditCursor: ((r.checkinReceiptAuditCursor || 0) + 500) % Math.max(1, receiptIndex.length), checkinRecoveryWarnings: [...warnings].slice(0, 10), checkinCommit: { ...r.checkinCommit, complete: true } })
     if (warnings.size && r.status !== 'closed') next = { ...next, health: { ...next.health, [`goal-checkin ${slug}`]: { ...next.health?.[`goal-checkin ${slug}`], started: next.health?.[`goal-checkin ${slug}`]?.started ?? Date.now(), status: 'source_failure', reason: [...warnings].join('; ') } } }
     return next
   }, env)
@@ -398,7 +421,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       await requireChat(home, env, { orca: cli(), bot })
       const t = text(title, 'title', 200)
       const s = checkSlug(slug ?? slugify(t))
-      if (!GOAL_KINDS.includes(kind)) throw new Error(`kind must be one of ${GOAL_KINDS.join(', ')}`)
+      if (!GOAL_KINDS.includes(kind)) throw validationError(`kind must be one of ${GOAL_KINDS.join(', ')}`)
       const o = text(outcome, 'outcome', 4000)
       const search = session.lastSearch
       if (!search) throw new Error('call goal_search first: a goal is created only after searching the existing ones')
@@ -664,11 +687,11 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       required: ['slug', 'status'],
     },
     handler: ({ slug, status, checkpoint, inputs, current_state, note, reason, next_step, expected_revision, run_id, no_change = false }) => {
-      if (typeof no_change !== 'boolean') throw new Error('no_change must be boolean')
+      if (typeof no_change !== 'boolean') throw validationError('no_change must be boolean')
       const g = activeGoal(home, slug, env)
       recoverCheckin(home, g.slug, env)
       const bound = run_id === undefined ? bindCheckin(activeGoal(home, slug, env)) : { revision: expected_revision, run_id }
-      if (run_id !== undefined && expected_revision === undefined) throw new Error('run_id requires expected_revision')
+      if (run_id !== undefined && expected_revision === undefined) throw validationError('run_id requires expected_revision')
       const revision = expected_revision ?? bound.revision
       const id = run_id ?? bound.run_id
       const stale = message => {
@@ -676,9 +699,9 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
         if (run_id === undefined) session.checkins.delete(g.slug)
         throw new Error(message)
       }
-      if (!Number.isSafeInteger(revision) || revision < 0) throw new Error('expected_revision must be a nonnegative integer')
-      if (typeof id !== 'string' || !/^[a-f0-9-]{1,80}$/.test(id)) throw new Error('invalid run_id')
-      if (!['advanced', 'blocked'].includes(status)) throw new Error('status must be advanced or blocked')
+      if (!Number.isSafeInteger(revision) || revision < 0) throw validationError('expected_revision must be a nonnegative integer')
+      if (typeof id !== 'string' || !/^[a-f0-9-]{1,80}$/.test(id)) throw validationError('invalid run_id')
+      if (!['advanced', 'blocked'].includes(status)) throw validationError('status must be advanced or blocked')
       const cp = status === 'advanced' ? text(checkpoint, 'checkpoint', 2000) : null
       const cs = status === 'advanced' && typeof current_state === 'string' && current_state.trim() ? text(current_state, 'current_state', 20000) : null
       const ids = status === 'advanced' && Array.isArray(inputs) ? [...new Set(inputs.map(x => text(x, 'input id', 500)))] : []
@@ -736,6 +759,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
           next.quietCadences = 0
           next.retirementEpoch = (rec.retirementEpoch || 0) + 1
         }
+        if (Array.isArray(rec.checkinReceiptIndex)) next.checkinReceiptIndex = [...rec.checkinReceiptIndex.filter(previous => previous !== id), id]
         next.checkinCommit = { id, signature, inputs: ids, note: memo, reason: why, nextStep, at: now.toISOString(), date: localDate(now), result, complete: false }
         return withGoal(st, g.slug, next)
       }, env, { ...stateHooks, beforeCommit: attempt => {
@@ -783,15 +807,17 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       )
       publishGoalStatus(home, g.slug, env)
     } else updateState(home, pruneClosedGoalHealth, env)
+    const related = { ...refreshGoalIdeas(home, env, clock()), ...hierarchyView(readState(home, env), g.slug) }
     const cleanup = await removeGoalAutomations({ home, slug: g.slug, item: g.item, orca: cli() })
-    if (!cleanup.error) updateState(home, st => {
+    let cleanupWarning
+    try { if (!cleanup.error) updateState(home, st => {
       const inbox = { ...st.inbox }
       for (const [id, entry] of Object.entries(inbox)) {
         if (entry.status === 'confirmed' && entry.source?.kind === 'retirement' && entry.source.slug === g.slug) inbox[id] = { ...entry, cleanup, cleanupError: null }
       }
       return { ...st, inbox }
-    }, env)
-    return { slug: g.slug, status: 'closed', ...refreshGoalIdeas(home, env, clock()), ...hierarchyView(readState(home, env), g.slug), ...cleanup }
+    }, env) } catch { cleanupWarning = 'Automation cleanup succeeded, but retirement receipt reconciliation could not be saved. Retry goal_close to reconcile the receipt; the recorded cleanup warning remains.' }
+    return { slug: g.slug, status: 'closed', ...related, ...cleanup, ...(cleanupWarning ? { cleanup_warning: cleanupWarning } : {}) }
   }
 
   const goal_close = {

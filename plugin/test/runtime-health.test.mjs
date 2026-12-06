@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { readFileSync, mkdirSync, writeFileSync } from 'node:fs'
+import { readFileSync, mkdirSync, writeFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { reconcileRuntime, runtimeStamp } from '../lib/enroll.mjs'
 import { runPrecheck } from '../lib/precheck.mjs'
 import { readState, updateState } from '../lib/state.mjs'
-import { jobHealth, recordPrecheck, trackedPrecheck } from '../lib/health.mjs'
+import { jobHealth, recordPrecheck, trackedPrecheck, runCorrelationPath } from '../lib/health.mjs'
 import { dreamTools } from '../lib/tools/dream.mjs'
 import { BOT_ID, fakeWorld, fakeOrca } from './helpers.mjs'
 import { HOST, fsOps } from '../lib/platform.mjs'
@@ -280,4 +280,197 @@ test('the precheck watchdog records timeout and exits without waiting for a hung
   assert.equal(output.reason, 'timeout')
   assert.equal(output.precheck.status, 'timeout')
   assert.equal(readState(w.home, w.env).health.dream.status, 'timeout')
+})
+
+
+test('a successful read of another input cannot clear an unresolved read failure', async () => {
+ const w = fakeWorld()
+ const session = {}
+ const tools = Object.fromEntries(allTools({ ...w, session }).map(t => [t.name, t.handler]))
+ assert.throws(() => tools.digest_read({ job: 'study' }))
+ assert.equal(session.toolErrors, 1)
+ await runPrecheck({ ...w, job: 'dream', orca: fakeOrca(), force: true })
+ tools.digest_read({ job: 'dream' })
+ assert.equal(session.toolErrors, 1)
+ await runPrecheck({ ...w, job: 'study', orca: fakeOrca(), force: true })
+ tools.digest_read({ job: 'study' })
+ assert.equal(session.toolErrors, 0)
+ assert.throws(() => tools.digest_read({ job: 'study', batch: 'unavailable-batch' }))
+ tools.run_report({ job: 'study', status: 'blocked', summary: 'Another input is still unavailable' })
+ assert.equal(session.toolErrors, 0)
+ assert.equal(session.toolRetries, 0)
+})
+
+
+for (const manualFirst of [false, true]) test(`overlapping reports use authenticated invocation snapshots (manual first: ${manualFirst})`, async () => {
+ const { runNow } = await import('../lib/enroll.mjs')
+ const w = fakeWorld()
+ mkdirSync(join(w.home, 'dreams/alignment'), { recursive: true })
+ const artifacts = ['dreams/alignment/latest.md', 'USER.md']
+ for (const file of artifacts) writeFileSync(join(w.home, file), '# Baseline A\n')
+ const scheduled = await trackedPrecheck({ ...w, job: 'dream' }, async () => ({ run: true, reason: 'scheduled' }))
+ for (const file of artifacts) writeFileSync(join(w.home, file), '# Scheduled update B\n')
+ const orca = fakeOrca({ automations: [{ id: 'dream-job', name: 'orca-goals: dream', bot: { botId: BOT_ID } }] })
+ const runs = [{ id: 'scheduled-run', automationId: 'dream-job', chatSessionId: 'scheduled-session', trigger: 'scheduled', status: 'dispatched', precheckResult: { stdout: JSON.stringify({ precheck: scheduled.precheck }) } }]
+ orca.automationRuns = async () => runs
+ orca.runAutomation = async () => {
+  const run = { id: 'manual-run', automationId: 'dream-job', chatSessionId: 'manual-session', trigger: 'manual', status: 'dispatched' }
+  runs.push(run)
+  return { run }
+ }
+ await runNow({ ...w, job: 'dream', orca })
+ const manual = readState(w.home, w.env).health.dream
+ const make = id => Object.fromEntries(allTools({ ...w, orca, env: { ...w.env, ORCA_AGENT_SESSION_ID: id } }).map(t => [t.name, t.handler]))
+ const a = make('scheduled-session'); const b = make('manual-session')
+ assert.equal((await a.run_context({ job: 'dream' })).precheck_id, scheduled.precheck.id)
+ assert.equal((await b.run_context({ job: 'dream' })).precheck_id, manual.id)
+ assert.throws(() => b.run_report({ job: 'dream', status: 'ok', summary: 'Manual has not changed its baseline' }), /required writes/)
+ const scheduledReport = () => a.run_report({ job: 'dream', status: 'ok', summary: 'Scheduled wrote B' })
+ const manualReport = () => b.run_report({ job: 'dream', status: 'ok', summary: 'Manual checked B', no_change: true })
+ if (manualFirst) { assert.equal(manualReport().status, 'no_change'); assert.equal(scheduledReport().status, 'ok') }
+ else { assert.equal(scheduledReport().status, 'ok'); assert.equal(readState(w.home, w.env).health.dream.id, manual.id); assert.equal(manualReport().status, 'no_change') }
+ assert.equal(readState(w.home, w.env).health.dream.id, manual.id)
+ assert.equal(readState(w.home, w.env).healthRuns[scheduled.precheck.id].status, 'ok')
+ assert.equal(readState(w.home, w.env).health.dream.status, 'no_change')
+ const later = await trackedPrecheck({ ...w, job: 'dream' }, async () => ({ run: true }))
+ assert.equal(manualReport().status, 'unverified', 'a later report in the old session must not borrow the new run')
+ assert.equal(readState(w.home, w.env).health.dream.id, later.precheck.id)
+ assert.equal(readState(w.home, w.env).health.dream.status, 'awaiting_report')
+})
+
+test('unmatched invocation context cannot borrow a forced shared snapshot', async () => {
+ const w = fakeWorld()
+ const precheck = await trackedPrecheck({ ...w, job: 'study', force: true }, async () => ({ run: true }))
+ const orca = fakeOrca({ automations: [{ id: 'study-job', name: 'orca-goals: study', bot: { botId: BOT_ID } }] })
+ orca.automationRuns = async () => [{ id: 'other-run', automationId: 'study-job', chatSessionId: 'another-session', status: 'dispatched', trigger: 'manual' }]
+ const tools = Object.fromEntries(allTools({ ...w, orca, env: { ...w.env, ORCA_AGENT_SESSION_ID: 'unmatched-session' } }).map(t => [t.name, t.handler]))
+ const context = await tools.run_context({ job: 'study' })
+ assert.match(context.warning, /No matching live/)
+ assert.equal(context.precheck_id, undefined)
+ const result = tools.run_report({ job: 'study', status: 'ok', no_change: true, summary: context.warning })
+ assert.equal(result.status, 'unverified')
+ assert.equal(readState(w.home, w.env).health.study.id, precheck.precheck.id)
+ assert.equal(readState(w.home, w.env).health.study.status, 'unverified')
+})
+
+
+test('legacy reporting ignores abandoned baselines from earlier attempts', async () => {
+ const w = fakeWorld()
+ mkdirSync(join(w.home, 'goals'), { recursive: true })
+ writeFileSync(join(w.home, 'goals/STUDYING.md'), '# First baseline\n')
+ await trackedPrecheck({ ...w, job: 'study' }, async () => ({ run: true }))
+ writeFileSync(join(w.home, 'goals/STUDYING.md'), '# Second baseline\n')
+ const current = await trackedPrecheck({ ...w, job: 'study', force: true }, async () => ({ run: true }))
+ const tools = Object.fromEntries(allTools(w).map(t => [t.name, t.handler]))
+ assert.notEqual(tools.run_report({ job: 'study', status: 'ok', summary: 'Completed the latest legacy attempt', no_change: true }).status, 'unverified')
+ assert.equal(readState(w.home, w.env).health.study.status, 'no_change')
+ assert.equal(readState(w.home, w.env).health.study.id, current.precheck.id)
+})
+
+
+test('a direct manual invocation prepares one fresh baseline after dispatch visibility catches up', async () => {
+ const w = fakeWorld()
+ const scheduled = await trackedPrecheck({ ...w, job: 'study' }, async () => ({ run: true }))
+ const orca = fakeOrca({ automations: [{ id: 'study-job', name: 'orca-goals: study', bot: { botId: BOT_ID } }] })
+ let reads = 0
+ orca.automationRuns = async () => ++reads < 2 ? [] : [{ id: 'direct-run', automationId: 'study-job', chatSessionId: 'direct-session', status: 'dispatched', trigger: 'manual' }]
+ const tools = Object.fromEntries(allTools({ ...w, orca, env: { ...w.env, ORCA_AGENT_SESSION_ID: 'direct-session' } }).map(t => [t.name, t.handler]))
+ const first = await tools.run_context({ job: 'study' })
+ assert.equal(reads, 2)
+ assert.ok(first.precheck_id)
+ assert.notEqual(first.precheck_id, scheduled.precheck.id)
+ assert.deepEqual(await tools.run_context({ job: 'study' }), first)
+ assert.equal(readState(w.home, w.env).health.study.id, scheduled.precheck.id)
+ assert.equal(readState(w.home, w.env).healthRuns[first.precheck_id].automationRun, 'direct-run')
+})
+
+
+test('an evicted invocation binding never falls back to the latest shared snapshot', async () => {
+ const w = fakeWorld()
+ const first = await trackedPrecheck({ ...w, job: 'study' }, async () => ({ run: true }))
+ const orca = fakeOrca({ automations: [{ id: 'study-job', name: 'orca-goals: study', bot: { botId: BOT_ID } }] })
+ orca.automationRuns = async () => [{ id: 'scheduled-run', automationId: 'study-job', chatSessionId: 'scheduled-session', status: 'dispatched', trigger: 'scheduled', precheckResult: { stdout: JSON.stringify({ precheck: first.precheck }) } }]
+ const tools = Object.fromEntries(allTools({ ...w, orca, env: { ...w.env, ORCA_AGENT_SESSION_ID: 'scheduled-session' } }).map(t => [t.name, t.handler]))
+ await tools.run_context({ job: 'study' })
+ const current = await trackedPrecheck({ ...w, job: 'study' }, async () => ({ run: true }))
+ updateState(w.home, st => { const runs = { ...st.healthRuns }; delete runs[first.precheck.id]; return { ...st, healthRuns: runs } }, w.env)
+ assert.equal(tools.run_report({ job: 'study', status: 'ok', no_change: true, summary: 'Evicted baseline is unavailable' }).status, 'unverified')
+ assert.equal(readState(w.home, w.env).health.study.id, current.precheck.id)
+ assert.equal(readState(w.home, w.env).health.study.status, 'awaiting_report')
+})
+
+
+test('a legacy report cannot overwrite a precheck that starts while its report file is published', async () => {
+ const { artifactSnapshot } = await import('../lib/health.mjs')
+ const w = fakeWorld()
+ mkdirSync(join(w.home, 'goals'), { recursive: true })
+ writeFileSync(join(w.home, 'goals/STUDYING.md'), '# Baseline\n')
+ const first = await trackedPrecheck({ ...w, job: 'study' }, async () => ({ run: true }))
+ writeFileSync(join(w.home, 'goals/STUDYING.md'), '# Updated artifact\n')
+ const tools = Object.fromEntries(allTools(w).map(t => [t.name, t.handler]))
+ const rename = fsOps.rename
+ let injected = false
+ fsOps.rename = (from, to) => {
+  if (!injected && String(to).replaceAll('\\', '/').includes('/mind/reports/')) {
+   injected = true
+   recordPrecheck(w.home, 'study', null, { id: 'racing-precheck', started: Date.now(), status: 'awaiting_report', artifacts: artifactSnapshot(w.home, 'study', w.env) }, w.env)
+  }
+  return rename(from, to)
+ }
+ let result
+ try { result = tools.run_report({ job: 'study', status: 'ok', summary: 'Published the first run report' }) }
+ finally { fsOps.rename = rename }
+ assert.equal(injected, true)
+ assert.equal(result.status, 'ok')
+ assert.equal(readState(w.home, w.env).health.study.id, 'racing-precheck')
+ assert.equal(readState(w.home, w.env).health.study.status, 'awaiting_report')
+ assert.equal(readState(w.home, w.env).healthRuns[first.precheck.id].status, 'ok')
+})
+
+
+test('a dispatched Run now stays successful if invocation correlation cannot be persisted', async () => {
+ const { runNow } = await import('../lib/enroll.mjs')
+ const w = fakeWorld()
+ const orca = fakeOrca({ automations: [{ id: 'study-job', name: 'orca-goals: study', bot: { botId: BOT_ID } }] })
+ const run = { id: 'dispatched-run', automationId: 'study-job', chatSessionId: 'manual-session', status: 'dispatched', trigger: 'manual' }
+ let dispatches = 0
+ const link = fsOps.link
+ orca.runAutomation = async () => {
+  dispatches++
+  fsOps.link = () => { throw new Error('Correlation persistence unavailable') }
+  return { run }
+ }
+ orca.automationRuns = async () => [run]
+ try { assert.equal(await runNow({ ...w, job: 'study', orca }), 'study-job') }
+ finally { fsOps.link = link }
+ assert.equal(dispatches, 1)
+ const initial = readState(w.home, w.env).health.study.id
+ const tools = Object.fromEntries(allTools({ ...w, orca, env: { ...w.env, ORCA_AGENT_SESSION_ID: 'manual-session' } }).map(t => [t.name, t.handler]))
+ assert.ok(existsSync(join(w.home, runCorrelationPath(run.id))))
+ const context = await tools.run_context({ job: 'study' })
+ assert.ok(context.precheck_id)
+ assert.equal(context.precheck_id, initial)
+ assert.equal(existsSync(join(w.home, runCorrelationPath(run.id))), false)
+ await tools.run_report({ job: 'study', status: 'ok', summary: 'No changes needed', no_change: true })
+ assert.equal(readState(w.home, w.env).health.study.id, initial)
+ assert.equal(readState(w.home, w.env).health.study.status, 'no_change')
+ assert.equal(dispatches, 1)
+})
+
+
+test('Run now exposes a successful dispatch when both correlation writes fail', async () => {
+ const { runNow } = await import('../lib/enroll.mjs')
+ const w = fakeWorld()
+ const orca = fakeOrca({ automations: [{ id: 'study-job', name: 'orca-goals: study', bot: { botId: BOT_ID } }] })
+ const { link, rename } = fsOps
+ let dispatches = 0
+ orca.runAutomation = async () => {
+  dispatches++
+  fsOps.link = fsOps.rename = () => { throw new Error('Storage unavailable') }
+  return { run: { id: 'dispatched-run' } }
+ }
+ try {
+  await assert.rejects(runNow({ ...w, job: 'study', orca }), /run started, but its report correlation could not be saved/)
+ } finally { fsOps.link = link; fsOps.rename = rename }
+ assert.equal(dispatches, 1)
 })

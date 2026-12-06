@@ -1,4 +1,5 @@
 import { isLiveRun } from '../run-status.mjs'
+import { validationError } from '../validation.mjs'
 import { defaultOrca, gate } from '../approval.mjs'
 import { signalScopes, signalStatus, configureSignals, collectSignals, SIGNAL_JOBS, signalWarning } from '../source-signals.mjs'
 import { readState, updateState } from '../state.mjs'
@@ -25,8 +26,9 @@ async function jobInvocation(cli,env,home,job,precheck) {
 export function sourceSignalTools({ bot, home, session = {}, env = process.env, clock = () => new Date(), orca = null }) {
  return [
   { name: 'source_signal_collect', description: 'In a real bot turn, collect owner-selected read scopes for one Memory upkeep, Relationships or Ideas job before digest_read. Uses supported bot connectors, never a fabricated chat identity. At most one bounded collection phase per job run; it prepares a fresh job digest after collection. No account connection or action scope is granted. Prechecks never call this tool. Missing caller identity or unavailable run history skips only app collection with a recovery warning; continue local work and report the gap.', inputSchema: { type: 'object', properties: { job: { type: 'string', enum: SIGNAL_JOBS } }, required: ['job'] }, handler: async ({job}) => {
-   if (!SIGNAL_JOBS.includes(job)) throw new Error('unsupported source consumer')
-   let start = readState(home,env), c = start.sourceSignals, precheck = start.health?.[job], precheckId = precheck?.id || null
+   if (!SIGNAL_JOBS.includes(job)) throw validationError('unsupported source consumer')
+   const contractId = session.reportContracts?.get(job)
+   let start = readState(home,env), c = start.sourceSignals, precheck = start.healthRuns?.[contractId] || start.health?.[job], precheckId = precheck?.id || null
    if (session.sourceSignalResult && session.sourceSignalResult.revision === c?.revision && session.sourceSignalResult.precheckId === precheckId) {
     if (session.sourceSignalResult.job !== job) throw new Error('source collection already belongs to another job in this session')
     return session.sourceSignalResult.result
@@ -39,7 +41,14 @@ export function sourceSignalTools({ bot, home, session = {}, env = process.env, 
    if (c?.enabled && !due && !env.ORCA_AGENT_SESSION_ID) return {skipped:true,reads:0,warning:signalWarning(start)}
    const invocation=c?.enabled ? await jobInvocation(cli,env,home,job,precheck) : null
    if (invocation?.gap) {
-    updateState(home,s=>s.sourceSignals?.enabled && s.sourceSignals.revision===c.revision && s.health?.[job]?.status==='awaiting_report' && s.health?.[job]?.metrics?.sourceSignalDue && (s.health?.[job]?.id || null)===precheckId ? {...s,sourceSignals:{...s.sourceSignals,deferred:{...s.sourceSignals.deferred,[job]:{precheckId,revision:c.revision,at:clock().getTime(),reason:invocation.gap}}}}:s,env)
+    updateState(home,s=>{
+     if (!s.sourceSignals?.enabled || s.sourceSignals.revision !== c.revision) return s
+     const facts = contractId ? s.healthRuns?.[contractId] : s.health?.[job]
+     if (facts?.status !== 'awaiting_report' || !facts.metrics?.sourceSignalDue || facts.id !== precheckId) return s
+     const deferred={precheckId,revision:c.revision,at:clock().getTime(),reason:invocation.gap}
+     if (contractId && s.healthRuns?.[contractId] && s.health?.[job]?.id !== contractId) return {...s,healthRuns:{...s.healthRuns,[contractId]:{...s.healthRuns[contractId],sourceSignalDeferred:deferred}}}
+     return (s.health?.[job]?.id || null)===precheckId ? {...s,sourceSignals:{...s.sourceSignals,deferred:{...s.sourceSignals.deferred,[job]:deferred}}}:s
+    },env)
     const batch=writeCoverageDigest(home,job,clock().getTime()-2*86400000,{sessions:[],now:clock(),env,name:job,source:'local-only; connected collection skipped'}).coverage
     const response={skipped:true,reads:0,batch,warning:invocation.gap}
     session.sourceSignalResult={job,revision:c.revision,precheckId,result:response}
@@ -54,7 +63,12 @@ export function sourceSignalTools({ bot, home, session = {}, env = process.env, 
    }
    if (c?.enabled && precheck?.status==='awaiting_report' && precheck.metrics?.sourceSignalDue && !invocation) throw new Error('source polling completion requires this job’s matching live automation session and precheck; retry when run history is available')
    const result = await collectSignals({ home,env,bot,orca:cli,now:clock(),force:true })
-   if (!result.off && !result.busy && invocation && (invocation.trigger!=='manual' || precheck?.metrics?.force===true)) updateState(home,s => s.sourceSignals?.enabled && s.sourceSignals.revision === c?.revision && (s.health?.[job]?.id || null) === precheckId ? { ...s,sourceSignals:{...s.sourceSignals,deferred:{...s.sourceSignals.deferred,[job]:null},checked:{...s.sourceSignals.checked,[job]:{at:precheck?.metrics?.sourceSignalCheckAt ?? clock().getTime(),revision:c.revision,precheckId}}}} : s,env)
+   if (!result.off && !result.busy && invocation && (invocation.trigger!=='manual' || precheck?.metrics?.force===true)) updateState(home,s => {
+    if (!s.sourceSignals?.enabled || s.sourceSignals.revision !== c?.revision) return s
+    const checked = {at:precheck?.metrics?.sourceSignalCheckAt ?? clock().getTime(),revision:c.revision,precheckId}
+    if (contractId && s.healthRuns?.[contractId] && s.health?.[job]?.id !== contractId) return {...s,healthRuns:{...s.healthRuns,[contractId]:{...s.healthRuns[contractId],sourceSignalChecked:checked,sourceSignalDeferred:null}}}
+    return (s.health?.[job]?.id || null) === precheckId ? {...s,sourceSignals:{...s.sourceSignals,deferred:{...s.sourceSignals.deferred,[job]:null},checked:{...s.sourceSignals.checked,[job]:checked}}} : s
+   },env)
    let batch = null
    if (!result.off && !result.busy) batch = writeCoverageDigest(home,job,clock().getTime()-2*86400000,{sessions:[],now:clock(),env,name:job,source:'approved-source'}).coverage
    else { try { batch = coverageBatch(home,job,null,env).id } catch {} }
@@ -64,7 +78,7 @@ export function sourceSignalTools({ bot, home, session = {}, env = process.env, 
   } },
   { name: 'source_signal_status', description: 'Read this bot’s owner-approved polling scopes and bounded collection progress. Off by default; no credentials or full source text returned.', inputSchema: { type: 'object', properties: {} }, handler: () => signalStatus(home,env) },
   { name: 'source_signal_control', description: 'Select up to five exact read scopes for connected-source polling into Memory upkeep, Relationships and Ideas. Off by default. Every change requires the owner’s bound item question or typed fallback. No account connection or action permission is granted. Disabling or removing scopes removes their unread evidence; unchanged scopes retain queued input; existing owner artifacts remain.', inputSchema: { type: 'object', properties: { item: { type: 'integer' }, enabled: { type: 'boolean' }, scopes: { type: 'array', items: { type: 'object', properties: { service: { type: 'string' }, resource: { type: 'string' }, account: { type: ['string','null'] } }, required: ['service','resource'] } } }, required: ['item','enabled','scopes'] }, handler: async ({ item, enabled, scopes }) => {
-   if (typeof enabled !== 'boolean') throw new Error('enabled must be boolean')
+   if (typeof enabled !== 'boolean') throw validationError('enabled must be boolean')
    if (!readText(join(home,'mind/VERSION'),null)) throw new Error('bot is not enrolled')
    scopes = signalScopes(scopes)
    if (enabled && !scopes.length) throw new Error('select at least one exact read scope')

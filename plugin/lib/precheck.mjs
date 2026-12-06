@@ -109,7 +109,7 @@ export async function runPrecheck(opts) {
   })
 }
 
-async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Date(), env = process.env, force = false, clock = Date.now, backfill = null, onProgress = null, answerBudgetMs = 15000 }) {
+async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Date(), env = process.env, force = false, detached = false, clock = Date.now, backfill = null, onProgress = null, answerBudgetMs = 15000 }) {
   const started = clock()
   const botId = botIdOf(home)
   if (!botId) throw new Error('bot.json has no id')
@@ -204,7 +204,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
     return force || backfill || !probe || probe.inputHash !== g.inputHash || probe.notesHash !== g.notesHash || !Object.values(probe.chains || {}).some(chain => chain.nextCursor != null)
   }) : []
   if (study) updateState(home, s => ({ ...s, research: { schema: 1, records: {}, ...s.research, expectedDay: s.research?.enabled === false ? null : (research.length || Object.keys(s.research?.records || {}).length) ? localDate(now) : null } }), env)
-  const dueBlocked = study?.due && state.studyDueChecked?.blocked && state.studyDueChecked.goalFingerprint === study.fingerprint && state.studyDueChecked.fingerprint === study.dueFingerprint
+  const dueBlocked = study?.due && [state.studyDueChecked, ...Object.values(state.healthRuns || {}).map(run => run.inputProgress?.studyDueChecked)].some(checked => checked?.blocked && checked.goalFingerprint === study.fingerprint && checked.fingerprint === study.dueFingerprint)
   const changedGoals = !dueBlocked && study?.goals.length && study.fingerprint !== state.jobInputs?.study
   const dueLeads = study ? Object.values(state.leads || {}).filter(l => l.status === 'open' && (!l.snoozeUntil || l.snoozeUntil <= now.getTime())).map(l => [l.id, l.statement, l.snoozeUntil || null, l.evidence, l.confidence, l.kind, l.confirmIf, l.rejectIf]).sort(([a], [b]) => String(a).localeCompare(String(b))) : []
   const leadFingerprint = dueLeads.length ? createHash('sha256').update(JSON.stringify(dueLeads)).digest('hex') : null
@@ -258,7 +258,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   const legacyRecovery = recoveries.find(g => g.reference === `digest:backfill-${job}`)
   const legacyText = bf?.text || (legacyRecovery ? readText(join(home, backfillRel(job)), null) : null)
   if ((bf && !state.coverage?.jobs?.[job] || legacyRecovery) && legacyText) available.push({ id: `legacy-backfill-${job}`, kind: 'legacy-digest', reference: `digest:backfill-${job}`, onlyJob: job, title: 'Legacy pending backfill (unverified provenance)', archiveTime: bf?.at || now.getTime(), limited: true, messages: [{ at: null, role: 'context', text: legacyText }] })
-  const digest = writeCoverageDigest(home, job, since, { now, env, name: OWN_DIGEST.has(job) ? job : null, extendHistory: Boolean(backfill), source: agent === 'claude' ? 'transcripts' : 'orca', sessions: available })
+  const digest = writeCoverageDigest(home, job, since, { now, env, name: OWN_DIGEST.has(job) ? job : null, extendHistory: Boolean(backfill), detached, source: agent === 'claude' ? 'transcripts' : 'orca', sessions: available })
   prune(home, now, env)
   if (job === 'ideas' && !force && !backfill && !sourceSignalDue) {
     const coverage = readState(home, env).coverage
@@ -297,7 +297,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   const holdFrom = holds.length ? Math.min(...holds) : null
   if (backfill) writeInHome(home, backfillRel(job), readText(digest.path, ''), env)
   const record = backfill ? { pending, holdFrom, at: now.getTime() } : null
-  updateState(
+  if (!detached) updateState(
     home,
     (s) => ({
       ...s,
@@ -309,7 +309,8 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
     env,
   )
   const reason = sourceSignalDue ? 'approved source polling due in bot turn' : leadsDue ? 'open leads due for review' : research.length ? `${research.length} active goal(s) due for research` : study?.due && !dueBlocked ? 'due learning review' : changedGoals ? 'changed learning goal files' : backfill ? 'backfill' : bf ? 'after backfill' : activity <= watermark ? pendingCoverage ? 'unconsumed coverage' : 'forced' : 'new activity'
-  return { run: true, sourceSignalDue, reason, mirrors, digest, activity, pending, pendingRead, sessions: sessionMetrics }
+  return { run: true, sourceSignalDue, reason, mirrors, digest, activity, pending, pendingRead, ...(detached ? { inputs: { activity: pending, read: pendingRead, coverageBatch: digest.coverage } } : {}), sessions: sessionMetrics }
+
 }
 
 // A backfill window: "30d", "48h" or an ISO date. Returns the start in ms.

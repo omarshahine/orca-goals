@@ -1,0 +1,87 @@
+import { isLiveRun } from '../run-status.mjs'
+import { validationError } from '../validation.mjs'
+import { signalDue } from '../source-signals.mjs'
+import { randomUUID } from 'node:crypto'
+// Bind report evidence to a real automation invocation, never a caller-supplied id.
+import { readState, updateState } from '../state.mjs'
+import { readJson, removeInHome } from '../files.mjs'
+import { join } from 'node:path'
+import { defaultOrca } from '../approval.mjs'
+import { SIGNAL_JOBS } from '../source-signals.mjs'
+import { JOBS, runPrecheck } from '../precheck.mjs'
+import { healthKey, artifactSnapshot, runInputs, retainHealthRuns, runCorrelationPath } from '../health.mjs'
+
+export function runContextTools({ bot, home, env = process.env, session = {}, orca = null, clock = () => new Date() }) {
+  session.reportContracts ||= new Map()
+  session.reportInputContracts ||= new Map()
+  session.reportInputSnapshots ||= new Map()
+  return [{
+    name: 'run_context',
+    description: 'Before doing background work, bind run_report to this automation invocation and its artifact baseline. Supply the job and goal slug when applicable. Includes a warning when launch history cannot be verified; never infer an invocation from shared health.',
+    inputSchema: { type: 'object', properties: { job: { type: 'string', enum: JOBS }, goal: { type: 'string' } }, required: ['job'] },
+    handler: async ({ job, goal }) => {
+      if (!JOBS.includes(job) || job === 'goal-checkin' && !/^[a-z0-9][a-z0-9-]{0,63}$/.test(goal || '')) throw validationError('valid job and goal slug required')
+      const key = healthKey(job, goal)
+      const warning = detail => {
+        const current = readState(home, env).health?.[key]
+        if (current?.id) { session.reportInputContracts.set(key, current.id); session.reportInputSnapshots.set(key, { ...current, inputs: readState(home, env).healthRuns?.[current.id]?.inputs || runInputs(readState(home, env), job) }) }
+        session.reportContracts.set(key, null); return { warning: `${detail}; report completion cannot be verified against an invocation snapshot.` } }
+      const bound = session.reportContracts.get(key)
+      if (bound) return { precheck_id: bound }
+      if (!env.ORCA_AGENT_SESSION_ID) return warning('Orca session identity unavailable')
+      const cli = orca || defaultOrca(env)
+      const botId = readJson(join(home, 'bot.json'), {}).id
+      let run
+      try {
+        const automation = (await cli.listAutomations()).find(a => a.bot?.botId === botId && a.name === `orca-goals: ${key}`)
+        if (!automation) return warning('Automation unavailable')
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const runs = await cli.automationRuns(automation.id)
+          if (runs === null) return warning('Automation history unsupported')
+          run = runs?.find(r => r.automationId === automation.id && r.chatSessionId === env.ORCA_AGENT_SESSION_ID && isLiveRun(r))
+          if (run) break
+          if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 100))
+        }
+      } catch { return warning('Automation history unavailable') }
+      if (!run || !['scheduled', 'manual', 'event'].includes(run.trigger)) return warning('No matching live automation invocation')
+      let state = readState(home, env)
+      let id
+      if (run.trigger === 'manual') {
+        id = Object.entries(state.healthRuns || {}).find(([, facts]) => facts.key === key && facts.automationRun === run.id)?.[0]
+        if (!id) {
+          const receipt = readJson(join(home, runCorrelationPath(run.id)))
+          const original = state.healthRuns?.[receipt?.precheck]
+          if (receipt?.run === run.id && receipt.key === key && original?.key === key && original.metrics?.force === true) {
+            id = receipt.precheck
+            updateState(home, s => ({ ...s, healthRuns: { ...s.healthRuns, [id]: { ...s.healthRuns[id], automationRun: run.id } } }), env)
+            state = readState(home, env)
+            try { removeInHome(home, runCorrelationPath(run.id), env) } catch { /* The persisted state binding is sufficient. */ }
+          }
+        }
+        const upkeepSetting = { 'memory-upkeep': 'memoryUpkeep', relationships: 'relationshipUpkeep', ideas: 'ideasUpkeep' }[job]
+        if (!id && SIGNAL_JOBS.includes(job) && state.sourceSignals?.enabled && state[upkeepSetting]?.enabled !== false) {
+          const fresh = await runPrecheck({ bot, job, home, orca: cli, env, now: clock(), force: true, detached: true })
+          if (!fresh.run) throw new Error(`manual source precheck did not run: ${fresh.reason}`)
+          id = fresh.precheck.id
+          updateState(home, s => ({ ...s, healthRuns: { ...s.healthRuns, [id]: { ...s.healthRuns[id], automationRun: run.id } } }), env)
+          state = readState(home, env)
+        }
+        if (!id) {
+          id = randomUUID()
+          const facts = { id, key, artifactVersion: 2, started: Date.now(), status: 'awaiting_report', artifacts: artifactSnapshot(home, job, env), inputs: runInputs(state, job), automationRun: run.id, metrics: { force: true, sourceSignalDue: signalDue(home, job, env, clock(), true), sourceSignalCheckAt: clock().getTime() } }
+          updateState(home, s => ({ ...s, healthRuns: retainHealthRuns({ ...s.healthRuns, [id]: facts }) }), env)
+          state = readState(home, env)
+        }
+        session.sourceSignalManualRun = run.id
+      } else {
+        try { id = JSON.parse(run.precheckResult?.stdout?.trim().split('\n').at(-1)).precheck?.id } catch {}
+      }
+      const facts = state.healthRuns?.[id]
+      if (!facts || facts.key !== key || !['awaiting_report', 'superseded'].includes(facts.status)) return warning('Invocation snapshot unavailable or already reported')
+      session.reportContracts.set(key, id)
+      session.reportInputContracts.set(key, id)
+      session.reportInputSnapshots.set(key, facts)
+      return { precheck_id: id }
+    },
+  }]
+}

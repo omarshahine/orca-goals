@@ -9,6 +9,7 @@ import { activeCoverageGaps, hasPendingCoverage } from './coverage.mjs'
 import { readState, updateState } from './state.mjs'
 
 export const healthKey = (job, goal) => goal ? `${job} ${goal}` : job
+export const runCorrelationPath = runId => `mind/run-correlations/${createHash('sha256').update(runId).digest('hex')}.json`
 const required = { dream: ['dreams/alignment/latest.md', 'USER.md'], study: ['goals/STUDYING.md'] }
 
 export function pruneClosedGoalHealth(state) {
@@ -41,35 +42,51 @@ export function artifactSnapshot(home, job, env = process.env) {
   return result
 }
 
+export function runInputs(state, job) {
+  return { activity: state.pendingActivity?.[job], read: state.pendingRead?.[job], jobInputs: state.pendingJobInputs?.[job], studyDue: state.pendingStudyDue, studyLeads: state.pendingStudyLeads, coverageBatch: state.coverage?.jobs?.[job]?.pending }
+}
+
+export const retainHealthRuns = runs => Object.fromEntries(Object.entries(runs).sort(([, a], [, b]) => (Number.isFinite(a.started) ? a.started : 0) - (Number.isFinite(b.started) ? b.started : 0)).slice(-128))
+
 export function recordPrecheck(home, job, goal, facts, env = process.env) {
   const key = healthKey(job, goal)
-  updateState(home, s => pruneClosedGoalHealth({ ...s, health: { ...(s.health || {}), [key]: facts } }), env)
+  updateState(home, s => {
+    const runs = { ...Object.fromEntries(Object.entries(s.healthRuns || {}).map(([id, run]) => [id, run.key === key && run.status === 'awaiting_report' && id !== facts.id && facts.status === 'prechecking' ? { ...run, status: 'superseded' } : run])), ...(facts.id ? { [facts.id]: { ...facts, key, inputs: facts.inputs || runInputs(s, job) } } : {}) }
+    const healthRuns = retainHealthRuns(runs)
+    return pruneClosedGoalHealth({ ...s, healthRuns, health: { ...(s.health || {}), [key]: facts } })
+  }, env)
   return facts
 }
 
 export async function trackedPrecheck(opts, run) {
   const { home, job, goal, env = process.env } = opts
+  // A direct UI manual run collects fresh inputs without superseding scheduled work.
+  const record = facts => {
+    if (!opts.detached) return recordPrecheck(home, job, goal, facts, env)
+    updateState(home, s => ({ ...s, healthRuns: retainHealthRuns({ ...s.healthRuns, [facts.id]: { ...facts, key: healthKey(job, goal), inputs: facts.inputs || runInputs(s, job) } }) }), env)
+    return facts
+  }
   const started = Date.now()
   const base = { id: randomUUID(), started, artifactVersion: 2, artifacts: artifactSnapshot(home, job, env) }
-  recordPrecheck(home, job, goal, { ...base, status: 'prechecking', reason: 'collecting inputs' }, env)
+  record({ ...base, status: 'prechecking', reason: 'collecting inputs' })
   try {
     const result = await run()
     const status = result.run ? 'awaiting_report' : result.blocked ? 'blocked' : result.sessions?.deferred > 0 ? 'unread_backlog' : 'quiet_skip'
-    const facts = recordPrecheck(home, job, goal, { ...base, status, reason: result.reason, elapsedMs: Date.now() - started, metrics: { force: opts.force === true, sourceSignalDue: result.sourceSignalDue === true, sourceSignalCheckAt: opts.now ? opts.now.getTime() : base.started, ...(result.sessions || {}), digestBytes: result.digest ? Buffer.byteLength(readText(result.digest.path, ''), 'utf8') : 0, omittedFrom: result.digest?.omittedFrom ?? null, backlogCharacters: result.digest?.backlog?.characters ?? 0, oldestUnread: result.digest?.backlog?.oldest ?? null, oldestUnreadBasis: result.digest?.backlog?.oldestBasis ?? null, historyGaps: result.digest?.gaps ?? 0, coverageBatch: result.digest?.coverage ?? null } }, env)
+    const facts = record({ ...base, status, inputs: result.inputs, reason: result.reason, elapsedMs: Date.now() - started, metrics: { force: opts.force === true, sourceSignalDue: result.sourceSignalDue === true, sourceSignalCheckAt: opts.now ? opts.now.getTime() : base.started, ...(result.sessions || {}), digestBytes: result.digest ? Buffer.byteLength(readText(result.digest.path, ''), 'utf8') : 0, omittedFrom: result.digest?.omittedFrom ?? null, backlogCharacters: result.digest?.backlog?.characters ?? 0, oldestUnread: result.digest?.backlog?.oldest ?? null, oldestUnreadBasis: result.digest?.backlog?.oldestBasis ?? null, historyGaps: result.digest?.gaps ?? 0, coverageBatch: result.digest?.coverage ?? null } })
     return { ...result, precheck: facts }
   } catch (err) {
-    err.precheck = recordPrecheck(home, job, goal, { ...base, status: /consent|approval/i.test(err.message) ? 'consent_failure' : /timeout|timed out/i.test(err.message) ? 'timeout' : 'failed_precheck', reason: err.message, elapsedMs: Date.now() - started }, env)
+    err.precheck = record({ ...base, status: /consent|approval/i.test(err.message) ? 'consent_failure' : /timeout|timed out/i.test(err.message) ? 'timeout' : 'failed_precheck', reason: err.message, elapsedMs: Date.now() - started })
     throw err
   }
 }
 
-export function completionCheck(home, job, goal, noChange, env = process.env, memoryPrecheck = null) {
-  const facts = readState(home, env).health?.[healthKey(job, goal)]
-  if (!facts || facts.status !== 'awaiting_report') return false
+export function completionCheck(home, job, goal, noChange, env = process.env, facts = readState(home, env).health?.[healthKey(job, goal)], memoryPrecheck = null) {
+  if (!facts || !['awaiting_report', 'superseded'].includes(facts.status)) return false
   const signals = readState(home,env).sourceSignals
-  const deferred=signals?.deferred?.[job]
+  const deferred=facts.sourceSignalDeferred || signals?.deferred?.[job]
   const skipped=deferred?.precheckId===facts.id && deferred?.revision===signals?.revision
-  if (facts.metrics?.sourceSignalDue && signals?.enabled && !skipped && (signals.checked?.[job]?.precheckId !== facts.id || signals.checked?.[job]?.revision !== signals.revision)) throw new Error('run source_signal_collect in this bot turn before reporting source polling complete')
+  const collected=facts.sourceSignalChecked?.precheckId===facts.id && facts.sourceSignalChecked?.revision===signals?.revision
+  if (facts.metrics?.sourceSignalDue && signals?.enabled && !skipped && !collected && (signals.checked?.[job]?.precheckId !== facts.id || signals.checked?.[job]?.revision !== signals.revision)) throw new Error('run source_signal_collect in this bot turn before reporting source polling complete')
   const current = artifactSnapshot(home, job, env)
   const ownMemoryWrite = job === 'relationships' && typeof memoryPrecheck === 'string' && memoryPrecheck === facts.id
   const formatTransition = job === 'relationships' && facts.artifactVersion !== 2

@@ -1,3 +1,4 @@
+import { readState } from '../state.mjs'
 import { coverageBatch, consumeCoverageChunk, readCoverageChunk, prepareCoverage } from '../coverage.mjs'
 export function coverageTools({ home, env = process.env, session = {} }) {
   session.readChunks ||= new Set()
@@ -21,6 +22,18 @@ export function coverageTools({ home, env = process.env, session = {} }) {
         const used = [...session.coverageBatches.entries()].reduce((n, [id, size]) => n + (id === current.id ? 0 : size), 0)
         if (used + (session.workReadChars || 0) + size > 256000) throw new Error('session digest text budget exhausted; continue next run')
         session.coverageBatches.set(current.id, size)
+        // With unavailable invocation metadata, an explicit retained batch can
+        // still identify its local input checkpoint. This grants no artifact or manual authority.
+        if (batch && session.reportContracts?.has(job) && !session.reportContracts.get(job)) {
+          const facts = Object.values(readState(home, env).healthRuns || {}).filter(run => run.key === job && run.inputs?.coverageBatch === current.id).sort((a, b) => (b.started || 0) - (a.started || 0))[0]
+          if (facts) { session.reportInputContracts.set(job, facts.id); session.reportInputSnapshots.set(job, facts) }
+        }
+        const key = session.reportInputContracts?.get(job)
+        const own = key && (readState(home, env).healthRuns?.[key] || session.reportInputSnapshots?.get(job))
+        if (own && (own.inputs?.coverageBatch === current.id || readState(home, env).coverage?.jobs?.[job]?.pending === current.id)) {
+          session.ownedCoverage ||= new Set()
+          session.ownedCoverage.add(current.id)
+        }
         if (!chunk) return current
         const result = readCoverageChunk(home, job, current.id, chunk, env)
         session.readChunks.add(`${job}:${current.id}:${chunk}`)
@@ -33,7 +46,7 @@ export function coverageTools({ home, env = process.env, session = {} }) {
       inputSchema: { type: 'object', properties: { job: { type: 'string', enum: ['dream', 'study', 'skill-review', 'memory-upkeep', 'relationships', 'ideas'] }, batch: { type: 'string' }, chunk: { type: 'string' } }, required: ['job', 'batch', 'chunk'] },
       handler: ({ job, batch, chunk }) => {
         if (!session.readChunks.has(`${job}:${batch}:${chunk}`)) throw new Error('read this complete chunk with digest_read in this session before consuming it')
-        return consumeCoverageChunk(home, job, batch, chunk, env, session.coverageOwner)
+        return consumeCoverageChunk(home, job, batch, chunk, env, session.coverageOwner, session.ownedCoverage?.has(batch) === true)
       },
     },
   ]

@@ -108,3 +108,16 @@ test('an old in-flight relationship snapshot cannot report a format upgrade as a
  assert.equal(completionCheck(w.home,'relationships',null,true,w.env),'no_change')
  assert.throws(()=>completionCheck(w.home,'relationships',null,false,w.env),/required writes/)
 })
+
+test('a detached invocation owns its semantic memory delta without borrowing shared health',async()=>{
+ const {allTools}=await import('../lib/tools/index.mjs');const {artifactSnapshot,completionCheck}=await import('../lib/health.mjs')
+ const w=fakeWorld();const artifacts=artifactSnapshot(w.home,'relationships',w.env)
+ const facts={id:'detached',status:'awaiting_report',artifactVersion:2,artifacts}
+ updateState(w.home,s=>({...s,health:{relationships:{...facts,id:'scheduled'}},healthRuns:{detached:facts}}),w.env)
+ const session={reportContracts:new Map([['relationships','detached']])}
+ const tools=Object.fromEntries(allTools({...w,session,clock:()=>now}).map(t=>[t.name,t.handler]))
+ tools.memory_update({claims:[fact('detached-fact','chat:fixture')]})
+ assert.equal(session.relationshipMemoryPrecheck,'detached')
+ assert.equal(completionCheck(w.home,'relationships',null,false,w.env,facts,session.relationshipMemoryPrecheck),'ok')
+ assert.throws(()=>completionCheck(w.home,'relationships',null,false,w.env,readState(w.home,w.env).health.relationships,session.relationshipMemoryPrecheck),/required writes/)
+})

@@ -1,3 +1,4 @@
+import { validationError } from './validation.mjs'
 // Durable learning evidence. A research result is not evidence of owner mastery.
 import { isDeepStrictEqual } from 'node:util'
 import { resolveWritable } from './guard.mjs'
@@ -18,7 +19,7 @@ export function findTopic(topics,key,nameOnly=false) {
  if(!nameOnly && Object.hasOwn(topics,key)) return topics[key]
  const all=Object.values(topics).filter(t=>normalName(t.topic)===normalName(key))
  const active=all.filter(t=>t.status==='active');const matches=active.length ? active : all
- if(matches.length>1) throw new Error('ambiguous topic name; use its stable id')
+ if(matches.length>1) throw validationError('ambiguous topic name; use its stable id')
  return matches[0] || null
 }
 function eventOf(source) {
@@ -34,8 +35,8 @@ function eventOf(source) {
  return {id:`${kind}:${ref}${message ? `#${message}` : fine ? '' : `@${stamp || 'undated'}`}`,at,day,dateOnly,owner:['chat','item'].includes(kind)}
 }
 const rel = 'goals/STUDYING.md'
-const one = (value, name, max = 2000) => { if (typeof value !== 'string' || !value.trim() || value.length > max || value.includes('\0')) throw new Error(`${name} is required and must be bounded text`); return value.trim().replace(/\s*\n+\s*/g,' ') }
-const cited = (value, name) => { const text = one(value,name); if (!CITE.test(text)) throw new Error(`${name} needs its source citation`); return text }
+const one = (value, name, max = 2000) => { if (typeof value !== 'string' || !value.trim() || value.length > max || value.includes('\0')) throw validationError(`${name} is required and must be bounded text`); return value.trim().replace(/\s*\n+\s*/g,' ') }
+const cited = (value, name) => { const text = one(value,name); if (!CITE.test(text)) throw validationError(`${name} needs its source citation`); return text }
 const validDate = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0,10) === value
 const evidenceDate = value => /\d{4}-\d{2}-\d{2}/.exec(CITE.exec(value)?.[0] || '')?.[0] || null
 export function activeLearning(home, env) { return listGoals(home,env).filter(g => g.kind === 'learning' && g.status === 'active' && readText(join(home,'goals',g.slug,'GOAL.md'),null) !== null) }
@@ -83,23 +84,23 @@ export function topicIssues(topics) {
 }
 function graph(topics) {
  const visiting = new Set(); const done = new Set()
- const visit = id => { if (visiting.has(id)) throw new Error('prerequisite cycle'); if(done.has(id)) return; visiting.add(id); for(const other of topics[id]?.prerequisites || []) { if(!Object.hasOwn(topics,other)) throw new Error(`missing prerequisite ${other}`); visit(other) } visiting.delete(id); done.add(id) }
+ const visit = id => { if (visiting.has(id)) throw validationError('prerequisite cycle'); if(done.has(id)) return; visiting.add(id); for(const other of topics[id]?.prerequisites || []) { if(!Object.hasOwn(topics,other)) throw validationError(`missing prerequisite ${other}`); visit(other) } visiting.delete(id); done.add(id) }
  for(const id of Object.keys(topics)) visit(id)
 }
 function updateTopic(prior, args, now, legacy, archivedEvidence = []) {
  const today=localDate(now)
  const name = args.topic === undefined ? prior?.topic : one(args.topic,'topic',200)
- if (!name) throw new Error('topic is required')
+ if (!name) throw validationError('topic is required')
  const id = args.id ?? prior?.id ?? topicId(name)
- if (typeof id !== 'string' || !ID.test(id) || id.length > 120) throw new Error('topic id must be kebab-case')
- if (prior?.status === 'archived' && !legacy) throw new Error('topic is archived; create a distinct topic instead')
- if (!legacy && (!Number.isInteger(args.revision) || args.revision !== (prior?.revision || 0))) throw new Error('stale topic revision; read the topic again')
+ if (typeof id !== 'string' || !ID.test(id) || id.length > 120) throw validationError('topic id must be kebab-case')
+ if (prior?.status === 'archived' && !legacy) throw validationError('topic is archived; create a distinct topic instead')
+ if (!legacy && (!Number.isInteger(args.revision) || args.revision !== (prior?.revision || 0))) throw validationError('stale topic revision; read the topic again')
  let band = args.band ?? prior?.band
- if (!BANDS.includes(band)) throw new Error(`band must be one of ${BANDS.join(', ')}`)
+ if (!BANDS.includes(band)) throw validationError(`band must be one of ${BANDS.join(', ')}`)
  const source = args.last_evidence === undefined ? prior?.lastEvidence : cited(args.last_evidence,'last_evidence')
- if (!source) throw new Error('last_evidence needs its source citation')
+ if (!source) throw validationError('last_evidence needs its source citation')
  const kind = args.evidence_type || 'owner-report'
- if (!['research','owner-report','owner-performance'].includes(kind)) throw new Error('invalid evidence_type')
+ if (!['research','owner-report','owner-performance'].includes(kind)) throw validationError('invalid evidence_type')
  if(prior?.status === 'archived') {
   const seen=[...prior.evidence,...archivedEvidence].some(e=>e.source===source)
   return seen ? prior : {...prior,lastEvidence:source,evidence:[...prior.evidence,{id:hash(source).slice(0,20),source,kind,date:evidenceDate(source)}],revision:prior.revision+1}
@@ -115,7 +116,7 @@ function updateTopic(prior, args, now, legacy, archivedEvidence = []) {
  let masteryWarning=null
  if(promotion && (kind !== 'owner-performance' || !event?.owner)) masteryWarning='mastery promotion requires a primary owner-performance event, not research or a bot run'
  else if(promotion && (event.at === null || (event.dateOnly ? event.day>today : event.at>now.getTime()) || event.at<=boundary || priorEvents.some(e=>e.id===event.id))) masteryWarning='mastery promotion needs new owner-performance evidence from a newer event'
- if(masteryWarning) { if(!legacy) throw new Error(masteryWarning); band=prior?.band || 'new' }
+ if(masteryWarning) { if(!legacy) throw validationError(masteryWarning); band=prior?.band || 'new' }
  const coarseDuplicate=legacy && event?.dateOnly && priorEvents.some(e=>e.id===event.id)
  const coarseNote=coarseDuplicate && (source!==prior?.lastEvidence || args.next_review!==prior?.nextReview || prior?.masteryWarning?.includes('date-only'))
  if(coarseNote) masteryWarning=[masteryWarning,'date-only citation cannot distinguish same-day observations; statement retained without advancing an overdue review'].filter(Boolean).join('; ')
@@ -125,32 +126,32 @@ function updateTopic(prior, args, now, legacy, archivedEvidence = []) {
  // A legacy full snapshot cannot erase a later dated observation.
  const lastEvidence = older ? prior.lastEvidence : source
  let nextReview = older ? prior.nextReview : args.next_review ?? prior?.nextReview
- if (!validDate(nextReview)) throw new Error('next_review must be YYYY-MM-DD')
+ if (!validDate(nextReview)) throw validationError('next_review must be YYYY-MM-DD')
  if (prior?.nextReview <= today && nextReview !== prior.nextReview && (lastEvidence === prior.lastEvidence || priorEvents.some(e=>e.id === eventOf(lastEvidence)?.id))) {
   if(legacy && masteryWarning) { nextReview=prior.nextReview;masteryWarning+='; overdue review retained without a new event' }
-  else throw new Error('overdue review needs new evidence before rescheduling')
+  else throw validationError('overdue review needs new evidence before rescheduling')
  }
- if (nextReview < today && nextReview !== prior?.nextReview) throw new Error('next_review is in the past')
+ if (nextReview < today && nextReview !== prior?.nextReview) throw validationError('next_review is in the past')
  const prompts = args.prompts === undefined ? prior?.prompts : args.prompts
- if (!Array.isArray(prompts) || prompts.length < 2 || prompts.length > 3) throw new Error('give two or three retrieval prompts')
+ if (!Array.isArray(prompts) || prompts.length < 2 || prompts.length > 3) throw validationError('give two or three retrieval prompts')
  const prerequisites = args.prerequisites ?? prior?.prerequisites ?? []
- if (!Array.isArray(prerequisites) || prerequisites.length > 20 || prerequisites.some(p=>typeof p !== 'string' || !ID.test(p))) throw new Error('prerequisites must be at most 20 topic ids in this goal')
+ if (!Array.isArray(prerequisites) || prerequisites.length > 20 || prerequisites.some(p=>typeof p !== 'string' || !ID.test(p))) throw validationError('prerequisites must be at most 20 topic ids in this goal')
  const misconceptions = structuredClone(prior?.misconceptions || [])
  if(args.misconceptions !== undefined) {
-  if(!Array.isArray(args.misconceptions) || args.misconceptions.length > 20) throw new Error('misconceptions must be a bounded list')
+  if(!Array.isArray(args.misconceptions) || args.misconceptions.length > 20) throw validationError('misconceptions must be a bounded list')
   for(const m of args.misconceptions) {
-   if(!m || typeof m.id !== 'string' || !ID.test(m.id)) throw new Error('misconception needs a stable id')
+   if(!m || typeof m.id !== 'string' || !ID.test(m.id)) throw validationError('misconception needs a stable id')
    const old = misconceptions.find(x=>x.id === m.id)
    if(m.status === 'resolved') {
     const resolution = cited(m.resolution_evidence,'resolution_evidence')
-    if(old?.status === 'resolved') { if(old.resolutionEvidence === resolution) continue; throw new Error('misconception already resolved') }
+    if(old?.status === 'resolved') { if(old.resolutionEvidence === resolution) continue; throw validationError('misconception already resolved') }
     const resolvedEvent=eventOf(resolution);const originalEvent=eventOf(old?.evidence || '')
     const originalAt=originalEvent?.at ?? old?.createdAt ?? 0
-    if(!old || kind !== 'owner-performance' || !resolvedEvent?.owner || resolvedEvent.at===null || (resolvedEvent.dateOnly ? resolvedEvent.day>today : resolvedEvent.at>now.getTime()) || resolvedEvent.at<=originalAt || priorEvents.some(e=>e.id===resolvedEvent.id)) throw new Error('resolution requires new cited owner-performance evidence from a newer event')
+    if(!old || kind !== 'owner-performance' || !resolvedEvent?.owner || resolvedEvent.at===null || (resolvedEvent.dateOnly ? resolvedEvent.day>today : resolvedEvent.at>now.getTime()) || resolvedEvent.at<=originalAt || priorEvents.some(e=>e.id===resolvedEvent.id)) throw validationError('resolution requires new cited owner-performance evidence from a newer event')
     Object.assign(old,{status:'resolved',resolutionEvidence:resolution,resolved:today})
    } else {
-    if(m.status !== undefined && m.status !== 'open') throw new Error('invalid misconception status')
-    if(old) { if(m.text !== undefined && old.text.replace(/\s+/g,' ').toLowerCase() !== one(m.text,'misconception').replace(/\s+/g,' ').toLowerCase() || m.evidence !== undefined && old.evidence.replace(/\s+/g,' ') !== one(m.evidence,'misconception evidence').replace(/\s+/g,' ')) throw new Error('misconception identity already exists; retain its history'); continue }
+    if(m.status !== undefined && m.status !== 'open') throw validationError('invalid misconception status')
+    if(old) { if(m.text !== undefined && old.text.replace(/\s+/g,' ').toLowerCase() !== one(m.text,'misconception').replace(/\s+/g,' ').toLowerCase() || m.evidence !== undefined && old.evidence.replace(/\s+/g,' ') !== one(m.evidence,'misconception evidence').replace(/\s+/g,' ')) throw validationError('misconception identity already exists; retain its history'); continue }
     misconceptions.push({id:m.id,text:one(m.text,'misconception',1000),evidence:cited(m.evidence,'misconception evidence'),status:'open',created:today,createdAt:now.getTime()})
    }
   }
@@ -166,18 +167,18 @@ export function changeTopics(home, requests, env, now, { legacy = false, hooks =
   const active = new Set(activeLearning(home,env).map(g=>g.slug))
   changed = [];let touched=false;const archiveErrors={...(s.learningArchiveErrors || {})}
   for(const args of requests) {
-   if(!active.has(args.slug)) throw new Error(`${args.slug} is not an active learning goal; Studying covers learning goals only`)
+   if(!active.has(args.slug)) throw validationError(`${args.slug} is not an active learning goal; Studying covers learning goals only`)
    const bucket = (goals[args.slug] ||= {topics:{}}).topics
    const lookup = args.id ?? args.topic ?? ''
    const found = findTopic(bucket,lookup,args.id === undefined)
    const id = found?.id ?? args.id ?? topicId(args.topic || '')
-   if(typeof id !== 'string' || !ID.test(id) || id.length>120) throw new Error('topic id must be kebab-case')
+   if(typeof id !== 'string' || !ID.test(id) || id.length>120) throw validationError('topic id must be kebab-case')
    const prior = Object.hasOwn(bucket,id) ? bucket[id] : null
-   if(prior && !args.id && normalName(prior.topic) !== normalName(args.topic)) throw new Error('topic name collides; supply its stable id or a unique id')
+   if(prior && !args.id && normalName(prior.topic) !== normalName(args.topic)) throw validationError('topic name collides; supply its stable id or a unique id')
    try {
    let next; let oldArchive
    if(args.archive) {
-    if(!prior || args.revision !== prior.revision) throw new Error('stale topic revision; read the topic again')
+    if(!prior || args.revision !== prior.revision) throw validationError('stale topic revision; read the topic again')
     next = {...prior,status:'archived',archiveReason:one(args.reason,'archive reason'),archived:localDate(now),revision:prior.revision+1}
    } else {
     oldArchive=evidenceArchive(home,prior,env)
