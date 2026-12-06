@@ -551,3 +551,36 @@ test('a nightly rate-limited probe expires from admission and exposes its source
  assert.equal(researchProgress(w.home,w.env,expired).blocked,1)
  assert.match(researchProgress(w.home,w.env,expired).outcomes[0].reason,/probe expired/)
 })
+
+for (const trigger of ['expired brief','owner-edited brief','publication warnings']) test(`required research refresh wins over a quiet probe: ${trigger}`,async()=>{
+ const {runPrecheck}=await import('../lib/precheck.mjs')
+ const {reuseResearch,researchDue}=await import('../lib/research.mjs')
+ for(const existingProbe of [false,true]){
+  const w=world(1);const file=join(w.home,'goals/goal-0/GOAL.md')
+  writeFileSync(file,readFileSync(file,'utf8').replace('kind: learning','kind: project'))
+  scope(w,'gmail','gmail:thread:fixture','fixture@example.com')
+  let limited=false,reads=0
+  w.orca.call=async args=>{
+   if(args.join(' ')==='bot connectors')return {bot:w.bot,services:[{source:'google',signedIn:true,actsAs:'owner'}]}
+   reads++
+   if(limited)throw Object.assign(new Error('Synthetic provider limit'),{code:'rate_limited'})
+   return {account:'fixture@example.com',messages:[{ref:'gmail:msg:one',body:'Stable evidence.'}]}
+  }
+  const b=w.t.research_begin({});await w.t.research_source_read({batch:b.batch,slug:'goal-0',source:0})
+  w.t.research_write(result(b.batch,'goal-0'))
+  limited=true
+  if(existingProbe){
+   await reuseResearch(w.home,w.env,new Date('2026-12-06T03:00:00'),{bot:w.bot,orca:w.orca})
+   assert.equal(readState(w.home,w.env).research.probes['goal-0'].chains[0].nextCursor,0)
+  }
+  const brief=join(w.home,'goals/goal-0/research.md')
+  if(trigger==='owner-edited brief')writeFileSync(brief,'# Owner revision to retain\n')
+  if(trigger==='publication warnings')updateState(w.home,s=>({...s,research:{...s.research,records:{...s.research.records,'goal-0':{...s.research.records['goal-0'],result:{...s.research.records['goal-0'].result,warnings:['Synthetic publication conflict.']}}}}}),w.env)
+  const ownerText=readFileSync(brief,'utf8'),before=reads
+  const time=new Date(trigger==='expired brief'?'2026-12-08T03:00:00':'2026-12-07T03:00:00')
+  assert.equal(researchDue(w.home,w.env,time).length,1)
+  assert.equal((await runPrecheck({...w,job:'study',now:time})).run,true,'a required refresh must not wait for a quiet probe')
+  assert.equal(reads,before,'a required refresh bypasses probe admission')
+  assert.equal(readFileSync(brief,'utf8'),ownerText)
+ }
+})

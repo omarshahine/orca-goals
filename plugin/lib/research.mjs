@@ -190,6 +190,11 @@ export function researchProgress(home, env = process.env, now = new Date(), stat
  return { outcomes, expected: r.expectedDay === day && goals.length > 0, active: goals.length, reviewed: current.length, remaining: due, blocked, reason: `${current.length}/${goals.length} active goals researched; ${due} still due; ${blocked} blocked or publication-conflicted.` }
 }
 
+// A quiet source probe cannot postpone a refresh required by the saved result.
+export const researchNeedsRefresh = (goal, record, day) => Boolean(
+ record?.generatedHash && (record.valid_until < day || record.generatedHash !== goal.briefHash) || record?.result?.warnings?.length
+)
+
 // Source probes are read-only and bounded; unchanged evidence needs no model.
 const observationHash = records => records.reduce((stamp, r) => researchHash([stamp, [r.id, r.contentHash]]), researchHash([]))
 export const sourceFingerprint = result => researchHash([result.status, result.reason || null, observationHash(result.records)])
@@ -223,7 +228,7 @@ export async function reuseResearch(home, env, now, { bot, orca, clock = Date.no
   if (reads >= 20 || clock() >= deadline) break
   visited++
   const old = initial.records[g.slug]
-  if (!old || old.pending || old.inputHash !== g.inputHash || old.notesHash !== g.notesHash || old.status === 'deferred') continue
+  if (!old || old.pending || old.inputHash !== g.inputHash || old.notesHash !== g.notesHash || old.status === 'deferred' || researchNeedsRefresh(g, old, day)) continue
   if (g.sources.length && orca) {
    // Finish an admitted probe before admitting more than the retained ceiling.
    if (!initial.probes?.[g.slug] && new Set([...Object.keys(initial.probes || {}), ...Object.keys(pending)]).size >= 32) continue
@@ -270,8 +275,7 @@ export async function reuseResearch(home, env, now, { bot, orca, clock = Date.no
    const old = records[g.slug]
    const fingerprints = old?.status === 'blocked' && !Object.keys(old.sourceFingerprints || {}).length && Object.keys(probes[g.slug] || {}).length === g.sources.length ? probes[g.slug] : old?.sourceFingerprints
    const unchangedSources = !g.sources.length || g.sources.every((_, index) => typeof probes[g.slug]?.[index] === 'string') && researchHash(probes[g.slug]) === researchHash(fingerprints || {})
-   const due = old?.generatedHash && old.status !== 'blocked' && old.valid_until < day
-   if (old && !old.pending && old.inputHash === g.inputHash && old.notesHash === g.notesHash && old.status !== 'deferred' && unchangedSources && !due && (!old.generatedHash || old.generatedHash === g.briefHash) && !old.result?.warnings?.length) records[g.slug] = { ...old, day, sourceFingerprints: fingerprints || {}, attemptedAt: now.getTime() }
+   if (old && !old.pending && old.inputHash === g.inputHash && old.notesHash === g.notesHash && old.status !== 'deferred' && unchangedSources && !researchNeedsRefresh(g, old, day)) records[g.slug] = { ...old, day, sourceFingerprints: fingerprints || {}, attemptedAt: now.getTime() }
   }
   const currentGoals = researchGoals(home, env)
   const retained = { ...r.probes, ...pending }
