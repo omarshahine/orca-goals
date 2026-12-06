@@ -93,11 +93,28 @@ test('read-budget exhaustion keeps the probe cursor on the partially probed goal
  assert.equal(readState(w.home,w.env).research.records['goal-4'].day,'2026-12-05')
 })
 
-test('time-budget exhaustion keeps the probe cursor on the partially probed goal', async () => {
+test('time-budget exhaustion retries a partial goal that received only the remaining budget', async () => {
+ const w=researchWorld([1,2]);const real=Date.now;let ticks=real()
+ const orca={call:async()=>{ticks+=8000;return {}}}
+ Date.now=()=>ticks
+ try {await reuseResearch(w.home,w.env,now,{bot:w.bot,orca})} finally {Date.now=real}
+ assert.equal(readState(w.home,w.env).research.probeCursor,1)
+ assert.equal(readState(w.home,w.env).research.records['goal-1'].day,'2026-12-04')
+})
+
+// Quiet probes restart observation chains, so retrying an oversized first goal
+// forever would prevent every following goal from receiving a probe.
+test('a goal that always exhausts a full pass cannot starve later goals', async () => {
  const w=researchWorld([2,1]);const real=Date.now;let ticks=real()
  const orca={call:async()=>{ticks+=16000;return {}}}
  Date.now=()=>ticks
- try {await reuseResearch(w.home,w.env,now,{bot:w.bot,orca})} finally {Date.now=real}
- assert.equal(readState(w.home,w.env).research.probeCursor,0)
- assert.equal(readState(w.home,w.env).research.records['goal-0'].day,'2026-12-04')
+ try {
+  for(let pass=0;pass<5;pass++) {
+   await reuseResearch(w.home,w.env,now,{bot:w.bot,orca})
+   const research=readState(w.home,w.env).research
+   assert.equal(research.probeCursor,pass%2===0 ? 1 : 0)
+   assert.equal(research.records['goal-0'].day,'2026-12-04')
+   if(pass>0)assert.equal(research.records['goal-1'].day,'2026-12-05')
+  }
+ } finally {Date.now=real}
 })
