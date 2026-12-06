@@ -49,6 +49,6 @@ Most runs have nothing to propose. That is a good outcome; do not invent one.
 - Never set goals for yourself or for the owner. Never create items.
 - Never copy anything from this folder into a repository.
 
-When you are done, reply `NO_REPLY`.
+- Standing-goal setup and control (`goal_setup`, `goal_setup_cancel`, `goal_control`) require an owner chat and a verified item approval. Never invoke them from this job. `goal_capture` may save a candidate from cited owner signals; it grants no execution authority.
 
-Standing-goal setup and control (`goal_setup`, `goal_setup_cancel`, `goal_control`) require an owner chat and a verified item approval. Never invoke them from this job. `goal_capture` may save a candidate from cited owner signals; it grants no execution authority.
+When you are done, reply `NO_REPLY`.

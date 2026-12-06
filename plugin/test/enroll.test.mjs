@@ -188,6 +188,20 @@ test('applying a stale enrollment plan does not duplicate named bot jobs or prin
   assert.equal(orca.state.automations.filter(a => a.name === 'orca-goals: inbox-delivery').length, 1)
 })
 
+test('stale create plans reconcile job drift and stale removals are idempotent', async () => {
+  const w = fakeWorld(); const orca = fakeOrca()
+  const p = await plan({ ...w, orca, pluginRoot, nodePath: process.execPath })
+  const stale = await plan({ ...w, orca, pluginRoot, nodePath: process.execPath })
+  await apply(p, { orca, pluginRoot, env: w.env })
+  const dream = orca.state.automations.find(a => a.name === 'orca-goals: dream')
+  dream.prompt = 'Stale prompt'
+  await apply(stale, { orca, pluginRoot, env: w.env })
+  assert.notEqual(dream.prompt, 'Stale prompt')
+  assert.ok(readState(w.home, w.env).jobSettings.dream)
+  await apply({ ...p, steps: [{ kind: 'remove-automation', args: ['automations', 'remove', 'already-gone'] }] }, { orca, pluginRoot, env: w.env })
+  assert.ok(!orca.calls.some(a => a[1] === 'remove' && a[2] === 'already-gone'))
+})
+
 test('enroll --apply prints applied steps without outside commands to run again', { skip: process.platform === 'win32' ? 'POSIX synthetic CLI' : false }, async () => {
   const { chmodSync } = await import('node:fs')
   const { spawnSync } = await import('node:child_process')

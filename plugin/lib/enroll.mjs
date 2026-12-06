@@ -263,7 +263,13 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
           break
         }
         if (found.length) {
-          if (s.job === 'inbox-delivery') rememberDeliveryTrigger(home, found[0].rrule, env)
+          const value = flag => s.args.includes(flag) ? s.args[s.args.indexOf(flag) + 1] : null
+          const spec = { ...s.spec, name, rrule: value('--trigger'), prompt: value('--prompt'), precheck: value('--precheck'), item: value('--item') ? Number(value('--item')) : null }
+          const steps = reconcileJob({ bot, botId: p.botId, automations: found, job: s.job, spec, applied: readState(home, env).jobSettings?.[s.job], paused: readState(home, env).paused })
+          if (steps.some(step => step.kind === 'duplicate-automation')) throw new Error('duplicate automations need reconciliation')
+          for (const step of steps) if (step.args) await orca.call(step.args)
+          updateState(home, st => ({ ...st, jobSettings: { ...st.jobSettings, [s.job]: s.spec } }), env)
+          if (s.job === 'inbox-delivery') rememberDeliveryTrigger(home, spec.rrule, env)
           if (key) updateState(home, st => ({ ...st, [key]: { ...st[key], automationSeen: true, creating: false } }), env)
           break
         }
@@ -287,8 +293,10 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
         break
       case 'add-mcp':
       case 'remove-mcp':
-      case 'remove-automation':
         await orca.call(s.args)
+        break
+      case 'remove-automation':
+        if ((await orca.listAutomations()).some(a => a.id === s.args[2])) await orca.call(s.args)
         break
       case 'record-memory-seen':
       case 'record-relationships-seen':

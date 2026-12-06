@@ -15,6 +15,38 @@ function world() {
   return { ...w, orca }
 }
 
+test('quiet delivery prechecks record a bound answer without starting a model turn', async () => {
+  const w = world()
+  const entry = enqueueDecision(w.home, { kind: 'repair', subject: 'Example', body: 'Review evidence.' }, w.env, early)
+  const posted = await deliverInbox({ ...w, now: morning })
+  const answer = w.orca.comment(posted.item, 'Review', { at: '2026-12-04T08:06:00' }); answer.data.answers = posted.askEvent
+  assert.equal((await runPrecheck({ ...w, job: 'inbox-delivery', now: new Date('2026-12-04T08:07:00') })).run, false)
+  assert.equal(readState(w.home, w.env).inbox[entry.id].status, 'confirmed')
+})
+
+test('unreadable delivered asks back off while explicit resolution can still retry', async () => {
+  const w = world()
+  const entry = enqueueDecision(w.home, { kind: 'repair', subject: 'Example', body: 'Review evidence.' }, w.env, early)
+  const posted = await deliverInbox({ ...w, now: morning }); const show = w.orca.itemShow.bind(w.orca); let reads = 0
+  w.orca.itemShow = async (...args) => { reads++; throw new Error('temporarily unavailable') }
+  await deliverInbox({ ...w, now: morning }); const first = reads
+  await deliverInbox({ ...w, now: new Date(morning.getTime() + 60000) })
+  assert.equal(reads, first)
+  w.orca.itemShow = show
+  const answer = w.orca.comment(posted.item, 'Review', { at: '2026-12-04T08:06:00' }); answer.data.answers = posted.askEvent
+  assert.equal((await resolveDecision({ ...w, id: entry.id, now: morning })).status, 'confirmed')
+})
+
+test('dismissing a proposal updates the authoritative panel status', async () => {
+  const { pendingProposals } = await import('../lib/tools/proposals.mjs')
+  const w = world(); const t = Object.fromEntries(allTools({ ...w, clock: () => early }).map(t => [t.name, t.handler]))
+  t.proposal_write({ kind: 'soul', markdown: '# Example\n\nA proposed convention.' })
+  const posted = await deliverInbox({ ...w, now: morning })
+  const answer = w.orca.comment(posted.item, 'Dismiss', { at: '2026-12-04T08:06:00' }); answer.data.answers = posted.askEvent
+  assert.equal((await resolveDecision({ ...w, id: posted.id, now: morning })).status, 'rejected')
+  assert.deepEqual(pendingProposals(w.home), [])
+})
+
 test('extra message fields cannot inject inbox item numbers or source bindings', () => {
   const w = world()
   const report = allTools({ ...w, clock: () => early }).find(t => t.name === 'run_report')

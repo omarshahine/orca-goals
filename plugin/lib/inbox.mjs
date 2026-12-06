@@ -24,10 +24,10 @@ const hash = text => createHash('sha256').update(text).digest('hex')
 export const leadSnapshot = lead => JSON.stringify([lead.statement, lead.kind, lead.confidence, lead.evidence, lead.confirmIf, lead.rejectIf, lead.status])
 const bodyPath = id => `mind/inbox/${id}.md`
 
-const mutedForDelivery = (state, entry) => entry.kind !== 'retirement' && entry.goal && (state.goals?.[entry.goal]?.muted === true || entry.kind === 'idea' && state.goals?.[entry.goal]?.status === 'paused')
+const mutedForDelivery = (state, entry) => entry.source?.kind !== 'lead' && entry.kind !== 'retirement' && entry.goal && (state.goals?.[entry.goal]?.muted === true || entry.kind === 'idea' && state.goals?.[entry.goal]?.status === 'paused')
 
 export function sourceCurrent(home, state, entry, env, now, forAnswer = false) {
-  if (!forAnswer && entry.goal && entry.kind !== 'retirement') {
+  if (!forAnswer && entry.source?.kind !== 'lead' && entry.goal && entry.kind !== 'retirement') {
     const goal = state.goals?.[entry.goal]
     if (!goal || !['active', 'paused'].includes(goal.status)) return false
   }
@@ -313,20 +313,24 @@ function claimArchivedAnswerScans(home, env, now) {
   return new Set(claimed)
 }
 
-export async function deliverInbox({ home, bot, orca, env = process.env, now = new Date(), token = null }) {
-  maintainIdeas(home, env, now)
-  const recovered = await recoverPosts(home, orca, env, now)
+export async function recordInboxAnswers({ home, orca, env = process.env, now = new Date() }) {
   const archivedScans = claimArchivedAnswerScans(home, env, now)
   // Consume authenticated owner decisions before considering refreshed lead snapshots.
   for (const entry of Object.values(readState(home, env).inbox || {})) {
-    if (entry.status === 'delivered' || archivedScans.has(entry.id)) {
+    if ((entry.status === 'delivered' && (!entry.answerRetryAt || entry.answerRetryAt <= now.getTime())) || archivedScans.has(entry.id)) {
       try { await resolveDecision({ home, id: entry.id, orca, env, now }) }
       catch (err) {
         // One inaccessible or changed suggestion must not block unrelated work.
-        updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], answerError: { message: err.message, at: now.getTime() } } } }), env)
+        updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], answerRetryAt: now.getTime() + 86400000, answerError: { message: err.message, at: now.getTime() } } } }), env)
       }
     }
   }
+}
+
+export async function deliverInbox({ home, bot, orca, env = process.env, now = new Date(), token = null }) {
+  maintainIdeas(home, env, now)
+  const recovered = await recoverPosts(home, orca, env, now)
+  await recordInboxAnswers({ home, orca, env, now })
   seedLeadInbox(home, env, now)
   seedRetirementInbox(home, env, now)
   if (recovered.length) {
@@ -444,7 +448,10 @@ export async function resolveDecision({ home, id, orca, env = process.env, now =
     const lead = entry.source?.kind === 'lead' && s.leads?.[entry.source.id]
     const identityDecision = lead && lead.status === 'open' && lead.statement === JSON.parse(entry.source.snapshot)[0] && ['No', 'Not now'].includes(answer.answer)
     if (!identityDecision && !sourceCurrent(home, s, entry, env, now, true)) {
-      if (entry.source?.kind !== 'retirement') throw new Error('the suggestion changed; ask about the current version instead')
+      if (entry.source?.kind !== 'retirement') {
+        status = 'stale'
+        return { ...s, inbox: { ...s.inbox, [id]: { ...current, status, answer, staleReason: 'The suggestion changed after the ask' } } }
+      }
       status = 'stale'
       return { ...s, inbox: { ...s.inbox, [id]: { ...current, status, staleReason: 'Goal changed after retirement was proposed' } } }
     }
@@ -455,6 +462,10 @@ export async function resolveDecision({ home, id, orca, env = process.env, now =
     if (history && !history.some(a => a.event === answer.event)) history.push({ ...answer, item: entry.item })
     const next = { ...s, inbox: { ...s.inbox, [id]: { ...current, ...(history ? { answerHistory: history } : {}), status: snooze ? 'pending' : status, snoozeUntil: snooze ? now.getTime() + WEEK_MS : null, ...(snooze && entry.batch ? { batch: null, item: null, askEvent: null, deliveryKey: `${entry.id}-after-${hash(entry.askEvent).slice(0, 16)}` } : {}), answer, answerError: null } } }
     if (entry.source?.kind === 'idea' && s.ideas?.[entry.source.id]) next.ideas = { ...s.ideas, [entry.source.id]: { ...s.ideas[entry.source.id], status: snooze ? 'open' : status, answer } }
+    if (entry.source?.kind === 'proposal' && status === 'rejected') {
+      const key = entry.source.key
+      next.proposals = { ...s.proposals, [key]: { ...s.proposals?.[key], status: 'rejected', rev: (s.proposals?.[key]?.rev || 0) + 1, decided: localDate(now), owner_words: answer.answer, approval: answer } }
+    }
     if (entry.source?.kind === 'lead') {
       const lead = s.leads[entry.source.id]
       next.leads = { ...s.leads, [lead.id]: { ...lead, ...(snooze ? { snoozeUntil: now.getTime() + WEEK_MS } : { status, decided: localDate(now), ownerSaid: answer.answer, approval: { ...answer, item: entry.item } }) } }

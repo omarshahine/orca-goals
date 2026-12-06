@@ -1,7 +1,7 @@
 // The panel <-> worker contract (worker.mjs answers with orca.panels.handle).
 export {}
 
-export type Lead = { closedGoal?: string | null; id: string; title: string; status: string; confidence: string | null; open: boolean; snoozed?: boolean; snoozeUntil?: number | null }
+export type Lead = { id: string; title: string; status: string; confidence: string | null; open: boolean; snoozed?: boolean; snoozeUntil?: number | null }
 export type Decision = { id: string; kind: string; title: string; status: string; item: number | null; snoozeUntil: number | null }
 export type Goal = { parent?: string | null; completion?: { outcome: string; at: string } | null; muted?: boolean; openChildren?: { slug: string; title: string; status: string }[]; slug: string; title: string; status: string; kind: string | null; item: string | null; itemStatus: string | null; checkpoint: string | null; checkin?: string | null; blocked?: string | null; noItem: boolean }
 export type Proposal = { path: string; kind: 'soul' | 'user-core' | 'skill'; title: string; date: string | null }

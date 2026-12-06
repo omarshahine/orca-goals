@@ -404,9 +404,9 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       if (!search) throw new Error('call goal_search first: a goal is created only after searching the existing ones')
       if (![...tokens(`${s} ${t}`)].some((x) => search.tokens.has(x))) throw new Error(`your last goal_search ("${search.query}") was not about this goal; search for it first`)
       const n = itemNumber(item)
-      validateParent(home, readState(home, env), s, parent)
       const all = listGoals(home, env)
       if (all.some((g) => g.slug === s) || existsSync(join(home, 'goals', s))) throw new Error(`goal ${s} already exists`)
+      validateParent(home, readState(home, env), s, parent)
       if (n && all.some((g) => g.item === n)) throw new Error(`item ${n} already belongs to goal ${all.find((g) => g.item === n).slug}`)
 
       const ok = await approval(n, 'goal', s, { s, t, kind, o, n, ...(parent ? { parent } : {}) }, `create the ${kind} goal "${t}" linked to item ${n}${parent ? ` as a child of ${parent}, with no inherited action grants` : ''}`)
@@ -699,13 +699,13 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
         const occurrence = snapshot.cadence
         if (occurrence && !occurrence.manual && occurrence.scope !== JSON.stringify([rec.checkin, rec.cadenceRevision || 0])) throw new Error('stale cadence; begin again')
         if (cadenceCompleted(rec, occurrence)) throw new Error('stale cadence: this occurrence already has a result')
-        if (status === 'advanced' && snapshot.cadence && Object.values(st.actions || {}).some(a => a.slug === g.slug && a.cadence_key === snapshot.cadence.key && ['uncertain', 'failed'].includes(a.status))) throw new Error('recover or owner-abandon uncertain actions, or report this cadence blocked after a failed action, before advancing the checkpoint')
+        if (status === 'advanced' && snapshot.cadence && (rec.failedActionCadences?.includes(snapshot.cadence.key) || Object.values(st.actions || {}).some(a => a.slug === g.slug && a.cadence_key === snapshot.cadence.key && ['uncertain', 'failed'].includes(a.status)))) throw new Error('recover or owner-abandon uncertain actions, or report this cadence blocked after a failed action, before advancing the checkpoint')
         const unsaved = ids.filter(input => inputState(home, g.slug, input) === 'unsaved')
         if (unsaved.length) throw new Error(`save these inputs with goal_checkin_save_pending before advancing: ${unsaved.join(', ')}`)
         const closed = ids.filter(input => inputState(home, g.slug, input) === 'pending')
         result = { slug: g.slug, status, checkpoint: cp ?? rec.checkpoint ?? null, ...(status === 'advanced' ? { closed } : {}), run_id: id, revision: revision + 1 }
         const snapshots = { ...rec.checkinSnapshots }; delete snapshots[id]
-        const next = { ...rec, ...(!Object.hasOwn(rec, 'legacyCadenceThrough') ? { legacyCadenceThrough: rec.lastCheckin || null } : {}), checkinSnapshots: snapshots, checkpointRevision: revision + 1, lastCheckin: localDate(now) }
+        const next = { ...rec, failedActionCadences: (rec.failedActionCadences || []).filter(key => key !== occurrence?.key), ...(!Object.hasOwn(rec, 'legacyCadenceThrough') ? { legacyCadenceThrough: rec.lastCheckin || null } : {}), checkinSnapshots: snapshots, checkpointRevision: revision + 1, lastCheckin: localDate(now) }
         if (status === 'advanced') { next.checkpoint = cp; if (cs) next.currentState = cs; delete next.blocked; delete next.nextStep }
         else { next.blocked = why; next.nextStep = nextStep }
         if (occurrence) {
