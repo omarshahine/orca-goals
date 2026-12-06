@@ -58,6 +58,52 @@ test('legacy proposal key/path mismatches cannot reject a different proposal', a
   assert.equal((await resolveDecision({ ...w, id: entry.id, now: morning })).status, 'rejected')
 })
 
+test('a deleted proposal becomes stale and retains its authenticated owner answer', async () => {
+  const { unlinkSync } = await import('node:fs'); const { join } = await import('node:path')
+  const w = world(); const t = Object.fromEntries(allTools({ ...w, clock: () => early }).map(t => [t.name, t.handler]))
+  t.proposal_write({ kind: 'soul', markdown: '# Example\n\nA convention.' })
+  const posted = await deliverInbox({ ...w, now: morning }); const entry = readState(w.home, w.env).inbox[posted.id]
+  const answer = w.orca.comment(posted.item, 'Dismiss', { at: '2026-12-04T08:06:00' }); answer.data.answers = posted.askEvent
+  unlinkSync(join(w.home, entry.source.path))
+  assert.equal((await resolveDecision({ ...w, id: posted.id, now: morning })).status, 'stale')
+  assert.equal(readState(w.home, w.env).inbox[posted.id].answer.event, answer.id)
+  assert.equal((await resolveDecision({ ...w, id: posted.id, now: morning })).status, 'stale')
+})
+
+test('a proposal whose parent folder was replaced by a file becomes stale', async () => {
+  const { renameSync, writeFileSync } = await import('node:fs'); const { join } = await import('node:path')
+  const w = world(); const t = Object.fromEntries(allTools({ ...w, clock: () => early }).map(t => [t.name, t.handler]))
+  t.proposal_write({ kind: 'soul', markdown: '# Example\n\nA convention.' })
+  const posted = await deliverInbox({ ...w, now: morning })
+  const answer = w.orca.comment(posted.item, 'Dismiss', { at: '2026-12-04T08:06:00' }); answer.data.answers = posted.askEvent
+  const parent = join(w.home, 'proposals/soul')
+  renameSync(parent, parent + '-retained'); writeFileSync(parent, 'Synthetic replacement')
+  assert.equal((await resolveDecision({ ...w, id: posted.id, now: morning })).status, 'stale')
+  assert.equal(readState(w.home, w.env).inbox[posted.id].answer.event, answer.id)
+})
+
+for (const code of ['ENOTDIR', 'EACCES', 'EIO']) test(`proposal answer resolution distinguishes ${code} from temporary read failures`, async () => {
+  const fs = await import('node:fs'); const { syncBuiltinESMExports } = await import('node:module'); const { join } = await import('node:path')
+  const w = world(); const t = Object.fromEntries(allTools({ ...w, clock: () => early }).map(t => [t.name, t.handler]))
+  t.proposal_write({ kind: 'soul', markdown: '# Example\n\nA convention.' })
+  const posted = await deliverInbox({ ...w, now: morning }); const entry = readState(w.home, w.env).inbox[posted.id]
+  const answer = w.orca.comment(posted.item, 'Dismiss', { at: '2026-12-04T08:06:00' }); answer.data.answers = posted.askEvent
+  const read = fs.default.readFileSync
+  fs.default.readFileSync = (path, ...args) => { if (String(path) === join(fs.realpathSync(w.home), entry.source.path)) throw Object.assign(new Error(`Synthetic ${code}`), { code }); return read(path, ...args) }
+  syncBuiltinESMExports()
+  try {
+    if (code === 'ENOTDIR') assert.equal((await resolveDecision({ ...w, id: entry.id, now: morning })).status, 'stale')
+    else await assert.rejects(resolveDecision({ ...w, id: entry.id, now: morning }), { code })
+  } finally { fs.default.readFileSync = read; syncBuiltinESMExports() }
+  assert.equal(readState(w.home, w.env).inbox[entry.id].status, code === 'ENOTDIR' ? 'stale' : 'delivered')
+})
+
+for (const path of ['proposals/soul/2026-12-04-legacy.md', 'legacy-unparseable']) test(`terminal legacy proposal results stay readable for ${path}`, async () => {
+  const w = world(); const entry = enqueueDecision(w.home, { kind: 'proposal', subject: 'Legacy proposal', body: 'Synthetic evidence.' }, w.env, early)
+  updateState(w.home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], status: 'rejected', source: { kind: 'proposal', path, key: 'soul/other.md' } } } }), w.env)
+  assert.deepEqual(await resolveDecision({ ...w, id: entry.id, now: morning }), { id: entry.id, status: 'rejected' })
+})
+
 test('slow owner-answer reads cannot stall a due delivery precheck and save backoff before reading', async () => {
   const w = world(); let release; let reads = 0
   const old = enqueueDecision(w.home, { kind: 'repair', subject: 'Old ask', body: 'Old evidence.' }, w.env, early)

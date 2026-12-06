@@ -7,7 +7,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { itemAsk, itemEvents, ownerItemAnswer } from './approval.mjs'
 import { readJson, readText, writeInHome } from './files.mjs'
-import { resolveWritable } from './guard.mjs'
+import { GuardError, resolveWritable } from './guard.mjs'
 import { localDate } from './paths.mjs'
 import { readState, updateState } from './state.mjs'
 import { parseDoc } from './frontmatter.mjs'
@@ -48,8 +48,16 @@ export function sourceCurrent(home, state, entry, env, now, forAnswer = false) {
       leadSnapshot(lead) === source.snapshot && (!lead.snoozeUntil || lead.snoozeUntil <= now.getTime()))
   }
   if (source.kind === 'proposal') {
-    const path = resolveWritable(home, source.path, env)
-    const text = forAnswer ? readFileSync(path, 'utf8') : readText(path, null)
+    let text
+    try {
+      const path = resolveWritable(home, source.path, env)
+      text = forAnswer ? readFileSync(path, 'utf8') : readText(path, null)
+    }
+    catch (err) {
+      // The guard can identify a non-directory ancestor before fs reports ENOTDIR.
+      if (['ENOENT', 'ENOTDIR'].includes(err.code) || err instanceof GuardError && err.message.startsWith('not a folder:')) return false
+      throw err
+    }
     if (text === null) return false
     const record = state.proposals?.[source.key]
     if (source.key.startsWith('skills/') && record?.payloadHash) {
@@ -481,11 +489,11 @@ export async function resolveDecision({ home, id, orca, itemOrca = orca, env = p
     entry = readState(home, env).inbox?.[id]
   }
   if (!entry) throw new Error('no inbox decision with that id')
-  const proposalRef = entry.source?.kind === 'proposal' ? proposalStatusFile(entry.source.path) : null
-  if (proposalRef && proposalRef.key !== entry.source.key) throw new Error('Proposal key and path disagree; inspect the saved decision before resolving it')
   const archivedIdea = entry.kind === 'idea' && entry.askEvent && ['expired', 'closed'].includes(entry.status)
   if (archivedIdea && entry.answer?.askEvent === entry.askEvent) return { id, status: entry.status }
   if (entry.status !== 'delivered' && !archivedIdea) return { id, status: entry.status, ...(entry.source?.kind === 'retirement' && entry.status === 'confirmed' ? { goal: entry.source.slug, goal_status: 'closed', cleanup: entry.cleanup } : {}) }
+  const proposalRef = entry.source?.kind === 'proposal' ? proposalStatusFile(entry.source.path) : null
+  if (proposalRef && proposalRef.key !== entry.source.key) throw new Error('Proposal key and path disagree; inspect the saved decision before resolving it')
   if (entry.source?.kind === 'retirement' && !sourceCurrent(home, readState(home, env), entry, env, now)) {
     updateState(home, s => {
       const current = s.inbox?.[id]
