@@ -4,7 +4,7 @@ import { validationError } from '../validation.mjs'
 // proposals.mjs.
 import { createHash } from 'node:crypto'
 import { existsSync, readdirSync } from 'node:fs'
-import { basename, dirname } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { readText, writeInHome } from '../files.mjs'
 import { resolveWritable } from '../guard.mjs'
 import { displayCommand } from '../platform.mjs'
@@ -235,6 +235,8 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       }
       if (suggestionWarnings.length) lines.push('## Suggestion references', '', ...suggestionWarnings.map(warning => `- ${warning}`), '')
       if (coverage_batch) lines.push(status === 'ok' ? '## Processed source coverage' : `## Not processed: report ${status}`, '', `Batch: ${coverage_batch}`, '')
+      const expiry = state.coverage?.batches?.[coverage_batch]?.gaps?.find(g => g.reference === 'coverage:retention')
+      if (expiry && !state.coverage?.retention?.reported?.includes(job)) lines.push('## Unavailable source history', '', expiry.reason, '')
       if (forgets.length) lines.push('## Proposed MEMORY.md removals (the owner runs these, or says no)', '', ...forgets.map((f) => `- \`${f}\``), '')
       if (message && (decision === 'hold' || muted)) lines.push(muted ? '## Muted message (pending; delivery resumes on unmute)' : '## Held message', '', `${message.subject}: ${message.body}`, '')
       const base = reportBase(d, job, job === 'goal-checkin' ? goal : null)
@@ -255,9 +257,19 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       }
       if (top > 0) rel = `${base}~${top + 1}.md`
       for (let i = top + 2; existsSync(resolveWritable(home, rel, env)); i++) rel = `${base}~${i}.md`
+      session.runReports ||= new Map()
+      const priorReport = session.runReports.get(key)
+      if (priorReport && readText(join(home, priorReport.rel), null) === priorReport.text) rel = priorReport.rel
+      const previousText = rel === priorReport?.rel ? priorReport.text : ''
       const silent = job === 'memory-upkeep' && status === 'ok' && no_change && (!verified || verified === 'no_change') && !message && !forgets.length
       if (silent) rel = null
-      const saveReport = text => { if (rel) writeInHome(home, rel, job === 'memory-upkeep' ? markedUpkeepReport(text) : text, env) }
+      const saveReport = text => {
+        if (!rel) return
+        const combined = previousText ? `${text}\n---\n\n${previousText}` : text
+        const saved = job === 'memory-upkeep' ? markedUpkeepReport(combined) : combined
+        writeInHome(home, rel, saved, env)
+        session.runReports.set(key, { rel, text: saved })
+      }
       saveReport(lines.join('\n'))
       try {
         updateState(

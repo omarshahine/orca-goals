@@ -100,7 +100,7 @@ test('R3 #8: on a same-day upgrade the report counter continues past legacy drea
   const r = run.run_report({ job: 'dream', status: 'failed', summary: 'crashed' })
   assert.equal(r.report, 'mind/reports/2026-11-30-dream~3.md')
   assert.deepEqual(lastRuns(w.home).dream, { date: '2026-11-30', status: 'failed', file: r.report })
-  assert.equal(run.run_report({ job: 'dream', status: 'ok', summary: 'fine' }).report, 'mind/reports/2026-11-30-dream~4.md')
+  assert.equal(run.run_report({ job: 'dream', status: 'ok', summary: 'fine' }).report, r.report)
 })
 
 test('R3 #8: the panel ranks a legacy -n and a current ~n report of the same day in one order', () => {

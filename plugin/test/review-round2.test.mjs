@@ -114,7 +114,7 @@ test('R2 P2: one report key for writing, parsing and the panel job row (failed c
   const run = w.tools(fakeSession(w, { title: `orca-goals: goal-checkin ${SLUG} run 1` }))
   const r1 = run.run_report({ job: 'goal-checkin', goal: SLUG, status: 'ok', summary: 'fine' })
   const r2 = run.run_report({ job: 'goal-checkin', goal: SLUG, status: 'failed', summary: 'mail down' })
-  assert.deepEqual([r1.report, r2.report], [`mind/reports/2026-11-30-goal-checkin--${SLUG}.md`, `mind/reports/2026-11-30-goal-checkin--${SLUG}~2.md`])
+  assert.deepEqual([r1.report, r2.report], [`mind/reports/2026-11-30-goal-checkin--${SLUG}.md`, `mind/reports/2026-11-30-goal-checkin--${SLUG}.md`])
   // The panel's rows come from the cron.d mirrors the precheck refreshes.
   await runPrecheck({ bot: w.bot, job: 'goal-checkin', goal: SLUG, home: w.home, orca: w.orca })
   const o = botOverview(w.bot)
