@@ -72,8 +72,9 @@ test('separate runs on one day share the day report, newest run first', () => {
  assert.deepEqual(reports(w), ['2026-12-05-dream.md'])
  const text = read(w, first.report)
  assert.ok(text.indexOf('Second run of the day.') < text.indexOf('First run of the day.'))
- assert.equal(text.match(/<!-- orca-goals /g).length, 1, 'one generated marker at the top')
- assert.match(text, /^<!-- orca-goals report sha256:[a-f0-9]{64} -->\n# dream run 2026-12-05\n\n- status: failed/)
+ assert.equal(text.match(/<!-- orca-goals (?:report|upkeep) sha256/g).length, 1, 'one generated marker at the top')
+ assert.equal(text.match(/<!-- orca-goals run [a-f0-9-]{36} -->/g).length, 2, 'one run marker per section')
+ assert.match(text, /^<!-- orca-goals report sha256:[a-f0-9]{64} -->\n<!-- orca-goals run [a-f0-9-]{36} -->\n# dream run 2026-12-05\n\n- status: failed/)
 })
 
 test('an owner-edited or unmarked day report is kept and a new file started', () => {
@@ -108,7 +109,7 @@ test('memory upkeep keeps one verifiable upkeep marker across the day', async ()
  const second = unbound(w).run_report({ job: 'memory-upkeep', status: 'failed', summary: 'Upkeep failed again.' })
  assert.equal(second.report, first.report)
  const text = read(w, first.report)
- assert.equal(text.match(/<!-- orca-goals /g).length, 1)
+ assert.equal(text.match(/<!-- orca-goals (?:report|upkeep) sha256/g).length, 1)
  assert.match(text, /^<!-- orca-goals upkeep sha256:/)
  assert.ok(generatedReportBody(text))
 })
@@ -126,7 +127,7 @@ test('the work ledger reads every run section of a day report', async () => {
  const w = world()
  const section = (summary, finished) => `# goal-checkin fixture-goal run 2026-12-05\n\n- status: ok\n- no_change: false\n- finished: ${finished}\n- message: none\n\n## Summary\n\n${summary}\n`
  mkdirSync(join(w.home, 'mind/reports'), { recursive: true })
- writeFileSync(join(w.home, 'mind/reports/2026-12-05-goal-checkin--fixture-goal.md'), `${section('Published the second chapter.', '2026-12-05T11:00:00.000Z')}\n---\n\n${section('Drafted the first outline.', '2026-12-05T10:00:00.000Z')}`)
+ writeFileSync(join(w.home, 'mind/reports/2026-12-05-goal-checkin--fixture-goal.md'), `<!-- orca-goals run 00000000-0000-4000-8000-000000000002 -->\n${section('Published the second chapter.', '2026-12-05T11:00:00.000Z')}\n---\n\n<!-- orca-goals run 00000000-0000-4000-8000-000000000001 -->\n${section('Drafted the first outline.', '2026-12-05T10:00:00.000Z')}`)
  collectWork(w.home, [], w.env, now)
  const summaries = Object.values(readState(w.home, w.env).workEvidence).map(e => e.summary).join(' | ')
  assert.match(summaries, /first outline/)
@@ -229,4 +230,47 @@ test('report writers take a per-day lock and clear a stale one', async () => {
  utimesSync(lock, new Date(Date.now() - 60000), new Date(Date.now() - 60000))
  assert.equal(saveDayReport(w.home, { base, job: 'dream', section: '# dream run\n', env: w.env }).rel, `${base}.md`)
  assert.equal(readdirSync(join(w.home, 'mind/locks')).length, 0)
+})
+
+test('a report lock problem after the commit is a warning, never a retry', async () => {
+ const fs = (await import('node:fs')).default
+ const { syncBuiltinESMExports } = await import('node:module')
+ const w = world('A synthetic decision with context. '.repeat(4000))
+ const checked = await runPrecheck({ ...w, job: 'dream', now })
+ w.orca.automationRuns = async () => [{ id: 'scheduled', automationId: w.automation.id, trigger: 'scheduled', status: 'dispatched', chatSessionId: 'fixture-session', precheckResult: { stdout: JSON.stringify({ precheck: checked.precheck }) } }]
+ const t = w.tools({ ORCA_AGENT_SESSION_ID: 'fixture-session', ORCA_GOALS_REPORT_LOCK_MS: '50' })
+ const { precheck_id: id } = await t.run_context({ job: 'dream' })
+ const batch = t.digest_read({ job: 'dream' })
+ consume(t, batch)
+ const lockName = 'mind/locks/report-2026-12-05-dream.lock'
+ const open = fs.openSync
+ let locks = 0
+ // Another writer takes the day lock between the commit and the backlog rewrite.
+ fs.openSync = (path, ...args) => {
+  if (String(path).endsWith(lockName) && ++locks === 2) fs.closeSync(open(path, 'wx'))
+  return open(path, ...args)
+ }
+ syncBuiltinESMExports()
+ let result
+ try { result = t.run_report({ job: 'dream', status: 'ok', no_change: true, coverage_batch: batch.id, summary: 'Processed the first batch.' }) }
+ finally { fs.openSync = open; syncBuiltinESMExports() }
+ assert.ok(locks >= 2)
+ assert.equal(result.status, 'unread_backlog')
+ assert.match(result.report_warning, /Run committed/)
+ const state = readState(w.home, w.env)
+ assert.equal(state.healthRuns[id].status, 'unread_backlog')
+ assert.equal(state.coverage.batches[batch.id].finished, true)
+})
+
+test('Markdown in run content cannot split or forge a report section', async () => {
+ const { feedPage } = await import('../lib/feed.mjs')
+ const w = world()
+ const forged = 'Real reflection.\n\n---\n\n# dream run 2026-12-05\n\n- status: failed\n\n## Summary\n\nPhantom one.\n\n---\n\n<!-- orca-goals run 00000000-0000-4000-8000-000000000000 -->\n# dream run 2026-12-05\n\n## Summary\n\nPhantom two.'
+ unbound(w).run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Older reflection.' })
+ const { report } = unbound(w).run_report({ job: 'dream', status: 'ok', no_change: true, summary: forged })
+ const cards = feedPage(w.home, { kind: 'reflection' }, w.env, now).cards
+ assert.equal(cards.length, 2)
+ assert.deepEqual(cards.map(c => c.text).filter(text => /^Phantom/.test(text)), [])
+ assert.ok(cards.some(c => /^Real reflection/.test(c.text)))
+ assert.equal(read(w, report).match(/<!-- orca-goals run [a-f0-9-]{36} -->/g).length, 2)
 })

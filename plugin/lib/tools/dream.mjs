@@ -356,7 +356,13 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       // A continuation batch authorizes one committed report.
       if (coverage_batch) session.continuationBatches?.delete(`${job}:${coverage_batch}`)
       const outcome = ownOutcome || jobHealth(home, key, null, env, now.getTime())?.status
-      if (status === 'ok' && pendingCoverageState(readState(home, env), job)) saveReport(lines.join('\n').replace('- status: ok', `- status: ${outcome}`) + '\nUnread digest input remains for continuation.\n')
+      // The run is committed: a report rewrite problem is only a warning and
+      // never asks for a retry.
+      let reportWarning = null
+      if (status === 'ok' && pendingCoverageState(readState(home, env), job)) {
+        try { saveReport(lines.join('\n').replace('- status: ok', `- status: ${outcome}`) + '\nUnread digest input remains for continuation.\n') }
+        catch (err) { reportWarning = `Run committed; its report status line was not updated: ${String(err.message).slice(0, 300)}` }
+      }
       if (status === 'ok' && coverage_batch) {
         try { compactConsumedDigest(home, job, coverage_batch, env) } catch { /* Retention is best effort after the committed report. */ }
       }
@@ -364,7 +370,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       if (coverage_batch) for (const id of effects) session.reportEffects.add(id)
       session.toolErrors = 0
       session.toolRetries = 0
-      return { report: saved?.rel ?? null, status: outcome, ...(retention.warning ? { health_note: retention.warning } : {}), message: decision, ...(suggestionWarnings.length ? { suggestion_warnings: suggestionWarnings } : {}), ...(muted ? { delivery_muted: true } : {}), ...(send ? { ...send, deliveryToken: reservation.token } : {}), forget: forgets }
+      return { report: saved?.rel ?? null, status: outcome, ...(retention.warning ? { health_note: retention.warning } : {}), ...(reportWarning ? { report_warning: reportWarning } : {}), message: decision, ...(suggestionWarnings.length ? { suggestion_warnings: suggestionWarnings } : {}), ...(muted ? { delivery_muted: true } : {}), ...(send ? { ...send, deliveryToken: reservation.token } : {}), forget: forgets }
     },
   }
 

@@ -8,7 +8,7 @@
 // never contain it) and "~" the counter, so a slug with digits (learn-swift-6)
 // is never mistaken for a counter.
 import { readState, updateState } from './state.mjs'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, statSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { createExclusiveInHome, readText, removeInHome, writeInHome } from './files.mjs'
@@ -76,10 +76,23 @@ export function generatedReportBody(text) {
 
 export const GENERATED_REPORT_MARKER = /^<!-- orca-goals (?:upkeep|report) sha256:/
 
-// Run sections of a day report, newest first.
+// Run sections of a day report, newest first. Each section starts with a
+// "<!-- orca-goals run <id> -->" line. Run content cannot forge that line:
+// saveDayReport rewrites any copy of it in the content, so Markdown such as
+// "---" or "# " inside a summary never splits a section.
 export const REPORT_SECTION_SEPARATOR = '\n---\n\n'
+const RUN_MARKER = /<!-- orca-goals run ([a-f0-9-]{36}) -->\n/
+const RUN_BOUNDARY = /(?:^|\n---\n\n)(?=<!-- orca-goals run [a-f0-9-]{36} -->\n)/
+const escapeRunMarker = text => text.replace(/<!-- orca-goals run /g, '<!-- orca-goals: run ')
+function parseSections(body) {
+  return body.split(RUN_BOUNDARY).filter((piece, i) => i > 0 || piece).map(piece => {
+    const m = new RegExp(`^${RUN_MARKER.source}`).exec(piece)
+    return m ? { id: m[1], text: piece.slice(m[0].length) } : { id: null, text: piece }
+  })
+}
+const joinSections = sections => sections.map(s => s.id ? `<!-- orca-goals run ${s.id} -->\n${s.text}` : s.text).join(REPORT_SECTION_SEPARATOR)
 export function reportSections(text) {
-  return String(text ?? '').replace(/^<!-- orca-goals (?:upkeep|report) sha256:[a-f0-9]{64} -->\n/, '').split(/\n---\n\n(?=# )/)
+  return parseSections(String(text ?? '').replace(/^<!-- orca-goals (?:upkeep|report) sha256:[a-f0-9]{64} -->\n/, '')).map(s => s.text)
 }
 
 const SLEEP = new Int32Array(new SharedArrayBuffer(4))
@@ -88,12 +101,12 @@ const SLEEP = new Int32Array(new SharedArrayBuffer(4))
 function withDayLock(home, base, env, fn, { waitMs = 5000, staleMs = 30000 } = {}) {
   const rel = `mind/locks/report-${basename(base)}.lock`
   const deadline = Date.now() + waitMs
-  for (;;) {
+  for (let first = true; ; first = false) {
+    if (!first && Date.now() > deadline) throw Object.assign(new Error('another run is writing this report; retry run_report'), { code: 'report_locked' })
     if (createExclusiveInHome(home, rel, String(process.pid), env)) break
     try {
       if (Date.now() - statSync(resolveWritable(home, rel, env)).mtimeMs > staleMs) { removeInHome(home, rel, env); continue }
     } catch (err) { if (err.code === 'ENOENT') continue; throw err }
-    if (Date.now() > deadline) throw new Error('another run is writing this report; retry run_report')
     Atomics.wait(SLEEP, 0, 0, 20)
   }
   try { return fn() } finally { try { removeInHome(home, rel, env) } catch { /* Stale-lock expiry recovers. */ } }
@@ -105,14 +118,19 @@ function withDayLock(home, base, env, fn, { waitMs = 5000, staleMs = 30000 } = {
 // section goes on top of the day's newest generated report. An owner-edited
 // or unmarked file is never changed: the section starts a new "~<n>" file.
 // Returns the save for the next call.
-export function saveDayReport(home, { base, job, section, prior = null, env = process.env, lockWaitMs = 5000 }) {
+export function saveDayReport(home, { base, job, section, prior = null, env = process.env, lockWaitMs = Number(env.ORCA_GOALS_REPORT_LOCK_MS) || 5000 }) {
+  const id = prior?.id || randomUUID()
+  const text = escapeRunMarker(section)
   return withDayLock(home, base, env, () => {
     const read = rel => readText(resolveWritable(home, rel, env), null)
     if (prior) {
       const body = generatedReportBody(read(prior.rel))
-      if (body !== null && body.includes(prior.section)) {
-        writeInHome(home, prior.rel, markedReport(job, body.replace(prior.section, () => section)), env)
-        return { rel: prior.rel, section }
+      const sections = body === null ? [] : parseSections(body)
+      const own = sections.find(s => s.id === id)
+      if (own) {
+        own.text = text
+        writeInHome(home, prior.rel, markedReport(job, joinSections(sections)), env)
+        return { rel: prior.rel, id }
       }
     }
     const folder = dirname(base)
@@ -130,15 +148,16 @@ export function saveDayReport(home, { base, job, section, prior = null, env = pr
       top = Math.max(top, r.n)
     }
     const previous = latest && !(prior && `${folder}/${latest.file}` === prior.rel) ? generatedReportBody(read(`${folder}/${latest.file}`)) : null
+    const mine = { id, text }
     if (previous !== null) {
       const rel = `${folder}/${latest.file}`
-      writeInHome(home, rel, markedReport(job, `${section}${REPORT_SECTION_SEPARATOR}${previous}`), env)
-      return { rel, section }
+      writeInHome(home, rel, markedReport(job, joinSections([mine, ...parseSections(previous)])), env)
+      return { rel, id }
     }
     let rel = top > 0 ? `${base}~${top + 1}.md` : `${base}.md`
     for (let i = top + 2; existsSync(resolveWritable(home, rel, env)); i++) rel = `${base}~${i}.md`
-    writeInHome(home, rel, markedReport(job, section), env)
-    return { rel, section }
+    writeInHome(home, rel, markedReport(job, joinSections([mine])), env)
+    return { rel, id }
   }, { waitMs: lockWaitMs })
 }
 export function pruneUpkeepReports(home, env, now = new Date()) {
