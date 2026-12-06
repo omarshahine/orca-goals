@@ -10,7 +10,7 @@ import { commandLine } from './orca.mjs'
 import { HOST, commandString, pathFor } from './platform.mjs'
 import { JOB_PREFIX, MCP_NAME, botHome, jobName, localDate, userCorePath } from './paths.mjs'
 import { emptyState, readState, updateState, writeState } from './state.mjs'
-import { runCorrelationPath } from './health.mjs'
+import { runCorrelationPath, pruneRunCorrelations } from './health.mjs'
 import { runPrecheck } from './precheck.mjs'
 import { goalItems, listGoals } from './tools/goals.mjs'
 
@@ -363,17 +363,25 @@ export async function runNow({ bot, job, goal = null, orca, env = process.env })
   // Run now bypasses Orca's precheck, so write the digest here first.
   const r = await runPrecheck({ bot, job, goal, home, orca, env, force: true })
   if (!r.run) throw new Error(`${name}: ${r.reason}`)
-  const dispatched = await orca.runAutomation(a.id)
-  if (dispatched?.run?.id) {
-    try { updateState(home, s => s.healthRuns?.[r.precheck.id] ? { ...s, healthRuns: { ...s.healthRuns, [r.precheck.id]: { ...s.healthRuns[r.precheck.id], automationRun: dispatched.run.id } } } : s, env) }
-    catch {
-      // Keep the dispatched run bound to its original live precheck even when
-      // the versioned state commit fails. This receipt uses an independent write.
-      try { writeInHome(home, runCorrelationPath(dispatched.run.id), JSON.stringify({ run: dispatched.run.id, key: goal ? `${job} ${goal}` : job, precheck: r.precheck.id }), env) }
+  pruneRunCorrelations(home, env)
+  const pendingPath = runCorrelationPath(`pending:${a.id}`)
+  const facts = readState(home, env).healthRuns?.[r.precheck.id] || { ...r.precheck, key: goal ? `${job} ${goal}` : job, inputs: r.inputs }
+  writeInHome(home, pendingPath, JSON.stringify({ precheck: r.precheck.id, at: Date.now() }), env)
+  try {
+    const dispatched = await orca.runAutomation(a.id)
+    if (dispatched?.run?.id) {
+      try { writeInHome(home, runCorrelationPath(dispatched.run.id), JSON.stringify({ run: dispatched.run.id, key: goal ? `${job} ${goal}` : job, precheck: r.precheck.id, facts, at: Date.now() }), env) }
       catch { throw new Error(`${name}: run started, but its report correlation could not be saved; inspect automation history before retrying`) }
+      try { updateState(home, s => s.healthRuns?.[r.precheck.id] ? { ...s, healthRuns: { ...s.healthRuns, [r.precheck.id]: { ...s.healthRuns[r.precheck.id], automationRun: dispatched.run.id } } } : s, env) }
+      catch {
+        // Keep the dispatched run bound to its original live precheck even when
+        // the versioned state commit fails. This receipt uses an independent write.
+        try { writeInHome(home, runCorrelationPath(dispatched.run.id), JSON.stringify({ run: dispatched.run.id, key: goal ? `${job} ${goal}` : job, precheck: r.precheck.id, facts, at: Date.now() }), env) }
+        catch { throw new Error(`${name}: run started, but its report correlation could not be saved; inspect automation history before retrying`) }
+      }
     }
-  }
-  return a.id
+    return a.id
+  } finally { removeInHome(home, pendingPath, env) }
 }
 
 // Unenroll (the uninstall path): remove the bot's orca-goals automations, its

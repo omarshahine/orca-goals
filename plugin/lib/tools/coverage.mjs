@@ -9,13 +9,18 @@ export function coverageTools({ home, env = process.env, session = {} }) {
       inputSchema: { type: 'object', properties: { job: { type: 'string', enum: ['dream', 'study', 'skill-review', 'memory-upkeep', 'relationships', 'ideas'] }, batch: { type: 'string' }, chunk: { type: 'string' }, next: { type: 'boolean', description: 'After reporting a completed batch, issue the next batch within the 256,000-character session budget.' } }, required: ['job'] },
       handler: ({ job, batch, chunk, next = false }) => {
         session.coverageBatches ||= new Map()
+        session.selectedCoverage ||= new Map()
+        if (!batch) batch = session.selectedCoverage.get(job) || (session.sourceSignalResult?.job === job ? session.sourceSignalResult.result.batch : undefined)
         if (next) {
           const previous = coverageBatch(home, job, batch, env)
           if (!previous.finished) throw new Error('report the current coverage batch before requesting the next')
           if (!session.coverageBatches.has(previous.id)) throw new Error('read the current batch in this session first')
           const used = [...session.coverageBatches.values()].reduce((n, v) => n + v, 0)
           if (used + (session.workReadChars || 0) + 64000 > 256000) throw new Error('session digest text budget exhausted; continue next run')
-          batch = prepareCoverage(home, job, { env }).id
+          const detached = session.sourceSignalResult?.job === job
+          batch = prepareCoverage(home, job, { env, detached }).id
+          session.selectedCoverage.set(job, batch)
+          if (detached) { session.ownedCoverage ||= new Set(); session.ownedCoverage.add(batch) }
         }
         const current = coverageBatch(home, job, batch, env)
         const size = current.chunks.reduce((n, c) => n + c.to - c.from, 0)
@@ -30,7 +35,7 @@ export function coverageTools({ home, env = process.env, session = {} }) {
         }
         const key = session.reportInputContracts?.get(job)
         const own = key && (readState(home, env).healthRuns?.[key] || session.reportInputSnapshots?.get(job))
-        if (own && (own.inputs?.coverageBatch === current.id || readState(home, env).coverage?.jobs?.[job]?.pending === current.id)) {
+        if (own && (own.inputs?.coverageBatch === current.id || readState(home, env).coverage?.jobs?.[job]?.pending === current.id) || session.sourceSignalResult?.job === job && session.sourceSignalResult.result.batch === current.id) {
           session.ownedCoverage ||= new Set()
           session.ownedCoverage.add(current.id)
         }
