@@ -560,8 +560,8 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
         const applied = readState(home, env).jobSettings?.[settingsKey] ?? readState(home, env).jobSettings?.[CHECKIN_JOB]
         const automations = await cli().listAutomations()
         const warning = await rejectedAgentModel({ home, agent, settings: readState(home, env).upkeepSettings || {}, orca: cli(), automations, botId, env })
-        if (warning) throw new Error(warning)
-        for (const st of reconcileJob({ bot, botId, automations, job: CHECKIN_JOB, spec, applied, paused, previousRequest: readState(home, env).jobLaunchRequests?.[settingsKey] ?? readState(home, env).jobLaunchRequests?.[CHECKIN_JOB] })) {
+        for (const st of reconcileJob({ bot, botId, automations, job: CHECKIN_JOB, spec, applied, paused, previousRequest: readState(home, env).jobLaunchRequests?.[settingsKey] ?? readState(home, env).jobLaunchRequests?.[CHECKIN_JOB], launchWarning: warning })) {
+          if (st.kind === 'model-warning') throw new Error(st.note)
           if (st.args && st.kind !== 'duplicate-automation') await cli().call(st.args)
           // Record what was applied, as reconcile does, so a pinned effort
           // can be cleared later when the setting drops it.

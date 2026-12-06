@@ -214,3 +214,42 @@ test('round 1: goal scheduling immediately records a direct owner launch edit fo
   assert.equal(readState(w.home, w.env).jobSettings['goal-checkin example-goal'].model, 'owner-pin')
   assert.equal(readState(w.home, w.env).jobSettings['goal-checkin example-goal'].ownerOverride, true)
 })
+
+
+test('round 2: rescheduling during a model hold updates the rule and preserves the live launch', async () => {
+  const w = await enrolled()
+  const chat = fakeSession(w)
+  const tools = Object.fromEntries(allTools({ ...w, env: chat.env, clock: () => new Date('2026-11-30T10:00:00') }).map(tool => [tool.name, tool.handler]))
+  tools.goal_search({ query: 'example' })
+  await withApproval(() => tools.goal_create({ title: 'Example goal', kind: 'learning', outcome: 'Learn a topic', item: 7 }), w.orca, 7)
+  await withApproval(() => tools.goal_checkin_schedule({ slug: 'example-goal', schedule: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0' }), w.orca, 7)
+  const checkin = w.orca.state.automations.find(a => a.name === 'orca-goals: goal-checkin example-goal')
+  const launch = { model: checkin.model, effort: checkin.effort }
+  updateState(w.home, s => ({ ...s, upkeepSettings: { ...s.upkeepSettings, agentModels: 'claude=rejected-model:high' }, health: { dream: { started: 5000, status: 'failed_run', dispatchFailed: true, reason: 'Invalid modelId rejected-model' } } }), w.env)
+  const result = await withApproval(() => tools.goal_checkin_schedule({ slug: 'example-goal', schedule: 'FREQ=DAILY;BYHOUR=10;BYMINUTE=0' }), w.orca, 7)
+  assert.equal(result.error, undefined)
+  assert.equal(checkin.rrule, 'FREQ=DAILY;BYHOUR=10;BYMINUTE=0')
+  assert.equal(readState(w.home, w.env).goals['example-goal'].checkin, checkin.rrule)
+  assert.deepEqual({ model: checkin.model, effort: checkin.effort }, launch)
+  w.orca.state.automations = w.orca.state.automations.filter(a => a.id !== checkin.id)
+  const missing = await withApproval(() => tools.goal_checkin_schedule({ slug: 'example-goal', schedule: 'FREQ=DAILY;BYHOUR=11;BYMINUTE=0' }), w.orca, 7)
+  assert.match(missing.error, /Launch updates are held/)
+  assert.ok(!w.orca.state.automations.some(a => a.name === checkin.name), 'the hold still prevents creating a job with a rejected launch')
+})
+
+test('round 2: a temporary model hold does not create a permanent owner override', async () => {
+  const w = await enrolled('copilot')
+  const settings = { agentModels: 'copilot=rejected-model:high' }
+  const failing = w.orca.state.automations[0]
+  failing.model = 'rejected-model'
+  let status = 'dispatch_failed'
+  w.orca.automationRuns = async id => id === failing.id ? [{ status, startedAt: 5000, error: 'Invalid modelId rejected-model' }] : []
+  updateState(w.home, s => ({ ...s, jobSettings: { ...s.jobSettings, study: { agent: 'copilot', model: 'old-model', effort: 'medium' } } }), w.env)
+  const preview = await plan({ ...w, pluginRoot, nodePath: process.execPath, settings })
+  await apply(preview, { orca: w.orca, pluginRoot, env: w.env })
+  assert.notEqual(readState(w.home, w.env).jobSettings.study.ownerOverride, true)
+  status = 'completed'
+  await reconcileLaunches({ ...w, settings })
+  assert.ok(w.orca.state.automations.every(a => a.model === 'rejected-model' && a.effort === 'high'))
+  assert.equal(readState(w.home, w.env).jobModelWarning, null)
+})
