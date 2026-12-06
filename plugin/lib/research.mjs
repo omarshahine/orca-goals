@@ -25,13 +25,15 @@ export function researchSources(doc) {
  } catch { return { sources: [], source_error: 'research_sources must be a JSON array of at most five exact service/resource/account scopes in GOAL.md' } }
 }
 const probeBinding = (bot, goal, record) => researchHash([bot, goal.inputHash, goal.notesHash, goal.sources, record?.id, record?.sourceFingerprints])
+export const researchProbeCurrent = (bot, goal, record, probe) => Boolean(record && !record.pending && record.status !== 'deferred' && record.inputHash === goal.inputHash && record.notesHash === goal.notesHash && probe?.binding === probeBinding(bot, goal, record))
 // Read-only status must not carry an expired gap across goals or reviewed outcomes.
-export function researchProbeGaps(home, env = process.env, state = readState(home, env), goals = researchGoals(home, env)) {
+export function researchProbeGaps(home, env = process.env, state = readState(home, env), goals = null) {
+ goals ||= researchGoals(home, env)
  const bot = readJson(join(home, 'bot.json'), {})?.name
  const r = ledger(state)
  return Object.fromEntries(goals.flatMap(goal => {
   const probe = r.probes?.[goal.slug]
-  return probe?.expired && probe.binding === probeBinding(bot, goal, r.records[goal.slug]) ? [[goal.slug, probe]] : []
+  return probe?.expired && researchProbeCurrent(probe.bot || bot, goal, r.records[goal.slug], probe) ? [[goal.slug, probe.bot && probe.bot !== bot ? { ...probe, reason: `${probe.reason} Bot name differs from the probe binding; reconcile bot identity.` } : probe]] : []
  }))
 }
 
@@ -250,7 +252,7 @@ export async function reuseResearch(home, env, now, { bot, orca, clock = Date.no
     const binding = probeBinding(bot, g, old)
     const saved = initial.probes?.[g.slug]
     let chain = saved?.binding === binding ? saved.chains?.[index] || null : null, characters = 0, records = 0
-    pending[g.slug] ||= { binding, inputHash: g.inputHash, notesHash: g.notesHash, chains: {}, at: saved?.binding === binding ? saved.at : now.getTime() }
+    pending[g.slug] ||= { bot, binding, inputHash: g.inputHash, notesHash: g.notesHash, chains: saved?.binding === binding ? { ...saved.chains } : {}, at: saved?.binding === binding ? saved.at : now.getTime() }
     if (saved?.binding === binding && probeExpired(saved, now.getTime())) {
      pending[g.slug] = { ...pending[g.slug], expired: true, reason: probeGap }
      break
@@ -283,18 +285,18 @@ export async function reuseResearch(home, env, now, { bot, orca, clock = Date.no
  updateState(home, s => {
   const r = ledger(s); const records = { ...r.records }
   if (r.enabled === false) return { ...s, research: { ...r, probes: {} } }
-  if (r.batch?.until > now.getTime() && r.batch.selected.some(g => !r.batch.done[g.slug])) return s
+  const liveBatch = r.batch?.until > now.getTime() && r.batch.selected.some(g => !r.batch.done[g.slug])
   for (const g of goals) {
    const old = records[g.slug]
    const fingerprints = old?.status === 'blocked' && !Object.keys(old.sourceFingerprints || {}).length && Object.keys(probes[g.slug] || {}).length === g.sources.length ? probes[g.slug] : old?.sourceFingerprints
    const unchangedSources = !g.sources.length || g.sources.every((_, index) => typeof probes[g.slug]?.[index] === 'string') && researchHash(probes[g.slug]) === researchHash(fingerprints || {})
-   if (old && !old.pending && old.inputHash === g.inputHash && old.notesHash === g.notesHash && old.status !== 'deferred' && unchangedSources && !researchNeedsRefresh(g, old, day)) records[g.slug] = { ...old, day, sourceFingerprints: fingerprints || {}, attemptedAt: now.getTime() }
+   if (!liveBatch && old && !old.pending && old.inputHash === g.inputHash && old.notesHash === g.notesHash && old.status !== 'deferred' && unchangedSources && !researchNeedsRefresh(g, old, day)) records[g.slug] = { ...old, day, sourceFingerprints: fingerprints || {}, attemptedAt: now.getTime() }
   }
   const currentGoals = researchGoals(home, env)
   const retained = { ...r.probes, ...pending }
   for (const [slug, probe] of Object.entries(retained)) {
    const g = currentGoals.find(g => g.slug === slug), old = records[slug]
-   if (!g || probe.binding !== probeBinding(bot, g, old) || Object.keys(probes[slug] || {}).length === g.sources.length) delete retained[slug]
+   if (!g || !researchProbeCurrent(bot, g, old, probe) || Object.keys(probes[slug] || {}).length === g.sources.length) delete retained[slug]
   }
   const boundedProbes = Object.fromEntries(Object.entries(retained).sort((a,b) => b[1].at-a[1].at).slice(0,32))
   return { ...s, research: { ...r, probes: boundedProbes, expectedDay: goals.length ? day : r.expectedDay, probeCursor: (start + visited) % Math.max(1, goals.length), records } }

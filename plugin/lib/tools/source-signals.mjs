@@ -4,7 +4,7 @@ import { defaultOrca, gate } from '../approval.mjs'
 import { signalScopes, signalStatus, configureSignals, collectSignals, SIGNAL_JOBS, signalWarning } from '../source-signals.mjs'
 import { readState, updateState } from '../state.mjs'
 import { readJson, readText } from '../files.mjs'
-import { coverageBatch, writeCoverageDigest } from '../coverage.mjs'
+import { writeCoverageDigest } from '../coverage.mjs'
 import { join } from 'node:path'
 import { runPrecheck } from '../precheck.mjs'
 async function jobInvocation(cli,env,home,job,precheck) {
@@ -71,7 +71,7 @@ export function sourceSignalTools({ bot, home, session = {}, env = process.env, 
    },env)
    let batch = null
    if (!result.off && !result.busy) batch = writeCoverageDigest(home,job,clock().getTime()-2*86400000,{sessions:[],now:clock(),env,name:job,detached:true,source:'approved-source'}).coverage
-   else { try { batch = coverageBatch(home,job,null,env).id } catch {} }
+   else batch = writeCoverageDigest(home,job,clock().getTime()-2*86400000,{sessions:[],now:clock(),env,name:job,detached:true,source:'local-only; connected collection unavailable'}).coverage
    const response = {...result,batch,warning:signalWarning(readState(home,env))}
    session.sourceSignalResult = {job,revision:c?.revision,precheckId,result:response}
    return response

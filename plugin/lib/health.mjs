@@ -18,9 +18,11 @@ export function pruneRunCorrelations(home, env = process.env, now = Date.now()) 
   for (const file of files) {
     if (!/^[a-f0-9]{64}\.json$/.test(file)) continue
     const rel = `mind/run-correlations/${file}`
-    const receipt = readJson(join(home, rel), null)
-    const at = receipt?.at ?? statSync(join(home, rel)).mtimeMs
-    if (now - at > 7 * 86400000) removeInHome(home, rel, env)
+    try {
+      const receipt = readJson(join(home, rel), null)
+      const at = receipt?.at ?? statSync(join(home, rel)).mtimeMs
+      if (now - at > 7 * 86400000) removeInHome(home, rel, env)
+    } catch (error) { if (error.code !== 'ENOENT') throw error }
   }
 }
 const required = { dream: ['dreams/alignment/latest.md', 'USER.md'], study: ['goals/STUDYING.md'] }
@@ -116,7 +118,7 @@ export function jobHealth(home, key, run = null, env = process.env, now = Date.n
   const backlog = !inProgress && (facts?.status === 'unread_backlog' || state.health?.[key]?.status === 'unread_backlog' || state.health?.[key]?.metrics?.unreadBacklog || hasPendingCoverage(home, key, env))
   const deferred=state.sourceSignals?.deferred?.[key]
   const sourceGap=['memory-upkeep','relationships','ideas'].includes(key) && state.sourceSignals?.enabled && deferred?.revision===state.sourceSignals.revision && deferred?.precheckId===(state.health?.[key]?.id || null) ? deferred : null
-  const probeGaps = key === 'study' ? Object.values(researchProbeGaps(home, env, state)).map(probe => probe.reason) : []
+  const probeGaps = key === 'study' ? state.research && state.research.schema !== 1 ? ['Unsupported research schema; research coverage cannot be verified. Upgrade the runtime before retrying.'] : Object.values(researchProbeGaps(home, env, state)).map(probe => probe.reason) : []
   const notes = [...new Set(probeGaps)]
   if (sourceGap) notes.push(sourceGap.reason)
   if (backlog && facts?.status !== 'unread_backlog') notes.push('Unread digest backlog remains')
@@ -179,7 +181,7 @@ function runHealth(home, key, run, env, now) {
     if (key === 'memory-upkeep' && readState(home, env).memoryConflicts?.length) return { ...facts, status: 'source_failure', reason: 'Plugin memory projections have local edits; proposed views are in mind/memory/proposed/. Retrieval uses the authoritative claim ledger.' }
     if (key === 'dream' && Object.values(readState(home, env).reflection || {}).some(r => r.capacityWarning)) return { ...facts, status: 'blocked', reason: 'Owner corrections exceed the reflection claim budget; retained in full. Review with the owner.' }
     const warnings = key.startsWith('goal-checkin ') && readState(home, env).goals?.[key.slice(13)]?.checkinRecoveryWarnings
-    if (warnings?.length) return { ...facts, status: 'source_failure', reason: warnings.join('; ') }
+    if (warnings?.length) return { ...facts, status: 'source_failure', reason: warnings.join('; ').slice(0, 2000) }
     if (facts.metrics?.skipped) return { ...facts, status: 'source_failure', reason: `${facts.metrics.skipped} chat(s) could not be read; ${facts.reason || ''}` }
     const batch = facts.metrics?.coverageBatch && readState(home, env).coverage?.batches?.[facts.metrics.coverageBatch]
     if ((batch?.chunks.length && !batch.finished) || (!batch && hasPendingCoverage(home, key, env))) return { ...facts, status: 'unread_backlog', reason: 'Digest chunks were collected but have no completed consumption receipt' }

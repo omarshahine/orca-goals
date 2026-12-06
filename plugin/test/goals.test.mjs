@@ -501,3 +501,27 @@ test('a receipt-only note warns in health with its run id without restoring it',
   assert.equal(health.status, 'source_failure')
   assert.ok(health.reason.includes(begin.run_id))
 })
+
+for (const mode of ['missing','corrupt']) test(`check-in recovery rebuilds a ${mode} receipt index`, async () => {
+ const w=world();await createSwift(w)
+ w.t.goal_checkin_begin({slug:SLUG});w.t.goal_checkin_advance({slug:SLUG,status:'advanced',checkpoint:'First'})
+ const index=readState(w.home,w.env).goals[SLUG].checkinReceiptIndexFile
+ writeFileSync(join(w.home,index),mode==='missing'?'': 'invalid json')
+ const {unlinkSync}=await import('node:fs');if(mode==='missing')unlinkSync(join(w.home,index))
+ updateState(w.home,s=>({...s,goals:{...s.goals,[SLUG]:{...s.goals[SLUG],checkinCommit:{...s.goals[SLUG].checkinCommit,complete:false}}}}),w.env)
+ assert.doesNotThrow(()=>w.tools(null).goal_checkin_begin({slug:SLUG}))
+ assert.equal(JSON.parse(readFileSync(join(w.home,readState(w.home,w.env).goals[SLUG].checkinReceiptIndexFile),'utf8')).length,1)
+ if(mode==='corrupt')assert.equal(readFileSync(join(w.home,index),'utf8'),'invalid json','edited index evidence is preserved')
+})
+
+test('check-in health caps display reasons while retaining every recovery warning', async () => {
+ const {jobHealth}=await import('../lib/health.mjs');const w=world();await createSwift(w)
+ w.t.goal_checkin_begin({slug:SLUG});w.t.goal_checkin_advance({slug:SLUG,status:'advanced',checkpoint:'Seed'})
+ for(let n=0;n<60;n++)writeFileSync(join(w.home,`goals/${SLUG}/hidden_files/checkins/damaged-${String(n).padStart(3,'0')}.json`),'{}')
+ w.t.goal_checkin_advance({slug:SLUG,status:'advanced',checkpoint:'First'})
+ const state=readState(w.home,w.env)
+ assert.equal(state.goals[SLUG].checkinRecoveryWarnings.length,60)
+ assert.ok(jobHealth(w.home,`goal-checkin ${SLUG}`,null,w.env).reason.length<=2000)
+ updateState(w.home,s=>({...s,health:{...s.health,[`goal-checkin ${SLUG}`]:{status:'ok',reason:'Reviewed'}}}),w.env)
+ assert.ok(jobHealth(w.home,`goal-checkin ${SLUG}`,null,w.env).reason.length<=2000)
+})

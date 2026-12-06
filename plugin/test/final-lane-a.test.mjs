@@ -113,7 +113,7 @@ test('panel dispatch retains its input facts even if the ledger is evicted durin
   orca.automationRuns = async () => [{ id: 'run', automationId: 'automation', trigger: 'manual', status: 'dispatched', chatSessionId: 'fixture-session' }]
   orca.runAutomation = async () => {
     expected = readState(w.home, w.env).health.dream.id
-    assert.ok(existsSync(join(w.home, runCorrelationPath('pending:automation'))))
+    assert.ok(existsSync(join(w.home, runCorrelationPath(`pending:automation:${expected}`))))
     binding = tools({ ...w, orca }, {}, { env: { ...w.env, ORCA_AGENT_SESSION_ID: 'fixture-session' } }).run_context({ job: 'dream' })
     await new Promise(resolve => setImmediate(resolve))
     updateState(w.home, s => ({ ...s, healthRuns: {} }), w.env)

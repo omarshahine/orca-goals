@@ -385,6 +385,7 @@ else process.stdout.write(JSON.stringify({ ok: false, error: { code: 'unknown', 
   const firstLog = path.join(dir, 'budgeted-reads.log')
   const a = await run([], { ORCA_GOALS_READ_BUDGET_MS: '4000', TEST_READ_LOG: firstLog })
   assert.equal(a.code, 0, a.stderr)
+  assert.ok(a.ms < 15000, `budgeted process took ${a.ms} ms`)
   const first = reads(firstLog)
   assert.ok(first > 0 && first < 60, `read ${first}`)
   // Reads still in flight at the budget finish on their own after the exit.
@@ -401,6 +402,7 @@ else process.stdout.write(JSON.stringify({ ok: false, error: { code: 'unknown', 
   writeFileSync(readsLog, '')
   const c = await run([])
   assert.equal(c.code, 0, c.stderr)
+  assert.ok(c.ms < 15000, `cached precheck took ${c.ms} ms`)
   assert.equal(reads(), 0)
   assert.match(readFileSync(path.join(w.home, 'mind/logs/precheck.log'), 'utf8'), /dream run: after backfill/)
 })

@@ -199,3 +199,16 @@ test('an upkeep automation-list failure is visible without disabling runtime con
  assert.equal(view.runtimeCompatible,true);assert.match(view.memoryUpkeepWarning,/Synthetic upkeep listing failure/)
  await requests['mind.pause']({bot:w.bot})
 })
+
+test('a slow in-flight history remains shared beyond the former cache TTL', async () => {
+ const w=fakeWorld();const cli=fakeOrca({automations:[{id:'slow',name:'orca-goals: dream',bot:{botId:BOT_ID}}]})
+ let entered;const started=new Promise(resolve=>{entered=resolve});const releases=[];let calls=0
+ cli.automationRuns=async id=>{if(id!=='slow')return [];calls++;entered();await new Promise(resolve=>releases.push(resolve));return []}
+ mkdirSync(join(w.home,'mind'),{recursive:true});writeFileSync(join(w.home,'mind/VERSION'),'fixture')
+ const {host,requests}=fakeHost({bots:w.bot});activate(host,{cli,env:w.env});deactivate()
+ const first=requests['mind.overview']({});await started
+ const realNow=Date.now;const time=realNow();Date.now=()=>time+6000
+ let second
+ try {second=requests['mind.overview']({});await new Promise(setImmediate);assert.equal(calls,1)}
+ finally {Date.now=realNow;for(const release of releases)release();await Promise.all([first,second])}
+})

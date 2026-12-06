@@ -228,7 +228,8 @@ function receiptIdentities(home, slug, state) {
   const record = goalRecord(state, slug)
   if (record?.checkinReceiptIndexFile) {
     const ids = readJson(join(home, record.checkinReceiptIndexFile), null)
-    if (!Array.isArray(ids) || !ids.every(id => typeof id === 'string')) throw new Error('Check-in receipt index unavailable; restore the plugin index before recovery')
+    // Immutable journal receipts can rebuild a missing or concurrently retired index.
+    if (!Array.isArray(ids) || !ids.every(id => typeof id === 'string')) return null
     return ids
   }
   return record?.checkinReceiptIndex
@@ -302,7 +303,9 @@ export function recoverCheckin(home, slug, env) {
     return (lines.length > 520 ? [lines[0], '', ...lines.slice(-500)] : lines).join('\n')
   }, env)
   const indexText = JSON.stringify(receiptIndex) + '\n'
-  const indexFile = `mind/checkin-index/${slug}/${createHash('sha256').update(indexText).digest('hex')}.json`
+  let indexFile = `mind/checkin-index/${slug}/${createHash('sha256').update(indexText).digest('hex')}.json`
+  // A damaged/edited index is evidence, never an overwrite target.
+  if (existsSync(join(home, indexFile)) && readText(join(home, indexFile)) !== indexText) indexFile = `mind/checkin-index/${slug}/${createHash('sha256').update(indexText + randomUUID()).digest('hex')}.json`
   if (!existsSync(join(home, indexFile))) createAtomicExclusiveInHome(home, indexFile, indexText, env)
   publishGoalStatus(home, slug, env)
   let previousIndex
@@ -313,12 +316,17 @@ export function recoverCheckin(home, slug, env) {
     previousIndex = r.checkinReceiptIndexFile
     const { checkinReceiptIndex, ...record } = r
     let next = withGoal(s, slug, { ...record, checkinReceiptIndexFile: indexFile, checkinReceiptAuditCursor: ((r.checkinReceiptAuditCursor || 0) + 500) % Math.max(1, receiptIndex.length), checkinRecoveryWarnings: [...warnings], checkinCommit: { ...r.checkinCommit, complete: true } })
-    if (warnings.size && r.status !== 'closed') next = { ...next, health: { ...next.health, [`goal-checkin ${slug}`]: { ...next.health?.[`goal-checkin ${slug}`], started: next.health?.[`goal-checkin ${slug}`]?.started ?? Date.now(), status: 'source_failure', reason: [...warnings].join('; ') } } }
+    if (warnings.size && r.status !== 'closed') next = { ...next, health: { ...next.health, [`goal-checkin ${slug}`]: { ...next.health?.[`goal-checkin ${slug}`], started: next.health?.[`goal-checkin ${slug}`]?.started ?? Date.now(), status: 'source_failure', reason: [...warnings].join('; ').slice(0, 2000) } } }
     return next
   }, env)
   // Publish the new reference first; retries and concurrent recovery can safely
   // observe an already-removed predecessor. Historical journal receipts stay.
-  if (previousIndex && previousIndex !== indexFile && /^mind\/checkin-index\/[a-z0-9-]+\/[a-f0-9]{64}\.json$/.test(previousIndex) && goalRecord(readState(home, env), slug)?.checkinReceiptIndexFile !== previousIndex) removeInHome(home, previousIndex, env)
+  if (previousIndex && previousIndex !== indexFile && /^mind\/checkin-index\/[a-z0-9-]+\/[a-f0-9]{64}\.json$/.test(previousIndex) && goalRecord(readState(home, env), slug)?.checkinReceiptIndexFile !== previousIndex) {
+    try {
+      const previousText = readText(join(home, previousIndex))
+      if (previousText !== null && previousIndex.endsWith(`/${createHash('sha256').update(previousText).digest('hex')}.json`)) removeInHome(home, previousIndex, env)
+    } catch (error) { if (error.code !== 'ENOENT') throw error }
+  }
 }
 
 // The starter GOAL.md body. The enrolled runtime copy of templates/GOAL.md
