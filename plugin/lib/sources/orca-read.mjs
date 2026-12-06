@@ -45,12 +45,12 @@ export function normalizePage(service, resource, raw, cursor = 0) {
   if (!raw || typeof raw !== 'object') throw new Error('source returned an unknown response shape')
   if (raw.ok === false) throw Object.assign(new Error('source read unavailable'), { code: raw.error?.code || 'unavailable' })
   if (service === 'gmail') {
-    if (!Array.isArray(raw.messages) || raw.messages.some(m => typeof m.ref !== 'string' || typeof m.body !== 'string')) throw new Error('unknown Gmail read response')
+    if (!Array.isArray(raw.messages) || raw.messages.some(m => !m || typeof m.ref !== 'string' || typeof m.body !== 'string')) throw new Error('unknown Gmail read response')
     return { records: raw.messages.map(m => ({ id: m.ref, text: JSON.stringify(m), eventAt: eventTime(m.at), link: null, range: m.part || null })), next: raw.nextOffset ?? null, completeness: raw.nextOffset == null ? 'complete' : 'partial' }
   }
   if (service === 'github') return { records: [{ id: String(raw.id), text: JSON.stringify(raw), eventAt: eventTime(raw.updated_at), link: raw.html_url || null }], next: null, completeness: 'complete' }
   if (service === 'orca-chat') {
-    if (!Array.isArray(raw.entries)) throw new Error('unknown Orca chat read response')
+    if (!Array.isArray(raw.entries) || raw.entries.some(e => !e || typeof e !== 'object')) throw new Error('unknown Orca chat read response')
     return { records: raw.entries.filter(e => e.kind === 'message' && typeof e.text === 'string').map((e, i) => ({ id: typeof e.id === 'string' ? e.id : `${resource}:position:${i}`, text: e.text, eventAt: null, link: null, identityBasis: typeof e.id === 'string' ? 'provider-id' : 'position (may shift with the history window)', provenance: 'chat-role-envelope', role: e.role || 'unknown' })), next: null, completeness: raw.limited === true ? 'partial' : 'unknown' }
   }
   if (service === 'calendar') {

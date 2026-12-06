@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import { mkdirSync, writeFileSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -27,8 +28,15 @@ function world(count = 1) {
  const enable = (scopes=[scope]) => updateState(w.home,s => configureSignals(s,true,scopes,s.sourceSignals?.revision || 0,{ item:7,event:'fixture-approval' },BOT_ID),w.env)
  return { ...w,orca,reads,enable,change: value => { body=value },deny: code => { unavailable=code },count: value => { total=value } }
 }
-async function finish(w,job,time=now) {
- const tools = Object.fromEntries(allTools({ ...w, clock:()=>time }).map(t => [t.name,t.handler]))
+function bindRun(w,job,{manual=false}={}) {
+ const id='fixture-job-session', automationId=`fixture-${job}`, facts=readState(w.home,w.env).health?.[job]
+ w.orca.state.automations=w.orca.state.automations.filter(a=>a.id!==automationId)
+ w.orca.state.automations.push({id:automationId,name:`orca-goals: ${job}`,bot:{botId:BOT_ID}})
+ w.orca.automationRuns=async key=>key===automationId?[{id:'fixture-run',automationId,chatSessionId:id,status:'running',trigger:manual?'manual':'scheduled',...(!manual?{precheckResult:{stdout:JSON.stringify({precheck:{id:facts.id}})}}:{})}]:[]
+ return {...w,env:{...w.env,ORCA_AGENT_SESSION_ID:id}}
+}
+async function finish(w,job,time=now,manual=false) {
+ const tools = Object.fromEntries(allTools({ ...bindRun(w,job,{manual}), clock:()=>time }).map(t => [t.name,t.handler]))
  const collected=await tools.source_signal_collect({job}), reads=w.reads.length
  assert.equal((await tools.source_signal_collect({job})).batch,collected.batch)
  assert.equal(w.reads.length,reads,'one collection phase per job run')
@@ -87,12 +95,15 @@ test('local due checks launch bot-turn collection with independent receipts and 
  assert.equal(hasPendingCoverage(w.home,'dream',w.env),false)
  assert.equal(hasPendingCoverage(w.home,'study',w.env),false)
  w.change('A manually refreshed synthetic observation.')
- w.orca.state.automations.push({id:'fixture-upkeep',name:'orca-goals: memory-upkeep',bot:{botId:BOT_ID}})
- const {runNow}=await import('../lib/enroll.mjs'), count=w.reads.length
- assert.equal(await runNow({...w,orca:headless,job:'memory-upkeep'}),'fixture-upkeep')
- assert.equal(w.reads.length,count,'Run now precheck stays local too')
- await finish(w,'memory-upkeep',new Date())
- assert.equal(w.reads.length,count+1,'the launched bot turn performs the read')
+
+ const {runNow}=await import('../lib/enroll.mjs')
+ for(const job of SIGNAL_JOBS){
+  const count=w.reads.length
+  assert.equal(await runNow({...w,orca:headless,job}),`fixture-${job}`)
+  assert.equal(w.reads.length,count,'Run now precheck stays local too')
+  await finish(w,job,new Date(),true)
+  assert.equal(w.reads.length,count+1,'the manual run has no precheckResult and still performs the scoped read')
+ }
  assert.deepEqual(['SOUL.md','MEMORY.md','AGENTS.md','CLAUDE.md','bot.json'].map(p=>readFileSync(join(w.home,p),'utf8')),originals)
 })
 test('source collection resumes within a provider page across restarts and never claims its unread tail', async () => {
@@ -100,7 +111,7 @@ test('source collection resumes within a provider page across restarts and never
  await collectSignals({ ...w,now })
  let p=Object.values(signalStatus(w.home,w.env).progress)[0]
  assert.deepEqual(p.cursor,{page:0,record:50}); assert.notEqual(p.status,'complete')
- assert.equal(jobHealth(w.home,'memory-upkeep',null,w.env).status,'source_failure')
+ assert.equal(jobHealth(w.home,'memory-upkeep',null,w.env).status,'unread_backlog')
  await collectSignals({ ...w,now:new Date(now.getTime()+60000) })
  p=Object.values(signalStatus(w.home,w.env).progress)[0]
  assert.equal(p.cursor,100)
@@ -164,7 +175,7 @@ test('disabling scopes removes unread sources and fences already prepared chunks
 test('failed source reports do not acknowledge another job or a later retry', async () => {
  const w=world();w.enable()
  await runPrecheck({...w,job:'memory-upkeep',now})
- const tools=Object.fromEntries(allTools({...w,clock:()=>now}).map(t=>[t.name,t.handler]))
+ const tools=Object.fromEntries(allTools({...bindRun(w,'memory-upkeep'),clock:()=>now}).map(t=>[t.name,t.handler]))
  await tools.source_signal_collect({job:'memory-upkeep'})
  const batch=tools.digest_read({job:'memory-upkeep'})
  for(const chunk of batch.chunks){ tools.digest_read({job:'memory-upkeep',batch:batch.id,chunk:chunk.id});tools.digest_consume({job:'memory-upkeep',batch:batch.id,chunk:chunk.id}) }
@@ -300,7 +311,7 @@ test('a missing bot inventory never falls back to owner-level provider reads and
  }
  await runPrecheck({...w,job:'memory-upkeep',now:new Date(now.getTime()+60000)})
  assert.equal(providerReads,0,'prechecks use no source APIs')
- const tools=Object.fromEntries(allTools({...w,clock:()=>new Date(now.getTime()+60000)}).map(t=>[t.name,t.handler]))
+ const tools=Object.fromEntries(allTools({...bindRun(w,'memory-upkeep'),clock:()=>new Date(now.getTime()+60000)}).map(t=>[t.name,t.handler]))
  const result=await tools.source_signal_collect({job:'memory-upkeep'})
  assert.match(result.warning,/connection_unavailable/)
  assert.equal(providerReads,0,'no provider read is attempted without verified bot inventory')
@@ -311,7 +322,7 @@ test('a due source check cannot silently report success without the bot-turn col
  const w=world();w.enable()
  const result=await runPrecheck({...w,job:'memory-upkeep',now})
  assert.equal(result.sourceSignalDue,true);assert.equal(w.reads.length,0)
- const tools=Object.fromEntries(allTools({...w,clock:()=>now}).map(t=>[t.name,t.handler]))
+ const tools=Object.fromEntries(allTools({...bindRun(w,'memory-upkeep'),clock:()=>now}).map(t=>[t.name,t.handler]))
  const batch=tools.digest_read({job:'memory-upkeep'})
  assert.throws(()=>tools.run_report({job:'memory-upkeep',status:'ok',no_change:true,summary:'No update.',coverage_batch:batch.id}),/source_signal_collect/)
  assert.equal(w.reads.length,0)
@@ -322,7 +333,7 @@ test('enabling source scopes does not widen the existing chat lookback', async (
  archiveSources(w.home,[{id:'older-fixture-chat',messages:[{role:'user',at:now.getTime()-5*86400000,text:'Old synthetic chat outside the upkeep window.'}]}],w.env,'dream',{now:now.getTime()})
  w.enable()
  await runPrecheck({...w,job:'memory-upkeep',now})
- const tools=Object.fromEntries(allTools({...w,clock:()=>now}).map(t=>[t.name,t.handler]))
+ const tools=Object.fromEntries(allTools({...bindRun(w,'memory-upkeep'),clock:()=>now}).map(t=>[t.name,t.handler]))
  await tools.source_signal_collect({job:'memory-upkeep'})
  const batch=tools.digest_read({job:'memory-upkeep'})
  for(const chunk of batch.chunks) assert.doesNotMatch(tools.digest_read({job:'memory-upkeep',batch:batch.id,chunk:chunk.id}).text,/Old synthetic chat/)
@@ -336,4 +347,126 @@ test('adding a scope preserves pending input and a resumable cursor for unchange
  assert.deepEqual(Object.keys(readState(w.home,w.env).coverage.sources).sort(),before)
  assert.ok(Object.values(signalStatus(w.home,w.env).progress).some(p=>JSON.stringify(p.cursor)===JSON.stringify(old.cursor)))
  assert.ok(SIGNAL_JOBS.every(job=>hasPendingCoverage(w.home,job,w.env)))
+})
+
+test('only the matching live automation session can complete a source-due precheck',async()=>{
+ const w=world();w.enable();await runPrecheck({...w,job:'memory-upkeep',now})
+ const tools=Object.fromEntries(allTools({...w,clock:()=>now}).map(t=>[t.name,t.handler]))
+ assert.equal((await tools.source_signal_collect({job:'memory-upkeep'})).skipped,true)
+ assert.equal(readState(w.home,w.env).sourceSignals.checked,undefined)
+ assert.equal(w.reads.length,0)
+ const bound=bindRun(w,'memory-upkeep'), original=w.orca.automationRuns
+ w.orca.automationRuns=async id=>(await original(id)).map(r=>({...r,precheckResult:{stdout:JSON.stringify({precheck:{id:'older-precheck'}})}}))
+ const stale=Object.fromEntries(allTools({...bound,clock:()=>now}).map(t=>[t.name,t.handler]))
+ await assert.rejects(stale.source_signal_collect({job:'memory-upkeep'}),/automation session/)
+ w.orca.automationRuns=original
+ await finish(w,'memory-upkeep')
+ assert.equal(readState(w.home,w.env).sourceSignals.checked['memory-upkeep'].precheckId,readState(w.home,w.env).health['memory-upkeep'].id)
+})
+test('disabling an unconfigured collector does not consume approval or touch providers',async()=>{
+ const w=world(),chat=fakeSession(w)
+ const tools=Object.fromEntries(allTools({...w,env:chat.env,clock:()=>now}).map(t=>[t.name,t.handler]))
+ assert.equal((await tools.source_signal_control({item:7,enabled:false,scopes:[]})).enabled,false)
+ assert.equal(readState(w.home,w.env).approvals && Object.keys(readState(w.home,w.env).approvals).length || 0,0)
+ assert.equal(w.reads.length,0)
+})
+test('unknown source completeness is a warning, while failed reads still report source_failure',()=>{
+ const w=world();w.enable()
+ const key=createHash('sha256').update(JSON.stringify(scope)).digest('hex')
+ updateState(w.home,s=>({...s,health:{'memory-upkeep':{status:'no_change',reason:'Checked',started:now.getTime()}},sourceSignals:{...s.sourceSignals,progress:{[key]:{status:'unknown',reason:'Provider cannot attest complete coverage'}},scopes:[{...scope}]}}),w.env)
+ // Store progress under the canonical selected-scope key.
+ assert.equal(jobHealth(w.home,'memory-upkeep',null,w.env,now.getTime()).status,'no_change')
+ assert.match(jobHealth(w.home,'memory-upkeep',null,w.env,now.getTime()).reason,/incomplete/)
+ updateState(w.home,s=>({...s,sourceSignals:{...s.sourceSignals,progress:{[key]:{status:'unavailable',reason:'timeout'}}}}),w.env)
+ assert.equal(jobHealth(w.home,'memory-upkeep',null,w.env,now.getTime()).status,'source_failure')
+ updateState(w.home,s=>({...s,reportRetentionWarning:'Retention cleanup deferred',health:{...s.health,dream:{status:'no_change',reason:'Checked',started:now.getTime()}}}),w.env)
+ assert.equal(jobHealth(w.home,'dream',null,w.env,now.getTime()).status,'no_change','source consumers cannot change unrelated job outcomes')
+})
+test('source compaction clears stale offsets and transport references in the same update',async()=>{
+ const w=world();w.enable();await runPrecheck({...w,job:'memory-upkeep',now});await finish(w,'memory-upkeep')
+ const ids=Object.keys(readState(w.home,w.env).coverage.sources).filter(id=>readState(w.home,w.env).coverage.sources[id].onlyJob==='memory-upkeep')
+ updateState(w.home,s=>({...s,sourceSignals:{...s.sourceSignals,progress:Object.fromEntries(Object.entries(s.sourceSignals.progress).map(([k,p])=>[k,{...p,nextPollAt:now.getTime()+7200000}]))},coverage:{...s.coverage,transport:{fixture:{sources:ids}}}}),w.env)
+ await collectSignals({...w,now:new Date(now.getTime()+3600000)})
+ const coverage=readState(w.home,w.env).coverage
+ assert.ok(ids.every(id=>!Object.hasOwn(coverage.jobs['memory-upkeep'].offsets,id)))
+ assert.equal(coverage.transport.fixture,undefined)
+ assert.ok(ids.every(id=>coverage.jobs['memory-upkeep'].consumed[id]))
+})
+
+test('manual source collection rejects another automation and scheduled rows without a matching precheck',async()=>{
+ const w=world();w.enable()
+ await runPrecheck({...w,job:'memory-upkeep',now,force:true})
+ const bound=bindRun(w,'memory-upkeep',{manual:true}), original=w.orca.automationRuns
+ for(const patch of [{automationId:'another-automation'},{trigger:'scheduled'},{trigger:'manual',status:'completed'}]){
+  w.orca.automationRuns=async id=>(await original(id)).map(r=>({...r,...patch}))
+  const tools=Object.fromEntries(allTools({...bound,clock:()=>now}).map(t=>[t.name,t.handler]))
+  await assert.rejects(tools.source_signal_collect({job:'memory-upkeep'}),/automation session/)
+  assert.equal(readState(w.home,w.env).sourceSignals.checked,undefined)
+  assert.equal(w.reads.length,0)
+ }
+ w.orca.automationRuns=original
+ updateState(w.home,s=>({...s,health:{...s.health,'memory-upkeep':{...s.health['memory-upkeep'],metrics:{...s.health['memory-upkeep'].metrics,force:false}}}}),w.env)
+ const scheduledId=readState(w.home,w.env).health['memory-upkeep'].id
+ const tools=Object.fromEntries(allTools({...bound,clock:()=>now}).map(t=>[t.name,t.handler]))
+ await tools.source_signal_collect({job:'memory-upkeep'})
+ const fresh=readState(w.home,w.env).health['memory-upkeep']
+ assert.notEqual(fresh.id,scheduledId,'a manual invocation must create its own forced precheck')
+ assert.equal(fresh.metrics.force,true)
+ assert.equal(readState(w.home,w.env).sourceSignals.checked['memory-upkeep'].precheckId,fresh.id)
+})
+
+test('Orca UI manual runs create their own forced precheck with no stored forced precheck',async()=>{
+ for(const job of SIGNAL_JOBS) for(const stored of ['none','scheduled']){
+  const w=world();w.enable()
+  if(stored==='scheduled') await runPrecheck({...w,job,now})
+  const previous=readState(w.home,w.env).health?.[job]?.id
+  const bound=bindRun(w,job,{manual:true})
+  const tools=Object.fromEntries(allTools({...bound,clock:()=>now}).map(t=>[t.name,t.handler]))
+  const result=await tools.source_signal_collect({job})
+  const fresh=readState(w.home,w.env).health[job]
+  assert.notEqual(fresh.id,previous);assert.equal(fresh.metrics.force,true)
+  assert.equal(readState(w.home,w.env).sourceSignals.checked[job].precheckId,fresh.id)
+  assert.equal((await tools.source_signal_collect({job})).batch,result.batch)
+  assert.equal(readState(w.home,w.env).health[job].id,fresh.id,'retry does not create another precheck')
+  const batch=tools.digest_read({job})
+  for(const chunk of batch.chunks){tools.digest_read({job,batch:batch.id,chunk:chunk.id});tools.digest_consume({job,batch:batch.id,chunk:chunk.id})}
+  await tools.run_report({job,status:'ok',no_change:true,summary:'Reviewed synthetic source input.',coverage_batch:batch.id})
+  assert.notEqual(readState(w.home,w.env).health[job].status,'blocked')
+ }
+})
+
+test('missing caller metadata skips app reads, preserves local work and retries the next run',async()=>{
+ for(const missing of ['session','history']){
+  const w=world();w.enable()
+  const {archiveSources}=await import('../lib/coverage.mjs')
+  archiveSources(w.home,[{id:'fixture-local-chat',messages:[{role:'user',at:now.getTime(),text:'A synthetic local observation.'}]}],w.env,'memory-upkeep',{now:now.getTime()})
+  await runPrecheck({...w,job:'memory-upkeep',now})
+  const bound=bindRun(w,'memory-upkeep')
+  if(missing==='session') delete bound.env.ORCA_AGENT_SESSION_ID
+  else w.orca.automationRuns=async()=>{throw new Error('fixture transport unavailable')}
+  let appCalls=0; const originalCall=w.orca.call
+  w.orca.call=async args=>{if(args.join(' ')==='bot connectors' || args[0]==='gmail')appCalls++;return originalCall(args)}
+  const tools=Object.fromEntries(allTools({...bound,clock:()=>now}).map(t=>[t.name,t.handler]))
+  const result=await tools.source_signal_collect({job:'memory-upkeep'})
+  assert.equal(result.skipped,true);assert.equal(result.reads,0)
+  assert.match(result.warning,missing==='session'?/ORCA_AGENT_SESSION_ID.*MCP/:/run history.*access/i)
+  assert.equal(w.reads.length,0)
+  assert.equal(appCalls,0,'neither bot inventory nor provider reads run without caller metadata')
+  const batch=tools.digest_read({job:'memory-upkeep'})
+  assert.ok(batch.chunks.length)
+  for(const chunk of batch.chunks){tools.digest_read({job:'memory-upkeep',batch:batch.id,chunk:chunk.id});tools.digest_consume({job:'memory-upkeep',batch:batch.id,chunk:chunk.id})}
+  await tools.run_report({job:'memory-upkeep',status:'ok',no_change:true,summary:'Reviewed local evidence; connected collection skipped.',coverage_batch:batch.id})
+  const health=jobHealth(w.home,'memory-upkeep',null,w.env,now.getTime())
+  assert.equal(health.status,'history_gap');assert.match(health.reason,/source collection skipped/i)
+  assert.equal(readState(w.home,w.env).sourceSignals.checked,undefined)
+  // A prior successful poll in this period must not suppress the deferred retry.
+  updateState(w.home,s=>({...s,sourceSignals:{...s.sourceSignals,checked:{'memory-upkeep':{at:now.getTime(),revision:s.sourceSignals.revision,precheckId:'earlier-success'}},progress:{[createHash('sha256').update(JSON.stringify(scope)).digest('hex')]:{status:'complete',cursor:null,nextPollAt:now.getTime()+3600000}}}}),w.env)
+  const later=new Date(now.getTime()+60000)
+  assert.equal((await runPrecheck({...w,job:'memory-upkeep',now:later})).run,true)
+  const {completionCheck}=await import('../lib/health.mjs')
+  assert.throws(()=>completionCheck(w.home,'memory-upkeep',null,true,w.env),/source_signal_collect/,'a previous run’s skipped phase cannot satisfy the next run')
+  await finish(w,'memory-upkeep',later)
+  assert.equal(w.reads.length,1)
+  assert.doesNotMatch(jobHealth(w.home,'memory-upkeep',null,w.env,later.getTime()).reason,/source collection skipped/i)
+ }
 })

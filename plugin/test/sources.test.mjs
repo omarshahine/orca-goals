@@ -222,16 +222,19 @@ test('Gmail null nextOffset means a complete final page', async () => {
  assert.equal((await w.reader.read(w.request)).status, 'complete')
 })
 
-test('paging across varied budgets accounts for every record exactly once and terminates', async () => {
+test('64-case paging matrix accounts for every record and transport read across bounded resumes', async () => {
  for (const pageSize of [1, 2, 3, 7]) for (const maxRecords of [1, 2, 4, 9]) for (const maxCharacters of [1, 70, 120, 300]) {
   const messages = Array.from({ length: 19 }, (_, i) => ({ ref: `gmail:msg:r${i}`, at: null, body: 'x'.repeat([0, 10, 80, 250][i % 4]) }))
   const w = world({ maxPages: 2, maxRecords, maxCharacters, response: args => {
    const offset = args.includes('--offset') ? Number(args.at(-1)) : 0
    return { account, messages: messages.slice(offset, offset + pageSize), nextOffset: offset + pageSize < messages.length ? offset + pageSize : null }
   } })
-  const accounted = []; let cursor = 0; let attempts = 0
+  const accounted = []; let cursor = 0; let attempts = 0; let observedReads=0
   do {
+   const before=w.reads
    const result = await w.reader.read({ ...w.request, cursor })
+   assert.equal(w.reads-before,result.pages)
+   assert.ok(w.reads-before<=2,'each resume respects maxPages'); observedReads+=result.pages
    accounted.push(...result.records.map(r => r.id), ...result.omitted.map(r => r.id))
    const next = result.nextCursor
    const rank = value => typeof value === 'object' ? value.page * 100 + value.record : value * 100
@@ -239,6 +242,7 @@ test('paging across varied budgets accounts for every record exactly once and te
    cursor = next
    assert.ok(++attempts <= messages.length)
   } while (cursor !== null)
+  assert.equal(w.reads,observedReads)
   assert.equal(accounted.length, messages.length)
   assert.deepEqual(new Set(accounted), new Set(messages.map(m => m.ref)))
  }
@@ -324,5 +328,21 @@ test('a resumed remainder never clears a whole-source coverage gap as complete',
   assert.equal(result.status, 'partial')
   assert.equal(result.reason, 'resumed remainder only')
   assert.equal(sourceCoverageSession(result, 'memory-upkeep').limited, true)
+ }
+})
+
+test('omitted evidence retains partial status when a later page times out',async()=>{
+ const w=world({maxCharacters:100,response:(_,read)=>{
+  if(read===2) throw Object.assign(new Error('fixture timeout'),{code:'timeout'})
+  return {account,messages:[{ref:'gmail:msg:oversized',body:'x'.repeat(200)}],nextOffset:100}
+ }})
+ const result=await w.reader.read(w.request)
+ assert.equal(result.status,'partial');assert.equal(result.reason,'timeout')
+ assert.equal(result.omitted.length,1);assert.equal(result.nextCursor,100)
+})
+test('null Gmail and chat records are rejected explicitly without accepting evidence',async()=>{
+ for(const [service,response] of [['gmail',{account,messages:[null]}],['orca-chat',{entries:[null]}]]){
+  const w=world({service,response:()=>response}), result=await w.reader.read(w.request)
+  assert.equal(result.status,'unavailable');assert.deepEqual(result.records,[])
  }
 })
