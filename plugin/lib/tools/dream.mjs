@@ -159,8 +159,9 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       const state = readState(home, env)
       const binding = session.reportContracts?.get(key)
       const facts = binding ? state.healthRuns?.[binding] : state.health?.[key]
-      const ambiguous = binding ? !facts : (session.reportContracts?.has(key) || new Set(Object.values(state.healthRuns || {}).filter(r => r.key === key && r.status === 'awaiting_report').map(r => JSON.stringify(r.artifacts))).size > 1)
+      const ambiguous = binding ? !facts : (facts?.status === 'prechecking' || session.reportContracts?.has(key) || new Set(Object.values(state.healthRuns || {}).filter(r => r.key === key && r.status === 'awaiting_report').map(r => JSON.stringify(r.artifacts))).size > 1)
       const reportFacts = ambiguous ? null : facts
+      const reportId = binding || reportFacts?.id
       const verified = status === 'ok' && completionCheck(home, job, goal, no_change, env, reportFacts ?? null)
       let ownOutcome
 
@@ -260,9 +261,9 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
           (s) => {
             if (job === 'study' && status === 'blocked' && coverage_batch && s.coverage?.jobs?.study?.pending !== coverage_batch) throw new Error('Study coverage changed before blocked report; retry')
             if (ambiguous) { ownOutcome = status === 'ok' ? 'unverified' : status; return s }
-            if (binding && s.health?.[key]?.id !== binding) {
+            if (reportId && s.health?.[key]?.id !== reportId) {
               ownOutcome = status !== 'ok' ? status : coverage_batch || !verified ? 'unverified' : verified
-              return { ...s, healthRuns: { ...s.healthRuns, [binding]: { ...reportFacts, finished: now.getTime(), status: ownOutcome, report: rel, reason: summary.trim() } } }
+              return { ...s, healthRuns: { ...s.healthRuns, [reportId]: { ...reportFacts, key, finished: now.getTime(), status: ownOutcome, report: rel, reason: summary.trim() } } }
             }
             let next = { ...s, watermarks: { ...s.watermarks }, pendingActivity: { ...s.pendingActivity } }
             let advanceLegacy = true

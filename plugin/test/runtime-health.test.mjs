@@ -397,3 +397,31 @@ test('an evicted invocation binding never falls back to the latest shared snapsh
  assert.equal(readState(w.home, w.env).health.study.id, current.precheck.id)
  assert.equal(readState(w.home, w.env).health.study.status, 'awaiting_report')
 })
+
+
+test('a legacy report cannot overwrite a precheck that starts while its report file is published', async () => {
+ const { artifactSnapshot } = await import('../lib/health.mjs')
+ const w = fakeWorld()
+ mkdirSync(join(w.home, 'goals'), { recursive: true })
+ writeFileSync(join(w.home, 'goals/STUDYING.md'), '# Baseline\n')
+ const first = await trackedPrecheck({ ...w, job: 'study' }, async () => ({ run: true }))
+ writeFileSync(join(w.home, 'goals/STUDYING.md'), '# Updated artifact\n')
+ const tools = Object.fromEntries(allTools(w).map(t => [t.name, t.handler]))
+ const rename = fsOps.rename
+ let injected = false
+ fsOps.rename = (from, to) => {
+  if (!injected && String(to).replaceAll('\\', '/').includes('/mind/reports/')) {
+   injected = true
+   recordPrecheck(w.home, 'study', null, { id: 'racing-precheck', started: Date.now(), status: 'awaiting_report', artifacts: artifactSnapshot(w.home, 'study', w.env) }, w.env)
+  }
+  return rename(from, to)
+ }
+ let result
+ try { result = tools.run_report({ job: 'study', status: 'ok', summary: 'Published the first run report' }) }
+ finally { fsOps.rename = rename }
+ assert.equal(injected, true)
+ assert.equal(result.status, 'ok')
+ assert.equal(readState(w.home, w.env).health.study.id, 'racing-precheck')
+ assert.equal(readState(w.home, w.env).health.study.status, 'awaiting_report')
+ assert.equal(readState(w.home, w.env).healthRuns[first.precheck.id].status, 'ok')
+})
