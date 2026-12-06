@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { createAtomicExclusiveInHome, readText, writeInHome } from '../files.mjs'
 import { collectWork } from '../work.mjs'
 import { localDate } from '../paths.mjs'
+import { resolveWritable } from '../guard.mjs'
 import { readState, updateState } from '../state.mjs'
 import { reflectionHash, reflectionPath, writeReflection } from '../reflection.mjs'
 import { CITATION, DREAM_SECTIONS, USER_FRAMING, validateDream, validateUser } from './dream.mjs'
@@ -70,7 +71,20 @@ function importMarkdownClaims(markdown, entries, fallbackDate = null) {
   }
   return invalidDates
 }
-const invalidDateWarning = n => n ? `${n} cited line(s) in the imported Markdown have an invalid date; they were kept with the document's date. Correct the date in the file.` : null
+const invalidDateWarning = (n, dated) => n ? `${n} cited line(s) in the imported Markdown have an invalid date; ${dated ? "they were kept with the document's date" : 'they were kept as written'}. Correct the date in the file.` : null
+
+// Imports created before the bounded Dream projection have no expiry. They
+// get one 14 days after their source date; their complete original lines
+// remain in detail and immutable archives.
+function migrateLegacyDreamClaims(entries) {
+  for (const c of Object.values(entries)) if (c.legacyLine && !c.valid_until && realDate(c.date)) c.valid_until = new Date(Date.parse(c.date) + 14 * 86400000).toISOString().slice(0, 10)
+}
+
+// Reflection Markdown is read through the home write guard, so a symlinked
+// or escaping path is refused before anything is read, archived or imported.
+function readReflectionSource(home, target, env) {
+  return readText(resolveWritable(home, reflectionPath(target), env), null)
+}
 
 // Provisional and imported claims past valid_until expire; expired claims,
 // and the oldest inferred claims above the 1,000-claim cap, move to immutable
@@ -122,21 +136,24 @@ function writeReflectionDetail(home, target, ledger, env) {
 // reflection.dream store, no mind/reflection/dream.md and no dream archive.
 // Imports only add claims; they never render or rewrite the Markdown file.
 export function importDreamDocument(home, env = process.env, today) {
-  const markdown = readText(join(home, reflectionPath('dream')), null)
-  if (markdown === null) return { ledger: readState(home, env).reflection?.dream || null, warning: null }
-  const importHash = reflectionHash(markdown)
+  const markdown = readReflectionSource(home, 'dream', env)
+  const importHash = markdown === null ? null : reflectionHash(markdown)
   let invalidDates = 0
   updateState(home, s => {
     invalidDates = 0
-    if (importHash === s.reflectionImports?.dream && s.reflection?.dream) return s
-    createAtomicExclusiveInHome(home, `mind/reflection/archive/dream-documents/${importHash}.md`, markdown, env)
+    const fresh = markdown !== null && importHash !== s.reflectionImports?.dream
+    if (!fresh && !s.reflection?.dream) return s
+    if (fresh) createAtomicExclusiveInHome(home, `mind/reflection/archive/dream-documents/${importHash}.md`, markdown, env)
     const old = s.reflection?.dream || { rev: 0, created: today, max_chars: 8000, claims: {} }
     const entries = structuredClone(old.claims)
-    invalidDates = importMarkdownClaims(markdown, entries, dreamImportDate(markdown, today))
+    if (fresh) invalidDates = importMarkdownClaims(markdown, entries, dreamImportDate(markdown, today))
+    // Date upkeep runs on every call, even when the document is unchanged:
+    // legacy imports get their expiry, and expired claims are archived.
     const recentArchived = [...(old.recentArchived || [])]
+    migrateLegacyDreamClaims(entries)
     expireAndArchive(home, 'dream', entries, recentArchived, { expired: [], archived: [] }, today, env)
-    const reflectionImports = { ...s.reflectionImports, dream: importHash }
-    if (s.reflection?.dream && isDeepStrictEqual(entries, old.claims)) return { ...s, reflectionImports }
+    const reflectionImports = fresh ? { ...s.reflectionImports, dream: importHash } : s.reflectionImports
+    if (s.reflection?.dream && isDeepStrictEqual(entries, old.claims) && isDeepStrictEqual(recentArchived.slice(-20), old.recentArchived || [])) return fresh ? { ...s, reflectionImports } : s
     const ledger = { ...old, capacityWarning: Object.keys(entries).length > 1000, claims: entries, recentArchived: recentArchived.slice(-20), rev: old.rev + 1 }
     return { ...s, reflectionImports, reflection: { ...s.reflection, dream: ledger } }
   }, env)
@@ -145,7 +162,7 @@ export function importDreamDocument(home, env = process.env, today) {
   // next dream_write or reflection_update.
   const ledger = readState(home, env).reflection?.dream || null
   if (ledger) writeReflectionDetail(home, 'dream', ledger, env)
-  return { ledger, warning: invalidDateWarning(invalidDates) }
+  return { ledger, warning: invalidDateWarning(invalidDates, true) }
 }
 
 export function reflectionTools({ home, env = process.env, clock = () => new Date(), session = {} }) {
@@ -176,13 +193,13 @@ export function reflectionTools({ home, env = process.env, clock = () => new Dat
         const old = s.reflection?.[target] || { rev: 0, created: today, max_chars: 8000, claims: {} }
         if (expected_revision !== undefined && expected_revision !== old.rev) throw new Error('stale reflection revision; read the current detail and retry')
         const entries = structuredClone(old.claims); delta = { added: [], updated: [], expired: [], archived: [] }
-        const markdown = readText(join(home, reflectionPath(target)), null)
+        const markdown = readReflectionSource(home, target, env)
         const importHash = markdown === null ? null : reflectionHash(markdown)
         if (target === 'dream' && markdown !== null && importHash !== s.reflectionImports?.dream) createAtomicExclusiveInHome(home, `mind/reflection/archive/dream-documents/${importHash}.md`, markdown, env)
         invalidDates = importHash !== s.reflectionImports?.[target] ? importMarkdownClaims(markdown, entries, target === 'dream' ? dreamImportDate(markdown, today) : null) : 0
         // Migrate imports created before the bounded Dream projection. Their
         // complete original lines remain in detail and immutable archives.
-        if (target === 'dream') for (const c of Object.values(entries)) if (c.legacyLine && !c.valid_until && realDate(c.date)) c.valid_until = new Date(Date.parse(c.date) + 14 * 86400000).toISOString().slice(0, 10)
+        if (target === 'dream') migrateLegacyDreamClaims(entries)
         const reflectionImports = { ...s.reflectionImports, [target]: importHash }
         const recentArchived = [...(old.recentArchived || [])]
         for (const c of incoming) {
@@ -220,7 +237,7 @@ export function reflectionTools({ home, env = process.env, clock = () => new Dat
       const result = writeReflection(home, target, rendered.body, env, ledger.rev)
       if (target === 'dream' && !result.superseded && !result.conflict && result.written) updateState(home, s => s.reflection?.dream?.rev !== ledger.rev ? s : ({ ...s, reflectionImports: { ...s.reflectionImports, dream: reflectionHash(rendered.body) } }), env)
       if (target === 'dream' && !result.conflict && !result.superseded && !result.unchanged) writeInHome(home, `dreams/alignment/${today}.md`, readText(join(home, 'dreams/alignment/latest.md'), ''), env)
-      const warning = [ledger.capacityWarning ? 'Owner corrections exceed the claim budget; retained in full. Review them with the owner.' : null, invalidDateWarning(invalidDates)].filter(Boolean).join(' ')
+      const warning = [ledger.capacityWarning ? 'Owner corrections exceed the claim budget; retained in full. Review them with the owner.' : null, invalidDateWarning(invalidDates, target === 'dream')].filter(Boolean).join(' ')
       return { ...result, ...(warning ? { warning } : {}), revision: ledger.rev, delta, omitted: rendered.omitted, detail: `mind/reflection/${target}.md` }
     },
   }]

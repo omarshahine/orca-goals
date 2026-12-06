@@ -226,3 +226,60 @@ test('round 1: dream_write-only imports expire and archive claims like reflectio
  assert.ok(state.reflection.dream.recentArchived.length >= 5)
  assert.doesNotMatch(readFileSync(join(w.home, 'mind/reflection/dream.md'), 'utf8'), /Old note/)
 })
+
+// --- Round 2 review ---------------------------------------------------------
+
+test('round 2: a symlinked latest.md is refused before anything is read, archived or imported', async () => {
+ const { mkdirSync, mkdtempSync, symlinkSync, existsSync } = await import('node:fs')
+ const { tmpdir } = await import('node:os')
+ for (const tool of ['dream_write', 'reflection_update']) {
+  const w = fakeWorld()
+  const outside = join(mkdtempSync(join(tmpdir(), 'orca-goals-outside-')), 'outside.md')
+  writeFileSync(outside, dream('Outside'))
+  mkdirSync(join(w.home, 'dreams/alignment'), { recursive: true })
+  symlinkSync(outside, join(w.home, 'dreams/alignment/latest.md'))
+  const t = dreamTools(w)
+  assert.throws(() => tool === 'dream_write' ? t.dream_write({ markdown: dream('Tonight') }) : t.reflection_update({ target: 'dream', claims: [] }), /symlink/)
+  assert.equal(existsSync(join(w.home, 'mind/reflection/archive/dream-documents')), false, tool)
+  assert.equal(readState(w.home, w.env).reflection?.dream, undefined, tool)
+ }
+})
+
+test('round 2: an unchanged dream still expires its claims and migrates legacy imports', async () => {
+ const w = fakeWorld()
+ const body = dream('Same')
+ dreamTools(w, () => new Date('2026-12-01T12:00:00Z')).dream_write({ markdown: body, date: '2026-12-01' })
+ // A legacy import with no expiry, as written before the bounded projection.
+ const { updateState } = await import('../lib/state.mjs')
+ updateState(w.home, s => ({ ...s, reflection: { ...s.reflection, dream: { ...s.reflection.dream, claims: { ...s.reflection.dream.claims, legacy: { id: 'legacy', text: 'Legacy friction.', date: '2026-11-01', source: '[chat:fixture-chat 2026-11-01]', speaker: 'unknown (imported Markdown)', kind: 'observation', section: 'Current frictions', valid_until: null, supersedes: [], evidence: [], history: [], legacyLine: '- Legacy friction. [chat:fixture-chat 2026-11-01]' } } } } }), w.env)
+ assert.ok(Object.values(readState(w.home, w.env).reflection.dream.claims).some(c => /Same note/.test(c.text)))
+ // Same body on 2026-12-30: the hash is unchanged, yet the claims expire.
+ dreamTools(w, () => new Date('2026-12-30T12:00:00Z')).dream_write({ markdown: body, date: '2026-12-30' })
+ const claims = readState(w.home, w.env).reflection.dream.claims
+ assert.ok(!Object.values(claims).some(c => /Same note|Legacy friction/.test(c.text)), JSON.stringify(Object.values(claims).map(c => [c.text, c.valid_until])))
+ assert.ok(readState(w.home, w.env).reflection.dream.recentArchived.some(a => a.id === 'legacy'))
+})
+
+test('round 2: lines that expire on import keep their archive references', async () => {
+ const w = fakeWorld()
+ const t = dreamTools(w)
+ t.dream_write({ markdown: dream('Tonight') })
+ const rev = readState(w.home, w.env).reflection.dream.rev
+ // An owner adds an already old dated line; it expires on its first import.
+ const { readFileSync } = await import('node:fs')
+ const latest = join(w.home, 'dreams/alignment/latest.md')
+ writeFileSync(latest, readFileSync(latest, 'utf8').replace('<!-- orca-goals: copy of 2026-12-05.md -->', '<!-- orca-goals: copy of 2026-10-01.md -->') + '\n- Very old friction. [chat:fixture-chat 2026-10-01]\n')
+ // The dream_write import path (reflection_update already kept these).
+ const { importDreamDocument } = await import('../lib/tools/reflection.mjs')
+ importDreamDocument(w.home, w.env, '2026-12-05')
+ const ledger = readState(w.home, w.env).reflection.dream
+ assert.ok(ledger.rev > rev)
+ assert.ok(ledger.recentArchived.some(a => /expired/.test(a.status)))
+})
+
+test('round 2: the invalid-date warning for USER.md says the date was kept as written', async () => {
+ const w = fakeWorld()
+ writeFileSync(join(w.home, 'USER.md'), '# Owner\n\nShared core: `~/.orca-goals/USER-CORE.md`. Only the owner edits it. This file never contradicts it.\n\n- Bad date preference. [chat:fixture-chat 2026-99-01]\n')
+ const result = dreamTools(w).reflection_update({ target: 'user', claims: [] })
+ assert.match(result.warning, /kept as written/)
+})
