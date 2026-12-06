@@ -138,3 +138,21 @@ test('a direct manual completion becomes live health when no scheduled run is pe
  assert.equal(readState(w.home, w.env).health.dream.id, context.precheck_id)
  assert.ok(readState(w.home, w.env).health.dream.finished)
 })
+
+
+test('warning context can resume its known older batch without borrowing the newer precheck', async () => {
+ const w = world()
+ const first = await runPrecheck({ ...w, job: 'dream', now })
+ const second = await runPrecheck({ ...w, job: 'dream', now: new Date(now.getTime() + 1000), force: true })
+ const t = w.tools()
+ assert.ok((await t.run_context({ job: 'dream' })).warning)
+ const batch = t.digest_read({ job: 'dream', batch: first.digest.coverage })
+ consume(t, batch)
+ const report = t.run_report({ job: 'dream', status: 'ok', no_change: true, coverage_batch: batch.id, summary: 'Resumed the already selected local batch' })
+ assert.equal(report.status, 'unverified')
+ const state = readState(w.home, w.env)
+ assert.equal(state.coverage.batches[batch.id].finished, true)
+ assert.equal(state.healthRuns[first.precheck.id].finished > 0, true)
+ assert.equal(state.health.dream.id, second.precheck.id)
+ assert.equal(state.health.dream.status, 'awaiting_report')
+})

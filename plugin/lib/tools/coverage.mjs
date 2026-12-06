@@ -22,6 +22,12 @@ export function coverageTools({ home, env = process.env, session = {} }) {
         const used = [...session.coverageBatches.entries()].reduce((n, [id, size]) => n + (id === current.id ? 0 : size), 0)
         if (used + (session.workReadChars || 0) + size > 256000) throw new Error('session digest text budget exhausted; continue next run')
         session.coverageBatches.set(current.id, size)
+        // With unavailable invocation metadata, an explicit retained batch can
+        // still identify its local input checkpoint. This grants no artifact or manual authority.
+        if (batch && session.reportContracts?.has(job) && !session.reportContracts.get(job)) {
+          const facts = Object.values(readState(home, env).healthRuns || {}).filter(run => run.key === job && run.inputs?.coverageBatch === current.id).sort((a, b) => (b.started || 0) - (a.started || 0))[0]
+          if (facts) { session.reportInputContracts.set(job, facts.id); session.reportInputSnapshots.set(job, facts) }
+        }
         const key = session.reportInputContracts?.get(job)
         const own = key && (readState(home, env).healthRuns?.[key] || session.reportInputSnapshots?.get(job))
         if (own && (own.inputs?.coverageBatch === current.id || readState(home, env).coverage?.jobs?.[job]?.pending === current.id)) {
