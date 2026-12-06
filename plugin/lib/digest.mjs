@@ -7,7 +7,7 @@ import { isMaintenanceRun } from './maintenance.mjs'
 // chats active since the watermark and `orca agent read` for each one's newest
 // messages. Tool calls, tool output, thinking and attachments are dropped
 // either way. orca-goals' own runs are skipped.
-import { provenance, sessionLabels, UNREAD_PROVENANCE } from './coverage.mjs'
+import { classifyMessage, provenance, sessionLabels, turnTracker, UNREAD_PROVENANCE } from './coverage.mjs'
 import { readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { ensureDirIn, writeInHome } from './files.mjs'
@@ -45,7 +45,10 @@ export function readSession(path, sinceMs, { fullText = false, includeToolOutcom
   let title = null
   const messages = []
   const toolNames = new Map()
-  const prior = []
+  // Runs over the entries before the window so the turn state (whose turn a
+  // reply answers) carries across it, however many turns came before.
+  const track = turnTracker()
+  const before = []
   let raw
   try {
     raw = readFileSync(path, 'utf8')
@@ -65,14 +68,8 @@ export function readSession(path, sinceMs, { fullText = false, includeToolOutcom
     if (d.isMeta || d.isSidechain) continue
     const at = Date.parse(d.timestamp)
     if (Number.isFinite(at) && at <= sinceMs) {
-      // Before the window: keep the latest user turn and the replies after
-      // it, so the turn state (whose turn a reply answers) carries across.
       const earlier = textOf(d.message?.content)
-      if (earlier.trim()) {
-        const entry = { at, role: d.type, text: earlier, ...(d.type === 'assistant' ? endTurnOf(d) : {}) }
-        if (d.type === 'user') prior.length = 0
-        if (prior.length < 50) prior.push(entry)
-      }
+      if (earlier.trim()) before.push({ at, role: d.type, text: earlier, ...(d.type === 'assistant' ? endTurnOf(d) : {}) })
       continue
     }
     if (!Number.isFinite(at)) continue
@@ -85,7 +82,9 @@ export function readSession(path, sinceMs, { fullText = false, includeToolOutcom
     if (!text.trim()) continue
     messages.push({ at, role: d.type, text: fullText ? text : cut(text), ...(d.type === 'assistant' ? endTurnOf(d) : {}) })
   }
-  return { id, title, messages, prior }
+  // Classified after the whole file is read, so a title set late still counts.
+  for (const entry of before) track(entry, classifyMessage(entry, { title }))
+  return { id, title, messages, priorTurn: { ...track.turn } }
 }
 
 export { isMaintenanceRun } from './maintenance.mjs'

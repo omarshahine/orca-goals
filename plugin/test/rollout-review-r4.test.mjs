@@ -9,7 +9,7 @@ import { readState, readVersioned, updateState } from '../lib/state.mjs'
 
 // A linear-time guard that holds under load: a quadratic scan grows about
 // 100x from 30k to 300k characters, a linear one about 10x. Each size takes
-// the median of three runs, and the absolute bound is generous.
+// the fastest of five runs, and the absolute bound is generous.
 test('round 4: 300k punctuation and mixed runs scan in linear time', t => {
   const w = fakeWorld()
   const context = scrubContext(w.home, [scrubHash('fixture-unmatched')], w.env)
@@ -21,19 +21,21 @@ test('round 4: 300k punctuation and mixed runs scan in linear time', t => {
     ['mixed words', n => 'a+'.repeat(n / 2)],
   ]
   redactHashes('warmup -.+ a+a+', context.rules, true, context.fingerprint)
-  const median = text => {
+  // The fastest of five runs ignores GC pauses and load from parallel tests;
+  // a quadratic scan stays slow on every run.
+  const fastest = text => {
     const runs = []
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < 5; i++) {
       const start = performance.now()
       const result = redactHashes(text, context.rules, true, context.fingerprint)
       runs.push(performance.now() - start)
       assert.equal(result, text)
     }
-    return runs.sort((a, b) => a - b)[1]
+    return Math.min(...runs)
   }
   for (const [label, make] of samples) {
-    const small = median(make(30000))
-    const large = median(make(300000))
+    const small = fastest(make(30000))
+    const large = fastest(make(300000))
     const ratio = large / Math.max(small, 0.5)
     t.diagnostic(`${label}: ${small.toFixed(2)} ms for 30k, ${large.toFixed(2)} ms for 300k (x${ratio.toFixed(1)})`)
     assert.ok(ratio < 40, `${label}: 300k took x${ratio.toFixed(1)} the 30k time`)

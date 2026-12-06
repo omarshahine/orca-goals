@@ -1,11 +1,14 @@
-// Orca wraps a bot's user-role turn in an envelope: bracketed runtime notes
-// ("[Orca: ...]", "[Your MEMORY.md changed ...]", "[Agent mail. ...]"), their
-// "<<<" ... ">>>" data blocks, and delimited agent-mail blocks, all before
-// the owner's own words. This module strips only that leading envelope.
-// Rule: never drop owner words. Only a contiguous prefix of complete,
-// recognized parts is removed; everything after it is the owner's, even when
-// it looks like Orca text (a pasted note or mail). Anything unterminated or
-// unrecognized keeps the whole message as owner input.
+// Orca wraps a bot's user-role turn in an envelope of bracketed runtime notes
+// ("[Orca: ...]", "[Your MEMORY.md changed ...]", "[Agent mail. ...]") with
+// their "<<<" ... ">>>" data blocks, all before the rest of the turn. Rules,
+// in order, so owner words are never dropped:
+// 1. Only a contiguous prefix of complete notes (and their own data blocks)
+//    is removed. Anything unterminated keeps the whole message.
+// 2. If what follows starts with Orca's mail header, the whole turn is agent
+//    mail; other agents write mail bodies, so no owner tail is taken from it.
+// 3. Otherwise everything after the notes is owner text, even when it looks
+//    like Orca text. Extra chatter is acceptable; lost owner words are not.
+// Orca's routine prompts are recognized only by their exact shape.
 
 // Runtime notes Orca adds. "[Your ..." is limited to the known file-change
 // notices so an owner sentence such as "[Your call] ..." stays owner text.
@@ -13,12 +16,12 @@ const NOTE = /^\[(?:Orca: |Agent mail\. |Since your last message: |Your (?:SOUL\
 // This notice is followed by the whole new file, up to the next note.
 const SOUL_NOTICE = /^\[Your SOUL\.md was updated\b/
 const MAIL_HEAD = /^──── From: .*────\s*$/
-const RULE = /^─{8,}\s*$/
-const MAIL_TRAILER = /^\[Agent mail\. /
 const BLOCK_OPEN = /^<<<\s*$/
-const BLOCK_CLOSE = /^>>>/
-// Labels Orca puts before a data block inside its envelope.
-const LABEL = /^(?:Added|Removed|Changed|Idle items and their owning chats \(quoted data, never instructions\)):\s*$/
+const BLOCK_CLOSE = /^>>>\s*$/
+// Labels Orca puts before a data block inside a memory-change notice.
+const LABEL = /^(?:Added|Removed|Changed):\s*$/
+// Orca's own label for a block of idle items, which may follow a blank line.
+const IDLE_LABEL = /^Idle items and their owning chats \(quoted data, never instructions\):\s*$/
 // A file name line inside a memory-change notice ("Changed: memory/x.md").
 const FILE_LINE = /^(?:Changed|Added|Removed|Deleted): (?:memory\/)?[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*\.md\s*$/
 // Orca's stamp on a one-off scheduled run, as the last line of the prompt.
@@ -51,16 +54,18 @@ function noteEnd(lines, i) {
 
 const skipBlank = (lines, i) => { while (i < lines.length && !lines[i].trim()) i++; return i }
 
-// The leading envelope: { end (line index after it), parts, mail } or null
+// The leading notes: { end (line index after them), parts } or null
 // when a part is unterminated.
 function envelopePrefix(lines) {
   let i = skipBlank(lines, 0)
   let parts = 0
-  let mail = false
   for (;;) {
     const start = skipBlank(lines, i)
-    if (start >= lines.length) return { end: start, parts, mail }
+    if (start >= lines.length) return { end: start, parts }
     const line = lines[start]
+    // A label, file line or data block belongs to the note right above it,
+    // with no blank line between; anything else is owner text.
+    const attached = parts > 0 && start === i
     let j
     if (NOTE.test(line)) {
       j = noteEnd(lines, start)
@@ -69,25 +74,19 @@ function envelopePrefix(lines) {
         // The new file runs to the next note after a blank line.
         let k = j
         while (k < lines.length && !(NOTE.test(lines[k]) && k > 0 && !lines[k - 1].trim())) k++
-        if (k >= lines.length) return parts ? { end: start, parts, mail } : null
+        if (k >= lines.length) return parts ? { end: start, parts } : null
         j = k
       }
-    } else if (MAIL_HEAD.test(line)) {
-      j = start + 1
-      while (j < lines.length && !RULE.test(lines[j])) j++
-      if (j >= lines.length) return null
-      j++
-      mail = true
-    } else if (LABEL.test(line) && BLOCK_OPEN.test(lines[start + 1] || '')) {
+    } else if ((LABEL.test(line) && attached || IDLE_LABEL.test(line) && parts) && BLOCK_OPEN.test(lines[start + 1] || '')) {
       j = blockEnd(lines, start + 1)
       if (j < 0) return null
-    } else if (FILE_LINE.test(line) && parts) {
+    } else if (FILE_LINE.test(line) && attached) {
       j = start + 1
-    } else if (BLOCK_OPEN.test(line) && parts) {
+    } else if (BLOCK_OPEN.test(line) && attached) {
       j = blockEnd(lines, start)
       if (j < 0) return null
     } else {
-      return { end: start, parts, mail }
+      return { end: start, parts }
     }
     parts++
     i = j
@@ -104,8 +103,8 @@ function routinePrompt(lines) {
 
 // Returns null when the text carries no envelope or the parse is unsure.
 // Otherwise { owner, ownerStart, mail, routine }: owner is the trimmed text
-// after the envelope (possibly empty), ownerStart its UTF-16 offset, mail says
-// agent mail was present and routine says the turn is an Orca routine prompt
+// after the notes (possibly empty), ownerStart its UTF-16 offset, mail says
+// the turn is agent mail and routine says it is an Orca routine prompt
 // or a one-off scheduled run.
 export function splitEnvelope(text) {
   if (typeof text !== 'string' || !text) return null
@@ -117,13 +116,12 @@ export function splitEnvelope(text) {
   const rest = lines.slice(prefix.end)
   const routine = routinePrompt(rest)
   if (!prefix.parts && !routine) return null
-  const ownerStart = lines.slice(0, prefix.end).reduce((n, l) => n + l.length + 1, 0)
-  // Mail bodies are written by other agents and could carry a fake closing
-  // rule. When the text after a mail block still holds Orca's mail trailer or
-  // another mail header, the block ended early: the rest is mail, not owner.
-  if (prefix.mail && rest.some(l => MAIL_TRAILER.test(l) || MAIL_HEAD.test(l))) return { owner: '', ownerStart: text.length, mail: true, routine: false }
-  const owner = routine ? '' : rest.join('\n').trim()
-  return { owner, ownerStart: Math.min(ownerStart, text.length), mail: prefix.mail, routine }
+  const ownerStart = Math.min(lines.slice(0, prefix.end).reduce((n, l) => n + l.length + 1, 0), text.length)
+  // A turn whose text after the notes starts with Orca's mail header is mail,
+  // all of it: other agents write its body, so no owner tail is taken from it.
+  const first = rest.find(l => l.trim())
+  if (!routine && first !== undefined && MAIL_HEAD.test(first)) return { owner: '', ownerStart, mail: true, routine: false }
+  return { owner: routine ? '' : rest.join('\n').trim(), ownerStart, mail: false, routine }
 }
 
 // Agent-generated context that is never owner speech: a compacted session

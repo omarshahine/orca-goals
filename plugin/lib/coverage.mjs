@@ -56,9 +56,11 @@ function readable(source) { return !UNREAD_PROVENANCE.includes(source.provenance
 // A note or mail that arrives while the owner's turn is still open (the bot
 // has not ended its turn) does not hide the bot's answer. Without turn-end
 // information the owner's turn stays open, so replies are kept.
-function turnTracker() {
-  const turn = { owner: false, quiet: false }
-  return (message, classified) => {
+// turnTracker(initial) returns track(message, classified) -> label; its
+// .turn is the live state, which a reader can carry across a watermark.
+export function turnTracker(initial) {
+  const turn = { owner: Boolean(initial?.owner), quiet: Boolean(initial?.quiet) }
+  const track = (message, classified) => {
     let label = classified.provenance
     if (message.role === 'user') {
       if (label === 'human-request') { turn.owner = true; turn.quiet = false }
@@ -70,14 +72,15 @@ function turnTracker() {
     }
     return label
   }
+  track.turn = turn
+  return track
 }
 // Labels for a session's messages, in order (null for skipped entries).
-// session.prior holds messages before the collection window; they only carry
-// the turn state across it and are never archived.
+// session.priorTurn is the turn state the reader computed over the messages
+// before the collection window, which are never archived.
 export function sessionLabels(session) {
-  const track = turnTracker()
+  const track = turnTracker(session.priorTurn)
   const usable = m => m.provenance !== 'tool-outcome' && typeof m.text === 'string' && m.text
-  for (const m of session.prior || []) if (usable(m)) track(m, classifyMessage(m, session))
   return session.messages.map(m => {
     if (!usable(m)) return null
     const classified = classifyMessage(m, session)
@@ -236,7 +239,9 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
   }
   // A source cached by an earlier classifier keeps its stored text and
   // offsets; replacing it in place would shift receipts and pinned ranges.
-  for (const [id, entry] of Object.entries(entries)) if (previous.sources?.[id] && previous.sources[id].length !== entry.length) delete entries[id]
+  // The kept record still belongs to this chat's replay index.
+  const kept = []
+  for (const [id, entry] of Object.entries(entries)) if (previous.sources?.[id] && previous.sources[id].length !== entry.length) { kept.push(entry); delete entries[id] }
   if (admit && !admit(readState(home, env), entries)) throw new Error('source signal publication fenced or cache capacity reached')
   const accepted = boundedCoverage({ ...previous, sources: { ...(previous.sources || {}), ...entries } }, now, limits)
   for (const source of Object.values(accepted.sources)) if (bodies.has(source.archive)) writeInHome(home, sourcePath(source.archive), bodies.get(source.archive), env)
@@ -254,7 +259,7 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
     const transport = { ...(coverage.transport || {}) }
     for (const c of collected) {
       const session = sessions.find(s => s.id === c.chat)
-      transport[c.chat] = { version: session?.transportVersion || `orca:${c.activity}`, since: session?.collectionSince ?? 0, at: now, title: session?.title ? redactHashes(session.title, currentPrivacy.rules, false, currentPrivacy.fingerprint) : null, activity: c.activity, limited: c.limited, sources: Object.values(entries).filter(e => e.chat === c.chat).map(e => e.id) }
+      transport[c.chat] = { version: session?.transportVersion || `orca:${c.activity}`, since: session?.collectionSince ?? 0, at: now, title: session?.title ? redactHashes(session.title, currentPrivacy.rules, false, currentPrivacy.fingerprint) : null, activity: c.activity, limited: c.limited, sources: [...Object.values(entries), ...kept].filter(e => e.chat === c.chat).sort((a, b) => a.order - b.order).map(e => e.id) }
     }
     const retained = Object.fromEntries(Object.entries(entries).filter(([id]) => accepted.sources[id]))
     const result = boundedCoverage({ ...coverage, sources: { ...(coverage.sources || {}), ...retained }, gaps: nextGaps, collections, recovery, transport }, now, limits)
@@ -352,12 +357,16 @@ export function scrubCoverage(home, values = [], env = process.env, { hashes: re
       // An owner record cached with Orca's envelope keeps its length and
       // offsets, but the envelope is blanked so only the owner's words remain
       // readable (and only they can name a person).
-      const envelope = stale && metadata.role === 'user' && classified.provenance === 'human-request' && typeof blob.text === 'string' ? splitEnvelope(original) : null
-      const base = envelope?.owner ? ' '.repeat(envelope.ownerStart) + original.slice(envelope.ownerStart) : original
-      const safe = mask(base)
+      // A legacy blob holding several messages is blanked the same way for
+      // each of its user messages, so every record sharing it stays valid.
+      const blank = (text, role) => {
+        const envelope = stale && role === 'user' && typeof text === 'string' ? splitEnvelope(text) : null
+        return envelope?.owner ? ' '.repeat(envelope.ownerStart) + text.slice(envelope.ownerStart) : text
+      }
+      const safe = mask(blank(original, metadata.role))
       const title = redactHashes(redact(metadata.title || '', values, true), allHashes, true, currentPrivacy.fingerprint)
       sources[id] = { ...metadata, classifierVersion: CLASSIFIER_VERSION, provenance: classified.provenance }
-      const nextBlob = typeof blob.text === 'string' ? { ...blob, ...(typeof blob.title === 'string' ? { title: mask(blob.title) } : {}), text: safe } : { ...blob, title: mask(blob.title || ''), messages: blob.messages.map(m => typeof m.text === 'string' ? { ...m, text: mask(m.text) } : m) }
+      const nextBlob = typeof blob.text === 'string' ? { ...blob, ...(typeof blob.title === 'string' ? { title: mask(blob.title) } : {}), text: safe } : { ...blob, title: mask(blob.title || ''), messages: blob.messages.map((m, i) => typeof m.text === 'string' ? { ...m, text: mask(blank(m.text, i === metadata.index ? metadata.role : m.role)) } : m) }
       if (JSON.stringify(nextBlob) === JSON.stringify(blob) && title === (metadata.title || '')) continue
       const body = JSON.stringify(nextBlob) + '\n'
       const archive = digest(body)
@@ -410,6 +419,10 @@ export function cachedSession(home, id, version, sinceMs, env = process.env, job
   const cache = coverage?.transport?.[id]
   if (!cache || cache.version !== version || cache.since > sinceMs) return null
   try {
+    // An index with nothing in this window would look like a chat with
+    // nothing new; read the chat again instead. (Sources kept for another
+    // job are a real, empty replay for this one.)
+    if (!cache.sources.some(key => coverage.sources[key] && (coverage.sources[key].eventAt === null || coverage.sources[key].eventAt > sinceMs))) return null
     const messages = cache.sources.filter(key => !coverage.sources[key]?.onlyJob || coverage.sources[key].onlyJob === job).map(key => {
       const metadata = coverage.sources[key]
       const source = sourceText(home, metadata)
