@@ -290,3 +290,17 @@ test('round 3: plain enrollment uses defaults when profile settings are absent a
   const explicit = spawnSync(process.execPath, [join(pluginRoot, 'scripts/enroll.mjs'), '--settings', missing, '--bot', w.bot], { env: { ...process.env, ...w.env }, encoding: 'utf8' })
   assert.equal(explicit.status, 1, 'a misspelled explicit settings path still fails closed')
 })
+
+
+test('merged health: an older bound dispatch failure closes only its own run facts', () => {
+  const w = fakeWorld()
+  const newer = { id: 'new-precheck', started: 5000, status: 'awaiting_report' }
+  updateState(w.home, s => ({ ...s, health: { dream: newer }, healthRuns: { 'old-precheck': { id: 'old-precheck', key: 'dream', automationRun: 'old-run', started: 2000, status: 'awaiting_report', inputs: { coverageBatch: 'old-batch' } } } }), w.env)
+  const run = { id: 'old-run', status: 'dispatch_failed', startedAt: 1000, error: 'Invalid modelId selected-model' }
+  assert.equal(jobHealth(w.home, 'dream', run, w.env).status, 'failed_run')
+  const state = readState(w.home, w.env)
+  assert.deepEqual(state.health.dream, newer)
+  assert.equal(state.healthRuns['old-precheck'].status, 'failed_run')
+  assert.equal(state.healthRuns['old-precheck'].automationRun, 'old-run')
+  assert.deepEqual(state.healthRuns['old-precheck'].inputs, { coverageBatch: 'old-batch' })
+})

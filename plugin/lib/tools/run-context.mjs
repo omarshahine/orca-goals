@@ -28,11 +28,15 @@ export function runContextTools({ bot, home, env = process.env, session = {}, or
         if (current?.id) { session.reportInputContracts.set(key, current.id); session.reportInputSnapshots.set(key, { ...current, inputs: readState(home, env).healthRuns?.[current.id]?.inputs || runInputs(readState(home, env), job) }) }
         session.reportContracts.set(key, null); return { warning: `${detail}; report completion cannot be verified against an invocation snapshot.` } }
       const bound = session.reportContracts.get(key)
-      if (bound) return { precheck_id: bound }
+      if (bound) {
+        const gap = readState(home, env).healthRuns?.[bound]?.inputGap || session.reportInputSnapshots.get(key)?.inputGap
+        return { precheck_id: bound, ...(gap ? { warning: gap } : {}) }
+      }
       if (!env.ORCA_AGENT_SESSION_ID) return warning('Orca session identity unavailable')
       const cli = orca || defaultOrca(env)
       const botId = readJson(join(home, 'bot.json'), {}).id
       let run
+      let history = []
       let automationId
       try {
         const automation = (await cli.listAutomations()).find(a => a.bot?.botId === botId && a.name === `orca-goals: ${key}`)
@@ -40,6 +44,7 @@ export function runContextTools({ bot, home, env = process.env, session = {}, or
         automationId = automation.id
         for (let attempt = 0; attempt < 3; attempt++) {
           const runs = await cli.automationRuns(automation.id)
+          history = runs || []
           if (runs === null) return warning('Automation history unsupported')
           run = runs?.find(r => r.automationId === automation.id && r.chatSessionId === env.ORCA_AGENT_SESSION_ID && isLiveRun(r))
           if (run) break
@@ -49,6 +54,7 @@ export function runContextTools({ bot, home, env = process.env, session = {}, or
       if (!run || !['scheduled', 'manual', 'event'].includes(run.trigger)) return warning('No matching live automation invocation')
       let state = readState(home, env)
       let id
+      let inputGap
       if (run.trigger === 'manual') {
         id = Object.entries(state.healthRuns || {}).find(([, facts]) => facts.key === key && facts.automationRun === run.id)?.[0]
         if (!id) {
@@ -79,20 +85,41 @@ export function runContextTools({ bot, home, env = process.env, session = {}, or
           }
         }
         const upkeepSetting = { 'memory-upkeep': 'memoryUpkeep', relationships: 'relationshipUpkeep', ideas: 'ideasUpkeep' }[job]
-        if (!id && SIGNAL_JOBS.includes(job) && state.sourceSignals?.enabled && state[upkeepSetting]?.enabled !== false) {
+        if (!id && (['dream', 'study', 'skill-review'].includes(job) || job === 'memory-upkeep' && state.memoryUpkeep?.enabled !== false || SIGNAL_JOBS.includes(job) && state.sourceSignals?.enabled && state[upkeepSetting]?.enabled !== false)) {
           const fresh = await runPrecheck({ bot, job, home, orca: cli, env, now: clock(), force: true, detached: true })
-          if (!fresh.run) throw new Error(`manual source precheck did not run: ${fresh.reason}`)
-          id = fresh.precheck.id
-          updateState(home, s => ({ ...s, healthRuns: { ...s.healthRuns, [id]: { ...s.healthRuns[id], automationRun: run.id } } }), env)
+          if (!fresh.run) {
+            if (!['dream', 'study', 'skill-review', 'memory-upkeep'].includes(job)) throw new Error(`manual source precheck did not run: ${fresh.reason}`)
+            inputGap = `Fresh manual inputs were not collected: ${fresh.reason}; using a local artifact snapshot. Do not claim unread chats were reviewed.`
+          } else {
+            id = fresh.precheck.id
+            updateState(home, s => ({ ...s, healthRuns: { ...s.healthRuns, [id]: { ...s.healthRuns[id], automationRun: run.id } } }), env)
+          }
           state = readState(home, env)
         }
         if (!id) {
           id = randomUUID()
-          const facts = { id, key, artifactVersion: 2, started: Date.now(), status: 'awaiting_report', artifacts: artifactSnapshot(home, job, env), inputs: runInputs(state, job), automationRun: run.id, metrics: { force: true, sourceSignalDue: signalDue(home, job, env, clock(), true), sourceSignalCheckAt: clock().getTime() } }
+          const facts = { id, key, artifactVersion: 2, started: Date.now(), status: 'awaiting_report', ...(inputGap ? { inputGap } : {}), artifacts: artifactSnapshot(home, job, env), inputs: runInputs(state, job), automationRun: run.id, metrics: { force: true, sourceSignalDue: signalDue(home, job, env, clock(), true), sourceSignalCheckAt: clock().getTime() } }
           updateState(home, s => ({ ...s, healthRuns: retainHealthRuns({ ...s.healthRuns, [id]: facts }) }), env)
           state = readState(home, env)
         }
+        // Replace an old pending health row only with terminal history proof.
+        // A live scheduled run, or one whose history is unavailable, keeps its health.
+        const shared = state.health?.[key]
+        if (shared?.id && shared.id !== id && ['prechecking', 'awaiting_report'].includes(shared.status)) {
+          const previous = history.find(row => {
+            if (state.healthRuns?.[shared.id]?.automationRun === row.id) return true
+            try { return JSON.parse(row.precheckResult?.stdout?.trim().split('\n').at(-1)).precheck?.id === shared.id } catch { return false }
+          })
+          if (previous && ['completed', 'succeeded', 'success', 'failed', 'dispatch_failed', 'timed_out', 'skipped_precheck', 'cancelled'].includes(previous.status)) {
+            updateState(home, s => ({ ...s, healthRuns: { ...s.healthRuns, [id]: { ...s.healthRuns[id], replacesHealth: shared.id } } }), env)
+            state = readState(home, env)
+          }
+        }
+        session.detachedCoverageJobs ||= new Set()
+        session.detachedCoverageJobs.add(job)
         session.sourceSignalManualRun = run.id
+        const batch = state.healthRuns?.[id]?.inputs?.coverageBatch
+        if (batch && ['dream', 'study', 'skill-review'].includes(job)) { session.selectedCoverage ||= new Map(); session.selectedCoverage.set(job, batch) }
       } else {
         try { id = JSON.parse(run.precheckResult?.stdout?.trim().split('\n').at(-1)).precheck?.id } catch {}
       }
@@ -101,7 +128,7 @@ export function runContextTools({ bot, home, env = process.env, session = {}, or
       session.reportContracts.set(key, id)
       session.reportInputContracts.set(key, id)
       session.reportInputSnapshots.set(key, facts)
-      return { precheck_id: id }
+      return { precheck_id: id, ...(facts.inputGap ? { warning: facts.inputGap } : {}) }
     },
   }]
 }

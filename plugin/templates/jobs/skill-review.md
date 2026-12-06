@@ -6,7 +6,7 @@ Its one purpose: notice work you did more than once this week that would go fast
 
 ## Read
 
-Before your first tool call, discover the orca-goals tools and load each tool's input schema, including `skill_draft`, `skill_validate`, `proposal_write` and `run_report`. Never guess their arguments. A no-proposal completion is `run_report({"job":"skill-review","status":"ok","summary":"No repeated work warranted a skill.","no_change":true})`.
+Before your first tool call, discover the orca-goals tools and load each tool's input schema, including `skill_draft`, `skill_validate`, `proposal_write` and `run_report`. Never guess their arguments. Call `run_context` with job `skill-review` before reading inputs. It binds the report to this invocation; include any returned warning in the report summary. A no-proposal completion is `run_report({"job":"skill-review","status":"ok","summary":"No repeated work warranted a skill.","no_change":true})`.
 
 The Markdown digest is a bounded batch of available source text. Call `digest_read({"job":"skill-review"})` to get its current batch id and selected chunk ids, then expand each chunk with `digest_read` using job, batch and chunk. Read and process each full chunk before recording its receipt with `digest_consume`. Pass that batch id as `coverage_batch` to the final `run_report`. Receipts commit processing coverage only on a successful report; collection and an old success report do not prove consumption. Receipts belong to this session and batch issue. After failure or a superseding/reissued batch, read and process the current chunks again before receipting them. Identical untimed replies remain ambiguous; they do not prove a new owner event or repeated intention.
 

@@ -198,7 +198,9 @@ export default function activate(orca, deps = {}) {
     await runtimeReady
     requireRuntime(bot)
     historyCache.clear()
-    return `started ${await runNow({ bot, job, orca: cli, env })}`
+    const warnings = []
+    const started = await runNow({ bot, job, orca: cli, env, onWarning: warning => warnings.push(warning) })
+    return `started ${started}${warnings.length ? `; ${warnings.join("; ")}` : ""}`
   }, env))
   orca.commands.register('refresh-status', async () => {
     await refreshStatus()
@@ -272,7 +274,9 @@ export default function activate(orca, deps = {}) {
     if (!RUN_JOBS.includes(job)) throw Object.assign(new Error(`unknown job: ${job}`), { code: 'bad_job' })
     requireRuntime(bot)
     historyCache.clear()
-    return { started: await runNow({ bot, job, orca: cli, env }) }
+    const warnings = []
+    const started = await runNow({ bot, job, orca: cli, env, onWarning: warning => warnings.push(warning) })
+    return { started, ...(warnings.length ? { warnings } : {}) }
   })
 
   orca.panels.handle('mind.pause', async (input) => {

@@ -1,6 +1,6 @@
 // Enroll, reconcile, pause and resume (F1, R1, R4, R19, R21, R23, KTD3, KTD11).
 // plan() decides; apply() acts. A dry run prints the plan and changes nothing.
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import { atomicWriteAbs, botAgentOf, ensureDirIn, readJson, readText, removeInHome, writeInHome } from './files.mjs'
@@ -13,6 +13,7 @@ import { emptyState, readState, updateState, writeState } from './state.mjs'
 import { runCorrelationPath, pruneRunCorrelations, runInputs } from './health.mjs'
 import { runPrecheck } from './precheck.mjs'
 import { rejectedAgentModel } from './model-health.mjs'
+import { isLiveRun } from './run-status.mjs'
 import { goalItems, listGoals } from './tools/goals.mjs'
 
 export { DEFAULTS, WEEKDAYS, createArgs, launchFor, launchOf, launchSettingsKey, parseAgentModels, rrule, stableNode }
@@ -369,36 +370,56 @@ export async function setPaused({ bot, orca, paused, env = process.env }) {
   return ours.map((a) => a.id)
 }
 
-export async function runNow({ bot, job, goal = null, orca, env = process.env }) {
+export async function runNow({ bot, job, goal = null, orca, env = process.env, onWarning = console.warn }) {
   const home = botHome(bot, env)
   const botId = botIdOf(home)
   const name = job === CHECKIN_JOB ? checkinName(goal) : jobName(job)
   const a = findJob(await orca.listAutomations(), botId, name)[0]
   if (!a) throw new Error(`${bot} has no ${name} automation; reconcile first`)
-  // Run now bypasses Orca's precheck, so write the digest here first.
-  const r = await runPrecheck({ bot, job, goal, home, orca, env, force: true })
-  if (!r.run) throw new Error(`${name}: ${r.reason}`)
-  pruneRunCorrelations(home, env)
-  const pendingPath = runCorrelationPath(`pending:${a.id}:${r.precheck.id}`)
-  const facts = readState(home, env).healthRuns?.[r.precheck.id] || { ...r.precheck, key: goal ? `${job} ${goal}` : job, inputs: r.inputs || runInputs(readState(home, env), job) }
-  writeInHome(home, pendingPath, JSON.stringify({ automationId: a.id, precheck: r.precheck.id, at: Date.now() }), env)
+  // Serialize plugin callers across processes before any precheck mutates inputs.
+  const token = randomUUID()
+  updateState(home, s => {
+    const lease = s.manualDispatches?.[a.id]
+    if (lease && lease.expires > Date.now()) throw new Error(`${name}: Run now is already preparing a run; inspect automation history before retrying`)
+    return { ...s, manualDispatches: { ...s.manualDispatches, [a.id]: { token, expires: Date.now() + 120000 } } }
+  }, env)
   try {
-    const dispatched = await orca.runAutomation(a.id)
-    if (dispatched?.run?.id) {
-      let bound = false
-      try { updateState(home, s => {
-        bound = false
-        if (!s.healthRuns?.[r.precheck.id]) return s
-        bound = true
-        return { ...s, healthRuns: { ...s.healthRuns, [r.precheck.id]: { ...s.healthRuns[r.precheck.id], automationRun: dispatched.run.id } } }
-      }, env) } catch { bound = false }
-      // State binding is sufficient; the independent receipt also survives eviction.
-      try { writeInHome(home, runCorrelationPath(dispatched.run.id), JSON.stringify({ run: dispatched.run.id, key: goal ? `${job} ${goal}` : job, precheck: r.precheck.id, facts, at: Date.now() }), env) }
-      catch { if (!bound) throw new Error(`${name}: run started, but its report correlation could not be saved; inspect automation history before retrying`) }
+    let runs
+    try { runs = await orca.automationRuns?.(a.id) } catch { /* Older or unavailable history must not disable manual runs. */ }
+    if (!Array.isArray(runs)) onWarning(`${name}: automation history unavailable; in-flight runs could not be checked. Run now will proceed and may overlap an existing run.`)
+    const active = runs?.find(isLiveRun)
+    if (active) throw new Error(`${name}: run ${active.id} is already in flight`)
+    // Run now bypasses Orca's precheck, so write the digest here first.
+    const r = await runPrecheck({ bot, job, goal, home, orca, env, force: true })
+    if (!r.run) throw new Error(`${name}: ${r.reason}`)
+    pruneRunCorrelations(home, env)
+    const pendingPath = runCorrelationPath(`pending:${a.id}:${r.precheck.id}`)
+    const facts = readState(home, env).healthRuns?.[r.precheck.id] || { ...r.precheck, key: goal ? `${job} ${goal}` : job, inputs: r.inputs || runInputs(readState(home, env), job) }
+    writeInHome(home, pendingPath, JSON.stringify({ automationId: a.id, precheck: r.precheck.id, at: Date.now() }), env)
+    try {
+      const dispatched = await orca.runAutomation(a.id)
+      if (dispatched?.run?.id) {
+        let bound = false
+        try { updateState(home, s => {
+          bound = false
+          if (!s.healthRuns?.[r.precheck.id]) return s
+          bound = true
+          return { ...s, healthRuns: { ...s.healthRuns, [r.precheck.id]: { ...s.healthRuns[r.precheck.id], automationRun: dispatched.run.id } } }
+        }, env) } catch { bound = false }
+        // State binding is sufficient; the independent receipt also survives eviction.
+        try { writeInHome(home, runCorrelationPath(dispatched.run.id), JSON.stringify({ run: dispatched.run.id, key: goal ? `${job} ${goal}` : job, precheck: r.precheck.id, facts, at: Date.now() }), env) }
+        catch { if (!bound) throw new Error(`${name}: run started, but its report correlation could not be saved; inspect automation history before retrying`) }
+      }
+      return a.id
+    } finally {
+      try { removeInHome(home, pendingPath, env) } catch { /* Expiry handles failed cleanup without masking dispatch. */ }
     }
-    return a.id
   } finally {
-    try { removeInHome(home, pendingPath, env) } catch { /* Expiry handles failed cleanup without masking dispatch. */ }
+    try { updateState(home, s => {
+      if (s.manualDispatches?.[a.id]?.token !== token) return s
+      const manualDispatches = { ...s.manualDispatches }; delete manualDispatches[a.id]
+      return { ...s, manualDispatches }
+    }, env) } catch { /* A failed cleanup expires; never mask an accepted dispatch. */ }
   }
 }
 
