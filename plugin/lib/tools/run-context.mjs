@@ -94,7 +94,7 @@ export function runContextTools({ bot, home, env = process.env, session = {}, or
         }
         session.sourceSignalManualRun = run.id
         const batch = state.healthRuns?.[id]?.inputs?.coverageBatch
-        if (batch) { session.selectedCoverage ||= new Map(); session.selectedCoverage.set(job, batch) }
+        if (batch && ['dream', 'study', 'skill-review'].includes(job)) { session.selectedCoverage ||= new Map(); session.selectedCoverage.set(job, batch) }
       } else {
         try { id = JSON.parse(run.precheckResult?.stdout?.trim().split('\n').at(-1)).precheck?.id } catch {}
       }
