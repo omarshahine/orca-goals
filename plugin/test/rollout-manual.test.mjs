@@ -20,7 +20,7 @@ for (const agent of ['claude', 'copilot']) for (const job of ['dream', 'study', 
  orca.automationRuns=async()=>[run]
  const t=Object.fromEntries(allTools({...w,orca,env:{...w.env,ORCA_AGENT_SESSION_ID:'session'},clock:()=>now}).map(t=>[t.name,t.handler]))
  const context=await t.run_context({job});assert.ok(context.precheck_id)
- const batch=t.digest_read({job});assert.equal(batch.chunks.length>0,withInput)
+ const batch=t.digest_read({job});assert.ok(batch.chunks.length)
  for(const chunk of batch.chunks){t.digest_read({job,batch:batch.id,chunk:chunk.id});t.digest_consume({job,batch:batch.id,chunk:chunk.id})}
  t.run_report({job,status:'ok',no_change:true,coverage_batch:batch.id,summary:'Reviewed the synthetic input.'})
  const facts=readState(w.home,w.env).healthRuns[context.precheck_id]
