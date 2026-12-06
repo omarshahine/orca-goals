@@ -7,9 +7,10 @@ import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { fakeWorld } from './helpers.mjs'
 import { archiveSources, prepareCoverage, readCoverageChunk, scrubCoverage, maintainCoverage, writeCoverageDigest } from '../lib/coverage.mjs'
-import { scrubHash, SCRUB_KEY_PATH } from '../lib/privacy.mjs'
+import { scrubHash } from '../lib/privacy.mjs'
 import { readState, updateState } from '../lib/state.mjs'
 
+const SCRUB_KEY_PATH = 'mind/privacy/scrub.key'
 const sessions = text => [{ id: 'fixture-chat', messages: [{ role: 'user', at: Date.now(), text }] }]
 
 test('round 2: owner removals match embedded values throughout recollected text and digests', () => {
@@ -30,8 +31,12 @@ test('round 2: owner removals match embedded values throughout recollected text 
 test('round 2: command regressions also run with the plugin directory as cwd', () => {
   const plugin = fileURLToPath(new URL('../', import.meta.url))
   const file = fileURLToPath(new URL('./rollout-review-r1.test.mjs', import.meta.url))
-  const result = spawnSync(process.execPath, ['--test', '--test-name-pattern=P1: normal|P2e:', file], { cwd: plugin, encoding: 'utf8', timeout: 60000 })
+  const env = { ...process.env }
+  delete env.NODE_TEST_CONTEXT
+  const result = spawnSync(process.execPath, ['--test', '--test-name-pattern=P1: normal|P2e:', file], { cwd: plugin, env, encoding: 'utf8', timeout: 60000 })
   assert.equal(result.status, 0, result.stderr + result.stdout)
+  assert.match(result.stdout, /P1: normal conversation/)
+  assert.match(result.stdout, /P2e:/)
 })
 
 test('round 2: short-value fingerprints use distinct local HMAC keys with private file permissions', () => {
@@ -71,6 +76,7 @@ test('round 2: losing the private key fails closed instead of silently rotating 
   const w = fakeWorld()
   scrubCoverage(w.home, ['fixture-secret-value'], w.env)
   const keyPath = join(w.home, SCRUB_KEY_PATH)
+  assert.equal(existsSync(keyPath), true)
   renameSync(keyPath, `${keyPath}.saved`)
   assert.throws(() => archiveSources(w.home, sessions('key=fixture-secret-value'), w.env), /scrub key is missing/)
   assert.equal(existsSync(keyPath), false)
