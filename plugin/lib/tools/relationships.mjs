@@ -10,7 +10,7 @@ const entitySchema = { type: 'object', properties: { kind: { type: 'string', enu
 export function relationshipTools({ bot, home, env = process.env, clock = () => new Date(), orca = null, platform = HOST.platform }) {
  const cli = () => orca || (orca = defaultOrca(env))
  async function sync(operation) {
-  if (!readText(join(home, 'mind/VERSION'), null)) throw new Error('bot is not enrolled')
+  if (operation === 'enable' && !readText(join(home, 'mind/VERSION'), null)) throw new Error('bot is not enrolled')
   const state = readState(home, env); const botId = readJson(join(home, 'bot.json'), {})?.id
   const found = findJob(await cli().listAutomations(), botId, jobName('relationships'))
   if (operation === 'disable') for (const a of found) await cli().call(['automations', 'remove', a.id])
@@ -30,7 +30,7 @@ export function relationshipTools({ bot, home, env = process.env, clock = () => 
   { name: 'relationship_control', description: 'Ask the owner with bound item buttons to merge identities, correct labels, exclude a profile, restore an owner-deleted page, or switch hourly updates on/off. Unrelated bank writes do not invalidate approval. No outreach.', inputSchema: { type: 'object', properties: { item: { type: 'integer' }, operation: { type: 'string', enum: ['merge', 'correct', 'exclude', 'restore', 'enable', 'disable'] }, id: { type: 'string' }, to: { type: 'string' }, label: { type: 'string' }, aliases: { type: 'array', items: { type: 'string' } } }, required: ['item', 'operation'] }, handler: async ({ item, operation, id, to, label, aliases = [] }) => {
    if (!['merge', 'correct', 'exclude', 'restore', 'enable', 'disable'].includes(operation)) throw new Error('invalid relationship operation')
    const scheduling = ['enable', 'disable'].includes(operation)
-   if (scheduling && !readText(join(home, 'mind/VERSION'), null)) throw new Error('bot is not enrolled')
+   if (operation === 'enable' && !readText(join(home, 'mind/VERSION'), null)) throw new Error('bot is not enrolled')
    if (scheduling) {
     const state = readState(home, env)
     if (state.relationshipUpkeep?.automationSeen && !state.relationshipUpkeep?.creating && state.relationshipUpkeep?.enabled !== false && !findJob(await cli().listAutomations(), readJson(join(home, 'bot.json'), {})?.id, jobName('relationships')).length) updateState(home, s => ({ ...s, relationshipUpkeep: { ...s.relationshipUpkeep, enabled: false, reason: 'automation was deleted' } }), env)

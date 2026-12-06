@@ -46,7 +46,7 @@ export async function readResearchSource({ home, env, session, bot, orca, clock 
     } })
     const result = await reader.read({ service: scope.service, resource: scope.resource, ...(next ? { cursor: prior.nextCursor } : {}) })
     settle(result)
-    updateState(home, s => { const b = s.research?.batch; return b?.id === batch && b.owner === session.researchOwner ? { ...s, research: { ...s.research, batch: { ...b, until: clock().getTime() + 5 * 60000 } } } : s }, env)
+    updateState(home, s => { const b = s.research?.batch; return b?.id === batch && b.owner === session.researchOwner ? { ...s, research: { ...s.research, batch: { ...b, until: clock().getTime() + 30 * 60000 } } } : s }, env)
     const records = result.records.map(r => ({ ...r, citation: `[source:${result.scopeHash}:${researchHash([r.id,r.contentHash]).slice(0,16)}]` }))
     const normalized = normalizeResearchSource({ ...result, records }, prior)
     session.researchSources[key][source] = normalized

@@ -10,7 +10,7 @@ import path from 'node:path'
 import { test } from 'node:test'
 import { automationOf, collectFromOrca, humanInRun } from '../lib/digest.mjs'
 import { parseSince, runPrecheck } from '../lib/precheck.mjs'
-import { readState } from '../lib/state.mjs'
+import { readState, readVersioned } from '../lib/state.mjs'
 import { allTools } from '../lib/tools/index.mjs'
 import { BOT_ID, OTHER_ID, fakeOrca, fakeSession, fakeWorld } from './helpers.mjs'
 
@@ -259,9 +259,11 @@ test('backfill reads every human chat in its window with no budget; the precheck
   // The job's own precheck right after (Orca runs it before the Dream): no
   // chat to read, the backfill digest is the digest.
   orca.reads.length = 0
-  const t0 = Date.now()
+  const before = readVersioned(w.home, w.env).version
+  const sources = Object.keys(readState(w.home, w.env).coverage.sources).sort()
   const r = await runPrecheck({ bot: 'ResearchBot', job: 'dream', home: w.home, orca, now: new Date(NOW.getTime() + 60000), env })
-  assert.ok(Date.now() - t0 < 500)
+  assert.ok(readVersioned(w.home, w.env).version - before <= 12, 'bounded precheck checkpoints, independent of chat count')
+  assert.deepEqual(Object.keys(readState(w.home, w.env).coverage.sources).sort(), sources)
   assert.equal(r.run, true)
   assert.equal(r.reason, 'after backfill')
   assert.equal(orca.reads.length, 0)

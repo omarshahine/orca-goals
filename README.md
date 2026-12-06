@@ -245,3 +245,10 @@ The Orca suite includes panel tests. The real historical upgrade proof requires 
 Connected-source signals now feed Memory upkeep, Relationships and Ideas only when the owner opts in. Polling reads exact selected resources through existing adapters. It is not a webhook stream, an account-wide search, or a promise of full provider history. Partial, omitted, unsupported, timed-out and unavailable collection remain visible in job health. Discovery happens in scheduled bot turns; the headless-read limitation above remains an explicit gap. Existing follow-up issues remain separate.
 
 See [the job comparison and Studying trace](docs/job-alignment.md) for the verified behavior and planned gap, and [the design and interface reference](docs/design.md) for storage, tool contracts, compatibility and delivery details. Existing follow-up issues remain separate from this alignment work.
+
+
+### Retained digests and legacy hourly reports
+
+After a job commits all chunk receipts, its unchanged generated daily digest can become a compact source index at the same dated Markdown path. Source links point to the shared content-addressed JSON, with provenance and UTF-16 ranges. Other jobs retain independent receipts. Owner edits and pending backfill copies stay intact. Source links are subject to the existing 14-day and capacity limits; an expired link does not imply complete retained history.
+
+Legacy unmarked hourly reports are never automatically classified as generated. To clean up the active report directory, preview candidates with `node plugin/scripts/legacy-upkeep.mjs --home /path/to/bot-home` and save the JSON outside the repository. Review the reports and keep only the selected rows in that JSON, then run the same command with `--approved /path/to/reviewed.json`. Changed or missing reports invalidate approval. Approved reports move intact to `mind/reports/owner-reviewed/`; this step frees the active report directory, not disk space. After checking that archive, the owner can move selected archived files to the operating system Trash.
