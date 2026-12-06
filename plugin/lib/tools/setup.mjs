@@ -1,10 +1,10 @@
 import { refreshGoalIdeas } from '../idea-lifecycle.mjs'
 // A durable chat-to-standing-goal transaction. Candidate text never grants authority.
 import { randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, readdirSync, lstatSync } from 'node:fs'
 import { join } from 'node:path'
 import { defaultOrca, gate, requireChat } from '../approval.mjs'
-import { createAtomicExclusiveInHome, ensureDirIn, readJson, readText, writeInHome } from '../files.mjs'
+import { createAtomicExclusiveInHome, ensureDirIn, readJson, readText, removeInHome, writeInHome } from '../files.mjs'
 import { renderDoc } from '../frontmatter.mjs'
 import { CHECKIN_JOB, checkSchedule, checkinName, checkinSpec, reconcileJob, stableNode } from '../jobs.mjs'
 import { localDate } from '../paths.mjs'
@@ -108,11 +108,15 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
         if (p.origin === 'implied' && !p.lead_id && p.evidence.length < 2) throw new Error('implied candidates need repeated cited signals or an existing lead')
         p.slug = slugify(p.title)
         if (!p.slug) throw new Error('title needs letters or numbers for its goal folder')
-        if (args.parent !== undefined) p.parent = validateParent(home, state, p.slug, args.parent)
+        if (args.parent !== undefined) validateParent(home, state, p.slug, args.parent)
         const all = listGoals(home, env)
         const duplicate = g => g.slug === p.slug || normalized(g.title) === normalized(p.title) || (g.plan && normalized(g.plan.action) === normalized(p.action) && normalized(g.plan.scope) === normalized(p.scope))
-        const existing = all.filter(g => duplicate({ ...g, plan: state.goals?.[g.slug]?.standingPlan }))
+        const existing = all.filter(g => g.status !== 'closed' && duplicate({ ...g, plan: state.goals?.[g.slug]?.standingPlan }))
         if (existing.length) return { existing: existing.map(g => ({ slug: g.slug, title: g.title, status: g.status, item: g.item })), next: 'Use the existing goal; do not create another recurring schedule.' }
+        // A restart keeps the old goal and audit history under its old identity.
+        const baseSlug = p.slug
+        for (let suffix = 2; state.goals?.[p.slug]?.status === 'closed' || (p.slug !== baseSlug && (state.goals?.[p.slug] || existsSync(join(home, 'goals', p.slug)) || Object.values(state.goalSetups || {}).some(r => r.status !== 'canceled' && r.plan.slug === p.slug))); suffix++) p.slug = `${baseSlug.slice(0, 58)}-${suffix}`
+        if (args.parent !== undefined) p.parent = validateParent(home, state, p.slug, args.parent)
         const folderConflict = () => ({ existing: [{ slug: p.slug, status: 'folder-exists', title: p.slug, item: null }], next: 'This goal folder is already reserved; inspect it or choose a different title before setup.' })
         if (existsSync(join(home, 'goals', p.slug))) return folderConflict()
         const id = randomUUID().replaceAll('-', '')
@@ -127,8 +131,8 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
             blocked = goal ? { existing: [{ slug: p.slug, title: goal.title || p.slug, status: goal.status, item: goal.item || null }], next: 'Use the existing goal; do not create another recurring schedule.' } : folderConflict()
             return s
           }
-          const duplicateSetup = Object.values(s.goalSetups || {}).find(r => r.status !== 'canceled' && duplicate({ slug: r.plan.slug, title: r.plan.title, plan: r.plan }))
-          if (duplicateSetup) { saved = duplicateSetup; return s }
+          const duplicateSetup = Object.values(s.goalSetups || {}).find(r => r.status !== 'canceled' && s.goals?.[r.plan.slug]?.status !== 'closed' && duplicate({ slug: r.plan.slug, title: r.plan.title, plan: r.plan }))
+          if (duplicateSetup) { saved = duplicateSetup; blocked = { ...brief(saved), existing: true, next: 'This candidate already exists; review its saved plan before goal_setup.' }; return s }
           saved = { id, plan: p, status: 'draft', createdAt: clock().getTime() }
           return { ...s, goalSetups: { ...(s.goalSetups || {}), [id]: saved } }
         }, env)
@@ -140,7 +144,10 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
       name: 'goal_setup_status',
       description: 'Read saved standing-goal candidates and resumable setup progress, plus actual approval capabilities. A bare chat yes is not approval.',
       inputSchema: { type: 'object', properties: {} },
-      handler: async () => ({ setups: Object.values(readState(home, env).goalSetups || {}).map(brief), capabilities: await setupCapabilities(cli()) }),
+      handler: async () => {
+        const state = readState(home, env)
+        return { setups: Object.values(state.goalSetups || {}).map(r => ({ ...brief(r), ...(state.goals?.[r.plan.slug]?.status === 'closed' ? { status: 'stopped' } : {}) })), capabilities: await setupCapabilities(cli()) }
+      },
     },
     {
       name: 'goal_setup',
@@ -203,6 +210,12 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
           }, env)
           if (!readState(home, env).goals[p.slug].files) {
             for (const dir of GOAL_DIRS) { guard(); ensureDirIn(home, `goals/${p.slug}/${dir}`, env) }
+            for (const name of readdirSync(join(home, 'goals', p.slug))) {
+              if (!/^GOAL\.md\.staging-\d+-\d+$/.test(name)) continue
+              const rel = `goals/${p.slug}/${name}`
+              const stat = lstatSync(join(home, rel))
+              if (stat.isFile() && stat.mtimeMs < clock().getTime() - 86400000) { guard(); removeInHome(home, rel, env) }
+            }
             const doc = renderDoc({ title: p.title, kind: p.kind, created: localDate(new Date(r.createdAt)), ...(p.kind === 'learning' ? { quiz: 'off' } : {}) }, outline(p) + '\n## Working notes\n\nApproved standing plan. GOAL.md belongs to the owner; this tool never rewrites it.\n')
             const path = join(home, `goals/${p.slug}/GOAL.md`)
             guard()
@@ -265,10 +278,12 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
           return { slug, status: g.status, muted, checkin: g.checkin, ...hierarchyView(readState(home, env), slug) }
         }
         const wanted = action === 'pause' ? 'paused' : 'active'
+        if (action === 'resume' && !existsSync(join(home, 'goals', slug, 'GOAL.md'))) throw new Error('goal folder is missing; restore it before resuming')
         if (g.status !== wanted) {
           const result = await gate({ home, env, clock, orca: cli(), item: g.item, verb: action, target: slug, params: { slug, action, cadence: g.checkin }, describe: `${action} the standing goal ${g.title}; saved cadence ${g.checkin}`, commit: (s, evidence) => {
             const current = s.goals?.[slug]
             if (!current || current.status !== g.status || current.checkin !== g.checkin) throw new Error('goal changed before approval')
+            if (action === 'resume' && !existsSync(join(home, 'goals', slug, 'GOAL.md'))) throw new Error('goal folder is missing; restore it before resuming')
             return { ...s, goals: { ...s.goals, [slug]: { ...current, status: wanted, quietCadences: 0, retirementEpoch: (current.retirementEpoch || 0) + 1, checkpointRevision: (current.checkpointRevision || 0) + 1, approvals: { ...current.approvals, [action]: evidence } } } }
           } })
           if (!result.approved) return approvalRequest(result)

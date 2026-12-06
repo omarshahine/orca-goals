@@ -6,7 +6,7 @@ import { runNow } from '../lib/enroll.mjs'
 import { allTools } from '../lib/tools/index.mjs'
 import { readState, updateState } from '../lib/state.mjs'
 import { runPrecheck } from '../lib/precheck.mjs'
-import { deliverInbox, resolveDecision } from '../lib/inbox.mjs'
+import { deliverInbox, resolveDecision, recordInboxAnswers } from '../lib/inbox.mjs'
 import { fakeWorld, fakeOrca, fakeSession, BOT_ID } from './helpers.mjs'
 
 function world() {
@@ -118,6 +118,41 @@ function ownerAnswer(w, delivered, label) {
   const answer = w.orca.comment(delivered.item, label, { at: new Date(w.time().getTime() + 1000).toISOString() })
   answer.data.answers = delivered.askEvent
 }
+
+test('retirement cleanup keeps the real client after the answer-read budget expires', async () => {
+  const w = world(); const { entry, delivered } = await retirement(w)
+  ownerAnswer(w, delivered, 'Approve')
+  w.orca.state.automations.push({ id: 'retiring-checkin', name: 'orca-goals: goal-checkin fixture', item: 7, bot: { botId: BOT_ID } })
+  const show = w.orca.itemShow.bind(w.orca); const list = w.orca.listAutomations.bind(w.orca)
+  w.orca.itemShow = async (...args) => { await new Promise(resolve => setTimeout(resolve, 20)); return show(...args) }
+  w.orca.listAutomations = async () => {
+    assert.equal(readState(w.home, w.env).goals.fixture.status, 'closed')
+    assert.equal(readState(w.home, w.env).inbox[entry.id].cleanup.pending, true)
+    await new Promise(resolve => setTimeout(resolve, 150))
+    return list()
+  }
+  await recordInboxAnswers({ ...w, now: w.time(), budgetMs: 100 })
+  assert.equal(w.orca.state.automations.length, 0)
+  assert.equal(readState(w.home, w.env).inbox[entry.id].cleanup.pending, false)
+  assert.equal(readState(w.home, w.env).inbox[entry.id].cleanupError, null)
+})
+
+test('a quiet inbox precheck retries failed cleanup on an already confirmed retirement', async () => {
+  const w = world(); const { entry, delivered } = await retirement(w)
+  ownerAnswer(w, delivered, 'Approve')
+  w.orca.state.automations.push({ id: 'retiring-checkin', name: 'orca-goals: goal-checkin fixture', item: 7, bot: { botId: BOT_ID } })
+  const call = w.orca.call.bind(w.orca)
+  w.orca.call = async args => { if (args[0] === 'automations' && args[1] === 'remove') throw new Error('Temporary removal failure'); return call(args) }
+  await recordInboxAnswers({ ...w, now: w.time() })
+  assert.equal(readState(w.home, w.env).inbox[entry.id].cleanup.pending, true)
+  assert.equal(w.orca.state.automations.length, 1)
+  w.orca.call = call
+  const precheck = await runPrecheck({ ...w, job: 'inbox-delivery', now: w.time() })
+  assert.equal(precheck.run, false)
+  assert.equal(w.orca.state.automations.length, 0)
+  assert.equal(readState(w.home, w.env).inbox[entry.id].cleanup.pending, false)
+  assert.equal(readState(w.home, w.env).inbox[entry.id].cleanupError, null)
+})
 
 test('Not now snoozes retirement and continued quiet checks do not duplicate it', async () => {
   const w = world()

@@ -188,6 +188,60 @@ test('applying a stale enrollment plan does not duplicate named bot jobs or prin
   assert.equal(orca.state.automations.filter(a => a.name === 'orca-goals: inbox-delivery').length, 1)
 })
 
+test('stale create plans reconcile job drift and stale removals are idempotent', async () => {
+  const w = fakeWorld(); const orca = fakeOrca()
+  const p = await plan({ ...w, orca, pluginRoot, nodePath: process.execPath })
+  const stale = await plan({ ...w, orca, pluginRoot, nodePath: process.execPath })
+  await apply(p, { orca, pluginRoot, env: w.env })
+  const dream = orca.state.automations.find(a => a.name === 'orca-goals: dream')
+  dream.prompt = 'Stale prompt'
+  await apply(stale, { orca, pluginRoot, env: w.env })
+  assert.notEqual(dream.prompt, 'Stale prompt')
+  assert.ok(readState(w.home, w.env).jobSettings.dream)
+  await apply({ ...p, steps: [{ kind: 'remove-automation', args: ['automations', 'remove', 'already-gone'] }] }, { orca, pluginRoot, env: w.env })
+  assert.ok(!orca.calls.some(a => a[1] === 'remove' && a[2] === 'already-gone'))
+})
+
+test('a stale create reconciles changed launch requests and replaces a foreign item binding', async () => {
+  const w = fakeWorld(); const orca = fakeOrca()
+  const initial = await plan({ ...w, orca, pluginRoot, nodePath: process.execPath })
+  await apply(initial, { orca, pluginRoot, env: w.env })
+  // Another writer creates the job while this differently configured create
+  // plan is pending. Apply only that step, with no final request-record step.
+  const empty = fakeOrca()
+  const desired = await plan({ ...w, orca: empty, pluginRoot, nodePath: process.execPath, settings: { dreamModel: 'synthetic-model', dreamEffort: 'low' } })
+  const step = desired.steps.find(s => s.kind === 'create-automation' && s.job === 'dream')
+  step.args.push('--item', '42')
+  const previous = orca.state.automations.find(a => a.name === 'orca-goals: dream')
+  const oldId = previous.id
+  await apply({ ...desired, steps: [step] }, { orca, pluginRoot, env: w.env })
+  const current = orca.state.automations.find(a => a.name === previous.name)
+  assert.notEqual(current.id, oldId); assert.equal(current.item, 42)
+  assert.equal(current.model, 'synthetic-model'); assert.equal(current.effort, 'low')
+  assert.deepEqual(readState(w.home, w.env).jobLaunchRequests.dream, step.spec)
+  assert.ok(orca.calls.some(a => a[1] === 'remove' && a[2] === oldId))
+})
+
+test('stale creates save reconciled owner pins, separately from the requested launch', async () => {
+  for (const drift of [false, true]) {
+    const w = fakeWorld(); const orca = fakeOrca()
+    const initial = await plan({ ...w, orca, pluginRoot, nodePath: process.execPath })
+    const stale = await plan({ ...w, orca, pluginRoot, nodePath: process.execPath })
+    await apply(initial, { orca, pluginRoot, env: w.env })
+    const live = orca.state.automations.find(a => a.name === 'orca-goals: dream')
+    live.model = 'synthetic-owner-pin'; live.effort = 'low'
+    if (drift) live.prompt = 'Outdated prompt'
+    const step = stale.steps.find(s => s.kind === 'create-automation' && s.job === 'dream')
+    await apply({ ...stale, steps: [step] }, { orca, pluginRoot, env: w.env })
+    const state = readState(w.home, w.env)
+    assert.equal(state.jobSettings.dream.model, live.model)
+    assert.equal(state.jobSettings.dream.effort, live.effort)
+    assert.deepEqual(state.jobLaunchRequests.dream, step.spec)
+    assert.notEqual(state.jobSettings.dream.model, step.spec.model)
+    if (drift) assert.notEqual(live.prompt, 'Outdated prompt')
+  }
+})
+
 test('enroll --apply prints applied steps without outside commands to run again', { skip: process.platform === 'win32' ? 'POSIX synthetic CLI' : false }, async () => {
   const { chmodSync } = await import('node:fs')
   const { spawnSync } = await import('node:child_process')

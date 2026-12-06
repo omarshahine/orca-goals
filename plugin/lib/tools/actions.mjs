@@ -63,7 +63,13 @@ function persist(home, action, env) {
     const current = s.actions?.[action.id] || readJson(join(home, receiptPath(action.id)), null)
     if (current && current.signature !== action.signature) throw new Error('action receipt signature changed')
     saved = current && ['confirmed', 'abandoned', 'failed'].includes(current.status) ? current : action
-    return { ...s, actions: boundedActions(home, { ...s.actions, [action.id]: saved }) }
+    const g = s.goals?.[saved.slug]
+    // Keep the open occurrence's failed evidence with the goal, independently
+    // of the bounded recent receipt index. Never permit an advanced checkpoint.
+    const failed = saved.status === 'failed' && g && Object.values(g.checkinSnapshots || {}).some(snapshot => snapshot.revision === (g.checkpointRevision || 0) && snapshot.cadence?.key === saved.cadence_key)
+      ? { ...s.goals, [saved.slug]: { ...g, failedActionCadences: [...new Set([...(g.failedActionCadences || []), saved.cadence_key])] } }
+      : s.goals
+    return { ...s, goals: failed, actions: boundedActions(home, { ...s.actions, [action.id]: saved }) }
   }, env)
   if (['confirmed', 'abandoned', 'failed'].includes(saved.status)) createAtomicExclusiveInHome(home, receiptPath(saved.id), JSON.stringify(saved) + '\n', env)
   return saved
@@ -95,9 +101,10 @@ export function actionTools({ bot, home, env = process.env, clock = () => new Da
         await requireChat(home, env, { bot, orca: cli() })
         const c = config(args, home, env, clock()); const id = hash(c)
         const old = readState(home, env).actionGrants?.[id]
+        if (old && old.used >= old.max_actions) throw new Error('this grant is exhausted; request a new expiry for a fresh owner approval')
         if (old && !old.revoked) return { grant: old }
         if (old?.revoked) throw new Error('this grant was revoked; request a new expiry for a fresh approval')
-        const result = await gate({ home, env, clock, orca: cli(), item: c.item, verb: 'authorize-action', target: `${c.slug}:${c.kind}`, params: c, describe: `allow ${c.kind} for goal ${c.slug} as ${c.account} on github.com/${c.repository}, issues ${c.issues.join(', ')}, labels ${JSON.stringify(c.labels)}, at most ${c.max_actions} dispatches until ${c.expires_at}. Each dispatch can publish outward; this does not authorize other action kinds.`, commit: (s, evidence) => {
+        const result = await gate({ home, env, clock, orca: cli(), item: c.item, verb: 'authorize-action', target: `${c.slug}:${c.kind}`, params: c, describe: `allow ${c.kind} for goal ${c.slug} as ${c.account} on github.com/${c.repository}, issues ${c.issues.join(', ')}, labels ${JSON.stringify(c.labels)}, at most ${c.max_actions} dispatches until ${c.expires_at}. Each dispatch can publish outward; this does not authorize other action kinds.${c.kind === KINDS[1] ? ' Adding labels can create approved labels missing from the repository, changing repository label metadata.' : ''}`, commit: (s, evidence) => {
           goal(home, c.slug, env)
           if (planHash(home, c.slug) !== c.goalHash) throw new Error('goal changed before action approval')
           if (s.actionGrants?.[id]) throw new Error('this grant already exists or was revoked; request a new expiry for a new approval')
@@ -207,9 +214,13 @@ export function actionTools({ bot, home, env = process.env, clock = () => new Da
         if (!action) throw new Error('no such action receipt')
         if (['confirmed', 'abandoned', 'failed'].includes(action.status)) return persist(home, action, env)
         const client = await account(action.account)
-        const rows = await client.request('GET', `repos/${action.repository}/issues/${action.issue}/${action.kind === KINDS[0] ? 'comments' : 'labels'}?per_page=100`, null, true)
+        // Labels prove current presence, not which actor added them. Comment
+        // filtering looks back ten minutes to tolerate host/server clock skew.
+        const since = action.kind === KINDS[0] ? `&since=${encodeURIComponent(new Date(Date.parse(action.at) - 10 * 60000).toISOString())}` : ''
+        const rows = await client.request('GET', `repos/${action.repository}/issues/${action.issue}/${action.kind === KINDS[0] ? 'comments' : 'labels'}?per_page=100${since}`, null, true)
         if (!Array.isArray(rows)) throw new Error('provider verification unavailable; no action was repeated')
-        const comment = action.kind === KINDS[0] && rows.find(x => x.body === `${action.payload.body}\n\n<!-- orca-goals-action:${action.id} -->` && sameName(x.user?.login, action.account))
+        const comments = action.kind === KINDS[0] ? [...new Map(rows.map(row => [row.id, row])).values()] : []
+        const comment = action.kind === KINDS[0] && comments.find(x => x.body === `${action.payload.body}\n\n<!-- orca-goals-action:${action.id} -->` && sameName(x.user?.login, action.account))
         const verified = action.kind === KINDS[0] ? Number.isSafeInteger(comment?.id) : action.payload.labels.every(label => rows.some(x => sameName(x.name, label)))
         if (!verified) return { ...action, reason: 'No exact provider evidence; remains uncertain. Inspect manually; no write was repeated.' }
         return persist(home, { ...action, status: 'confirmed', reason: null, result: action.kind === KINDS[0] ? { comment_id: comment.id, url: comment.html_url } : { labels: action.payload.labels } }, env)

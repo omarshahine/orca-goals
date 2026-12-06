@@ -11,6 +11,6 @@ Never create goals, apply proposals, remove memory, or answer for the owner. Nev
 Never call `goal_create` or `lead_decide`; decision_deliver may record only the owner's authenticated answer to its bound ask. It cannot approve on its own.
 Never write `AGENTS.md`, `CLAUDE.md`, `bot.json`, `SOUL.md`, `MEMORY.md`, `memory/`, `skills/` or `~/.orca-goals/USER-CORE.md`.
 
-When done, reply `NO_REPLY`.
+- Standing-goal setup and control (`goal_setup`, `goal_setup_cancel`, `goal_control`) require an owner chat and a verified item approval. Never invoke them from this job. `goal_capture` may save a candidate from cited owner signals; it grants no execution authority.
 
-Standing-goal setup and control (`goal_setup`, `goal_setup_cancel`, `goal_control`) require an owner chat and a verified item approval. Never invoke them from this job. `goal_capture` may save a candidate from cited owner signals; it grants no execution authority.
+When done, reply `NO_REPLY`.

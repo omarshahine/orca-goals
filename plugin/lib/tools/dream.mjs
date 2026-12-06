@@ -216,7 +216,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
           if (entry.linkWarning) suggestionWarnings.push(entry.linkWarning)
         }
       }
-      const muted = suggestionEntry?.goal && readState(home, env).goals?.[suggestionEntry.goal]?.muted
+      const muted = suggestionEntry?.source?.kind !== 'lead' && suggestionEntry?.goal && readState(home, env).goals?.[suggestionEntry.goal]?.muted
       const reservation = message ? prepareDelivery(home, env, now) : null
       const decision = reservation ? 'send' : message || pendingDecisions(home, env, now).length ? 'hold' : 'none'
       const send = reservation ? deliveryCommand(home, bot, reservation, env) : null
@@ -231,7 +231,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       if (suggestionWarnings.length) lines.push('## Suggestion references', '', ...suggestionWarnings.map(warning => `- ${warning}`), '')
       if (coverage_batch) lines.push(status === 'ok' ? '## Processed source coverage' : `## Not processed: report ${status}`, '', `Batch: ${coverage_batch}`, '')
       if (forgets.length) lines.push('## Proposed MEMORY.md removals (the owner runs these, or says no)', '', ...forgets.map((f) => `- \`${f}\``), '')
-      if (message && (decision === 'hold' || muted)) lines.push(muted ? message.kind === 'lead' ? '## Lead reference (retained independently of this goal)' : '## Muted message (pending; delivery resumes on unmute)' : '## Held message', '', `${message.subject}: ${message.body}`, '')
+      if (message && (decision === 'hold' || muted)) lines.push(muted ? '## Muted message (pending; delivery resumes on unmute)' : '## Held message', '', `${message.subject}: ${message.body}`, '')
       const base = reportBase(d, job, job === 'goal-checkin' ? goal : null)
       let rel = `${base}.md`
       // Continue the day's counter across both name formats: the old
