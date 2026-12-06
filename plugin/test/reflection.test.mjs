@@ -133,15 +133,14 @@ test('tool-result collection redacts outputs and arguments and retains autonomou
   assert.throws(() => workEvidence(w.home, [tool.id, tool.id], w.env, new Date('2026-12-05T10:00:00')), /tool-return metadata/)
 })
 
-test('memory-removal suggestions stay deduplicated across sessions, days and a rejection', () => {
-  const w = world(); const report = () => w.tools().run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Reviewed a stale fact.', forget: ['A synthetic stale fact.'] })
-  assert.equal(report().forget.length, 1)
-  const entry = Object.values(readState(w.home, w.env).inbox).find(e => e.kind === 'forget')
-  updateState(w.home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...entry, status: 'rejected' } } }), w.env)
+test('memory-removal suggestions go back to the bot, deduplicated, and never become owner decisions', () => {
+  const w = world(); const report = forget => w.tools().run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Reviewed a stale fact.', forget })
+  const first = report(['A synthetic stale fact.', ' A synthetic stale fact. '])
+  assert.equal(first.forget.length, 1)
+  assert.match(first.forget[0], /orca bot memory forget --fact/)
   w.setTime('2026-12-06T10:00:00')
-  assert.equal(report().forget.length, 0)
-  assert.equal(Object.values(readState(w.home, w.env).inbox).filter(e => e.kind === 'forget').length, 1)
-  assert.equal(w.tools().run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Different fact.', forget: ['A materially different stale fact.'] }).forget.length, 1)
+  assert.equal(report(['A materially different stale fact.']).forget.length, 1)
+  assert.equal(Object.values(readState(w.home, w.env).inbox || {}).filter(e => e.kind === 'forget').length, 0)
 })
 
 test('a saved reflection write intent repairs a crash without overwriting a later owner edit', () => {

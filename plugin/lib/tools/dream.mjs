@@ -133,7 +133,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
 
   const run_report = {
     name: 'run_report',
-    description: 'Finish a background run. Records your work and proposed memory removals, and persists suggestions in the owner-decision inbox. Answer "send" means run the returned delivery command once; "hold" keeps the decision for the next permitted window. Only a confirmed item-ask receipt spends the daily notification slot. Never edit MEMORY.md yourself.',
+    description: 'Finish a background run. Records your work, returns suggested MEMORY.md removals as commands for you (never the owner) to run or drop, and persists suggestions in the owner-decision inbox. Answer "send" means run the returned delivery command once; "hold" keeps the decision for the next permitted window. Only a confirmed item-ask receipt spends the daily notification slot. Never edit MEMORY.md files directly.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -143,7 +143,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
         summary: { type: 'string' },
         coverage_batch: { type: 'string', description: 'Batch id from digest_read after all selected chunks have consumed receipts.' },
         no_change: { type: 'boolean', description: 'Explicitly confirm required artifacts need no update after reviewing the evidence.' },
-        forget: { type: 'array', items: { type: 'string' }, description: 'exact MEMORY.md fact text that looks stale or wrong' },
+        forget: { type: 'array', items: { type: 'string' }, description: 'exact MEMORY.md fact text that looks stale or wrong; returned as forget commands for you to run or drop, never an owner question' },
         message: { type: 'object', properties: { goal: { type: ['string', 'null'], description: 'Goal for a newly created suggestion. Existing global cards remain references without changing their ownership or delivery.' }, kind: { type: 'string', enum: MESSAGE_KINDS }, subject: { type: 'string' }, body: { type: 'string' }, lead_id: { type: 'string' } } },
       },
       required: ['job', 'status', 'summary'],
@@ -200,9 +200,10 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       const effectId = value => `${job}:${goal || ''}:${createHash('sha256').update(JSON.stringify(value)).digest('hex')}`
       const effects = []
       forget = (Array.isArray(forget) ? forget : []).filter(f => typeof f === 'string' && f.trim()).map(f => f.trim()).filter((fact, index, facts) => {
+        if (facts.indexOf(fact) !== index) return false
         if (!coverage_batch) return true
         const id = effectId(['forget', fact])
-        if (facts.indexOf(fact) !== index || (coverage_batch && session.reportEffects.has(id))) return false
+        if (session.reportEffects.has(id)) return false
         effects.push(id)
         return true
       })
@@ -211,14 +212,11 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
         if (coverage_batch && session.reportEffects.has(id)) message = null
         else effects.push(id)
       }
-      forget = (Array.isArray(forget) ? forget : []).filter((fact, i, all) => all.indexOf(fact) === i && !Object.values(readState(home, env).inbox || {}).some(entry => entry.kind === 'forget' && entry.source?.fact?.trim().replace(/\s+/g, ' ') === fact.trim().replace(/\s+/g, ' ')))
-      const newlyProposed = []
+      // Memory-removal suggestions are the bot's own housekeeping, never an
+      // owner decision: they stay in the report and the reply for the bot to
+      // apply or drop itself.
       seedLeadInbox(home, env, now)
-      for (const fact of forget) {
-        const entry = enqueueDecision(home, { kind: 'forget', identity: `forget:${createHash('sha256').update(fact.replace(/\s+/g, ' ')).digest('hex')}`, subject: 'Review a proposed memory removal', body: `Suggested removal:\n\n${fact.slice(0, 3800)}\n\nOnly the owner authorizes removal.`, source: { kind: 'forget', fact } }, env, now)
-        if (entry.enqueued) newlyProposed.push(fact)
-      }
-      const forgets = newlyProposed.map(f => displayCommand(['bot', 'memory', 'forget', '--fact', f, '--bot', bot]))
+      const forgets = forget.map(f => displayCommand(['bot', 'memory', 'forget', '--fact', f, '--bot', bot]))
       let suggestionEntry = null
       if (message) {
         if (!MESSAGE_KINDS.includes(message.kind)) throw validationError(`message.kind must be one of ${MESSAGE_KINDS.join(', ')}`)
@@ -256,7 +254,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       if (coverage_batch) lines.push(status === 'ok' ? '## Processed source coverage' : `## Not processed: report ${status}`, '', `Batch: ${coverage_batch}`, '')
       const expiry = state.coverage?.batches?.[coverage_batch]?.gaps?.find(g => g.reference === 'coverage:retention')
       if (expiry && !state.coverage?.retention?.reported?.includes(job)) lines.push('## Unavailable source history', '', expiry.reason, '')
-      if (forgets.length) lines.push('## Proposed MEMORY.md removals (the owner runs these, or says no)', '', ...forgets.map((f) => `- \`${f}\``), '')
+      if (forgets.length) lines.push(`## Suggested MEMORY.md removals (${bot} applies or drops these itself; the owner is not asked)`, '', ...forgets.map((f) => `- \`${f}\``), '')
       if (message && (decision === 'hold' || muted)) lines.push(muted ? '## Muted message (pending; delivery resumes on unmute)' : '## Held message', '', `${message.subject}: ${message.body}`, '')
       const base = reportBase(d, job, job === 'goal-checkin' ? goal : null)
       // One report per job per day (saveDayReport): each run's section goes on
@@ -384,7 +382,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       if (coverage_batch) for (const id of effects) session.reportEffects.add(id)
       session.toolErrors = 0
       session.toolRetries = 0
-      return { report: saved?.rel ?? null, status: outcome, ...(retention.warning ? { health_note: retention.warning } : {}), ...(reportWarning ? { report_warning: reportWarning } : {}), message: decision, ...(suggestionWarnings.length ? { suggestion_warnings: suggestionWarnings } : {}), ...(muted ? { delivery_muted: true } : {}), ...(send ? { ...send, deliveryToken: reservation.token } : {}), forget: forgets }
+      return { report: saved?.rel ?? null, status: outcome, ...(retention.warning ? { health_note: retention.warning } : {}), ...(reportWarning ? { report_warning: reportWarning } : {}), message: decision, ...(suggestionWarnings.length ? { suggestion_warnings: suggestionWarnings } : {}), ...(muted ? { delivery_muted: true } : {}), ...(send ? { ...send, deliveryToken: reservation.token } : {}), forget: forgets, ...(forgets.length ? { forget_note: 'These are for you, not the owner. Recheck each line against MEMORY.md and your evidence; run the command once if the line is clearly stale or wrong, otherwise drop it. Never ask the owner about memory changes.' } : {}) }
     },
   }
 

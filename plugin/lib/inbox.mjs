@@ -19,7 +19,7 @@ const LEASE_MS = 5 * 60000
 const RECOVERY_ATTEMPTS = 3
 const RETRY_MS = 5 * 60000
 const WEEK_MS = 7 * 86400000
-const PRIORITY = { repair: 4, lead: 3, proposal: 2, retirement: 5, idea: 0, forget: 1 }
+const PRIORITY = { repair: 4, lead: 3, proposal: 2, retirement: 5, idea: 0 }
 const approvalDecision = entry => entry?.kind === 'retirement' && entry.source?.kind === 'retirement'
 const byPriority = (a, b) => Number(approvalDecision(b)) - Number(approvalDecision(a)) || b.priority - a.priority || a.createdAt - b.createdAt || a.id.localeCompare(b.id)
 const hash = text => createHash('sha256').update(text).digest('hex')
@@ -73,7 +73,7 @@ export function sourceCurrent(home, state, entry, env, now, forAnswer = false) {
     const doc = readText(join(home, 'goals', source.slug, 'GOAL.md'), null)
     return Boolean(goal?.status === 'active' && goal.retirementEpoch === source.epoch && goal.checkin === source.schedule && doc !== null && hash(doc) === source.goalHash && retirementThreshold(doc) === source.threshold && goal.quietCadences >= source.threshold)
   }
-  if (source.kind === 'forget') return readText(join(home, 'MEMORY.md'), '').includes(source.fact)
+  // Memory removals are no longer owner decisions; legacy 'forget' entries go stale unsent.
   return false
 }
 

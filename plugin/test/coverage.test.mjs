@@ -603,7 +603,7 @@ test('continuation reports emit each message and memory-removal identity only on
   assert.equal(readState(w.home, w.env).deliveryReservation, null)
   assert.deepEqual(Object.keys(readState(w.home, w.env).inbox).sort(), ids)
   assert.equal(second.report, first.report)
-  assert.equal((readFileSync(join(w.home, second.report), 'utf8').match(/Proposed MEMORY.md removals/g) || []).length, 1)
+  assert.equal((readFileSync(join(w.home, second.report), 'utf8').match(/Suggested MEMORY.md removals/g) || []).length, 1)
 })
 
 

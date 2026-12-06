@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { enqueueDecision, prepareDelivery, deliverInbox, enqueueLead, resolveDecision } from '../lib/inbox.mjs'
+import { enqueueDecision, prepareDelivery, deliverInbox, enqueueLead, resolveDecision, pendingDecisions, deliveryDue } from '../lib/inbox.mjs'
 import { readState, updateState } from '../lib/state.mjs'
 import { fakeWorld, fakeOrca, fakeSession } from './helpers.mjs'
 import { allTools } from '../lib/tools/index.mjs'
@@ -214,7 +214,7 @@ test('concurrent deliveries share one receipt and choose the highest-value decis
   assert.equal(readState(w.home, w.env).deliveryReceipts['2026-12-04'].id, repair.id)
 })
 
-test('report suggestions deduplicate proposals and memory removals without applying either', () => {
+test('report suggestions deduplicate proposals; memory removals never enter the owner inbox', () => {
   const w = world()
   const tools = Object.fromEntries(allTools({ ...w, clock: () => early }).map(t => [t.name, t.handler]))
   tools.proposal_write({ kind: 'soul', markdown: '# Example\n\nA proposed working convention.' })
@@ -222,7 +222,20 @@ test('report suggestions deduplicate proposals and memory removals without apply
   for (let i = 0; i < 2; i++) tools.run_report({ job: 'dream', status: 'ok', summary: 'Suggested review', no_change: true, forget: ['The owner likes tea.'], message: { kind: 'proposal', subject: 'Review proposal', body: 'A proposed working convention.' } })
   const inbox = Object.values(readState(w.home, w.env).inbox)
   assert.equal(inbox.filter(e => e.kind === 'proposal').length, 1)
-  assert.equal(inbox.filter(e => e.kind === 'forget').length, 1)
+  assert.equal(inbox.filter(e => e.kind === 'forget').length, 0)
+})
+
+test('memory removals cannot be enqueued, and legacy queued ones are never delivered', async () => {
+  const w = world()
+  assert.throws(() => enqueueDecision(w.home, { kind: 'forget', subject: 'Review a proposed memory removal', body: 'Suggested removal.', source: { kind: 'forget', fact: 'The owner likes tea.' } }, w.env, early), /unknown inbox kind/)
+  const legacy = { id: 'legacyforget', kind: 'forget', source: { kind: 'forget', fact: 'The owner likes tea.' }, subject: 'Review a proposed memory removal', body: 'Suggested removal.', status: 'pending', createdAt: early.getTime(), priority: 1 }
+  updateState(w.home, s => ({ ...s, inbox: { ...(s.inbox || {}), [legacy.id]: legacy } }), w.env)
+  assert.equal(pendingDecisions(w.home, w.env, morning).length, 0)
+  assert.equal(deliveryDue(w.home, w.env, morning), false)
+  const delivery = await deliverInbox({ ...w, now: morning })
+  assert.notEqual(delivery.status, 'delivered')
+  assert.equal(delivery.item, undefined)
+  assert.equal(readState(w.home, w.env).inbox[legacy.id].status, 'stale')
 })
 
 test('a background run cannot resolve even a genuine owner answer', async () => {
