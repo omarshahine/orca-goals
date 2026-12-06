@@ -1,6 +1,6 @@
 import { join } from 'node:path'
 import { gate, defaultOrca } from '../approval.mjs'
-import { writeIdeas } from '../ideas.mjs'
+import { IDEA_CITATION_HELP, writeIdeas } from '../ideas.mjs'
 import { feedPage } from '../feed.mjs'
 import { readState, updateState } from '../state.mjs'
 import { readText } from '../files.mjs'
@@ -9,7 +9,7 @@ import { deliveryPolicy, validatePolicy } from '../delivery-policy.mjs'
 export function ideaTools({ home, bot, env = process.env, clock = () => new Date(), orca = null }) {
   const cli = () => orca || (orca = defaultOrca(env))
   return [
-    { name: 'idea_write', description: 'Queue up to three source-cited ideas for discussion, with why now, expected value and optional active goal. Repeats and resolved identities stay quiet. Accept is discussion only, never permission to act. Ordinary shared delivery limits apply.', inputSchema: { type: 'object', properties: { ideas: { type: 'array', maxItems: 3, items: { type: 'object', properties: { title: { type: 'string' }, why_now: { type: 'string' }, expected_value: { type: 'string' }, evidence: { type: 'array', items: { type: 'string' } }, goal: { type: 'string' } }, required: ['title', 'why_now', 'expected_value', 'evidence'] } } }, required: ['ideas'] }, handler: args => writeIdeas(home, args, env, clock()) },
+    { name: 'idea_write', description: 'Queue up to three source-cited ideas for discussion, with why now, expected value and optional active goal. Repeats and resolved identities stay quiet. Accept is discussion only, never permission to act. Ordinary shared delivery limits apply.', inputSchema: { type: 'object', properties: { ideas: { type: 'array', maxItems: 3, items: { type: 'object', properties: { title: { type: 'string' }, why_now: { type: 'string' }, expected_value: { type: 'string' }, evidence: { type: 'array', minItems: 1, maxItems: 5, description: `1 to 5 evidence lines. Each needs a bracketed source citation: ${IDEA_CITATION_HELP}.`, items: { type: 'string', maxLength: 500 } }, goal: { type: 'string' } }, required: ['title', 'why_now', 'expected_value', 'evidence'] } } }, required: ['ideas'] }, handler: args => writeIdeas(home, args, env, clock()) },
     { name: 'feed_read', description: 'Read bounded chronological Ideas, research, reflection, outcome and delivery cards. Clicks and feedback do not accept suggestions. Decisions use the owner buttons on their posted item.', inputSchema: { type: 'object', properties: { kind: { type: 'string', enum: ['all', 'idea', 'research', 'reflection', 'outcome', 'delivery'] }, offset: { type: 'integer' } } }, handler: args => feedPage(home, args, env, clock()) },
     { name: 'ideas_control', description: 'Ask the owner with bound item buttons to enable/disable daily Ideas or change the per-bot ordinary delivery allowance and waking hours. Existing installs keep one/day; fresh enrollments start at two/day. No cross-host quota or idle detection.', inputSchema: { type: 'object', properties: { item: { type: 'integer' }, enabled: { type: 'boolean' }, limit: { type: 'integer' }, start: { type: 'string' }, end: { type: 'string' }, timezone: { type: 'string' } }, required: ['item'] }, handler: async ({ item, enabled, ...changes }) => {
       if (!readText(join(home, 'mind/VERSION'), null)) throw new Error('bot is not enrolled')

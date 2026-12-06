@@ -10,7 +10,8 @@ import { JOB_PREFIX, localDate } from './paths.mjs'
 import { readState, updateState } from './state.mjs'
 const digest = text => createHash('sha256').update(text).digest('hex')
 export const COVERAGE_LIMITS = { maxSources: 2048, maxBytes: 32 * 1024 * 1024, maxBatches: 16, maxCollections: 4096, maxConsumed: 8192, consumedKeepMs: 90 * 86400000, keepMs: 14 * 86400000 }
-export const CLASSIFIER_VERSION = 2
+// 2: Orca's runtime envelope; 3: bot replies that end with NO_REPLY.
+export const CLASSIFIER_VERSION = 3
 const JOBS = new Set(['dream', 'study', 'skill-review', 'memory-upkeep', 'relationships', 'ideas'])
 function jobName(job) { if (!JOBS.has(job)) throw validationError('unknown coverage job'); return job }
 const ranges = chunk => chunk.ranges || [chunk]
@@ -22,14 +23,17 @@ export function provenance(message, session) {
 // is removed so only the owner's own words remain; an envelope with no owner
 // words is context, agent mail or a routine prompt. quiet marks a user turn
 // whose bot replies answer the runtime, not the owner.
+const NO_REPLY_END = /(?:^|\s)`?NO_REPLY`?\.?$/
 export function classifyMessage(message, session) {
   const raw = String(message.text || '')
   const text = raw.trim()
   const label = provenance => ({ provenance, text: message.text, quiet: ['system-context', 'agent-mail'].includes(provenance) })
   if (message.provenance) return label(message.provenance)
   if (session.kind === 'legacy-digest') return label('legacy-context')
-  // The sentinel ends a bot turn; an owner who types it is still the owner.
-  if (text === 'NO_REPLY' && message.role !== 'user') return label('automation-prompt')
+  // The sentinel ends a bot turn and tells Orca to send the owner nothing, so
+  // a bot reply that ends with it is not owner-facing. An owner who types it
+  // is still the owner.
+  if (message.role !== 'user' && NO_REPLY_END.test(text)) return label('automation-prompt')
   if (generatedContext(text) || message.role === 'user' && /^\[Request interrupted by user(?: for tool use)?\]$/.test(text)) return label('system-context')
   const envelope = message.role === 'user' ? splitEnvelope(raw) : null
   if (envelope) {
@@ -349,7 +353,12 @@ export function scrubCoverage(home, values = [], env = process.env, { hashes: re
       const original = source.text
       const mask = text => redactHashes(redact(text, values, true), allHashes, true, currentPrivacy.fingerprint)
       const stale = (metadata.classifierVersion ?? 0) < CLASSIFIER_VERSION
-      const classified = stale
+      // A version 2 owner record already holds only the owner's words (the
+      // envelope was stripped or blanked), so it is never blanked again, and
+      // an owner label is kept: owner text that looks like a note must not
+      // be taken for an envelope. Other labels are classified again.
+      const envelopeStale = (metadata.classifierVersion ?? 0) < 2
+      const classified = stale && (envelopeStale || metadata.role !== 'user' || metadata.provenance !== 'human-request')
         ? classifyMessage({ role: metadata.role, text: original, ...(metadata.provenanceExplicit ? { provenance: metadata.provenance } : {}) }, { kind: metadata.provenance === 'legacy-context' ? 'legacy-digest' : undefined, title: metadata.title })
         : { provenance: provenance({ role: metadata.role, text: original, provenance: metadata.provenance }, {}), quiet: false }
       if (stale) staleIds.add(id)
@@ -360,7 +369,7 @@ export function scrubCoverage(home, values = [], env = process.env, { hashes: re
       // A legacy blob holding several messages is blanked the same way for
       // each of its user messages, so every record sharing it stays valid.
       const blank = (text, role) => {
-        const envelope = stale && role === 'user' && typeof text === 'string' ? splitEnvelope(text) : null
+        const envelope = envelopeStale && role === 'user' && typeof text === 'string' ? splitEnvelope(text) : null
         return envelope?.owner ? ' '.repeat(envelope.ownerStart) + text.slice(envelope.ownerStart) : text
       }
       const safe = mask(blank(original, metadata.role))
@@ -443,6 +452,35 @@ export function activeCoverageGaps(state, job, now = Date.now()) {
   return gaps
 }
 
+// Orca notes that the version 2 relabel blanked in place keep their length,
+// so receipts and offsets stay valid. A whitespace run of BLANK_RUN or more
+// characters reads as one character and costs one against the chunk, batch
+// and session budgets; owner words are never cut or reordered.
+const BLANK_RUN = 32
+const SPACE = /\s/
+export function collapseBlanks(text) {
+  return text.replace(/\s{32,}/g, run => run.includes('\n') ? '\n' : ' ')
+}
+// The end offset of the longest range from `from` whose collapsed text has at
+// most `room` characters, and that collapsed size. A long blank run is taken
+// whole or not at all, so a range never ends inside one.
+export function visibleEnd(text, from, room) {
+  let i = from
+  let size = 0
+  while (i < text.length && size < room) {
+    if (!SPACE.test(text[i])) { size++; i++; continue }
+    let j = i
+    while (j < text.length && SPACE.test(text[j])) j++
+    if (j - i >= BLANK_RUN) { size++; i = j; continue }
+    const take = Math.min(j - i, room - size)
+    size += take
+    i += take
+  }
+  return { to: i, size }
+}
+// A chunk's budget size; batches made before blank collapsing have none.
+export const chunkSizeOf = chunk => chunk.size ?? chunk.to - chunk.from
+
 function remaining(sources, offsets) {
   const pending = sources.filter(s => (offsets[s.id] || 0) < s.length)
   const oldest = pending.reduce((first, source) => first === null || source.at < first.at ? source : first, null)
@@ -481,7 +519,7 @@ export function prepareCoverage(home, job, { sinceMs = 0, env = process.env, max
     const chunks = []
     let freshIndex = 0
     let oldIndex = 0
-    for (let i = 0; chunks.length < maxChunks || chunks.at(-1).to - chunks.at(-1).from < chunkSize - 1;) {
+    for (let i = 0; chunks.length < maxChunks || chunkSizeOf(chunks.at(-1)) < chunkSize - 1;) {
       const order = i % 2 === 0 ? newest : oldest
       let index = i % 2 === 0 ? freshIndex : oldIndex
       let chosen = null
@@ -494,12 +532,6 @@ export function prepareCoverage(home, job, { sinceMs = 0, env = process.env, max
       else oldIndex = index
       const from = offsets[chosen.id] || 0
       const packed = chunks.at(-1)
-      let used = packed ? packed.to - packed.from : chunkSize
-      // Keep a short message whole when it can fit in a fresh chunk.
-      if (chosen.length - from <= chunkSize && chosen.length - from > chunkSize - used) used = chunkSize
-      if (used === chunkSize && chunks.length >= maxChunks) break
-      const room = used < chunkSize - 1 ? chunkSize - used : chunkSize
-      let to = Math.min(chosen.length, from + room)
       let text
       try { text = sourceText(home, chosen).text }
       catch {
@@ -513,12 +545,19 @@ export function prepareCoverage(home, job, { sinceMs = 0, env = process.env, max
         chosen.length = 0
         continue
       }
-      if (to < text.length && /[\uD800-\uDBFF]/.test(text[to - 1])) to--
+      let used = packed ? chunkSizeOf(packed) : chunkSize
+      // Keep a short message whole when it can fit in a fresh chunk.
+      const rest = visibleEnd(text, from, Infinity).size
+      if (rest <= chunkSize && rest > chunkSize - used) used = chunkSize
+      if (used === chunkSize && chunks.length >= maxChunks) break
+      const room = used < chunkSize - 1 ? chunkSize - used : chunkSize
+      let { to, size } = visibleEnd(text, from, room)
+      if (to < text.length && /[\uD800-\uDBFF]/.test(text[to - 1])) { to--; size-- }
       const id = digest(`${job}:${chosen.id}:${from}:${to}`)
-      const range = { id, source: chosen.id, from, to, at: chosen.at, timeBasis: chosen.timeBasis, provenance: chosen.provenance, chat: chosen.chat, reference: chosen.reference }
+      const range = { id, source: chosen.id, from, to, size, at: chosen.at, timeBasis: chosen.timeBasis, provenance: chosen.provenance, chat: chosen.chat, reference: chosen.reference }
       if (packed && used < chunkSize - 1) {
         const parts = [...ranges(packed), range]
-        chunks[chunks.length - 1] = { ...packed, id: digest(JSON.stringify(parts)), ranges: parts, from: 0, to: used + to - from, provenance: parts.every(r => r.provenance === parts[0].provenance) ? parts[0].provenance : 'mixed' }
+        chunks[chunks.length - 1] = { ...packed, id: digest(JSON.stringify(parts)), ranges: parts, from: 0, to: used + size, size: used + size, provenance: parts.every(r => r.provenance === parts[0].provenance) ? parts[0].provenance : 'mixed' }
       } else chunks.push(range)
       offsets[chosen.id] = to
       i++
@@ -546,7 +585,7 @@ export function readCoverageChunk(home, job, batchId, chunkId, env = process.env
   const state = readState(home, env)
   const messages = ranges(chunk).map(range => {
     const source = sourceText(home, state.coverage.sources[range.source])
-    return { ...range, title: source.title, eventAt: source.eventAt, activityAt: source.activityAt, archiveAt: source.archiveAt, text: source.text.slice(range.from, range.to) }
+    return { ...range, title: source.title, eventAt: source.eventAt, activityAt: source.activityAt, archiveAt: source.archiveAt, text: collapseBlanks(source.text.slice(range.from, range.to)) }
   })
   return { ...messages[0], ...chunk, batch: batch.id, messages, text: messages.map(m => m.text).join(''), units: 'UTF-16 string offsets' }
 }

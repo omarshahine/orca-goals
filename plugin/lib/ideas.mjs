@@ -4,12 +4,15 @@ import { createAtomicExclusiveInHome } from './files.mjs'
 import { readState, updateState } from './state.mjs'
 import { maintainIdeas, lookupIdea, renderIdea, ideaDecisionId } from './idea-lifecycle.mjs'
 import { enqueueDecision } from './inbox.mjs'
+// Shown in the job template, the idea_write schema and the error, so the
+// model never has to read this file to learn the format.
+export const IDEA_CITATION_HELP = '[chat:<chat id> YYYY-MM-DD], [item:<n>], [memory:<file>], [digest:YYYY-MM-DD], [journal:<date>] or [run:<report>], for example "the owner asked for this twice [chat:<chat id> 2026-12-06]"'
 export const ideaIdentity = text => createHash('sha256').update(text.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim().replace(/[.!?]+$/u, '').trim()).digest('hex').slice(0, 32)
 export function writeIdeas(home, { ideas }, env = process.env, now = new Date()) {
   if (!Array.isArray(ideas) || ideas.length > 3) throw new Error('up to three ideas per write')
   const prepared = ideas.map(input => {
     for (const [key, max] of [['title', 160], ['why_now', 800], ['expected_value', 800]]) if (typeof input[key] !== 'string' || !input[key].trim() || input[key].length > max) throw new Error(`idea ${key} is required (maximum ${max})`)
-    if (!Array.isArray(input.evidence) || !input.evidence.length || input.evidence.length > 5 || !input.evidence.every(e => typeof e === 'string' && e.length <= 500 && /\[(chat|item|memory|digest|journal|run):[^\]]+\]/.test(e))) throw new Error('ideas need 1 to 5 source citations')
+    if (!Array.isArray(input.evidence) || !input.evidence.length || input.evidence.length > 5 || !input.evidence.every(e => typeof e === 'string' && e.length <= 500 && /\[(chat|item|memory|digest|journal|run):[^\]]+\]/.test(e))) throw new Error(`ideas need 1 to 5 evidence lines (500 characters at most), each with a bracketed citation: ${IDEA_CITATION_HELP}`)
     const goal = input.goal || null
     if (goal && readState(home, env).goals?.[goal]?.status !== 'active') throw new Error('idea goal must be active')
     const id = ideaIdentity(input.title)
