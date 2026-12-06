@@ -35,7 +35,7 @@ test('round 4: scanner preserves the existing short-input token shapes', () => {
     'word fixture-id-123 a.b a..b a--b a+b a_1',
     'fixture+tag@example.com +.-@--. a@b_c@d a@b+c@d',
     'https://example.invalid/a?q=x&y=z abc+https://example.invalid/a -https://example.invalid/b',
-    'abc.https://example.invalid/a HTTP://example.invalid/a http://x@a.b',
+    'abc.https://example.invalid/a HTTP://example.invalid/a http://fixture@example.com',
     'http:// https://, http:/// https://<a> -http://;',
     'éclair 東京 𐐀-𐐁 😀 α+β@γ.δ e\u0301 a@_b',
     '--..++ -a- .a. a.b--c...d _+_ a@.b a@b..',
