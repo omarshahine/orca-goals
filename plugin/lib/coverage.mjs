@@ -177,14 +177,15 @@ function sourceText(home, metadata) {
 
 // A chat citation alone also covers assistant replies and external records.
 // Require a retained human message naming this person, not just the chat id.
-export function hasOwnerChatMention(home, state, chat, label) {
+export function hasOwnerChatMention(home, state, chat, label, onUnavailable = () => {}) {
   const normalize = text => text.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim()
   const name = normalize(label)
   if (!name) return false
   const pattern = new RegExp(`(?<![\\p{L}\\p{N}_])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}_])`, 'u')
   return Object.values(state.coverage?.sources || {}).some(source => {
     if (source.chat !== chat || source.role !== 'user' || source.provenance !== 'human-request' || source.sourceSignal) return false
-    return pattern.test(normalize(sourceText(home, source).text))
+    try { return pattern.test(normalize(sourceText(home, source).text)) }
+    catch { onUnavailable(); return false }
   })
 }
 // Reuse transport only while every referenced message is still available.

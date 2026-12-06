@@ -69,7 +69,10 @@ test('previously unbounded Dream imports acquire expiry without losing their arc
 test('Relationships acknowledges chatter and exposes a human mention buried in the next batch', async () => {
   const w = enrolled()
   const messages = Array.from({ length: 400 }, (_, i) => ({ role: 'user', at: now.getTime() - 500 + i, provenance: i === 200 ? 'human-request' : 'agent-mail', text: i === 200 ? 'I met Example Person today.' : 'Automated status. '.repeat(150) }))
-  archiveSources(w.home, [{ id: 'fixture', messages }], w.env)
+  // Simulate an existing cache from before agent mail stopped being admitted.
+  // The regression must keep exercising old backlog after collector upgrades.
+  archiveSources(w.home, [{ id: 'fixture', messages: messages.map(m => ({ ...m, provenance: 'human-request' })) }], w.env)
+  updateState(w.home, s => ({ ...s, coverage: { ...s.coverage, sources: Object.fromEntries(Object.entries(s.coverage.sources).map(([id, source]) => [id, { ...source, provenance: source.order === 200 ? 'human-request' : 'agent-mail' }])) } }), w.env)
   const orca = fakeOrca({ chats: [{ id: 'fixture', lastActivityAt: now.getTime() }] })
   const first = await runPrecheck({ ...w, job: 'relationships', orca, now })
   assert.equal(first.run, false)
@@ -121,7 +124,7 @@ test('owner-chat identity requires owner speech, a human-request name mention, a
     updateMemory(w.home, { claims: [{ id: 'named', bank: 'world', scope: ref, text: 'Example Person was mentioned.', date: '2026-12-04', source: `[chat:${chat} 2026-12-04]`, speaker }] }, w.env, now)
     const apply = () => updateRelationships(w.home, { entities: [{ kind: 'person', ref, label: 'Example Person', claim_ids: ['named'] }] }, w.env, now)
     if (accepted) assert.equal(apply().entities.length, 1)
-    else assert.throws(apply, /owner-declared speech/, `${speaker}/${provenance}`)
+    else { const result = apply(); assert.equal(result.entities.length, 0); assert.match(result.skipped[0].reason, /owner-declared speech|human-request/, `${speaker}/${provenance}`) }
   }
 })
 

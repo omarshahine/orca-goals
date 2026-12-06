@@ -55,7 +55,7 @@ function entityView(e, bank, lookup, now) {
   if (e.excluded || e.deleted || e.mergedInto) return null
   const evidence = facts(e, lookup)
   if (!evidence.length) return null
-  return { ...e, ...(e.refs.some(ref => ref.startsWith('owner-chat:')) ? { confidence: 'low', provenance: 'Owner-chat name mention; identity is unverified and separate from provider identities.' } : {}), evidence, members: (e.members || []).filter(m => m.valid_until >= localDate(now) && visiblePerson(bank, m.person_ref, lookup) && m.claim_ids.some(id => { const c = lookup(id); return c && (e.refs.includes(c.scope) || c.scope === m.person_ref) })).map(m => ({ ...m, evidence: m.claim_ids.map(lookup).filter(Boolean) })) }
+  return { ...e, ...(e.refs.some(ref => ref.startsWith('owner-chat:')) ? { confidence: 'low', provenance: 'Owner-chat name mention; identity is unverified. Any linked provider identities reflect an owner-approved merge.' } : {}), evidence, members: (e.members || []).filter(m => m.valid_until >= localDate(now) && visiblePerson(bank, m.person_ref, lookup) && m.claim_ids.some(id => { const c = lookup(id); return c && (e.refs.includes(c.scope) || c.scope === m.person_ref) })).map(m => ({ ...m, evidence: m.claim_ids.map(lookup).filter(Boolean) })) }
 }
 function view(state, now, home, env, onError = () => {}) {
   const bank = ledger(state); const lookup = evidenceReader(home, state, env, now, onError)
@@ -159,10 +159,16 @@ export function updateRelationships(home, { entities = [], expected_revision } =
         const c = lookup(cid)
         if (!c && knownCitation(cid)) { skipped.push({ ref: input.ref, claim_id: cid, reason: 'inactive or unavailable evidence' }); continue }
         if (!c || !entity.refs.includes(c.scope)) throw new Error('relationship evidence must be active and scoped to its source identity')
-        if (input.ref.startsWith('owner-chat:')) {
-          const chat = /^owner-chat:(.+):[^:]+$/.exec(input.ref)?.[1]
-          if (!chat || !c.uncertain || chat !== /^\[chat:([^\s\]]+)(?: [^\]]+)?\]$/.exec(c.source)?.[1]) throw new Error('owner-chat identity needs uncertain evidence citing the same chat')
-          if (c.speaker.toLowerCase() !== 'owner' || !hasOwnerChatMention(home, s, chat, input.label)) throw new Error('owner-chat identity requires owner-declared speech and a human-request message naming this identity')
+        // Admission is durable, but the normal active-evidence checks above
+        // still apply. Coverage retention does not revoke a held citation.
+        if (prior?.claim_ids.includes(cid)) { accepted.push(cid); continue }
+        if (c.scope.startsWith('owner-chat:')) {
+          const chat = /^owner-chat:(.+):[^:]+$/.exec(c.scope)?.[1]
+          let reason = null; let unavailable = false
+          if (!chat || !c.uncertain || chat !== /^\[chat:([^\s\]]+)(?: [^\]]+)?\]$/.exec(c.source)?.[1]) reason = 'owner-chat identity needs uncertain evidence citing the same chat'
+          else if (c.speaker.toLowerCase() !== 'owner') reason = 'owner-chat identity requires owner-declared speech'
+          else if (!hasOwnerChatMention(home, s, chat, input.label, () => { unavailable = true })) reason = unavailable ? 'owner-chat coverage archive unavailable; retry after source recovery' : 'owner-chat identity requires a human-request message naming this identity'
+          if (reason) { skipped.push({ ref: input.ref, claim_id: cid, reason }); continue }
         }
         accepted.push(cid)
       }

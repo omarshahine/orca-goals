@@ -104,7 +104,7 @@ export function reflectionTools({ home, env = process.env, clock = () => new Dat
         const markdown = readText(join(home, reflectionPath(target)), null)
         const importHash = markdown === null ? null : reflectionHash(markdown)
         if (target === 'dream' && markdown !== null && importHash !== s.reflectionImports?.dream) createAtomicExclusiveInHome(home, `mind/reflection/archive/dream-documents/${importHash}.md`, markdown, env)
-        if (importHash !== s.reflectionImports?.[target]) importMarkdownClaims(markdown, entries, target === 'dream' ? /copy of (\d{4}-\d{2}-\d{2})/.exec(markdown || '')?.[1] || today : null)
+        if (importHash !== s.reflectionImports?.[target]) importMarkdownClaims(markdown, entries, target === 'dream' ? /^<!-- orca-goals: copy of (\d{4}-\d{2}-\d{2})\.md -->\r?\n/.exec(markdown || '')?.[1] || today : null)
         // Migrate imports created before the bounded Dream projection. Their
         // complete original lines remain in detail and immutable archives.
         if (target === 'dream') for (const c of Object.values(entries)) if (c.legacyLine && !c.valid_until) c.valid_until = new Date(Date.parse(c.date) + 14 * 86400000).toISOString().slice(0, 10)

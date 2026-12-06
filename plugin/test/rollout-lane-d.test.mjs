@@ -58,7 +58,8 @@ test('owner-chat identity rejects a citation from another chat or a non-chat sou
   for (const source of ['[chat:another 2026-12-04]', '[item:7]']) {
     const w = fakeWorld(); const ref = 'owner-chat:fixture:example-person'
     updateMemory(w.home, { claims: [{ ...claim(ref), source }] }, w.env, now)
-    assert.throws(() => updateRelationships(w.home, { entities: [{ kind: 'person', ref, label: 'Example Person', claim_ids: ['named'] }] }, w.env, now), /same chat/)
+    const result = updateRelationships(w.home, { entities: [{ kind: 'person', ref, label: 'Example Person', claim_ids: ['named'] }] }, w.env, now)
+    assert.match(result.skipped[0].reason, /same chat/)
     assert.equal(readRelationships(w.home, {}, w.env, now).entities.length, 0)
   }
 })
