@@ -14,6 +14,7 @@ const NOTE = /^\[(?:Orca: |Agent mail\. |Since your last message: |Your (?:SOUL\
 const SOUL_NOTICE = /^\[Your SOUL\.md was updated\b/
 const MAIL_HEAD = /^──── From: .*────\s*$/
 const RULE = /^─{8,}\s*$/
+const MAIL_TRAILER = /^\[Agent mail\. /
 const BLOCK_OPEN = /^<<<\s*$/
 const BLOCK_CLOSE = /^>>>/
 // Labels Orca puts before a data block inside its envelope.
@@ -117,6 +118,10 @@ export function splitEnvelope(text) {
   const routine = routinePrompt(rest)
   if (!prefix.parts && !routine) return null
   const ownerStart = lines.slice(0, prefix.end).reduce((n, l) => n + l.length + 1, 0)
+  // Mail bodies are written by other agents and could carry a fake closing
+  // rule. When the text after a mail block still holds Orca's mail trailer or
+  // another mail header, the block ended early: the rest is mail, not owner.
+  if (prefix.mail && rest.some(l => MAIL_TRAILER.test(l) || MAIL_HEAD.test(l))) return { owner: '', ownerStart: text.length, mail: true, routine: false }
   const owner = routine ? '' : rest.join('\n').trim()
   return { owner, ownerStart: Math.min(ownerStart, text.length), mail: prefix.mail, routine }
 }
