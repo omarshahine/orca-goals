@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import { readText, moveExclusiveInHome } from '../lib/files.mjs'
 import { resolveWritable } from '../lib/guard.mjs'
-import { parseReportName } from '../lib/reports.mjs'
+import { GENERATED_REPORT_MARKER, parseReportName } from '../lib/reports.mjs'
 
 const hash = text => createHash('sha256').update(text).digest('hex')
 export function legacyUpkeep(home, approved = null, env = process.env) {
@@ -17,7 +17,7 @@ export function legacyUpkeep(home, approved = null, env = process.env) {
     if (!report || !['memory-upkeep', 'relationships'].includes(report.job)) return []
     const rel = `mind/reports/${file}`
     const text = readText(resolveWritable(home, rel, env), null)
-    if (text === null || text.startsWith('<!-- orca-goals upkeep ')) return []
+    if (text === null || GENERATED_REPORT_MARKER.test(text)) return []
     return [{ rel, hash: hash(text), bytes: Buffer.byteLength(text) }]
   })
   if (approved === null) return candidates
