@@ -20,6 +20,7 @@ export function provenance(message, session) {
   if (session.kind === 'legacy-digest') return 'legacy-context'
   if (session.automationPrompt && text === session.automationPrompt.trim()) return 'automation-prompt'
   if (/^Run the (dream|study|skill-review|goal-checkin|inbox-delivery|memory-upkeep|relationships|ideas) job: read and follow mind\/jobs\/\1\.md\.$/.test(text)) return 'automation-prompt'
+  if (/^Run the goal-checkin job for goal [a-z0-9][a-z0-9-]{0,63}: read and follow mind\/jobs\/goal-checkin\.md\.$/.test(text)) return 'automation-prompt'
   if (session.title?.startsWith(JOB_PREFIX) && /^Run the (?:dream|study|skill-review|goal-checkin|inbox-delivery|memory-upkeep|relationships|ideas) job\.?$/.test(text)) return 'automation-prompt'
   if (/^<(system-reminder|environment_context)>[\s\S]*<\/\1>$/.test(text) || /^# AGENTS\.md instructions for [^\n]+\r?\n\s*<INSTRUCTIONS>[\s\S]*<\/INSTRUCTIONS>$/.test(text) || /^You are working inside Orca, a multi-agent IDE\. You are a dispatched worker\.\r?\nYour coordinator's Orca session ID is:/.test(text)) return 'system-context'
   if (/^──── From:[^\n]*────(?:\r?\n|$)/.test(text) || /^\[Agent mail\. [\s\S]*\]$/.test(text) || /^<(agent_notification|teammate-message)\b[^>]*>[\s\S]*<\/\1>$/.test(text)) return 'agent-mail'

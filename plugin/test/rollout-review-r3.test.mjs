@@ -66,6 +66,7 @@ test('round 3: exact automation prompts and runtime delimiters remain classified
   assert.equal(provenance({ role: 'user', text: prompt }, { automationPrompt: prompt }), 'automation-prompt')
   assert.equal(provenance({ role: 'user', text: 'Look around: explain what changed.' }, { automationPrompt: prompt }), 'human-request')
   assert.equal(provenance({ role: 'user', text: 'Run the dream job: read and follow mind/jobs/dream.md.' }, {}), 'automation-prompt')
+  assert.equal(provenance({ role: 'user', text: 'Run the goal-checkin job for goal fixture: read and follow mind/jobs/goal-checkin.md.' }, {}), 'automation-prompt')
   assert.equal(provenance({ role: 'user', text: '<system-reminder>Loaded memory context</system-reminder>' }, {}), 'system-context')
   assert.equal(provenance({ role: 'user', text: '──── From: fixture (status) ────\nAgent mail.' }, {}), 'agent-mail')
   assert.equal(provenance({ role: 'assistant', text: 'NO_REPLY' }, {}), 'automation-prompt')
