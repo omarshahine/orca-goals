@@ -115,6 +115,8 @@ export function runContextTools({ bot, home, env = process.env, session = {}, or
             state = readState(home, env)
           }
         }
+        session.detachedCoverageJobs ||= new Set()
+        session.detachedCoverageJobs.add(job)
         session.sourceSignalManualRun = run.id
         const batch = state.healthRuns?.[id]?.inputs?.coverageBatch
         if (batch && ['dream', 'study', 'skill-review'].includes(job)) { session.selectedCoverage ||= new Map(); session.selectedCoverage.set(job, batch) }

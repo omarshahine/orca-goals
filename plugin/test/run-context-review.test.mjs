@@ -184,3 +184,35 @@ test('invocation binding uses the same verified live states as action and source
  w.orca.automationRuns=async()=>[{id:'fixture-run',automationId:'dream-job',chatSessionId:'fixture-session',trigger:'scheduled',status:'running',precheckResult:{stdout:JSON.stringify({precheck:{id:checked.precheck.id}})}}]
  assert.match((await w.tools({ORCA_AGENT_SESSION_ID:'fixture-session'}).run_context({job:'dream'})).warning,/No matching live/)
 })
+
+for (const job of ['dream', 'study', 'skill-review']) test(`manual ${job} continuation preserves a scheduled pending batch and its receipts`, async () => {
+ const w = world(), automation = { id: `${job}-continuation`, name: `orca-goals: ${job}`, bot: { botId: BOT_ID } }
+ w.orca.state.automations = [automation]
+ w.orca.state.reads['fixture-chat'].entries[0].text = 'A synthetic decision with context. '.repeat(4000)
+ const scheduled = await runPrecheck({ ...w, job, now })
+ const rows = [{ id: 'scheduled', automationId: automation.id, trigger: 'scheduled', status: 'dispatched', chatSessionId: 'scheduled-session', precheckResult: { stdout: JSON.stringify({ precheck: scheduled.precheck }) } }]
+ w.orca.automationRuns = async () => rows
+ const s = w.tools({ ORCA_AGENT_SESSION_ID: 'scheduled-session' })
+ await s.run_context({ job })
+ const pending = s.digest_read({ job })
+ rows.unshift({ id: 'manual', automationId: automation.id, trigger: 'manual', status: 'dispatched', chatSessionId: 'manual-session' })
+ const m = w.tools({ ORCA_AGENT_SESSION_ID: 'manual-session' })
+ await m.run_context({ job })
+ const first = m.digest_read({ job }); assert.ok(first.backlog.messages)
+ for (const chunk of first.chunks) { m.digest_read({ job, batch: first.id, chunk: chunk.id }); m.digest_consume({ job, batch: first.id, chunk: chunk.id }) }
+ m.run_report({ job, status: 'ok', no_change: true, coverage_batch: first.id, summary: 'Processed the first manual batch.' })
+ // The scheduled reader records its work while the manual reader is between batches.
+ for (const chunk of pending.chunks) { s.digest_read({ job, batch: pending.id, chunk: chunk.id }); s.digest_consume({ job, batch: pending.id, chunk: chunk.id }) }
+ const before = readState(w.home, w.env).coverage
+ assert.equal(before.jobs[job].pending, pending.id)
+ const next = m.digest_read({ job, batch: first.id, next: true })
+ assert.ok(next.chunks.length)
+ const after = readState(w.home, w.env).coverage
+ assert.equal(after.jobs[job].pending, pending.id, 'manual continuation must never claim the scheduled pending slot')
+ assert.deepEqual(after.receipts[job], before.receipts[job], 'scheduled consumption receipts survive manual continuation')
+ for (const chunk of next.chunks) { m.digest_read({ job, batch: next.id, chunk: chunk.id }); m.digest_consume({ job, batch: next.id, chunk: chunk.id }) }
+ m.run_report({ job, status: 'ok', no_change: true, coverage_batch: next.id, summary: 'Processed the next manual batch.' })
+ assert.equal(readState(w.home, w.env).coverage.jobs[job].pending, pending.id)
+ s.run_report({ job, status: 'ok', no_change: true, coverage_batch: pending.id, summary: 'Completed the scheduled batch with its original receipts.' })
+ assert.equal(readState(w.home, w.env).coverage.batches[pending.id].finished, true)
+})
