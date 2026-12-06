@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { readFileSync, mkdirSync, writeFileSync } from 'node:fs'
+import { readFileSync, mkdirSync, writeFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { reconcileRuntime, runtimeStamp } from '../lib/enroll.mjs'
 import { runPrecheck } from '../lib/precheck.mjs'
 import { readState, updateState } from '../lib/state.mjs'
-import { jobHealth, recordPrecheck, trackedPrecheck } from '../lib/health.mjs'
+import { jobHealth, recordPrecheck, trackedPrecheck, runCorrelationPath } from '../lib/health.mjs'
 import { dreamTools } from '../lib/tools/dream.mjs'
 import { BOT_ID, fakeWorld, fakeOrca } from './helpers.mjs'
 import { HOST, fsOps } from '../lib/platform.mjs'
@@ -446,8 +446,31 @@ test('a dispatched Run now stays successful if invocation correlation cannot be 
  assert.equal(dispatches, 1)
  const initial = readState(w.home, w.env).health.study.id
  const tools = Object.fromEntries(allTools({ ...w, orca, env: { ...w.env, ORCA_AGENT_SESSION_ID: 'manual-session' } }).map(t => [t.name, t.handler]))
+ assert.ok(existsSync(join(w.home, runCorrelationPath(run.id))))
  const context = await tools.run_context({ job: 'study' })
  assert.ok(context.precheck_id)
- assert.notEqual(context.precheck_id, initial)
+ assert.equal(context.precheck_id, initial)
+ assert.equal(existsSync(join(w.home, runCorrelationPath(run.id))), false)
+ await tools.run_report({ job: 'study', status: 'ok', summary: 'No changes needed', no_change: true })
+ assert.equal(readState(w.home, w.env).health.study.id, initial)
+ assert.equal(readState(w.home, w.env).health.study.status, 'no_change')
+ assert.equal(dispatches, 1)
+})
+
+
+test('Run now exposes a successful dispatch when both correlation writes fail', async () => {
+ const { runNow } = await import('../lib/enroll.mjs')
+ const w = fakeWorld()
+ const orca = fakeOrca({ automations: [{ id: 'study-job', name: 'orca-goals: study', bot: { botId: BOT_ID } }] })
+ const { link, rename } = fsOps
+ let dispatches = 0
+ orca.runAutomation = async () => {
+  dispatches++
+  fsOps.link = fsOps.rename = () => { throw new Error('Storage unavailable') }
+  return { run: { id: 'dispatched-run' } }
+ }
+ try {
+  await assert.rejects(runNow({ ...w, job: 'study', orca }), /run started, but its report correlation could not be saved/)
+ } finally { fsOps.link = link; fsOps.rename = rename }
  assert.equal(dispatches, 1)
 })

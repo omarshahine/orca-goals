@@ -132,6 +132,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   }
   pruneUpkeepReports(home, env, now)
   const automations = await orca.listAutomations()
+  const ownAutomations = automations.filter((a) => !a || !a.bot || !a.bot.botId || a.bot.botId === botId)
   const mirrors = writeMirrors(home, botId, automations, { goalItems: goalItems(home, env), env })
   if (job === 'inbox-delivery') {
     await recordInboxAnswers({ home, orca, env, now, budgetMs: answerBudgetMs })
@@ -177,7 +178,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   // Recovery can force a reread only while its source still exists.
   if (Object.keys(state.coverage?.recovery || {}).length) {
     const candidates = new Set(Object.values(state.coverage.recovery).filter(g => !g.onlyJob || g.onlyJob === job).map(g => g.chat))
-    const liveChats = new Set(agent === 'claude' ? collect(home, 0, env, { sessionIds: candidates, includeHumanFollowups: true, includeWorkOutcomes: job === 'skill-review', includeToolOutcomes: job === 'skill-review', automations }).map(c => c.id) : chats.map(c => c.id))
+    const liveChats = new Set(agent === 'claude' ? collect(home, 0, env, { sessionIds: candidates, includeHumanFollowups: true, includeWorkOutcomes: job === 'skill-review', includeToolOutcomes: job === 'skill-review', automations: ownAutomations }).map(c => c.id) : chats.map(c => c.id))
     updateState(home, s => {
      const lost = []
      const recovery = Object.fromEntries(Object.entries(s.coverage?.recovery || {}).filter(([, g]) => {
@@ -227,7 +228,6 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   if (backfill) since = backfill.sinceMs
   // After a backfill only the chats past it are read; its digest has the rest.
   if (bf) since = Math.max(watermark, bf.pending)
-  const ownAutomations = automations.filter((a) => !a || !a.bot || !a.bot.botId || a.bot.botId === botId)
   const sessions =
     agent === 'claude'
       ? null

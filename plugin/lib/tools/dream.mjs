@@ -165,10 +165,11 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       const reportFacts = facts
       const inputs = facts?.inputs || state.healthRuns?.[inputId]?.inputs || runInputs(state, job)
       const reportId = inputId
-      const verified = status === 'ok' && !unverifiedContext && completionCheck(home, job, goal, no_change, env, reportFacts ?? null)
+      const verified = status === 'ok' && !unverifiedContext && completionCheck(home, job, goal, no_change, env, reportFacts ?? null, session.relationshipMemoryPrecheck)
       const ownedCoverage = session.ownedCoverage?.has(coverage_batch) === true
       let ownOutcome
       if (status === 'ok' && coverage_batch && !finishCoverageState(readState(home, env), job, coverage_batch, session.coverageOwner, ownedCoverage).complete) throw new Error('read and consume every selected digest chunk before reporting this coverage batch complete')
+
       const studyReadChunks = new Set(session.readChunks || [])
       if (status !== 'ok') {
         for (const key of session.readChunks || []) if (key.startsWith(`${job}:`)) session.readChunks.delete(key)

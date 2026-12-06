@@ -3,11 +3,11 @@ import { signalDue } from '../source-signals.mjs'
 import { randomUUID } from 'node:crypto'
 // Bind report evidence to a real automation invocation, never a caller-supplied id.
 import { readState, updateState } from '../state.mjs'
-import { readJson } from '../files.mjs'
+import { readJson, removeInHome } from '../files.mjs'
 import { join } from 'node:path'
 import { defaultOrca } from '../approval.mjs'
 import { JOBS } from '../precheck.mjs'
-import { healthKey, artifactSnapshot, runInputs, retainHealthRuns } from '../health.mjs'
+import { healthKey, artifactSnapshot, runInputs, retainHealthRuns, runCorrelationPath } from '../health.mjs'
 
 export function runContextTools({ bot, home, env = process.env, session = {}, orca = null, clock = () => new Date() }) {
   session.reportContracts ||= new Map()
@@ -46,6 +46,16 @@ export function runContextTools({ bot, home, env = process.env, session = {}, or
       let id
       if (run.trigger === 'manual') {
         id = Object.entries(state.healthRuns || {}).find(([, facts]) => facts.key === key && facts.automationRun === run.id)?.[0]
+        if (!id) {
+          const receipt = readJson(join(home, runCorrelationPath(run.id)))
+          const original = state.healthRuns?.[receipt?.precheck]
+          if (receipt?.run === run.id && receipt.key === key && original?.key === key && original.metrics?.force === true) {
+            id = receipt.precheck
+            updateState(home, s => ({ ...s, healthRuns: { ...s.healthRuns, [id]: { ...s.healthRuns[id], automationRun: run.id } } }), env)
+            state = readState(home, env)
+            try { removeInHome(home, runCorrelationPath(run.id), env) } catch { /* The persisted state binding is sufficient. */ }
+          }
+        }
         if (!id) {
           id = randomUUID()
           const facts = { id, key, started: Date.now(), status: 'awaiting_report', artifacts: artifactSnapshot(home, job, env), inputs: runInputs(state, job), automationRun: run.id, metrics: { force: true, sourceSignalDue: signalDue(home, job, env, clock(), true), sourceSignalCheckAt: clock().getTime() } }
