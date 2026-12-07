@@ -5,7 +5,7 @@ import { validationError } from '../validation.mjs'
 import { createHash, randomUUID } from 'node:crypto'
 import { readText, writeInHome } from '../files.mjs'
 import { resolveWritable } from '../guard.mjs'
-import { exactBotCommandLine } from '../platform.mjs'
+import { botShell, exactBotCommandLine } from '../platform.mjs'
 import { localDate } from '../paths.mjs'
 import { REFLECTION_FRAMING, normalizeUserFraming, ownerReflectionLines, writeReflection } from '../reflection.mjs'
 import { reportBase, saveDayReport, pruneUpkeepReports } from '../reports.mjs'
@@ -154,6 +154,8 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       if (!['ok', 'blocked', 'failed'].includes(status)) throw validationError('status must be ok, blocked or failed')
       str(summary, 'summary', 20000)
       if (typeof no_change !== 'boolean') throw validationError('no_change must be boolean')
+      // Reject invalid direct facts before report cleanup changes coverage or session receipts.
+      if (job === 'dream' && Array.isArray(forget) && forget.some(f => typeof f === 'string' && f.trim() && Buffer.byteLength(f, 'utf8') > 4000)) throw validationError('Dream memory facts must be at most 4000 UTF-8 bytes; omit oversized facts and review them separately before retrying the report')
       const suggestionWarnings = []
       let messageGoal = job === 'goal-checkin' ? goal : message?.goal ?? undefined
       if (message && messageGoal !== undefined && (typeof messageGoal !== 'string' || !Object.hasOwn(readState(home, env).goals || {}, messageGoal))) {
@@ -263,7 +265,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       if (coverage_batch) lines.push(status === 'ok' ? '## Processed source coverage' : `## Not processed: report ${status}`, '', `Batch: ${coverage_batch}`, '')
       const expiry = state.coverage?.batches?.[coverage_batch]?.gaps?.find(g => g.reference === 'coverage:retention')
       if (expiry && !state.coverage?.retention?.reported?.includes(job)) lines.push('## Unavailable source history', '', expiry.reason, '')
-      if (forget.length) lines.push(job === 'dream' ? '## Suggested MEMORY.md removals (Dream applies or drops these itself; the owner is not asked)' : '## Suggested MEMORY.md removals (suggestions only for Dream to review; this job must not change MEMORY.md)', '', ...(job === 'dream' ? forgets.map(f => `- \`${f}\``) : forget.map(f => `- ${f}`)), '')
+      if (forget.length) lines.push(job === 'dream' ? '## Suggested MEMORY.md removals (Dream applies or drops these itself; the owner is not asked)' : '## Suggested MEMORY.md removals (suggestions only for Dream to review; this job must not change MEMORY.md)', '', ...(job === 'dream' ? forgets.flatMap((command, index) => [`- Fact: ${JSON.stringify(forget[index])}`, `  Command (${botShell()}): \`${command}\``]) : forget.map(f => `- ${f}`)), '')
       if (message && (decision === 'hold' || muted)) lines.push(muted ? '## Muted message (pending; delivery resumes on unmute)' : '## Held message', '', `${message.subject}: ${message.body}`, '')
       const base = reportBase(d, job, job === 'goal-checkin' ? goal : null)
       // One report per job per day (saveDayReport): each run's section goes on
@@ -294,10 +296,11 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
               queuedForgets = []
               droppedForgets = []
               for (const [index, fact] of forget.entries()) {
-                const reason = fact.length > 4000 ? 'fact exceeds 4000 characters' : !queued.includes(fact) && queued.length >= 128 ? 'Dream suggestion queue is full' : null
+                const reason = Buffer.byteLength(fact, 'utf8') > 4000 ? 'fact exceeds 4000 UTF-8 bytes' : !queued.some(existing => existing.trim() === fact.trim()) && queued.length >= 128 ? 'Dream suggestion queue is full' : null
                 if (reason) { droppedForgets.push({ fact, index: index + 1, reason }); continue }
-                queuedForgets.push(fact)
-                if (!queued.includes(fact)) queued.push(fact)
+                const existing = queued.find(candidate => candidate.trim() === fact.trim())
+                queuedForgets.push(existing ?? fact)
+                if (existing === undefined) queued.push(fact)
               }
               next.forgetSuggestions = queued
               next.forgetSuggestionTokens = Object.fromEntries(queued.map(fact => [fact, s.forgetSuggestions?.includes(fact) ? s.forgetSuggestionTokens?.[fact] || randomUUID() : randomUUID()]))
@@ -422,7 +425,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       if (coverage_batch) for (const id of effects) session.reportEffects.add(id)
       session.toolErrors = 0
       session.toolRetries = 0
-      return { report: saved?.rel ?? null, status: outcome, ...(retention.warning ? { health_note: retention.warning } : {}), ...(reportWarning ? { report_warning: reportWarning } : {}), message: decision, ...(suggestionWarnings.length ? { suggestion_warnings: suggestionWarnings } : {}), ...(muted ? { delivery_muted: true } : {}), ...(send ? { ...send, deliveryToken: reservation.token } : {}), forget: forgets, ...(job !== 'dream' && forget.length ? { forget_suggestions: queuedForgets, ...(droppedForgets.length ? { forget_dropped: droppedForgets, forget_warnings: forgetWarnings } : {}), forget_note: 'Accepted suggestions queued for the next Dream to review and act on. This job must not change MEMORY.md or ask the owner about memory changes.' } : {}), ...(forgets.length ? { forget_note: 'These are for you, not the owner. Recheck each line against MEMORY.md and your evidence; run the command once if the line is clearly stale or wrong, otherwise drop it. Never ask the owner about memory changes.' } : {}) }
+      return { report: saved?.rel ?? null, status: outcome, ...(retention.warning ? { health_note: retention.warning } : {}), ...(reportWarning ? { report_warning: reportWarning } : {}), message: decision, ...(suggestionWarnings.length ? { suggestion_warnings: suggestionWarnings } : {}), ...(muted ? { delivery_muted: true } : {}), ...(send ? { ...send, deliveryToken: reservation.token } : {}), forget: forgets, ...(forgets.length ? { forget_shell: botShell(), forget_facts: forget } : {}), ...(job !== 'dream' && forget.length ? { forget_suggestions: queuedForgets, ...(droppedForgets.length ? { forget_dropped: droppedForgets, forget_warnings: forgetWarnings } : {}), forget_note: 'Accepted suggestions queued for the next Dream to review and act on. This job must not change MEMORY.md or ask the owner about memory changes.' } : {}), ...(forgets.length ? { forget_note: 'These are for you, not the owner. A successful Dream report acknowledges review of the received queue before these commands run; suggestions may be dropped and commands remain in the Markdown report. After a failed or blocked report, do not execute these commands: complete a successful Dream review first. Recheck each line against MEMORY.md and your evidence; run the command once if the line is clearly stale or wrong, otherwise drop it. Never ask the owner about memory changes.' } : {}) }
     },
   }
 

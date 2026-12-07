@@ -10,6 +10,7 @@ function feedCards(home, env) {
   const state = readState(home, env)
   const cards = []
   for (const e of Object.values(state.inbox || {})) {
+    if (e.kind === 'forget' || e.source?.kind === 'forget') continue
     if (e.kind === 'idea') cards.push({ id: key(`idea:${e.id}`), kind: 'idea', title: e.subject, text: e.body, at: e.createdAt, status: e.ideaHeld ? 'held' : e.status, goal: e.goal || null, decision: e.id, item: e.item || null })
     if (e.deliveredAt) cards.push({ id: key(`delivery:${e.id}:${e.askEvent}`), kind: 'delivery', title: e.subject, text: `Item #${e.item}. ${e.answer ? `Owner answer: ${e.answer.answer}` : 'Awaiting the owner.'}`, at: e.deliveredAt, status: e.status, goal: e.goal || null, decision: e.id, item: e.item })
     if (e.answer) cards.push({ id: key(`outcome:${e.id}:${e.answer.event}`), kind: 'outcome', title: e.subject, text: `Owner answer: ${e.answer.answer}. Discussion is separate from permission to act.`, at: Date.parse(e.answer.at), status: e.status, goal: e.goal || null, decision: e.id, item: e.item })

@@ -875,3 +875,13 @@ test('posted Idea bodies leave state under archive retention while late batch an
   assert.equal(Object.keys(readState(w.home, w.env).inbox).length, 0)
   assert.equal(writeIdeas(w.home, { ideas: [idea('Retained first')] }, w.env, old).ideas[0].status, 'rejected')
 })
+
+
+test('Feed suppresses legacy forget deliveries and answers by kind or source before retirement', () => {
+  const w = fakeWorld()
+  const entry = { id: 'legacy', kind: 'forget', subject: 'Stale question', body: 'Old memory question.', deliveredAt: Date.now(), item: 7, askEvent: 'ask', status: 'delivered', answer: { answer: 'Review', event: 'answer', at: new Date().toISOString() } }
+  updateState(w.home, s => ({ ...s, inbox: { kindOnly: entry, sourceOnly: { ...entry, kind: 'repair', source: { kind: 'forget' } }, repair: { ...entry, id: 'repair', kind: 'repair' } } }), w.env)
+  const cards = feedPage(w.home, {}, w.env).cards
+  assert.equal(cards.length, 2)
+  assert.ok(cards.every(card => card.decision === 'repair'))
+})

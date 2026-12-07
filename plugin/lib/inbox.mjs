@@ -479,11 +479,11 @@ async function cleanupRetirement({ home, entry, orca, env, now }) {
 // Retire old memory questions before any owner-answer lookup. Keep unrelated cards.
 export function retireForgetDecisions(home, env = process.env) {
   const legacy = entry => entry.kind === 'forget' || entry.source?.kind === 'forget'
-  if (!Object.values(readState(home, env).inbox || {}).some(entry => legacy(entry) && (entry.status !== 'stale' || ['answer', 'answerHistory', 'answerRetryAt', 'answerError'].some(key => Object.hasOwn(entry, key))))) return
+  if (!Object.values(readState(home, env).inbox || {}).some(entry => legacy(entry) && (entry.status !== 'stale' || entry.item && !entry.retirementAudit || ['answer', 'answerHistory', 'answerRetryAt', 'answerError'].some(key => Object.hasOwn(entry, key))))) return
   updateState(home, s => ({ ...s, inbox: Object.fromEntries(Object.entries(s.inbox || {}).map(([id, entry]) => {
     if (!legacy(entry)) return [id, entry]
     const { answer, answerHistory, answerRetryAt, answerError, ...rest } = entry
-    return [id, { ...rest, status: 'stale', staleReason: 'Memory removals are bot housekeeping, never owner decisions' }]
+    return [id, { ...rest, status: 'stale', ...(entry.item ? { retirementAudit: { item: entry.item, askEvent: entry.askEvent ?? null, note: 'Previously posted memory question retired internally; no owner answer is required. The original item question may remain visible.' } } : {}), staleReason: 'Memory removals are bot housekeeping, never owner decisions' }]
   })) }), env)
 }
 
