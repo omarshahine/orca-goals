@@ -2,10 +2,10 @@ import { validationError } from '../validation.mjs'
 // Dreaming tools (R3, R5, R6, R7, R22, R29): user_update, dream_write and
 // run_report. Each tool enforces its own rule. proposal_write lives in
 // proposals.mjs.
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { readText, writeInHome } from '../files.mjs'
 import { resolveWritable } from '../guard.mjs'
-import { botCommandLine } from '../platform.mjs'
+import { exactBotCommandLine } from '../platform.mjs'
 import { localDate } from '../paths.mjs'
 import { REFLECTION_FRAMING, normalizeUserFraming, ownerReflectionLines, writeReflection } from '../reflection.mjs'
 import { reportBase, saveDayReport, pruneUpkeepReports } from '../reports.mjs'
@@ -133,7 +133,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
 
   const run_report = {
     name: 'run_report',
-    description: 'Finish a background run. Records your work, returns suggested MEMORY.md removals as commands for you (never the owner) to run or drop, and persists suggestions in the owner-decision inbox. Answer "send" means run the returned delivery command once; "hold" keeps the decision for the next permitted window. Only a confirmed item-ask receipt spends the daily notification slot. Never edit MEMORY.md files directly.',
+    description: 'Finish a background run. Records your work, returns MEMORY.md removal commands only to Dream, queues suggestions from other jobs for Dream, and persists other suggestions in the owner-decision inbox. Answer "send" means run the returned delivery command once; "hold" keeps the decision for the next permitted window. Only a confirmed item-ask receipt spends the daily notification slot. Never edit MEMORY.md files directly.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -143,7 +143,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
         summary: { type: 'string' },
         coverage_batch: { type: 'string', description: 'Batch id from digest_read after all selected chunks have consumed receipts.' },
         no_change: { type: 'boolean', description: 'Explicitly confirm required artifacts need no update after reviewing the evidence.' },
-        forget: { type: 'array', items: { type: 'string' }, description: 'exact MEMORY.md fact text that looks stale or wrong; Dream receives forget commands to run or drop; other jobs list suggestions for Dream only, never an owner question' },
+        forget: { type: 'array', items: { type: 'string' }, description: 'exact MEMORY.md fact text that looks stale or wrong; Dream receives forget commands to run or drop; other jobs queue suggestions for the next Dream run, never an owner question' },
         message: { type: 'object', properties: { goal: { type: ['string', 'null'], description: 'Goal for a newly created suggestion. Existing global cards remain references without changing their ownership or delivery.' }, kind: { type: 'string', enum: MESSAGE_KINDS }, subject: { type: 'string' }, body: { type: 'string' }, lead_id: { type: 'string' } } },
       },
       required: ['job', 'status', 'summary'],
@@ -199,8 +199,8 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       session.reportEffects ||= new Set()
       const effectId = value => `${job}:${goal || ''}:${createHash('sha256').update(JSON.stringify(value)).digest('hex')}`
       const effects = []
-      forget = (Array.isArray(forget) ? forget : []).filter(f => typeof f === 'string' && f.trim()).map(f => f.trim()).filter((fact, index, facts) => {
-        if (facts.indexOf(fact) !== index) return false
+      forget = (Array.isArray(forget) ? forget : []).filter(f => typeof f === 'string' && f.trim()).filter((fact, index, facts) => {
+        if (facts.findIndex(candidate => candidate.trim() === fact.trim()) !== index) return false
         if (!coverage_batch) return true
         const id = effectId(['forget', fact])
         if (session.reportEffects.has(id)) return false
@@ -215,7 +215,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       // Memory-removal suggestions are the bot's own housekeeping, never an
       // owner decision. Only Dream may act; other jobs leave suggestions for it.
       seedLeadInbox(home, env, now)
-      const forgets = job === 'dream' ? forget.map(f => botCommandLine(['bot', 'memory', 'forget', '--fact', f, '--bot', bot])) : []
+      const forgets = job === 'dream' ? forget.map(f => exactBotCommandLine(['bot', 'memory', 'forget', '--fact', f, '--bot', bot], state.nodePath || process.execPath)) : []
       let suggestionEntry = null
       if (message) {
         if (!MESSAGE_KINDS.includes(message.kind)) throw validationError(`message.kind must be one of ${MESSAGE_KINDS.join(', ')}`)
@@ -276,6 +276,16 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
             const live = !reportId || currentHealth?.id === reportId || currentHealth?.id === reportFacts?.replacesHealth && Boolean(currentHealth?.id) || (!['prechecking', 'awaiting_report'].includes(currentHealth?.status) && (reportFacts?.started || 0) >= (currentHealth?.started || 0))
             if (job === 'study' && status === 'blocked' && coverage_batch && !ownedCoverage && s.coverage?.jobs?.study?.pending !== coverage_batch) throw new Error('Study coverage changed before blocked report; retry')
             let next = { ...s, watermarks: { ...s.watermarks }, pendingActivity: { ...s.pendingActivity, [job]: inputs.activity }, pendingRead: { ...s.pendingRead, [job]: inputs.read }, pendingJobInputs: { ...s.pendingJobInputs, [job]: inputs.jobInputs }, ...(job === 'study' ? { pendingStudyDue: inputs.studyDue, pendingStudyLeads: inputs.studyLeads } : {}) }
+            if (job !== 'dream' && forget.length) {
+              const queued = [...new Set([...(s.forgetSuggestions || []), ...forget])]
+              if (queued.length > 128 || queued.some(fact => fact.length > 4000)) throw validationError('Dream memory suggestion queue is full or a fact exceeds 4000 characters; retain the suggestions and retry after Dream reviews them')
+              next.forgetSuggestions = queued
+              next.forgetSuggestionTokens = Object.fromEntries(queued.map(fact => [fact, s.forgetSuggestions?.includes(fact) ? s.forgetSuggestionTokens?.[fact] || randomUUID() : randomUUID()]))
+            }
+            if (job === 'dream' && status === 'ok' && session.forgetSuggestions) {
+              next.forgetSuggestions = (s.forgetSuggestions || []).filter(fact => !session.forgetSuggestions.includes(fact) || session.forgetSuggestionTokens?.[fact] !== s.forgetSuggestionTokens?.[fact])
+              next.forgetSuggestionTokens = Object.fromEntries(next.forgetSuggestions.map(fact => [fact, s.forgetSuggestionTokens?.[fact]]))
+            }
             let advanceLegacy = true
             if (status === 'ok' && coverage_batch) {
               const result = finishCoverageState(next, job, coverage_batch, session.coverageOwner, ownedCoverage)
@@ -361,6 +371,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
         throw err
       }
 
+      if (job === 'dream' && status === 'ok') session.forgetSuggestions = []
       session.closedContracts ||= new Map()
       if (closedRun) session.closedContracts.set(key, { ...closedRun, artifacts: artifactSnapshot(home, job, env), memoryWrites: session.relationshipMemoryWrites || 0 })
       else session.closedContracts.delete(key)
@@ -381,7 +392,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       if (coverage_batch) for (const id of effects) session.reportEffects.add(id)
       session.toolErrors = 0
       session.toolRetries = 0
-      return { report: saved?.rel ?? null, status: outcome, ...(retention.warning ? { health_note: retention.warning } : {}), ...(reportWarning ? { report_warning: reportWarning } : {}), message: decision, ...(suggestionWarnings.length ? { suggestion_warnings: suggestionWarnings } : {}), ...(muted ? { delivery_muted: true } : {}), ...(send ? { ...send, deliveryToken: reservation.token } : {}), forget: forgets, ...(job !== 'dream' && forget.length ? { forget_suggestions: forget, forget_note: 'Suggestions only for Dream to review and act on. This job must not change MEMORY.md or ask the owner about memory changes.' } : {}), ...(forgets.length ? { forget_note: 'These are for you, not the owner. Recheck each line against MEMORY.md and your evidence; run the command once if the line is clearly stale or wrong, otherwise drop it. Never ask the owner about memory changes.' } : {}) }
+      return { report: saved?.rel ?? null, status: outcome, ...(retention.warning ? { health_note: retention.warning } : {}), ...(reportWarning ? { report_warning: reportWarning } : {}), message: decision, ...(suggestionWarnings.length ? { suggestion_warnings: suggestionWarnings } : {}), ...(muted ? { delivery_muted: true } : {}), ...(send ? { ...send, deliveryToken: reservation.token } : {}), forget: forgets, ...(job !== 'dream' && forget.length ? { forget_suggestions: forget, forget_note: 'Suggestions queued for the next Dream to review and act on. This job must not change MEMORY.md or ask the owner about memory changes.' } : {}), ...(forgets.length ? { forget_note: 'These are for you, not the owner. Recheck each line against MEMORY.md and your evidence; run the command once if the line is clearly stale or wrong, otherwise drop it. Never ask the owner about memory changes.' } : {}) }
     },
   }
 

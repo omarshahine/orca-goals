@@ -212,7 +212,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   const dueLeads = study ? Object.values(state.leads || {}).filter(l => l.status === 'open' && (!l.snoozeUntil || l.snoozeUntil <= now.getTime())).map(l => [l.id, l.statement, l.snoozeUntil || null, l.evidence, l.confidence, l.kind, l.confirmIf, l.rejectIf]).sort(([a], [b]) => String(a).localeCompare(String(b))) : []
   const leadFingerprint = dueLeads.length ? createHash('sha256').update(JSON.stringify(dueLeads)).digest('hex') : null
   const leadsDue = Boolean(leadFingerprint && leadFingerprint !== state.studyLeadsChecked)
-  const dueWork = research.length > 0 || (study?.due && !dueBlocked) || changedGoals || leadsDue
+  const dueWork = (job === 'dream' && state.forgetSuggestions?.length > 0) || research.length > 0 || (study?.due && !dueBlocked) || changedGoals || leadsDue
   const researchBlocked = study && researchProgress(home, env, now).blocked > 0
   const quietReason = researchBlocked ? 'research blocked: no new evidence; waiting for a change' : dueBlocked ? 'learning review blocked: no new evidence or topics' : study ? 'no relevant Study work or new signal' : 'no new activity'
   const sourceSignalDue = signalDue(home,job,env,now,force)
@@ -334,7 +334,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
     }),
     env,
   )
-  const reason = sourceSignalDue ? 'approved source polling due in bot turn' : leadsDue ? 'open leads due for review' : research.length ? `${research.length} active goal(s) due for research` : study?.due && !dueBlocked ? 'due learning review' : changedGoals ? 'changed learning goal files' : backfill ? 'backfill' : bf ? 'after backfill' : activity <= watermark ? pendingCoverage ? 'unconsumed coverage' : 'forced' : 'new activity'
+  const reason = job === 'dream' && state.forgetSuggestions?.length ? 'queued memory suggestions' : sourceSignalDue ? 'approved source polling due in bot turn' : leadsDue ? 'open leads due for review' : research.length ? `${research.length} active goal(s) due for research` : study?.due && !dueBlocked ? 'due learning review' : changedGoals ? 'changed learning goal files' : backfill ? 'backfill' : bf ? 'after backfill' : activity <= watermark ? pendingCoverage ? 'unconsumed coverage' : 'forced' : 'new activity'
   return { run: true, sourceSignalDue, reason, mirrors, digest, activity, pending, pendingRead, ...(detached ? { inputs: { activity: pending, read: pendingRead, coverageBatch: digest.coverage } } : {}), sessions: sessionMetrics }
 
 }

@@ -10,12 +10,12 @@ test('shows a queued decision and labels a snoozed lead without hiding it', asyn
   const view = structuredClone(pendingBot)
   view.bots[0].leads![0].snoozed = true
   view.bots[0].leads![0].snoozeUntil = new Date('2026-12-11T08:00:00').getTime()
-  view.bots[0].decisions = [{ id: 'example', kind: 'forget', title: 'Review a memory removal', status: 'delivered', item: 42, snoozeUntil: null }]
+  view.bots[0].decisions = [{ id: 'example', kind: 'repair', title: 'Review an interaction repair', status: 'delivered', item: 42, snoozeUntil: null }]
   const host = mockHost({ requests: { 'mind.overview': () => view } })
   panel = await mount(panelModule, { host })
   assert.ok(panel.find({ type: 'ListItem', label: 'Learning an example language' }))
   assert.ok(panel.find({ text: /Snoozed until/ }))
-  assert.ok(panel.find({ type: 'ListItem', label: 'Review a memory removal' }))
+  assert.ok(panel.find({ type: 'ListItem', label: 'Review an interaction repair' }))
   assert.ok(panel.find({ text: /Item #42/ }))
 })
 

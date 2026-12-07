@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { botCommandLine, HOST } from '../lib/platform.mjs'
+import { botCommandLine, exactBotCommandLine, HOST } from '../lib/platform.mjs'
 import { test } from 'node:test'
 import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync, readdirSync, chmodSync } from 'node:fs'
 import { join } from 'node:path'
@@ -467,7 +467,7 @@ for (const job of ['memory-upkeep', 'study', 'goal-checkin', 'skill-review', 'in
     const result = w.tools().run_report({ job, ...(job === 'goal-checkin' ? { goal: 'example' } : {}), status: 'ok', no_change: true, summary: 'Synthetic review.', forget: [fact] })
     assert.deepEqual(result.forget, [])
     assert.deepEqual(result.forget_suggestions, [fact])
-    assert.match(result.forget_note, /only for Dream/)
+    assert.match(result.forget_note, /queued for the next Dream/)
     assert.match(result.forget_note, /must not change MEMORY.md/)
     const report = readFileSync(join(w.home, result.report), 'utf8')
     assert.match(report, /suggestions only for Dream/)
@@ -475,3 +475,80 @@ for (const job of ['memory-upkeep', 'study', 'goal-checkin', 'skill-review', 'in
     assert.doesNotMatch(report, /bot memory forget/)
   })
 }
+
+
+test('queued suggestions reach a quiet Dream and acknowledge only its received snapshot', async () => {
+  const w = world()
+  const source = w.tools()
+  const args = { job: 'memory-upkeep', status: 'ok', no_change: true, summary: 'Synthetic review.', forget: ['Synthetic stale fact.'] }
+  source.run_report(args)
+  source.run_report(args)
+  assert.deepEqual(readState(w.home, w.env).forgetSuggestions, args.forget)
+  const precheck = await runPrecheck({ ...w, job: 'dream', now: new Date('2026-12-05T10:00:00') })
+  assert.equal(precheck.run, true)
+  const session = {}
+  const dream = Object.fromEntries(allTools({ ...w, session, clock: () => new Date('2026-12-05T10:00:00') }).map(t => [t.name, t.handler]))
+  const context = await dream.run_context({ job: 'dream' })
+  assert.deepEqual(context.forget_suggestions, args.forget)
+  source.run_report({ ...args, forget: ['Another synthetic stale fact.'] })
+  dream.run_report({ job: 'dream', status: 'failed', summary: 'Synthetic interruption.' })
+  assert.equal(readState(w.home, w.env).forgetSuggestions.length, 2)
+  dream.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Reviewed queued suggestions.' })
+  assert.deepEqual(readState(w.home, w.env).forgetSuggestions, ['Another synthetic stale fact.'])
+  source.run_report(args)
+  dream.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Continuation without another context read.' })
+  assert.deepEqual(readState(w.home, w.env).forgetSuggestions, ['Another synthetic stale fact.', 'Synthetic stale fact.'])
+  const next = Object.fromEntries(allTools({ ...w }).map(t => [t.name, t.handler]))
+  assert.deepEqual((await next.run_context({ job: 'dream' })).forget_suggestions, ['Another synthetic stale fact.', 'Synthetic stale fact.'])
+  next.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Reviewed queued suggestion.', forget: ['Another synthetic stale fact.'] })
+  assert.deepEqual(readState(w.home, w.env).forgetSuggestions, [])
+  assert.equal(Object.values(readState(w.home, w.env).inbox || {}).filter(e => e.kind === 'forget').length, 0)
+})
+
+test('suggestion queue refuses overflow without silently dropping pending facts', () => {
+  const w = world()
+  const queued = Array.from({ length: 128 }, (_, i) => `Synthetic fact ${i}.`)
+  const args = { job: 'study', status: 'ok', no_change: true, summary: 'Synthetic review.' }
+  w.tools().run_report({ ...args, forget: queued })
+  assert.throws(() => w.tools().run_report({ ...args, forget: ['Overflow synthetic fact.'] }), /queue is full/)
+  assert.deepEqual(readState(w.home, w.env).forgetSuggestions, queued)
+})
+
+test('Windows forget transport preserves quotes, Unicode, newlines and shell metacharacters exactly', () => {
+  const w = world()
+  const cli = join(w.root, 'configured cli')
+  const preload = join(w.root, 'capture.cjs')
+  writeFileSync(preload, `require('node:child_process').spawnSync = (bin, args) => { process.stdout.write(JSON.stringify({ bin, args })); return { status: 0 }; };`)
+  const fact = "The owner prefers \"tea\" and apostrophe's.\nUnicode: 茶; $HOME; backtick: `; slash: \\."
+  const expected = ['bot', 'memory', 'forget', '--fact', fact, '--bot', w.bot]
+  const saved = HOST.platform
+  let command
+  try {
+    HOST.platform = 'win32'
+    command = w.tools().run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Synthetic review.', forget: [fact] }).forget[0]
+    assert.equal(command, exactBotCommandLine(expected))
+  } finally { HOST.platform = saved }
+  // Decode PowerShell single-quoted literals, then exercise the actual Node
+  // bootstrap on every host, capturing the exact native spawn boundary.
+  const tokens = command.match(/'(?:[^']|'')*'|[^\s]+/g).map(token => token.startsWith("'") ? token.slice(1, -1).replace(/''/g, "'") : token)
+  assert.equal(tokens[0], '&')
+  assert.equal(tokens[2], '-e')
+  for (const arg of tokens.slice(2)) assert.doesNotMatch(arg, /["\r\n]/)
+  const actual = JSON.parse(execFileSync(process.execPath, ['--require', preload, ...tokens.slice(2)], { env: { PATH: '', ORCA_CLI_COMMAND: cli }, encoding: 'utf8' }))
+  assert.deepEqual(actual, { bin: cli, args: expected })
+})
+
+
+test('an older Dream snapshot cannot acknowledge the same fact queued again after another Dream reviewed it', async () => {
+  const w = world()
+  const make = () => Object.fromEntries(allTools({ ...w }).map(t => [t.name, t.handler]))
+  const source = make(), first = make(), older = make()
+  const report = { job: 'study', status: 'ok', no_change: true, summary: 'Synthetic review.', forget: ['Synthetic stale fact.'] }
+  source.run_report(report)
+  await first.run_context({ job: 'dream' })
+  await older.run_context({ job: 'dream' })
+  first.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Reviewed snapshot.' })
+  source.run_report(report)
+  older.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Reviewed older snapshot.' })
+  assert.deepEqual(readState(w.home, w.env).forgetSuggestions, report.forget)
+})

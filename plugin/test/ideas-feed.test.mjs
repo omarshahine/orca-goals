@@ -547,7 +547,8 @@ test('empty Ideas control is read-only and zero-limit approval names every proac
   assert.equal((await t.ideas_control({ item: 7 })).no_change, true)
   assert.equal(readState(w.home, w.env).approvals, undefined)
   const request = await t.ideas_control({ item: 7, limit: 0 })
-  assert.match(request.context, /lead, proposal, repair and memory-removal cards/)
+  assert.match(request.context, /lead, proposal, and repair cards/)
+  assert.doesNotMatch(request.context, /memory-removal cards/)
   assert.match(request.context, /Owner action approvals and tools on request remain available/)
 })
 
