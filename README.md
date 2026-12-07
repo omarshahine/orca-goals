@@ -1,6 +1,45 @@
 # orca-goals
 
-A background mind for Orca bots. Scheduled jobs keep cited memory, people and group pages, ideas, goal research, reflections and skill proposals as files in each bot's home. You can read and edit all of them.
+![orca-goals: a background mind for your bots](plugin/assets/cover.png)
+
+Your Orca bots forget what happened between chats. orca-goals gives them a background mind: scheduled jobs that keep cited memory, people pages, daily Ideas, a nightly reflection and research for the goals you set, all as plain files in each bot's home.
+
+**Who it's for:** anyone who runs one or more Orca bots and wants them to learn from past chats and work toward standing goals, without handing them new permissions.
+
+## At a glance
+
+- **Memory and people.** Hourly jobs turn recent chats into a cited memory bank and person and group pages under `mind/`.
+- **Ideas.** Each morning the bot suggests a few cited Ideas. Accept, dismiss or snooze each one.
+- **Dreaming.** Each night it refreshes an owner portrait in `USER.md` and a reflection on how you work together.
+- **Goals.** Agree on a goal in chat, approve it on an item, and the bot researches it nightly and checks in on your cadence.
+- **Skill proposals.** Repeated work becomes a proposed skill for you to review. Nothing is installed for you.
+- **A review panel.** One panel shows each bot's jobs, health, goals, Ideas and what is waiting for your answer.
+
+## Quick start
+
+1. Install it on each host that runs bots (Orca 1.4.283 or newer, Node.js 20.6 or newer):
+
+   ```sh
+   orca plugin install omarshahine/orca-goals
+   ```
+
+2. Review the approval request. The plugin runs a trusted worker on that host with your user account's access, so install it only from a source you trust. The only Orca capabilities it asks for are its own settings and desktop notifications.
+3. In **Settings → Plugins → orca-goals**, set **Bots** to the bot names you want.
+4. Run **orca-goals: Enroll or reconcile bots** from the command palette, then review the `SOUL.md` line it proposes.
+5. Run **orca-goals: Show or hide the background mind panel** and press **Run now** on Dream to see a first result.
+6. Tell a bot about a goal in chat. It previews the goal and asks you to approve it on an item.
+
+## Privacy and safety
+
+- **What runs:** a trusted worker on your host (the source is all in this repository, unminified), plus scheduled jobs that use each bot's own agent, model and tools. A cheap local precheck skips a job when there is nothing new, without starting a model session.
+- **Where data stays:** everything it writes is a plain file in the bot's home that you can read, edit or delete. The bot's agent provider sees what a job reads, exactly as it does in chat.
+- **No tracking:** no analytics, telemetry or data collection. The plugin's only network call of its own is to the GitHub API, for issue comments and labels you approved for a goal.
+- **You stay in charge:** goals, corrections, connected sources and outward actions each need your approval on an item. It never writes `SOUL.md`, `MEMORY.md`, `skills/` or identity files. Connected sources are off by default and read-only.
+- **Free and open source:** MIT licensed, with no paid features. orca-goals is a community plugin. It is not made or endorsed by the makers of Orca.
+
+Details: [Privacy and files](#privacy-and-files), [Approvals](#approvals), [Uninstall](#uninstall).
+
+## How it works
 
 The jobs use the bot's own agent and the tools it already has. They do not connect accounts or grant themselves permission. They never apply a proposed skill or take an outward action without your approval.
 

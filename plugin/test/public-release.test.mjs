@@ -12,7 +12,15 @@ test('repository install manifest matches the development plugin', () => {
   assert.equal(root.contributes.panels[0].entry, `plugin/${plugin.contributes.panels[0].entry}`)
   root.main = plugin.main
   root.contributes.panels[0].entry = plugin.contributes.panels[0].entry
+  // Listing images live in plugin/assets/, so each root path carries the plugin/ prefix.
+  const images = (m) => [m.icon, m.cover?.path, ...(m.screenshots ?? []).map((s) => s.path)]
+  assert.deepEqual(images(root), images(plugin).map((path) => path && `plugin/${path}`))
+  root.icon = plugin.icon
+  root.cover = { ...root.cover, path: plugin.cover.path }
+  root.screenshots = root.screenshots?.map((s, i) => ({ ...s, path: plugin.screenshots[i].path }))
+  if (!plugin.screenshots) delete root.screenshots
   assert.deepEqual(root, plugin)
+  assert.ok(images(plugin).every((path) => path && !path.includes('..')))
   assert.equal(plugin.id, 'goals')
   assert.equal(plugin.name, 'orca-goals')
   assert.equal(plugin.contributes.settings.find((s) => s.key === 'bots').default, '@enrolled')
