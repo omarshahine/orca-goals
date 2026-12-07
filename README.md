@@ -226,6 +226,12 @@ What migrates automatically on the first update after upgrading to 1.2.2:
 - The next Dream publish on a bot with no Dream store, such as one upgraded from 1.1.0, adds the current and new Dream to the store and archive.
 - Jobs with no launch record, such as upkeep jobs from older versions, get one from their current launch. No job is edited. A launch that differs from what orca-goals would set is kept as your choice.
 
+What migrates automatically on the first update after upgrading past 1.2.2:
+
+- Coverage state moves to schema 3: each job's progress and each batch is stored in its own small file, so busy hours write much less and unused files are cleaned up within minutes, also on idle bots.
+- Cached owner messages that start with an Orca rules update or a SOUL.md or MEMORY.md snapshot are reclassified once. The Orca text is blanked in place at the same length; the owner's words stay. Bot replies to those turns leave job input.
+- Rolling back: once a bot's state is on schema 3, 1.2.2 and earlier cannot read it. Their jobs and the panel stop with "unsupported orca-goals state schema 3; upgrade the runtime" and change nothing, so no data is lost. To recover, install this version or newer again and run **orca-goals: Enroll or reconcile bots**.
+
 ### Moving from a development folder
 
 The plugin identity is now `omarshahine.goals`. If you loaded an older copy as a development folder (`local.orca-goals`), keep the bot homes as they are and run:

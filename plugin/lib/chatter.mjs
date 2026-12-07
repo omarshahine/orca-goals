@@ -95,7 +95,7 @@ function rulesBodyEnd(lines, i) {
 
 // The leading notes: { end (line index after them), parts } or null
 // when a part is unterminated.
-function envelopePrefix(lines) {
+function envelopePrefix(lines, files) {
   let i = skipBlank(lines, 0)
   let parts = 0
   for (;;) {
@@ -120,14 +120,18 @@ function envelopePrefix(lines) {
         if (j < 0) return null
       } else if (SNAPSHOT_NOTICE.test(line)) {
         // The file as plain text runs to the next envelope part after a
-        // blank line: a note, Orca's mail header or one of Orca's or the
-        // plugin's own prompts. With none, owner words could be inside it,
-        // so it all stays owner text.
+        // blank line. Orca puts its notes before the rest of the turn, so a
+        // note there ends the file. Mail, a routine or a job prompt could
+        // follow owner words instead, so it ends the file only when the text
+        // up to it is exactly the bot's current file. Otherwise owner words
+        // could be inside it: a SOUL.md snapshot and all after it stay owner
+        // text, and a MEMORY.md notice is taken alone, as before version 4.
         let k = j
         while (k < lines.length && !(k > 0 && !lines[k - 1].trim() && snapshotBoundary(lines[k]))) k++
-        // A MEMORY.md notice is then taken alone, as before version 4.
-        if (k >= lines.length && SOUL_NOTICE.test(line)) return parts ? { end: start, parts } : null
-        if (k < lines.length) j = k
+        const file = SOUL_NOTICE.test(line) ? files?.soul : files?.memory
+        const exact = k < lines.length && (NOTE.test(lines[k]) || typeof file === 'string' && file.trim() && lines.slice(j, k).join('\n').trim() === file.trim())
+        if (!exact && SOUL_NOTICE.test(line)) return parts ? { end: start, parts } : null
+        if (exact) j = k
       }
     } else if ((LABEL.test(line) && attached || IDLE_LABEL.test(line) && parts) && BLOCK_OPEN.test(lines[start + 1] || '')) {
       j = blockEnd(lines, start + 1)
@@ -153,17 +157,19 @@ function routinePrompt(lines) {
   return false
 }
 
+// files: { soul, memory }, the current text of the bot's SOUL.md and
+// MEMORY.md when known; it lets a plain snapshot end at mail or a prompt.
 // Returns null when the text carries no envelope or the parse is unsure.
 // Otherwise { owner, ownerStart, mail, routine }: owner is the trimmed text
 // after the notes (possibly empty), ownerStart its UTF-16 offset, mail says
 // the turn is agent mail and routine says it is an Orca routine prompt
 // or a one-off scheduled run.
-export function splitEnvelope(text) {
+export function splitEnvelope(text, { files = null } = {}) {
   if (typeof text !== 'string' || !text) return null
   const lines = text.split('\n')
   const last = lines.findLast(l => l.trim())
   if (last && RUN_STAMP.test(last)) return { owner: '', ownerStart: text.length, mail: false, routine: true }
-  const prefix = envelopePrefix(lines)
+  const prefix = envelopePrefix(lines, files)
   if (!prefix) return null
   const rest = lines.slice(prefix.end)
   const routine = routinePrompt(rest)
@@ -189,12 +195,12 @@ export function generatedContext(text) {
 // text), or null when the text does not start with one of these forms or the
 // parse is unsure.
 const LEAKED = /^\[(?:Orca rules update(?:\]|: )|Your SOUL\.md was updated\b|Your MEMORY\.md [^\]\n]{0,80}\bIts current text follows\.\])/
-export function leakedEnvelope(text, from = 0) {
+export function leakedEnvelope(text, from = 0, files = null) {
   if (typeof text !== 'string') return null
   let start = Math.max(0, from)
   while (start < text.length && /\s/.test(text[start])) start++
   const tail = text.slice(start)
   if (!LEAKED.test(tail)) return null
-  const envelope = splitEnvelope(tail)
+  const envelope = splitEnvelope(tail, { files })
   return envelope ? { ...envelope, ownerStart: start + envelope.ownerStart } : null
 }

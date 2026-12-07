@@ -3,7 +3,7 @@
 // and unreferenced parts must be collected soon and on an idle bot.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { existsSync, mkdirSync, readdirSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readdirSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fakeWorld } from './helpers.mjs'
 import { maintainCoverage } from '../lib/coverage.mjs'
@@ -134,5 +134,100 @@ test('one part that cannot be removed does not stop the collection pass', () => 
   for (const path of [stuck, orphan]) utimesSync(path, old, old)
   collectCoverageParts(w.home, w.env, { force: true })
   assert.equal(existsSync(orphan), false)
-  assert.equal(existsSync(stuck), true)
+  // The directory may have been moved aside, but it could not be removed.
+  assert.ok(existsSync(stuck) || existsSync(join(partsDir(w), `.gc-${'0'.repeat(64)}.json`)))
+})
+
+const age = (w, minutes = 11) => {
+  const old = new Date(Date.now() - minutes * 60000)
+  for (const file of readdirSync(partsDir(w))) utimesSync(join(partsDir(w), file), old, old)
+}
+
+test('the collector never removes a part a head committed during its pass names', () => {
+  const w = fakeWorld()
+  updateState(w.home, s => ({ ...s, coverage: { sources: { one: 'first' }, transport: {} } }), w.env)
+  const first = readVersioned(w.home, w.env)
+  for (let i = 0; i < 5; i++) updateState(w.home, s => ({ ...s, coverage: { ...s.coverage, sources: { one: `next ${i}` } } }), w.env)
+  age(w)
+  // Between the collector's first scan and its removal, a writer commits a
+  // head that names parts the scan found unreferenced.
+  const collected = collectCoverageParts(w.home, w.env, { force: true, hooks: { afterAside: () => {
+    const top = readVersioned(w.home, w.env)
+    const next = String(top.version + 1).padStart(12, '0')
+    writeFileSync(join(w.home, 'mind/state', `${next}.json`), JSON.stringify({ id: 'late', baseId: top.id, state: { version: 3, coverageRef: first.coverageRoot } }))
+  } } })
+  assert.ok(collected > 0, 'the pass must collect something else')
+  assert.deepEqual(readState(w.home, w.env).coverage.sources, { one: 'first' })
+})
+
+test('a writer stalled past the grace restores its parts right after its commit', () => {
+  const w = fakeWorld()
+  updateState(w.home, s => ({ ...s, coverage: busyCoverage() }), w.env)
+  // The writer stalls between its last check and link(): its new parts age
+  // and a collector, which cannot see the uncommitted head, takes them.
+  updateState(w.home, s => ({ ...s, coverage: { ...s.coverage, jobs: { ...s.coverage.jobs, ideas: { offsets: { late: 1 } } } } }), w.env, {
+    beforeLink: () => { age(w); collectCoverageParts(w.home, w.env, { force: true }) },
+  })
+  assert.deepEqual(readState(w.home, w.env).coverage.jobs.ideas, { offsets: { late: 1 } })
+})
+
+test('a retry after a lost link reuses the parts the first try wrote', () => {
+  const w = fakeWorld()
+  updateState(w.home, s => ({ ...s, coverage: busyCoverage() }), w.env)
+  const before = listing(w)
+  let calls = 0
+  updateState(w.home, s => { calls++; return { ...s, coverage: { ...s.coverage, jobs: { ...s.coverage.jobs, ideas: { offsets: { reused: 3 } } } } } }, w.env, {
+    beforeLink: attempt => { if (attempt === 0) updateState(w.home, s => ({ ...s, paused: true }), w.env) },
+  })
+  assert.equal(calls, 2)
+  assert.equal(readState(w.home, w.env).paused, true)
+  // One ideas entry and one manifest, though both tries published.
+  assert.equal(added(w, before).length, 2)
+})
+
+test('a committed update is never reported failed or applied twice when its restore step fails', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, () => {
+  const w = fakeWorld()
+  updateState(w.home, s => ({ ...s, coverage: busyCoverage() }), w.env)
+  let calls = 0
+  let result
+  try {
+    result = updateState(w.home, s => { calls++; return { ...s, coverage: { ...s.coverage, jobs: { ...s.coverage.jobs, ideas: { offsets: { locked: 1 } } } } } }, w.env, {
+      beforeLink: () => {
+        // Take the writer's fresh parts and make the folder unwritable, so the
+        // restore after link() fails.
+        const fresh = readdirSync(partsDir(w)).filter(f => statSync(join(partsDir(w), f)).mtimeMs > Date.now() - 2000)
+        for (const f of fresh) writeFileSync(join(partsDir(w), f), '')
+        for (const f of fresh) unlinkSync(join(partsDir(w), f))
+        chmodSync(partsDir(w), 0o555)
+      },
+    })
+  } finally {
+    chmodSync(partsDir(w), 0o755)
+  }
+  assert.equal(calls, 1)
+  assert.deepEqual(result.coverage.jobs.ideas, { offsets: { locked: 1 } })
+})
+
+test('a reader that finds a child part collected under it reads the newer top', () => {
+  const w = fakeWorld()
+  updateState(w.home, s => ({ ...s, coverage: { sources: { one: 'first' }, transport: {} } }), w.env)
+  const first = readVersioned(w.home, w.env)
+  const readFile = fsOps.readFile
+  let moved = false
+  fsOps.readFile = (path, ...rest) => {
+    const text = readFile(path, ...rest)
+    if (!moved && String(path).endsWith(`${String(first.version).padStart(12, '0')}.json`)) {
+      moved = true
+      fsOps.readFile = readFile
+      updateState(w.home, s => ({ ...s, coverage: { ...s.coverage, sources: { one: 'second' } } }), w.env)
+      unlinkSync(join(partsDir(w), `${first.coverageParts.sources}.json`))
+    }
+    return text
+  }
+  try {
+    assert.deepEqual(readState(w.home, w.env).coverage.sources, { one: 'second' })
+  } finally {
+    fsOps.readFile = readFile
+  }
+  assert.equal(moved, true)
 })

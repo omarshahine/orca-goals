@@ -47,3 +47,14 @@ test('a new claim that cannot fit next to owner corrections is reported, not sil
   assert.deepEqual(result.omittedFresh, ['z-new'])
   assert.match(result.warning, /z-new did not fit/)
 })
+
+test('a claim this update changed survives even when its evidence is older than the lines it displaces', () => {
+  const { t, user } = setup()
+  const newer = ['b-two', 'c-three', 'd-four', 'e-five', 'f-six', 'g-seven'].map((id, i) => claim(id, `2026-11-2${i}`))
+  t.reflection_update({ target: 'user', claims: [claim('a-old', '2026-11-01'), ...newer], max_chars: 1000 })
+  assert.doesNotMatch(user(), /Fixture claim a-old\./, 'the oldest claim starts out trimmed')
+  // New evidence for the old claim, still dated before every shown line.
+  const result = t.reflection_update({ target: 'user', claims: [claim('a-old', '2026-11-02', { text: `Fixture claim a-old, revised. ${padding}`, source: '[chat:fixture-revised 2026-11-02]' })] })
+  assert.ok(result.delta.updated.includes('a-old') || result.delta.added.includes('a-old'))
+  assert.match(user(), /Fixture claim a-old, revised\./)
+})

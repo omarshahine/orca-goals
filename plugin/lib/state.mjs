@@ -17,7 +17,7 @@
 // check that N is unchanged means N+1 is a fresh number when link() succeeds.
 // A writer would have to stall for a week between that check and its link()
 // to reuse a number.
-import { closeSync, constants, lstatSync, openSync, readdirSync, renameSync, unlinkSync, writeSync } from 'node:fs'
+import { closeSync, constants, lstatSync, openSync, readdirSync, renameSync, unlinkSync, utimesSync, writeSync } from 'node:fs'
 import { createHash, randomBytes } from 'node:crypto'
 import { join } from 'node:path'
 import { ensureDirIn, parentIdentity, readJson, writeInHome } from './files.mjs'
@@ -149,7 +149,9 @@ export function readVersioned(home, env = process.env) {
       } catch (err) {
         // A reader that listed an older top can find its parts already
         // collected after newer writers moved on. Read the new top instead.
-        if (err.code === 'COVERAGE_GONE' && versions(home, env)[0] !== vs[0]) continue
+        // A writer that committed after a collector's last check rewrites its
+        // parts right after its link, so a short retry also covers that.
+        if (err.code === 'COVERAGE_GONE' && (versions(home, env)[0] !== vs[0] || attempt < 3)) continue
         throw err
       }
       loaded.coverage = hydrated.coverage
@@ -165,11 +167,21 @@ const sha = text => createHash('sha256').update(text).digest('hex')
 const partRel = ref => `mind/coverage/state/${ref}.json`
 const isRef = ref => typeof ref === 'string' && /^[a-f0-9]{64}$/.test(ref)
 
-// One coverage part, checked against its content address.
+// The collector moves a candidate part aside under this name before it
+// decides; readers and writers still find it there.
+const quarantineRel = ref => `mind/coverage/state/.gc-${ref}.json`
+const ABSENT = Object.freeze({ absent: true })
+function readStored(home, ref, env) {
+  const value = readJson(resolveWritable(home, partRel(ref), env), ABSENT)
+  return value !== ABSENT ? value : readJson(resolveWritable(home, quarantineRel(ref), env), ABSENT)
+}
+
+// One coverage part, checked against its content address. A missing part
+// raises COVERAGE_GONE, so a reader on an older top retries from the new one.
 function readPart(home, ref, env) {
   if (!isRef(ref)) throw new Error('invalid coverage part reference')
-  const value = readJson(resolveWritable(home, partRel(ref), env), undefined)
-  if (value === undefined) throw gone('coverage part missing or corrupt')
+  const value = readStored(home, ref, env)
+  if (value === ABSENT) throw gone('coverage part missing or corrupt')
   if (sha(JSON.stringify(value)) !== ref) throw new Error('coverage part missing or corrupt')
   return value
 }
@@ -179,8 +191,8 @@ function readPart(home, ref, env) {
 // in order, so a receipt for one job rewrites only that job's part.
 function loadCoverage(home, root, env) {
   if (!isRef(root)) throw new Error('invalid coverage reference')
-  const manifest = readJson(resolveWritable(home, partRel(root), env), null)
-  if (!manifest) throw gone('coverage snapshot missing or corrupt')
+  const manifest = readStored(home, root, env)
+  if (manifest === ABSENT || !manifest) throw gone('coverage snapshot missing or corrupt')
   if (sha(JSON.stringify(manifest)) !== root) throw new Error('coverage snapshot missing or corrupt')
   if (![1, 2, 3].includes(manifest.format) || !manifest.parts) return { coverage: manifest, parts: null, entries: null }
   const coverage = {}
@@ -211,7 +223,7 @@ function loadCoverage(home, root, env) {
 // Every part a manifest names, the manifest included.
 function manifestRefs(home, root, env, into) {
   into.add(root)
-  const manifest = readJson(join(resolveWritable(home, 'mind/coverage/state', env), `${root}.json`), null)
+  const manifest = readStored(home, root, env)
   if (![1, 2, 3].includes(manifest?.format)) return
   for (const part of Object.values(manifest.parts || {})) into.add(part)
   for (const list of Object.values(manifest.entries || {})) if (Array.isArray(list)) for (const pair of list) if (Array.isArray(pair)) into.add(pair[1])
@@ -248,11 +260,12 @@ const plainObject = value => value !== null && typeof value === 'object' && !Arr
 // exact text). True if this call created v. published maps part JSON to the
 // ref this update already wrote, so a writer that loses a race and retries
 // reuses its own fresh parts instead of writing them again.
-function commit(home, v, base, body, env, published = new Map()) {
+function commit(home, v, base, body, env, published = new Map(), hooks = {}) {
   // A writer that already lost writes nothing: someone moved on.
   if (versions(home, env)[0] >= v) return false
   // Serialize first, so a bad state never leaves a temp file behind.
   const own = []
+  const reused = []
   if (body.state.coverage) {
     const publish = (value, wrap = true) => {
       const key = wrap ? JSON.stringify(value) : null
@@ -277,10 +290,14 @@ function commit(home, v, base, body, env, published = new Map()) {
       if (SPLIT.has(key) && plainObject(value)) {
         entries[key] = Object.entries(value).filter(([, item]) => item !== undefined).map(([id, item]) => {
           const ref = base.coverageEntries?.[key]?.[id]
-          return [id, ref && plainObject(before) && same(item, before[id]) ? ref : publish(item)]
+          if (ref && plainObject(before) && same(item, before[id])) { reused.push(ref); return [id, ref] }
+          return [id, publish(item)]
         })
+      } else if (base.coverageParts?.[key] && same(value, before)) {
+        reused.push(base.coverageParts[key])
+        parts[key] = base.coverageParts[key]
       } else {
-        parts[key] = base.coverageParts?.[key] && same(value, before) ? base.coverageParts[key] : publish(value)
+        parts[key] = publish(value)
       }
     }
     const ref = publish({ format: 3, parts, entries }, false)
@@ -307,13 +324,14 @@ function commit(home, v, base, body, env, published = new Map()) {
     if (parentIdentity(home, rel, env) !== identity) throw new Error('mind/state changed during the write')
     // Parts reused from this update's earlier tries, or a writer stalled past
     // the GC grace, may have been collected: rewrite them (same bytes, same
-    // address) just before the commit and again right after it.
-    heal(home, own, env)
+    // address) and touch every part the new version names, just before the
+    // commit. updateState does it again right after the commit.
+    freshen(home, own, reused, env)
+    if (hooks.beforeLink) hooks.beforeLink()
     // A failed link() created nothing, so retrying a transient failure can
     // never commit twice.
     retryTransient(() => fsOps.link(tmp, join(dir, fileName(v))))
-    heal(home, own, env)
-    return true
+    return { own, reused }
   } catch (err) {
     if (err.code === 'EEXIST') return false
     // Still held by another process after the retries: nothing was
@@ -328,12 +346,22 @@ function commit(home, v, base, body, env, published = new Map()) {
   }
 }
 
-// Rewrite any of this writer's parts that are gone. Content addressing means
-// the rewrite is byte-identical. Parts reused from the base are not this
-// writer's to restore; the base's own commit protects them.
-function heal(home, parts, env) {
-  for (const { ref, json } of parts) {
-    try { lstatSync(resolveWritable(home, partRel(ref), env)) } catch { writeInHome(home, partRel(ref), json, env) }
+// Make every part a version names present and fresh. This writer's own parts
+// are rewritten when gone (content addressing makes that byte-identical);
+// a part reused from the base that the collector moved aside is moved back.
+// Touching keeps a fresh mtime on all of them, so a collector's later age
+// check skips them.
+function freshen(home, own, reused, env) {
+  const now = new Date()
+  for (const { ref, json } of own) {
+    const path = resolveWritable(home, partRel(ref), env)
+    try { utimesSync(path, now, now) } catch { writeInHome(home, partRel(ref), json, env) }
+  }
+  for (const ref of reused) {
+    const path = resolveWritable(home, partRel(ref), env)
+    try { utimesSync(path, now, now) } catch {
+      try { renameSync(resolveWritable(home, quarantineRel(ref), env), path) } catch {}
+    }
   }
 }
 
@@ -410,7 +438,7 @@ function prune(home, newest, env) {
 // A reader that held an older manifest retries from the newer top.
 const GC_EVERY_MS = 60000
 const lastCollected = new Map()
-export function collectCoverageParts(home, env = process.env, { force = false, now = Date.now() } = {}) {
+export function collectCoverageParts(home, env = process.env, { force = false, now = Date.now(), hooks = {} } = {}) {
   let sideDir
   try { sideDir = resolveWritable(home, 'mind/coverage/state', env) } catch { return 0 }
   if (!force && now - (lastCollected.get(sideDir) ?? -Infinity) < GC_EVERY_MS) return 0
@@ -418,29 +446,55 @@ export function collectCoverageParts(home, env = process.env, { force = false, n
   const grace = env.ORCA_GOALS_COVERAGE_GRACE_MS !== undefined ? Number(env.ORCA_GOALS_COVERAGE_GRACE_MS) : 10 * 60000
   let files
   try { files = readdirSync(sideDir) } catch { return 0 }
+  const before = liveRefs(home, env)
+  if (!before) return 0
+  // 1. Move aside every aged part no committed head names. Parts left aside
+  //    by an interrupted pass are decided again below.
+  const aside = new Set()
+  for (const file of files) {
+    const left = /^\.gc-([a-f0-9]{64})\.json$/.exec(file)
+    if (left) { aside.add(left[1]); continue }
+    if (!/^[a-f0-9]{64}\.json$/.test(file)) continue
+    const ref = file.slice(0, -5)
+    if (before.has(ref) || mtimeAge(join(sideDir, file)) < grace) continue
+    try { renameSync(resolveWritable(home, partRel(ref), env), resolveWritable(home, quarantineRel(ref), env)); aside.add(ref) } catch {}
+  }
+  if (hooks.afterAside) hooks.afterAside()
+  // 2. Decide by reachability from the heads as they are now, after the move.
+  //    A writer that committed meanwhile names its parts in a head read here,
+  //    or, if it commits later still, rewrites or moves them back itself.
+  const after = liveRefs(home, env)
+  let removed = 0
+  for (const ref of aside) {
+    // One file that cannot go now (held open, already gone) never ends the pass.
+    try {
+      const held = resolveWritable(home, quarantineRel(ref), env)
+      if (!after || after.has(ref)) {
+        try { lstatSync(resolveWritable(home, partRel(ref), env)); unlinkSync(held) } catch { renameSync(held, resolveWritable(home, partRel(ref), env)) }
+      } else {
+        unlinkSync(held)
+        removed++
+      }
+    } catch {}
+  }
+  return removed
+}
+
+// Every part any committed head names: the intact versions and the newest
+// readable state. null when the heads cannot be read right now.
+function liveRefs(home, env) {
   const refs = new Set()
   try {
     for (const v of versions(home, env)) {
       const root = parse(readForPrune(home, v, env))?.state?.coverageRef
       if (root) manifestRefs(home, root, env, refs)
     }
-    // The listing can have been tombstoned by concurrent writers. Protect a
-    // hydrated current snapshot too.
     const latest = readVersioned(home, env)
     if (latest.coverageRoot) manifestRefs(home, latest.coverageRoot, env, refs)
   } catch {
-    return 0
+    return null
   }
-  let removed = 0
-  for (const file of files) {
-    if (!/^[a-f0-9]{64}\.json$/.test(file) || refs.has(file.slice(0, -5)) || mtimeAge(join(sideDir, file)) < grace) continue
-    // One file that cannot go now (held open, already gone) never ends the pass.
-    try {
-      unlinkSync(resolveWritable(home, `mind/coverage/state/${file}`, env))
-      removed++
-    } catch {}
-  }
-  return removed
+  return refs
 }
 
 // fn gets a copy of the current state and returns the next one. It runs again
@@ -459,7 +513,13 @@ export function updateState(home, fn, env = process.env, hooks = {}) {
     if (base.version > 0 && base.topText && JSON.stringify(next) === JSON.stringify(base.state)) return next
     if (hooks.beforeCommit) hooks.beforeCommit(attempt)
     const id = randomBytes(8).toString('hex')
-    if (!commit(home, base.version + 1, base, { id, baseId: base.id, state: next }, env, published)) continue
+    const committed = commit(home, base.version + 1, base, { id, baseId: base.id, state: next }, env, published, { beforeLink: hooks.beforeLink && (() => hooks.beforeLink(attempt)) })
+    if (!committed) continue
+    // The commit is final from here on: nothing below may report it failed
+    // or run fn again. Restore any part a collector took meanwhile.
+    try {
+      if (committed !== true) freshen(home, committed.own, committed.reused, env)
+    } catch {}
     if (hooks.afterCommit) hooks.afterCommit(attempt)
     // The commit is final. Pruning is upkeep: an error there must never make
     // the caller think the update failed and apply it again.

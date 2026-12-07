@@ -36,7 +36,7 @@ export function classifyMessage(message, session) {
   // is still the owner.
   if (message.role !== 'user' && NO_REPLY_END.test(text)) return label('automation-prompt')
   if (generatedContext(text) || message.role === 'user' && /^\[Request interrupted by user(?: for tool use)?\]$/.test(text)) return label('system-context')
-  const envelope = message.role === 'user' ? splitEnvelope(raw) : null
+  const envelope = message.role === 'user' ? splitEnvelope(raw, { files: session.envelopeFiles }) : null
   if (envelope) {
     if (envelope.routine) return { provenance: 'automation-prompt', text: message.text, quiet: true }
     if (!envelope.owner) return label(envelope.mail ? 'agent-mail' : 'system-context')
@@ -206,12 +206,14 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
   const bodies = new Map()
   const gaps = {}
   const completed = new Set()
+  let files
+  const envelopeFiles = () => (files ??= botFiles(home))
   for (const session of sessions) {
     if (session.limited) gaps[session.id] = { chat: session.id, reference: session.reference || `chat:${session.id}`, onlyJob: session.onlyJob || null, at: session.lastActivityAt || session.archiveTime, observedAt: now, reason: session.gapReason || 'Orca reported that this history read was truncated.' }
     else completed.add(session.id)
     const firstHuman = session.messages.findIndex((m, i) => ((m.order ?? i) > 0 || Boolean(session.automationPrompt)) && m.role === 'user' && provenance(m, session) === 'human-request')
     const occurrences = new Map()
-    const labels = sessionLabels(session)
+    const labels = sessionLabels({ ...session, envelopeFiles: envelopeFiles() })
     for (const [order, message] of session.messages.entries()) {
       // Tool-return metadata belongs only in the bounded work ledger. It
       // must never spend the shared source budget or evict unread owner input.
@@ -350,6 +352,8 @@ export function scrubCoverage(home, values = [], env = process.env, { hashes: re
     const allHashes = currentPrivacy.rules
     const sources = { ...coverage.sources }
     const staleIds = new Set()
+    const leakedQuiet = new Set()
+    let files
     const quietUsers = new Set()
     for (const [id, metadata] of Object.entries(sources)) {
       let verified
@@ -370,7 +374,7 @@ export function scrubCoverage(home, values = [], env = process.env, { hashes: re
       // did not know (Orca's rules update, a SOUL.md or MEMORY.md snapshot)
       // is parsed again from its own start, with only the exact shapes taken.
       const leaked = stale && !envelopeStale && (metadata.classifierVersion ?? 0) < 4 && metadata.role === 'user' && metadata.provenance === 'human-request' && !metadata.provenanceExplicit
-        ? leakedEnvelope(original, metadata.blankPrefix || 0) : null
+        ? leakedEnvelope(original, metadata.blankPrefix || 0, files ??= botFiles(home)) : null
       const reclassify = stale && (envelopeStale || metadata.role === 'user' && metadata.provenance !== 'human-request')
       const noReply = stale && !envelopeStale && !metadata.provenanceExplicit && metadata.role !== 'user' && ['bot-response', 'context-reply'].includes(metadata.provenance) && NO_REPLY_END.test(original.trim())
       const classified = leaked
@@ -380,13 +384,16 @@ export function scrubCoverage(home, values = [], env = process.env, { hashes: re
         : noReply ? { provenance: 'automation-prompt', quiet: false }
         : { provenance: provenance({ role: metadata.role, text: original, provenance: metadata.provenance }, {}), quiet: false }
       if (stale && envelopeStale) staleIds.add(id)
+      // A relabeled turn is replayed so the bot replies to it become context.
+      if (leaked) staleIds.add(id)
+      if (leaked && !leaked.owner) leakedQuiet.add(id)
       // Where the envelope was blanked, so only that span is collapsed for
       // reading. A version 2 upgrade blanked it as a leading run of spaces;
       // records written since are stored without it.
       const ownEnvelope = envelopeStale && metadata.role === 'user' ? splitEnvelope(original) : null
       const blankPrefix = ownEnvelope?.owner ? ownEnvelope.ownerStart
         : leaked?.owner ? leaked.ownerStart
-        : stale && !envelopeStale && metadata.role === 'user' ? leadingBlank(original)
+        : stale && !envelopeStale && (metadata.classifierVersion ?? 0) < 3 && metadata.role === 'user' ? leadingBlank(original)
         : metadata.blankPrefix || 0
       if (metadata.role === 'user' && (classified.quiet || ['system-context', 'agent-mail'].includes(classified.provenance))) quietUsers.add(id)
       // An owner record cached with Orca's envelope keeps its length and
@@ -419,8 +426,15 @@ export function scrubCoverage(home, values = [], env = process.env, { hashes: re
       for (const list of chats.values()) {
         if (!list.some(source => staleIds.has(source.id))) continue
         const track = turnTracker()
+        let replayed = false
         for (const source of list.sort((a, b) => a.at - b.at || a.order - b.order || a.id.localeCompare(b.id))) {
-          const message = { role: source.role, ...(source.provenanceExplicit || !staleIds.has(source.id) ? { provenance: source.provenance } : {}) }
+          // Orca puts a rules update or file snapshot at the start of a new
+          // turn, so the turn before it has ended; the bot's plain replies
+          // after it are relabeled like replies to any other quiet turn.
+          if (leakedQuiet.has(source.id)) { track.turn.owner = false; replayed = true }
+          else if (source.role === 'user' && !staleIds.has(source.id)) replayed = false
+          const reply = replayed && source.role === 'assistant' && !source.provenanceExplicit && source.provenance === 'bot-response'
+          const message = { role: source.role, ...(source.provenanceExplicit || !(staleIds.has(source.id) || reply) ? { provenance: source.provenance } : {}) }
           const label = track(message, { provenance: source.provenance, quiet: quietUsers.has(source.id) })
           if (label !== source.provenance) sources[source.id] = { ...sources[source.id], provenance: label }
         }
@@ -485,6 +499,12 @@ export function activeCoverageGaps(state, job, now = Date.now()) {
 // as blankPrefix; it reads as one space and costs one character against the
 // chunk, batch and session budgets. A range never ends inside it. Any other
 // whitespace, such as code indentation, is read and counted as written.
+// The bot's own SOUL.md and MEMORY.md as they are now, for the envelope
+// parser's exact snapshot check.
+function botFiles(home) {
+  return { soul: readText(join(home, 'SOUL.md'), null), memory: readText(join(home, 'MEMORY.md'), null) }
+}
+
 export function leadingBlank(text) {
   let n = 0
   while (n < text.length && text[n] === ' ') n++
