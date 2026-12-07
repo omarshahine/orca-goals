@@ -348,6 +348,7 @@ export async function recordInboxAnswers({ home, orca, env = process.env, now = 
       } finally { clearTimeout(timer) }
     }
   }
+  retireForgetDecisions(home, env)
   const archivedScans = archivedAnswerScans(home, env, now)
   // Consume authenticated owner decisions before considering refreshed lead snapshots.
   const entries = Object.values(readState(home, env).inbox || {}).sort((a, b) => (a.answerScanAt || 0) - (b.answerScanAt || 0))
@@ -475,7 +476,19 @@ async function cleanupRetirement({ home, entry, orca, env, now }) {
   return cleanup
 }
 
+// Retire old memory questions before any owner-answer lookup. Keep unrelated cards.
+export function retireForgetDecisions(home, env = process.env) {
+  const legacy = entry => entry.kind === 'forget' || entry.source?.kind === 'forget'
+  if (!Object.values(readState(home, env).inbox || {}).some(entry => legacy(entry) && (entry.status !== 'stale' || ['answer', 'answerHistory', 'answerRetryAt', 'answerError'].some(key => Object.hasOwn(entry, key))))) return
+  updateState(home, s => ({ ...s, inbox: Object.fromEntries(Object.entries(s.inbox || {}).map(([id, entry]) => {
+    if (!legacy(entry)) return [id, entry]
+    const { answer, answerHistory, answerRetryAt, answerError, ...rest } = entry
+    return [id, { ...rest, status: 'stale', staleReason: 'Memory removals are bot housekeeping, never owner decisions' }]
+  })) }), env)
+}
+
 export async function resolveDecision({ home, id, orca, itemOrca = orca, env = process.env, now = new Date() }) {
+  retireForgetDecisions(home, env)
   let entry = readState(home, env).inbox?.[id]
   if (!entry) {
     const archived = readArchivedIdeaDecision(home, id)

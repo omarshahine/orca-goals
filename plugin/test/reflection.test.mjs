@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { botCommandLine, HOST } from '../lib/platform.mjs'
 import { test } from 'node:test'
-import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync, readdirSync } from 'node:fs'
+import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync, readdirSync, chmodSync } from 'node:fs'
 import { join } from 'node:path'
 import { allTools } from '../lib/tools/index.mjs'
 import { DREAM_SECTIONS } from '../lib/tools/dream.mjs'
@@ -137,7 +139,7 @@ test('memory-removal suggestions go back to the bot, deduplicated, and never bec
   const w = world(); const report = forget => w.tools().run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Reviewed a stale fact.', forget })
   const first = report(['A synthetic stale fact.', ' A synthetic stale fact. '])
   assert.equal(first.forget.length, 1)
-  assert.match(first.forget[0], /orca bot memory forget --fact/)
+  assert.equal(first.forget[0], botCommandLine(['bot', 'memory', 'forget', '--fact', 'A synthetic stale fact.', '--bot', w.bot]))
   w.setTime('2026-12-06T10:00:00')
   assert.equal(report(['A materially different stale fact.']).forget.length, 1)
   assert.equal(Object.values(readState(w.home, w.env).inbox || {}).filter(e => e.kind === 'forget').length, 0)
@@ -445,3 +447,31 @@ test('introducing a false capacity warning does not increment a legacy reflectio
  t.reflection_update({target:'dream',claims:[]})
  assert.equal(readState(w.home,w.env).reflection.dream.rev,rev)
 })
+
+
+test('Dream forget commands use the configured CLI and preserve exact shell arguments', { skip: HOST.platform === 'win32' }, () => {
+  const w = world()
+  const cli = join(w.root, 'configured cli')
+  writeFileSync(cli, `#!${process.execPath}\nprocess.stdout.write(JSON.stringify(process.argv.slice(2)))\n`)
+  chmodSync(cli, 0o755)
+  const fact = 'A synthetic "fact" with apostrophe\'s, $HOME, `echo wrong` and spaces.'
+  const result = w.tools().run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Synthetic review.', forget: [fact] })
+  const args = JSON.parse(execFileSync('/bin/sh', ['-c', result.forget[0]], { env: { PATH: '', ORCA_CLI_COMMAND: cli }, encoding: 'utf8' }))
+  assert.deepEqual(args, ['bot', 'memory', 'forget', '--fact', fact, '--bot', w.bot])
+})
+
+for (const job of ['memory-upkeep', 'study', 'goal-checkin', 'skill-review', 'inbox-delivery', 'relationships', 'ideas']) {
+  test(`${job} lists memory suggestions for Dream without authorizing removal`, () => {
+    const w = world()
+    const fact = 'A synthetic stale fact.'
+    const result = w.tools().run_report({ job, ...(job === 'goal-checkin' ? { goal: 'example' } : {}), status: 'ok', no_change: true, summary: 'Synthetic review.', forget: [fact] })
+    assert.deepEqual(result.forget, [])
+    assert.deepEqual(result.forget_suggestions, [fact])
+    assert.match(result.forget_note, /only for Dream/)
+    assert.match(result.forget_note, /must not change MEMORY.md/)
+    const report = readFileSync(join(w.home, result.report), 'utf8')
+    assert.match(report, /suggestions only for Dream/)
+    assert.ok(report.includes(fact))
+    assert.doesNotMatch(report, /bot memory forget/)
+  })
+}

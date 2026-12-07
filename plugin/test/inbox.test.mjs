@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { enqueueDecision, prepareDelivery, deliverInbox, enqueueLead, resolveDecision, pendingDecisions, deliveryDue } from '../lib/inbox.mjs'
+import { enqueueDecision, prepareDelivery, deliverInbox, enqueueLead, resolveDecision, pendingDecisions, deliveryDue, recordInboxAnswers } from '../lib/inbox.mjs'
 import { readState, updateState } from '../lib/state.mjs'
 import { fakeWorld, fakeOrca, fakeSession } from './helpers.mjs'
 import { allTools } from '../lib/tools/index.mjs'
@@ -435,4 +435,43 @@ test('failed set with a changed item version recovers on a later day without a p
   assert.equal((await deliverInbox({ ...w, now: next })).status, 'delivered')
   assert.equal((await deliverInbox({ ...w, now: new Date('2026-12-06T08:05:00') })).status, 'hold')
   assert.equal(Object.values(w.orca.state.items).flat().filter(e => e.data.ask).length, 1)
+})
+
+
+for (const answered of [false, true]) {
+  test(`delivered legacy forget cards retire before reading answers (answered: ${answered})`, async () => {
+    const w = world()
+    const repair = enqueueDecision(w.home, { kind: 'repair', subject: 'Example', body: 'Review example.' }, w.env, early)
+    const posted = await deliverInbox({ ...w, now: morning })
+    const legacy = { ...readState(w.home, w.env).inbox[repair.id], id: 'legacyforget', kind: 'forget', source: { kind: 'forget', fact: 'Synthetic stale fact.' }, answerRetryAt: morning.getTime() + 86400000 }
+    if (answered) {
+      const answer = w.orca.comment(posted.item, 'Review', { at: '2026-12-04T08:06:00' })
+      answer.data.answers = posted.askEvent
+      legacy.answer = { answer: 'Review', event: answer.id }
+    }
+    updateState(w.home, s => ({ ...s, inbox: { ...s.inbox, [legacy.id]: legacy } }), w.env)
+    const calls = w.orca.calls.length
+    assert.deepEqual(await resolveDecision({ ...w, id: legacy.id, now: morning }), { id: legacy.id, status: 'stale' })
+    assert.equal(w.orca.calls.length, calls)
+    const saved = readState(w.home, w.env).inbox[legacy.id]
+    assert.equal(saved.answer, undefined)
+    assert.equal(saved.answerRetryAt, undefined)
+    assert.equal(readState(w.home, w.env).inbox[repair.id].status, 'delivered')
+    assert.equal((await resolveDecision({ ...w, id: repair.id, now: morning })).status, answered ? 'confirmed' : 'awaiting-owner')
+  })
+}
+
+
+test('legacy forget cards with delayed retries retire during scans and stay out of decision_list', async () => {
+  const w = world()
+  const legacy = { id: 'legacyforget', kind: 'forget', source: { kind: 'forget', fact: 'Synthetic stale fact.' }, status: 'delivered', item: 7, askEvent: 'old-ask', answerRetryAt: morning.getTime() + 86400000 }
+  updateState(w.home, s => ({ ...s, inbox: { [legacy.id]: legacy } }), w.env)
+  const calls = w.orca.calls.length
+  await recordInboxAnswers({ ...w, now: morning, budgetMs: 0 })
+  assert.equal(readState(w.home, w.env).inbox[legacy.id].status, 'stale')
+  assert.equal(w.orca.calls.length, calls)
+  updateState(w.home, s => ({ ...s, inbox: { [legacy.id]: legacy } }), w.env)
+  const list = allTools({ ...w, clock: () => morning }).find(t => t.name === 'decision_list').handler({})
+  assert.deepEqual(list.decisions, [])
+  assert.equal(readState(w.home, w.env).inbox[legacy.id].status, 'stale')
 })

@@ -5,7 +5,7 @@ import { validationError } from '../validation.mjs'
 import { createHash } from 'node:crypto'
 import { readText, writeInHome } from '../files.mjs'
 import { resolveWritable } from '../guard.mjs'
-import { displayCommand } from '../platform.mjs'
+import { botCommandLine } from '../platform.mjs'
 import { localDate } from '../paths.mjs'
 import { REFLECTION_FRAMING, normalizeUserFraming, ownerReflectionLines, writeReflection } from '../reflection.mjs'
 import { reportBase, saveDayReport, pruneUpkeepReports } from '../reports.mjs'
@@ -143,7 +143,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
         summary: { type: 'string' },
         coverage_batch: { type: 'string', description: 'Batch id from digest_read after all selected chunks have consumed receipts.' },
         no_change: { type: 'boolean', description: 'Explicitly confirm required artifacts need no update after reviewing the evidence.' },
-        forget: { type: 'array', items: { type: 'string' }, description: 'exact MEMORY.md fact text that looks stale or wrong; returned as forget commands for you to run or drop, never an owner question' },
+        forget: { type: 'array', items: { type: 'string' }, description: 'exact MEMORY.md fact text that looks stale or wrong; Dream receives forget commands to run or drop; other jobs list suggestions for Dream only, never an owner question' },
         message: { type: 'object', properties: { goal: { type: ['string', 'null'], description: 'Goal for a newly created suggestion. Existing global cards remain references without changing their ownership or delivery.' }, kind: { type: 'string', enum: MESSAGE_KINDS }, subject: { type: 'string' }, body: { type: 'string' }, lead_id: { type: 'string' } } },
       },
       required: ['job', 'status', 'summary'],
@@ -213,10 +213,9 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
         else effects.push(id)
       }
       // Memory-removal suggestions are the bot's own housekeeping, never an
-      // owner decision: they stay in the report and the reply for the bot to
-      // apply or drop itself.
+      // owner decision. Only Dream may act; other jobs leave suggestions for it.
       seedLeadInbox(home, env, now)
-      const forgets = forget.map(f => displayCommand(['bot', 'memory', 'forget', '--fact', f, '--bot', bot]))
+      const forgets = job === 'dream' ? forget.map(f => botCommandLine(['bot', 'memory', 'forget', '--fact', f, '--bot', bot])) : []
       let suggestionEntry = null
       if (message) {
         if (!MESSAGE_KINDS.includes(message.kind)) throw validationError(`message.kind must be one of ${MESSAGE_KINDS.join(', ')}`)
@@ -254,14 +253,14 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       if (coverage_batch) lines.push(status === 'ok' ? '## Processed source coverage' : `## Not processed: report ${status}`, '', `Batch: ${coverage_batch}`, '')
       const expiry = state.coverage?.batches?.[coverage_batch]?.gaps?.find(g => g.reference === 'coverage:retention')
       if (expiry && !state.coverage?.retention?.reported?.includes(job)) lines.push('## Unavailable source history', '', expiry.reason, '')
-      if (forgets.length) lines.push(`## Suggested MEMORY.md removals (${bot} applies or drops these itself; the owner is not asked)`, '', ...forgets.map((f) => `- \`${f}\``), '')
+      if (forget.length) lines.push(job === 'dream' ? '## Suggested MEMORY.md removals (Dream applies or drops these itself; the owner is not asked)' : '## Suggested MEMORY.md removals (suggestions only for Dream to review; this job must not change MEMORY.md)', '', ...(job === 'dream' ? forgets.map(f => `- \`${f}\``) : forget.map(f => `- ${f}`)), '')
       if (message && (decision === 'hold' || muted)) lines.push(muted ? '## Muted message (pending; delivery resumes on unmute)' : '## Held message', '', `${message.subject}: ${message.body}`, '')
       const base = reportBase(d, job, job === 'goal-checkin' ? goal : null)
       // One report per job per day (saveDayReport): each run's section goes on
       // top of the day's newest generated report, and this run's later
       // rewrites replace only its own section.
       const manual = reportFacts?.automationRun && reportFacts.metrics?.force === true
-      const silent = !manual && job === 'memory-upkeep' && status === 'ok' && no_change && (!verified || verified === 'no_change') && !message && !forgets.length
+      const silent = !manual && job === 'memory-upkeep' && status === 'ok' && no_change && (!verified || verified === 'no_change') && !message && !forget.length
       let saved = null
       const saveReport = text => {
         if (silent) return
@@ -382,7 +381,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       if (coverage_batch) for (const id of effects) session.reportEffects.add(id)
       session.toolErrors = 0
       session.toolRetries = 0
-      return { report: saved?.rel ?? null, status: outcome, ...(retention.warning ? { health_note: retention.warning } : {}), ...(reportWarning ? { report_warning: reportWarning } : {}), message: decision, ...(suggestionWarnings.length ? { suggestion_warnings: suggestionWarnings } : {}), ...(muted ? { delivery_muted: true } : {}), ...(send ? { ...send, deliveryToken: reservation.token } : {}), forget: forgets, ...(forgets.length ? { forget_note: 'These are for you, not the owner. Recheck each line against MEMORY.md and your evidence; run the command once if the line is clearly stale or wrong, otherwise drop it. Never ask the owner about memory changes.' } : {}) }
+      return { report: saved?.rel ?? null, status: outcome, ...(retention.warning ? { health_note: retention.warning } : {}), ...(reportWarning ? { report_warning: reportWarning } : {}), message: decision, ...(suggestionWarnings.length ? { suggestion_warnings: suggestionWarnings } : {}), ...(muted ? { delivery_muted: true } : {}), ...(send ? { ...send, deliveryToken: reservation.token } : {}), forget: forgets, ...(job !== 'dream' && forget.length ? { forget_suggestions: forget, forget_note: 'Suggestions only for Dream to review and act on. This job must not change MEMORY.md or ask the owner about memory changes.' } : {}), ...(forgets.length ? { forget_note: 'These are for you, not the owner. Recheck each line against MEMORY.md and your evidence; run the command once if the line is clearly stale or wrong, otherwise drop it. Never ask the owner about memory changes.' } : {}) }
     },
   }
 
