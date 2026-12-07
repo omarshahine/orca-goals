@@ -44,6 +44,6 @@
       <circle cx="152" cy="647" r="9" fill="#ffd27a"/><text x="182" y="660">Goals with check-ins you approve</text>
       <circle cx="152" cy="717" r="9" fill="#ffd27a"/><text x="182" y="730">Cited memory and people pages</text>
     </g>
-    <text x="140" y="880" font-size="32" fill="#ffd27a">Plain files in each bot's home. No tracking. Nothing applied without your OK.</text>
+    <text x="140" y="880" font-size="32" fill="#ffd27a">Local plain files. No tracking. Goals and actions wait for your OK.</text>
   </g>
 </svg>

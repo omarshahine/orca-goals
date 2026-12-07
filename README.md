@@ -32,9 +32,10 @@ Your Orca bots forget what happened between chats. orca-goals gives them a backg
 ## Privacy and safety
 
 - **What runs:** a trusted worker on your host (the source is all in this repository, unminified), plus scheduled jobs that use each bot's own agent, model and tools. A cheap local precheck skips a job when there is nothing new, without starting a model session.
-- **Where data stays:** everything it writes is a plain file in the bot's home that you can read, edit or delete. The bot's agent provider sees what a job reads, exactly as it does in chat.
+- **Where data lives:** in local plain files you can read, edit or delete. Generated pages and state go in each bot's home (`USER.md`, `dreams/`, `goals/`, `proposals/`, `mind/`). One shared owner profile, `~/.orca-goals/USER-CORE.md`, is created once at enrollment and after that only you edit it. The bot's agent provider sees what a job reads, exactly as it does in chat.
 - **No tracking:** no analytics, telemetry or data collection. The plugin's only network call of its own is to the GitHub API, for issue comments and labels you approved for a goal.
-- **You stay in charge:** goals, corrections, connected sources and outward actions each need your approval on an item. It never writes `SOUL.md`, `MEMORY.md`, `skills/` or identity files. Connected sources are off by default and read-only.
+- **What runs without asking:** scheduled jobs write their own files: memory and people pages, Ideas, the `USER.md` portrait and Dream, goal research and skill proposals. One change reaches Orca's own memory: when a `MEMORY.md` line looks stale, Dream rechecks it and removes it with `orca bot memory forget`, without asking you.
+- **What needs your OK:** goal setup, pause, stop, completion and retirement; outward actions; connected-source scopes; job switches; and corrections to memory and people pages. Each is an approval on an Orca item. It never edits `SOUL.md`, `skills/` or identity files, and never installs a proposed skill. Connected sources are off by default and read-only.
 - **Free and open source:** MIT licensed, with no paid features. orca-goals is a community plugin. It is not made or endorsed by the makers of Orca.
 
 Details: [Privacy and files](#privacy-and-files), [Approvals](#approvals), [Uninstall](#uninstall).
