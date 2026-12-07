@@ -505,14 +505,37 @@ test('queued suggestions reach a quiet Dream and acknowledge only its received s
   assert.equal(Object.values(readState(w.home, w.env).inbox || {}).filter(e => e.kind === 'forget').length, 0)
 })
 
-test('suggestion queue refuses overflow without silently dropping pending facts', () => {
-  const w = world()
-  const queued = Array.from({ length: 128 }, (_, i) => `Synthetic fact ${i}.`)
-  const args = { job: 'study', status: 'ok', no_change: true, summary: 'Synthetic review.' }
-  w.tools().run_report({ ...args, forget: queued })
-  assert.throws(() => w.tools().run_report({ ...args, forget: ['Overflow synthetic fact.'] }), /queue is full/)
-  assert.deepEqual(readState(w.home, w.env).forgetSuggestions, queued)
-})
+for (const mode of ['full', 'oversized']) {
+  test(`${mode} suggestions do not block report progress and record warnings`, () => {
+    const w = world()
+    const queued = Array.from({ length: mode === 'full' ? 128 : 0 }, (_, i) => `Synthetic fact ${i}.`)
+    updateState(w.home, s => ({ ...s, forgetSuggestions: queued, pendingActivity: { ...s.pendingActivity, study: 1234 } }), w.env)
+    const dropped = mode === 'full' ? 'Overflow synthetic fact.' : 'x'.repeat(4001)
+    const valid = mode === 'full' ? queued[0] : 'Valid synthetic fact.'
+    archiveSources(w.home, [{ id: 'suggestion-fixture', title: 'Synthetic study input', lastActivityAt: 1234, messages: [{ role: 'user', at: 1234, text: 'Synthetic input to consume.' }] }], w.env)
+    const batch = prepareCoverage(w.home, 'study', { sinceMs: 0, env: w.env })
+    assert.ok(batch.chunks.length)
+    const tools = w.tools()
+    for (const chunk of batch.chunks) {
+      tools.digest_read({ job: 'study', batch: batch.id, chunk: chunk.id })
+      tools.digest_consume({ job: 'study', batch: batch.id, chunk: chunk.id })
+    }
+    const result = tools.run_report({ job: 'study', status: 'ok', no_change: true, coverage_batch: batch.id, summary: 'Synthetic successful review.', forget: [dropped, valid] })
+    assert.deepEqual(result.forget_suggestions, [valid])
+    assert.deepEqual(result.forget_dropped, [{ fact: dropped, index: 1, reason: mode === 'full' ? 'Dream suggestion queue is full' : 'fact exceeds 4000 characters' }])
+    assert.match(result.forget_warnings[0], /Do not retry the report/)
+    const state = readState(w.home, w.env)
+    assert.equal(state.watermarks.study, 1234)
+    assert.equal(state.pendingActivity.study, undefined)
+    for (const chunk of batch.chunks) assert.ok(state.coverage.jobs.study.offsets[chunk.source] >= chunk.to)
+    assert.equal(state.health.study.status, 'no_change')
+    assert.deepEqual(state.forgetSuggestions, mode === 'full' ? queued : [valid])
+    const report = readFileSync(join(w.home, result.report), 'utf8')
+    assert.match(report, /## Memory suggestion warnings/)
+    assert.match(report, mode === 'full' ? /queue is full/ : /exceeds 4000 characters/)
+    assert.doesNotMatch(report, /Coverage commit failed|status: failed/)
+  })
+}
 
 test('Windows forget transport preserves quotes, Unicode, newlines and shell metacharacters exactly', () => {
   const w = world()

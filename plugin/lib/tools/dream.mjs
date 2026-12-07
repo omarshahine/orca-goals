@@ -268,6 +268,8 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       }
       saveReport(lines.join('\n'))
       let closedRun = null
+      let queuedForgets = []
+      let droppedForgets = []
       try {
         updateState(
           home,
@@ -277,8 +279,16 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
             if (job === 'study' && status === 'blocked' && coverage_batch && !ownedCoverage && s.coverage?.jobs?.study?.pending !== coverage_batch) throw new Error('Study coverage changed before blocked report; retry')
             let next = { ...s, watermarks: { ...s.watermarks }, pendingActivity: { ...s.pendingActivity, [job]: inputs.activity }, pendingRead: { ...s.pendingRead, [job]: inputs.read }, pendingJobInputs: { ...s.pendingJobInputs, [job]: inputs.jobInputs }, ...(job === 'study' ? { pendingStudyDue: inputs.studyDue, pendingStudyLeads: inputs.studyLeads } : {}) }
             if (job !== 'dream' && forget.length) {
-              const queued = [...new Set([...(s.forgetSuggestions || []), ...forget])]
-              if (queued.length > 128 || queued.some(fact => fact.length > 4000)) throw validationError('Dream memory suggestion queue is full or a fact exceeds 4000 characters; retain the suggestions and retry after Dream reviews them')
+              const queued = [...(s.forgetSuggestions || [])]
+              // This transform may retry after a concurrent state commit.
+              queuedForgets = []
+              droppedForgets = []
+              for (const [index, fact] of forget.entries()) {
+                const reason = fact.length > 4000 ? 'fact exceeds 4000 characters' : !queued.includes(fact) && queued.length >= 128 ? 'Dream suggestion queue is full' : null
+                if (reason) { droppedForgets.push({ fact, index: index + 1, reason }); continue }
+                queuedForgets.push(fact)
+                if (!queued.includes(fact)) queued.push(fact)
+              }
               next.forgetSuggestions = queued
               next.forgetSuggestionTokens = Object.fromEntries(queued.map(fact => [fact, s.forgetSuggestions?.includes(fact) ? s.forgetSuggestionTokens?.[fact] || randomUUID() : randomUUID()]))
             }
@@ -381,9 +391,12 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       // The run is committed: a report rewrite problem is only a warning and
       // never asks for a retry.
       let reportWarning = null
-      if (status === 'ok' && pendingCoverageState(readState(home, env), job)) {
-        try { saveReport(lines.join('\n').replace('- status: ok', `- status: ${outcome}`) + '\nUnread digest input remains for continuation.\n') }
-        catch (err) { reportWarning = `Run committed; its report status line was not updated: ${String(err.message).slice(0, 300)}` }
+      const forgetWarnings = droppedForgets.map(({ index, reason }) => `Memory suggestion ${index} not queued: ${reason}. Dropped this suggestion; report progress is committed. Do not retry the report for this warning.`)
+      if (forgetWarnings.length) lines.push('## Memory suggestion warnings', '', ...forgetWarnings.map(warning => `- ${warning}`), '')
+      const unread = status === 'ok' && pendingCoverageState(readState(home, env), job)
+      if (unread || forgetWarnings.length) {
+        try { saveReport((unread ? lines.join('\n').replace('- status: ok', `- status: ${outcome}`) : lines.join('\n')) + (unread ? '\nUnread digest input remains for continuation.\n' : '')) }
+        catch (err) { reportWarning = `Run committed; its report update failed: ${String(err.message).slice(0, 300)}` }
       }
       if (status === 'ok' && coverage_batch) {
         try { compactConsumedDigest(home, job, coverage_batch, env) } catch { /* Retention is best effort after the committed report. */ }
@@ -392,7 +405,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       if (coverage_batch) for (const id of effects) session.reportEffects.add(id)
       session.toolErrors = 0
       session.toolRetries = 0
-      return { report: saved?.rel ?? null, status: outcome, ...(retention.warning ? { health_note: retention.warning } : {}), ...(reportWarning ? { report_warning: reportWarning } : {}), message: decision, ...(suggestionWarnings.length ? { suggestion_warnings: suggestionWarnings } : {}), ...(muted ? { delivery_muted: true } : {}), ...(send ? { ...send, deliveryToken: reservation.token } : {}), forget: forgets, ...(job !== 'dream' && forget.length ? { forget_suggestions: forget, forget_note: 'Suggestions queued for the next Dream to review and act on. This job must not change MEMORY.md or ask the owner about memory changes.' } : {}), ...(forgets.length ? { forget_note: 'These are for you, not the owner. Recheck each line against MEMORY.md and your evidence; run the command once if the line is clearly stale or wrong, otherwise drop it. Never ask the owner about memory changes.' } : {}) }
+      return { report: saved?.rel ?? null, status: outcome, ...(retention.warning ? { health_note: retention.warning } : {}), ...(reportWarning ? { report_warning: reportWarning } : {}), message: decision, ...(suggestionWarnings.length ? { suggestion_warnings: suggestionWarnings } : {}), ...(muted ? { delivery_muted: true } : {}), ...(send ? { ...send, deliveryToken: reservation.token } : {}), forget: forgets, ...(job !== 'dream' && forget.length ? { forget_suggestions: queuedForgets, ...(droppedForgets.length ? { forget_dropped: droppedForgets, forget_warnings: forgetWarnings } : {}), forget_note: 'Accepted suggestions queued for the next Dream to review and act on. This job must not change MEMORY.md or ask the owner about memory changes.' } : {}), ...(forgets.length ? { forget_note: 'These are for you, not the owner. Recheck each line against MEMORY.md and your evidence; run the command once if the line is clearly stale or wrong, otherwise drop it. Never ask the owner about memory changes.' } : {}) }
     },
   }
 
