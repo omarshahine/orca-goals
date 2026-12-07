@@ -9,11 +9,11 @@ Your Orca bots forget what happened between chats. orca-goals gives them a backg
 ## At a glance
 
 - **Memory and people.** Hourly jobs turn recent chats into a cited memory bank and person and group pages under `mind/`.
-- **Ideas.** Each morning the bot suggests a few cited Ideas. Accept, dismiss or snooze each one.
-- **Dreaming.** Each night it refreshes an owner portrait in `USER.md` and a reflection on how you work together.
+- **Ideas.** A daily morning job suggests cited Ideas when it finds something new. Accept, dismiss or snooze each one.
+- **Dreaming.** A nightly job refreshes an owner portrait in `USER.md` and a reflection on how you work together.
 - **Goals.** Agree on a goal in chat, approve it on an item, and the bot researches it nightly and checks in on your cadence.
 - **Skill proposals.** Repeated work becomes a proposed skill for you to review. Nothing is installed for you.
-- **A review panel.** One panel shows each bot's jobs, health, goals, Ideas and what is waiting for your answer.
+- **A review panel.** One panel shows goals, learning state, decisions waiting for your answer, the Feed of Ideas and reflections, and job health.
 
 ## Quick start
 
@@ -31,11 +31,11 @@ Your Orca bots forget what happened between chats. orca-goals gives them a backg
 
 ## Privacy and safety
 
-- **What runs:** a trusted worker on your host (the source is all in this repository, unminified), plus scheduled Orca jobs that run each bot's own agent with the tools it already has. Each job has a default model you can change in settings. A cheap local precheck skips a job when it has no work, without starting a model session. One exception: when an approved connected source is due for a check, the job starts a real bot turn even if nothing changed, because Orca has no headless connector read yet.
+- **What runs:** a trusted worker on your host (the source is all in this repository, unminified), plus scheduled Orca jobs that run each bot's own agent with the tools it already has. Each job has a default model you can change in settings. A cheap local precheck skips a job when no work is due, without starting a model session. Work is due when there is new input, a goal check-in period, due goal research or learning review, queued memory suggestions, or an approved connected source due for a check. A due source starts a real bot turn even if nothing changed, because Orca has no headless connector read yet.
 - **Where data lives:** in local plain files you can read, edit or delete. Generated pages and state go in each bot's home (`USER.md`, `dreams/`, `goals/`, `proposals/`, `cron.d/`, `mind/`). One shared owner profile, `~/.orca-goals/USER-CORE.md`, is created once at enrollment and after that only you edit it. Enrollment also creates the bot's jobs and registers its `orca-goals` MCP tools in Orca. The bot's agent provider sees what a job reads, exactly as it does in chat.
-- **No tracking:** no analytics, telemetry or data collection. The plugin's only network calls of its own go to the GitHub API: reading GitHub issues you approved as connected sources, and posting issue comments and labels under an action grant you approved.
+- **No tracking:** no analytics, telemetry or data collection. The plugin's only network calls of its own go to the GitHub API: reading GitHub issues you chose as connected sources or goal research sources, and posting issue comments and labels under an action grant you approved.
 - **What runs without asking:** scheduled jobs write their own files (memory and people pages, Ideas, the `USER.md` portrait and Dream, goal research and notes, skill proposals) and post questions to you on Orca items. One change reaches Orca's own memory: when a `MEMORY.md` line looks stale, Dream rechecks it and removes it with `orca bot memory forget`, without asking you.
-- **What needs your OK:** goal setup, pause, stop, completion and retirement; outward-action grants; connected-source scopes for Memory upkeep, Relationships and Ideas; job switches; and corrections to memory and people pages. Each is an approval on an Orca item. An action grant is scoped and expiring: it covers one kind of action on exact targets, and actions within its scope and budget then run without another question. It never edits `SOUL.md`, `skills/` or identity files, and never installs a proposed skill. Connected sources are off by default and read-only. Goal research sources are the one other way in: you list up to five read scopes in a goal's `GOAL.md` frontmatter, and Study reads them without an item question.
+- **What needs your OK:** goal setup, pause, stop, completion and retirement; outward-action grants; connected-source scopes for Memory upkeep, Relationships and Ideas; job switches; and corrections to memory and people pages. Each is an approval on an Orca item. An action grant is scoped and expiring: it covers one kind of action on exact targets, and actions within its scope and budget then run without another question. It never edits `SOUL.md`, `skills/` or identity files, and never installs a proposed skill. Connected sources are off by default and read-only. Goals read within their own scopes: check-ins read the bot's mail, items and chats within the source scope you approved with the goal, and Study reads up to five research sources you list in the goal's `GOAL.md` frontmatter, without an item question.
 - **Free and open source:** MIT licensed, with no paid features. orca-goals is a community plugin. It is not made or endorsed by the makers of Orca.
 
 Details: [Privacy and files](#privacy-and-files), [Approvals](#approvals), [Uninstall](#uninstall).
