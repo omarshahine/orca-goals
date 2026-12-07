@@ -1,4 +1,4 @@
-import { redact, redactHashes, scrubHash, scrubDigests, maskRanges, scrubContext } from './privacy.mjs'
+import { REDACT_VERSION, redact, redactHashes, scrubHash, scrubDigests, maskRanges, scrubContext } from './privacy.mjs'
 import { validationError } from './validation.mjs'
 import { generatedContext, splitEnvelope } from './chatter.mjs'
 // Available source text and per-job consumption are separate durable records.
@@ -176,7 +176,7 @@ function collectGarbage(home, env, previouslyReferenced = new Set()) {
 export function maintainCoverage(home, env = process.env, { now = Date.now(), limits = COVERAGE_LIMITS } = {}) {
   const current = readState(home, env).coverage
   if (current) {
-    const digestsOnly = current.scrubVersion === 1 && !Object.values(current.sources || {}).some(source => (source.classifierVersion ?? 0) < CLASSIFIER_VERSION)
+    const digestsOnly = current.scrubVersion === REDACT_VERSION && !Object.values(current.sources || {}).some(source => (source.classifierVersion ?? 0) < CLASSIFIER_VERSION)
     scrubCoverage(home, [], env, { digestsOnly })
   }
   const previouslyReferenced = new Set(Object.values(readState(home, env).coverage?.sources || {}).map(s => s.archive))
@@ -270,7 +270,7 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
     const currentEntries = Object.fromEntries(Object.entries(entries).map(([id, entry]) => {
       const text = redactHashes(JSON.parse(bodies.get(entry.archive)).text, currentPrivacy.rules, true, currentPrivacy.fingerprint)
       const hash = digest(JSON.stringify(text))
-      const title = redactHashes(entry.title || '', currentPrivacy.rules, false, currentPrivacy.fingerprint)
+      const title = entry.title == null ? null : redactHashes(entry.title, currentPrivacy.rules, false, currentPrivacy.fingerprint)
       const existing = coverage.sources?.[id]
       const expectedHash = existing?.hashEncoding === 'json-string' ? hash : digest(text)
       if (existing?.hash === expectedHash) {
@@ -379,9 +379,10 @@ export function scrubCoverage(home, values = [], env = process.env, { hashes: re
     const sources = { ...coverage.sources }
     const staleIds = new Set()
     const quietUsers = new Set()
+    let skippedSources = false
     for (const [id, metadata] of digestsOnly ? [] : Object.entries(sources)) {
       let verified
-      try { verified = verifiedSource(home, metadata) } catch { continue }
+      try { verified = verifiedSource(home, metadata) } catch { skippedSources = true; continue }
       const { blob, source } = verified
       const original = source.text
       const mask = text => redactHashes(redact(text, values, true), allHashes, true, currentPrivacy.fingerprint)
@@ -419,10 +420,10 @@ export function scrubCoverage(home, values = [], env = process.env, { hashes: re
         return envelope?.owner ? ' '.repeat(envelope.ownerStart) + text.slice(envelope.ownerStart) : text
       }
       const safe = mask(blank(original, metadata.role))
-      const title = redactHashes(redact(metadata.title || '', values, true), allHashes, true, currentPrivacy.fingerprint)
+      const title = metadata.title == null ? null : redactHashes(redact(metadata.title, values, true), allHashes, true, currentPrivacy.fingerprint)
       sources[id] = { ...metadata, classifierVersion: CLASSIFIER_VERSION, provenance: classified.provenance, ...(blankPrefix ? { blankPrefix } : {}) }
-      const nextBlob = typeof blob.text === 'string' ? { ...blob, ...(typeof blob.title === 'string' ? { title: mask(blob.title) } : {}), text: safe } : { ...blob, title: mask(blob.title || ''), messages: blob.messages.map((m, i) => typeof m.text === 'string' ? { ...m, text: mask(blank(m.text, i === metadata.index ? metadata.role : m.role)) } : m) }
-      if (JSON.stringify(nextBlob) === JSON.stringify(blob) && title === (metadata.title || '')) continue
+      const nextBlob = typeof blob.text === 'string' ? { ...blob, ...(typeof blob.title === 'string' ? { title: mask(blob.title) } : {}), text: safe } : { ...blob, title: blob.title == null ? null : mask(blob.title), messages: blob.messages.map((m, i) => typeof m.text === 'string' ? { ...m, text: mask(blank(m.text, i === metadata.index ? metadata.role : m.role)) } : m) }
+      if (JSON.stringify(nextBlob) === JSON.stringify(blob) && title === metadata.title) continue
       const body = JSON.stringify(nextBlob) + '\n'
       const archive = digest(body)
       writeInHome(home, sourcePath(archive), body, env)
@@ -444,14 +445,21 @@ export function scrubCoverage(home, values = [], env = process.env, { hashes: re
         }
       }
     }
-    const transport = Object.fromEntries(Object.entries(coverage.transport || {}).map(([id, record]) => [id, { ...record, title: redactHashes(redact(record.title || '', values, true), allHashes, true, currentPrivacy.fingerprint) }]))
+    const transport = Object.fromEntries(Object.entries(coverage.transport || {}).map(([id, record]) => [id, { ...record, title: record.title == null ? null : redactHashes(redact(record.title, values, true), allHashes, true, currentPrivacy.fingerprint) }]))
     const batches = { ...coverage.batches }
     for (const [id, batch] of Object.entries(batches)) {
-      const change = digestChanges.find(c => c.rel === batch.digest?.rel && c.beforeHash === batch.digest.hash)
-      if (change && scrubHash(readText(join(home, change.rel), '')) === change.hash) batches[id] = { ...batch, digest: { ...batch.digest, hash: change.hash } }
+      let hash = batch.digest?.hash
+      for (const change of digestChanges) if (change.rel === batch.digest?.rel && change.beforeHash === hash) hash = change.hash
+      if (hash !== batch.digest?.hash && scrubHash(readText(join(home, batch.digest.rel), '')) === hash) batches[id] = { ...batch, digest: { ...batch.digest, hash } }
     }
-    return { ...s, coverage: { ...coverage, sources, transport, batches, scrubVersion: 1, scrubHashes: allHashes } }
+    return { ...s, coverage: { ...coverage, sources, transport, batches, scrubVersion: skippedSources ? null : digestsOnly ? coverage.scrubVersion : REDACT_VERSION, scrubHashes: allHashes } }
   }, env)
+  const committed = readState(home, env).coverage
+  for (const rel of new Set(digestChanges.map(c => c.rel))) {
+    const recoveryRel = `mind/privacy/digest-scrubs/${scrubHash(rel)}.json`
+    const recovery = readJson(join(home, recoveryRel), null)
+    if (recovery?.rel === rel && Object.values(committed?.batches || {}).filter(b => b.digest?.rel === rel).every(b => b.digest.hash === recovery.hash) && scrubHash(readText(join(home, rel), '')) === recovery.hash) removeInHome(home, recoveryRel, env)
+  }
   collectGarbage(home, env, previouslyReferenced)
 }
 

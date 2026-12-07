@@ -86,12 +86,14 @@ export function observeWork(home, sessions = [], env = process.env, { readStart,
     const maintenance = isMaintenanceRun(s.title)
     // Raw text orders the log: a scrub rule added between reads cannot make
     // an old message look new.
-    const sequence = s.messages.map(m => shortHash(['seen', s.id, m.role, m.text.trim()], 12))
+    // Textless turn markers must not change pre-upgrade sequence anchors.
+    const messages = s.messages.filter(m => m.text.trim())
+    const sequence = messages.map(m => shortHash(['seen', s.id, m.role, m.text.trim()], 12))
     // Redact only messages that turn out to be new, once each.
     const cache = new Map()
     const record = i => {
       if (cache.has(i)) return cache.get(i)
-      const m = s.messages[i]
+      const m = messages[i]
       let value = null
       if (!maintenance && workMessage(m)) {
         form ||= textForm(home, env)
@@ -117,9 +119,12 @@ export function observeWork(home, sessions = [], env = process.env, { readStart,
       if (Number.isFinite(previous?.end) && previous.end >= read.start) continue
       const day = localDate(new Date(read.end))
       if (Array.isArray(previous?.sequence) && Number.isFinite(previous.at) && Number.isFinite(previous.end) && localDate(new Date(previous.at)) === day) {
-        const tail = newTail(previous.sequence, read.sequence)
+        // Earlier releases briefly included textless turn-end markers.
+        const empty = new Set(['user', 'assistant'].map(role => shortHash(['seen', read.id, role, ''], 12)))
+        const previousSequence = previous.sequence.filter(value => !empty.has(value))
+        const tail = newTail(previousSequence, read.sequence)
         // Without a shared anchor the reads cannot be ordered: date nothing.
-        const anchored = previous.sequence.length === 0 || tail.length < read.sequence.length
+        const anchored = previousSequence.length === 0 || tail.length < read.sequence.length
         if (anchored) for (let i = read.sequence.length - tail.length; i < read.sequence.length; i++) {
           const entry = read.record(i)
           if (!entry) continue
