@@ -7,7 +7,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { readJson, readText, removeInHome, writeInHome } from './files.mjs'
 import { JOB_PREFIX, localDate } from './paths.mjs'
-import { readState, updateState } from './state.mjs'
+import { collectCoverageParts, readState, updateState } from './state.mjs'
 const digest = text => createHash('sha256').update(text).digest('hex')
 export const COVERAGE_LIMITS = { maxSources: 2048, maxBytes: 32 * 1024 * 1024, maxBatches: 16, maxCollections: 4096, maxConsumed: 8192, consumedKeepMs: 90 * 86400000, keepMs: 14 * 86400000 }
 // 2: Orca's runtime envelope; 3: bot replies that end with NO_REPLY.
@@ -187,6 +187,9 @@ export function maintainCoverage(home, env = process.env, { now = Date.now(), li
     return { ...s, coverage: boundedCoverage({ ...coverage, sources }, now, limits) }
   }, env)
   collectGarbage(home, env, previouslyReferenced)
+  // Prechecks run on every schedule, even quiet ones, so an idle bot's
+  // unreferenced state parts are collected without waiting for a busy write.
+  collectCoverageParts(home, env, { force: true })
 }
 
 export function archiveSources(home, sessions, env = process.env, job = null, { now = Date.now(), limits = COVERAGE_LIMITS, admit = null } = {}) {

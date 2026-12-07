@@ -118,24 +118,44 @@ function expireAndArchive(home, target, entries, recentArchived, delta, today, e
   }
 }
 
-function render(ledger, target, max) {
+// Lines that fit the budget are chosen by value, then shown in the usual
+// order. Owner corrections come first, then the claims this update added or
+// changed (so a new owner fact is never the one cut), then newer before older
+// and preferences and observations before provisional readings. A fresh
+// claim that still does not fit is named in omittedFresh, never dropped
+// silently.
+const KIND_VALUE = { correction: 0, preference: 1, observation: 2, provisional: 3 }
+function render(ledger, target, max, fresh = []) {
   const pointer = `- ${ledger.created}: Supporting evidence and history. [memory:mind/reflection/${target}.md]`
-  const lines = target === 'user' ? ['# The owner', '', USER_FRAMING[0], '', pointer, ''] : ['# Alignment', '', pointer, '']
+  const head = target === 'user' ? ['# The owner', '', USER_FRAMING[0], '', pointer, ''] : ['# Alignment', '', pointer, '']
   const claims = Object.values(ledger.claims).filter(c => !c.supersededBy && !c.expiredAt).sort((a, b) => Number(b.kind === 'correction') - Number(a.kind === 'correction') || (target === 'dream' ? (b.importedAt || b.date).localeCompare(a.importedAt || a.date) : 0) || a.id.localeCompare(b.id))
-  let omitted = 0
+  const lineOf = c => c.legacyLine ?? `- ${c.date}: ${c.text} ${c.source}`
+  const freshIds = new Set(fresh)
+  const byValue = [...claims].sort((a, b) => Number(b.kind === 'correction') - Number(a.kind === 'correction') || Number(freshIds.has(b.id)) - Number(freshIds.has(a.id)) || String(b.importedAt || b.date).localeCompare(String(a.importedAt || a.date)) || (KIND_VALUE[a.kind] ?? 2) - (KIND_VALUE[b.kind] ?? 2) || DREAM_SECTIONS.indexOf(a.section) - DREAM_SECTIONS.indexOf(b.section) || a.id.localeCompare(b.id))
+  // The exact rendered size: the fixed document (headings) plus, for each
+  // section, its kept lines or its "- None." marker, each with a newline.
+  // The first line kept in a section replaces that section's marker.
+  const NONE = '- None.'.length + 1
+  const skeleton = [...head, ...DREAM_SECTIONS.flatMap(section => [`## ${section}`, '', ''])].join('\n').length
+  let used = skeleton + NONE * DREAM_SECTIONS.length
+  const kept = new Set()
+  const filled = new Set()
+  for (const c of byValue) {
+    const first = DREAM_SECTIONS.includes(c.section) && !filled.has(c.section)
+    const size = lineOf(c).length + 1 - (first ? NONE : 0)
+    if (used + size > max) continue
+    kept.add(c.id); used += size
+    if (first) filled.add(c.section)
+  }
+  const lines = [...head]
   for (const section of DREAM_SECTIONS) {
     lines.push(`## ${section}`, '')
-    let count = 0
-    for (const c of claims.filter(c => c.section === section)) {
-      const line = c.legacyLine ?? `- ${c.date}: ${c.text} ${c.source}`
-      // Reserve space for the remaining mandatory headings and empty markers.
-      if (lines.join('\n').length + line.length + 450 > max) { omitted++; continue }
-      lines.push(line); count++
-    }
-    if (!count) lines.push('- None.')
+    const shown = claims.filter(c => c.section === section && kept.has(c.id))
+    for (const c of shown) lines.push(lineOf(c))
+    if (!shown.length) lines.push('- None.')
     lines.push('')
   }
-  return { body: lines.join('\n'), omitted }
+  return { body: lines.join('\n'), omitted: claims.length - kept.size, omittedFresh: claims.filter(c => freshIds.has(c.id) && !kept.has(c.id)).map(c => c.id) }
 }
 
 function writeReflectionDetail(home, target, ledger, env) {
@@ -240,19 +260,27 @@ export function reflectionTools({ home, env = process.env, clock = () => new Dat
           }
         }
         expireAndArchive(home, target, entries, recentArchived, delta, today, env)
-        ledger = { ...old, capacityWarning: Object.keys(entries).length > 1000, claims: entries, recentArchived: recentArchived.slice(-20), max_chars: max_chars ?? old.max_chars }
+        // The claims the last changing update added or changed keep their
+        // priority in later renders, so an update that changes nothing
+        // renders the same document.
+        const changed = [...delta.added, ...delta.updated]
+        ledger = { ...old, capacityWarning: Object.keys(entries).length > 1000, claims: entries, recentArchived: recentArchived.slice(-20), max_chars: max_chars ?? old.max_chars, ...(changed.length ? { fresh: changed } : {}) }
         if (isDeepStrictEqual(ledger, {...old,capacityWarning:old.capacityWarning ?? false})) return { ...s, reflectionImports }
         ledger.rev++
         return { ...s, reflectionImports, reflection: { ...s.reflection, [target]: ledger } }
       }, env)
       writeReflectionDetail(home, target, ledger, env)
-      const rendered = render(ledger, target, ledger.max_chars)
+      const rendered = render(ledger, target, ledger.max_chars, ledger.fresh || [])
+      // Only this update's own claims are reported as not fitting.
+      const changedNow = new Set([...delta.added, ...delta.updated])
+      rendered.omittedFresh = rendered.omittedFresh.filter(id => changedNow.has(id))
       if (target === 'user') validateUser(rendered.body); else validateDream(rendered.body)
       const result = writeReflection(home, target, rendered.body, env, ledger.rev)
       if (target === 'dream' && !result.superseded && !result.conflict && result.written) updateState(home, s => s.reflection?.dream?.rev !== ledger.rev ? s : ({ ...s, reflectionImports: { ...s.reflectionImports, dream: reflectionHash(rendered.body) } }), env)
       if (target === 'dream' && !result.conflict && !result.superseded && !result.unchanged) writeInHome(home, `dreams/alignment/${today}.md`, readText(join(home, 'dreams/alignment/latest.md'), ''), env)
-      const warning = [ledger.capacityWarning ? 'Owner corrections exceed the claim budget; retained in full. Review them with the owner.' : null, invalidDateWarning(invalidDates, target === 'dream')].filter(Boolean).join(' ')
-      return { ...result, ...(warning ? { warning } : {}), revision: ledger.rev, delta, omitted: rendered.omitted, detail: `mind/reflection/${target}.md` }
+      const fitWarning = rendered.omittedFresh.length ? `New or changed claim(s) ${rendered.omittedFresh.join(', ')} did not fit the ${ledger.max_chars}-character ${reflectionPath(target)} budget even after older lines were trimmed; they are kept in mind/reflection/${target}.md. Retire or supersede older claims, or raise max_chars.` : null
+      const warning = [ledger.capacityWarning ? 'Owner corrections exceed the claim budget; retained in full. Review them with the owner.' : null, fitWarning, invalidDateWarning(invalidDates, target === 'dream')].filter(Boolean).join(' ')
+      return { ...result, ...(warning ? { warning } : {}), revision: ledger.rev, delta, omitted: rendered.omitted, ...(rendered.omittedFresh.length ? { omittedFresh: rendered.omittedFresh } : {}), detail: `mind/reflection/${target}.md` }
     },
   }]
 }

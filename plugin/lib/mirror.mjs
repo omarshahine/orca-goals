@@ -77,9 +77,11 @@ export function writeMirrors(home, botId, automations, { goalItems = {}, env = p
   return { written: [...keep].sort(), removed }
 }
 
-// Whether writeMirrors would change nothing but next-run times, which move
-// after every run. Read-only: reconcile previews use it.
-export function mirrorsCurrent(home, botId, automations, { goalItems = {} } = {}) {
+// The mirror files writeMirrors would change, ignoring next-run times, which
+// move after every run: { write: new or outdated files, remove: files with no
+// automation }, as paths in the bot home. Read-only: reconcile previews use it
+// to name the files the mirrors step writes.
+export function mirrorChanges(home, botId, automations, { goalItems = {} } = {}) {
   const sansNextRun = text => text == null ? null : text.split('\n').filter(line => !line.startsWith('next_run:')).join('\n')
   const expected = new Map()
   for (const a of automations.filter((a) => a.bot && a.bot.botId === botId && safeId(a.id))) {
@@ -92,9 +94,15 @@ export function mirrorsCurrent(home, botId, automations, { goalItems = {} } = {}
   for (const slug of safeList(join(home, 'goals'))) {
     if (/^[a-z0-9][a-z0-9-]{0,63}$/.test(slug)) present.push(...safeList(join(home, 'goals', slug, 'crons')).filter(f => f.endsWith('.yaml')).map(f => `goals/${slug}/crons/${f}`))
   }
-  if (present.some(rel => !expected.has(rel))) return false
-  for (const [rel, doc] of expected) if (sansNextRun(readText(join(home, rel), null)) !== sansNextRun(doc)) return false
-  return true
+  const write = [...expected].filter(([rel, doc]) => sansNextRun(readText(join(home, rel), null)) !== sansNextRun(doc)).map(([rel]) => rel).sort()
+  const remove = present.filter(rel => !expected.has(rel)).sort()
+  return { write, remove }
+}
+
+// Whether writeMirrors would change nothing but next-run times.
+export function mirrorsCurrent(home, botId, automations, options = {}) {
+  const { write, remove } = mirrorChanges(home, botId, automations, options)
+  return !write.length && !remove.length
 }
 
 function safeList(dir) {

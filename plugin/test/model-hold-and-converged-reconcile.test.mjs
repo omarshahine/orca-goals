@@ -7,6 +7,7 @@ import { writeFileSync, readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { apply, plan, reconcileLaunches, reconcileMemoryUpkeep } from '../lib/enroll.mjs'
+import { previewStep } from '../lib/enroll-settings.mjs'
 import { namesModel, rejectedAgentModel } from '../lib/model-health.mjs'
 import { recordLaunch } from '../lib/jobs.mjs'
 import { resolveNode } from '../lib/platform.mjs'
@@ -272,6 +273,24 @@ test('a converged reconcile previews an empty plan, and real drift still shows (
   Object.assign(byName(w, 'memory-upkeep'), { model: 'sonnet', effort: 'medium' })
   updateState(w.home, s => { const jobSettings = { ...s.jobSettings }; delete jobSettings['memory-upkeep']; return { ...s, jobSettings } }, w.env)
   assert.ok((await preview()).steps.some(step => step.kind === 'edit-automation'))
+})
+
+test('the preview mirrors step names the files it writes and removes', async () => {
+  const w = await enrolled()
+  const preview = () => plan({ ...w, pluginRoot, nodePath: process.execPath })
+  assert.deepEqual((await preview()).steps, [])
+  // An owner automation created after activation needs a new mirror, and a
+  // mirror whose automation is gone is removed.
+  w.orca.state.automations.push({ id: 'owner-night-check', name: 'night check', enabled: true, once: { by: '2026-12-07T06:00:00.000Z' }, bot: { botId: byName(w, 'dream').bot.botId } })
+  writeFileSync(join(w.home, 'cron.d', 'gone-automation.yaml'), 'id: gone-automation\n')
+  const step = (await preview()).steps.find(s => s.kind === 'mirrors')
+  assert.deepEqual(step.write, ['cron.d/owner-night-check.yaml'])
+  assert.deepEqual(step.remove, ['cron.d/gone-automation.yaml'])
+  const line = previewStep(step)
+  assert.match(line, /cron\.d\/owner-night-check\.yaml/)
+  assert.match(line, /cron\.d\/gone-automation\.yaml/)
+  await apply(await preview(), { orca: w.orca, pluginRoot, env: w.env })
+  assert.deepEqual((await preview()).steps, [])
 })
 
 // --- I5 -------------------------------------------------------------------

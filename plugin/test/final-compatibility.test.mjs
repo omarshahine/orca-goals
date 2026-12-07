@@ -113,9 +113,9 @@ test('new enrollment is daily; an explicit settings change migrates an existing 
 })
 
 test('an unsupported future state fails visibly rather than falling back or overwriting it', () => {
- const w = fakeWorld(); writeInHome(w.home, 'mind/state/000000000001.json', JSON.stringify({ state: { version: 3, privateFutureData: true } }), w.env)
- assert.throws(() => readState(w.home, w.env), /unsupported.*schema 3/)
- assert.throws(() => updateState(w.home, s => ({ ...s, paused: true }), w.env), /unsupported.*schema 3/)
+ const w = fakeWorld(); writeInHome(w.home, 'mind/state/000000000001.json', JSON.stringify({ state: { version: 4, privateFutureData: true } }), w.env)
+ assert.throws(() => readState(w.home, w.env), /unsupported.*schema 4/)
+ assert.throws(() => updateState(w.home, s => ({ ...s, paused: true }), w.env), /unsupported.*schema 4/)
  assert.equal(readdirSync(join(w.home, 'mind/state')).length, 1)
 })
 
