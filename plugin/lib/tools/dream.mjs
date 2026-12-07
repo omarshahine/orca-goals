@@ -154,6 +154,8 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       if (!['ok', 'blocked', 'failed'].includes(status)) throw validationError('status must be ok, blocked or failed')
       str(summary, 'summary', 20000)
       if (typeof no_change !== 'boolean') throw validationError('no_change must be boolean')
+      // Reject invalid direct facts before report cleanup changes coverage or session receipts.
+      if (job === 'dream' && Array.isArray(forget) && forget.some(f => typeof f === 'string' && f.trim() && Buffer.byteLength(f, 'utf8') > 4000)) throw validationError('Dream memory facts must be at most 4000 UTF-8 bytes; omit oversized facts and review them separately before retrying the report')
       const suggestionWarnings = []
       let messageGoal = job === 'goal-checkin' ? goal : message?.goal ?? undefined
       if (message && messageGoal !== undefined && (typeof messageGoal !== 'string' || !Object.hasOwn(readState(home, env).goals || {}, messageGoal))) {
@@ -225,8 +227,6 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       // Memory-removal suggestions are the bot's own housekeeping, never an
       // owner decision. Only Dream may act; other jobs leave suggestions for it.
       seedLeadInbox(home, env, now)
-      const oversizedForgets = job === 'dream' ? forget.filter(f => Buffer.byteLength(f, 'utf8') > 4000) : []
-      if (oversizedForgets.length) throw validationError('Dream memory facts must be at most 4000 UTF-8 bytes; omit oversized facts and review them separately before retrying the report')
       const forgets = job === 'dream' ? forget.map(f => exactBotCommandLine(['bot', 'memory', 'forget', '--fact', f, '--bot', bot], state.nodePath || process.execPath)) : []
       let suggestionEntry = null
       if (message) {
@@ -296,7 +296,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
               queuedForgets = []
               droppedForgets = []
               for (const [index, fact] of forget.entries()) {
-                const reason = fact.length > 4000 ? 'fact exceeds 4000 characters' : !queued.some(existing => existing.trim() === fact.trim()) && queued.length >= 128 ? 'Dream suggestion queue is full' : null
+                const reason = Buffer.byteLength(fact, 'utf8') > 4000 ? 'fact exceeds 4000 UTF-8 bytes' : !queued.some(existing => existing.trim() === fact.trim()) && queued.length >= 128 ? 'Dream suggestion queue is full' : null
                 if (reason) { droppedForgets.push({ fact, index: index + 1, reason }); continue }
                 const existing = queued.find(candidate => candidate.trim() === fact.trim())
                 queuedForgets.push(existing ?? fact)

@@ -523,7 +523,7 @@ for (const mode of ['full', 'oversized']) {
     }
     const result = tools.run_report({ job: 'study', status: 'ok', no_change: true, coverage_batch: batch.id, summary: 'Synthetic successful review.', forget: [dropped, valid] })
     assert.deepEqual(result.forget_suggestions, [valid])
-    assert.deepEqual(result.forget_dropped, [{ fact: dropped, index: 1, reason: mode === 'full' ? 'Dream suggestion queue is full' : 'fact exceeds 4000 characters' }])
+    assert.deepEqual(result.forget_dropped, [{ fact: dropped, index: 1, reason: mode === 'full' ? 'Dream suggestion queue is full' : 'fact exceeds 4000 UTF-8 bytes' }])
     assert.match(result.forget_warnings[0], /Do not retry the report/)
     const state = readState(w.home, w.env)
     assert.equal(state.watermarks.study, 1234)
@@ -533,7 +533,7 @@ for (const mode of ['full', 'oversized']) {
     assert.deepEqual(state.forgetSuggestions, mode === 'full' ? queued : [valid])
     const report = readFileSync(join(w.home, result.report), 'utf8')
     assert.match(report, /## Memory suggestion warnings/)
-    assert.match(report, mode === 'full' ? /queue is full/ : /exceeds 4000 characters/)
+    assert.match(report, mode === 'full' ? /queue is full/ : /exceeds 4000 UTF-8 bytes/)
     assert.doesNotMatch(report, /Coverage commit failed|status: failed/)
   })
 }
@@ -648,4 +648,34 @@ for (const mode of ['script', 'missing']) test(`Windows native forget diagnostic
     assert.match(String(error.stderr), mode === 'script' ? /Native CLI required.*ORCA_GOALS_ORCA_BIN/ : /Native CLI could not run \(ENOENT\).*ORCA_GOALS_ORCA_BIN/)
     return true
   })
+})
+
+
+test('queued multibyte facts share the direct Dream UTF-8 byte limit without truncation', async () => {
+  const w = world(), source = w.tools(), dream = w.tools()
+  const accepted = '茶'.repeat(1333) + 'x', rejected = '茶'.repeat(1334)
+  const result = source.run_report({ job: 'study', status: 'ok', no_change: true, summary: 'Review.', forget: [accepted, rejected] })
+  assert.deepEqual(result.forget_suggestions, [accepted])
+  assert.deepEqual(result.forget_dropped, [{ fact: rejected, index: 2, reason: 'fact exceeds 4000 UTF-8 bytes' }])
+  assert.deepEqual((await dream.run_context({ job: 'dream' })).forget_suggestions, [accepted])
+  const reviewed = dream.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Review.', forget: [accepted] })
+  assert.deepEqual(reviewed.forget_facts, [accepted])
+  assert.equal(reviewed.forget[0], exactBotCommandLine(['bot', 'memory', 'forget', '--fact', accepted, '--bot', w.bot]))
+})
+
+for (const status of ['failed', 'blocked']) test(`oversized ${status} Dream report preserves coverage and session read receipts`, () => {
+  const w = world(), session = {}
+  const tools = Object.fromEntries(allTools({ ...w, session }).map(t => [t.name, t.handler]))
+  archiveSources(w.home, [{ id: 'rejected-report', title: 'Synthetic Dream input', lastActivityAt: 1234, messages: [{ role: 'user', at: 1234, text: 'Synthetic input to consume.' }] }], w.env)
+  const batch = prepareCoverage(w.home, 'dream', { sinceMs: 0, env: w.env })
+  assert.ok(batch.chunks.length)
+  for (const chunk of batch.chunks) {
+    tools.digest_read({ job: 'dream', batch: batch.id, chunk: chunk.id })
+    tools.digest_consume({ job: 'dream', batch: batch.id, chunk: chunk.id })
+  }
+  const before = structuredClone(readState(w.home, w.env)), readChunks = [...session.readChunks]
+  assert.ok(readChunks.length)
+  assert.throws(() => tools.run_report({ job: 'dream', status, summary: 'Review incomplete.', forget: ['茶'.repeat(1334)] }), /4000 UTF-8 bytes/)
+  assert.deepEqual(readState(w.home, w.env), before)
+  assert.deepEqual([...session.readChunks], readChunks)
 })
