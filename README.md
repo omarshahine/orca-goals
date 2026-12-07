@@ -29,7 +29,7 @@ It does not replace Orca's own memory upkeep. It never writes `MEMORY.md`, `memo
 
 Reads recent chats and cited memory-bank claims. Writes person and group pages and indexes under `mind/relationships/`.
 
-People you explicitly name in chat can get a low-confidence page with the original chat citation, even with connected sources off. A chat mention is an unverified identity; matching names in other chats or services stay separate. A page only counts a name from your own message, not from a bot reply, agent mail or pasted outside text.
+People you explicitly name in chat can get a low-confidence page with the original chat citation, even with connected sources off. A chat mention is an unverified identity; matching names in other chats or services stay separate. A page only counts a name from your own message, not from a bot reply, agent mail or pasted outside text. The name checked against your message is the one bound to that person's source identity, so accented and punctuated names match.
 
 People from different sources stay separate even when names match. No evidence means no invented person, group or membership. Merges, corrections, exclusions and restores go through an approval question. Deleted or edited pages are protected. The job never contacts anyone. `relationship_control` includes a per-bot off switch.
 
@@ -43,7 +43,7 @@ Accept starts a discussion. It does not start an action or a goal. Dismiss keeps
 
 Reads recent chats, cited memory, the current owner portrait and the last reflection. Writes `USER.md`, dated files under `dreams/alignment/` and `dreams/alignment/latest.md`. The reflection covers the owner portrait, how to work together, current friction, relationship guidance and interactions to repair.
 
-Claims keep citations and dates. Your edits and deletions win. Proposed instruction changes and repairs go to your decision inbox. You are never asked about memory: when a MEMORY.md line looks stale, the bot rechecks it and removes it with Orca's own `orca bot memory forget`, or leaves it. Dreaming never edits identity files. Unread chat input stays visible as backlog, so a new portrait is not proof that everything was read.
+Claims keep citations and dates. Your edits and deletions win. Proposed instruction changes and repairs go to your decision inbox. You are never asked about memory: when a MEMORY.md line looks stale, the bot rechecks it and removes it with Orca's own `orca bot memory forget`, or leaves it. Other jobs queue such suggestions for the next Dream, which runs even with no new chats while one is waiting. A suggestion the queue cannot take is named in that job's report. Dreaming never edits identity files. Unread chat input stays visible as backlog, so a new portrait is not proof that everything was read.
 
 A nightly Dream update builds on the previous reflection instead of replacing it. Carried-over lines keep their citations and drop out 14 days after the Dream's date, or after the line's own date when that is later. When `USER.md` or the Dream is over its size budget, lines are kept by value: your corrections first, then the claims the latest update added or changed, then newer before older, then preferences and observations before provisional readings. Kept lines are shown in the usual order. A new or changed claim that still does not fit stays in `mind/reflection/`, and the tool warning names it. Each complete earlier version is archived under `mind/reflection/archive/dream-documents/`. This also works on bots that only publish a whole Dream, such as bots upgraded from 1.1.0: each published Dream is added to the store under `mind/reflection/`, and the Markdown is never rewritten.
 
@@ -177,7 +177,7 @@ node plugin/scripts/enroll.mjs --bot ExampleBot
 node plugin/scripts/enroll.mjs --bot ExampleBot --apply
 ```
 
-The script reads this profile’s saved plugin settings and shows a settings diff before the plan. Set `ORCA_USER_DATA_PATH` for a nonstandard profile, or use `--settings <file>` with an exported settings object (`{}` for a host using only defaults). If this profile has no saved settings file, enrollment names the checked path, warns, and uses defaults. Unreadable or malformed settings and missing explicit `--settings` files stop enrollment. CLI flags override only the named settings for this reconciliation and never write the saved settings. Use `--help` to list the flags. Job templates and state records include names and values in the preview. A converged bot previews `nothing to change`; template, record and mirror steps appear only when they would change something (next-run times in mirrors do not count).
+The script reads this profile’s saved plugin settings and shows a settings diff before the plan. Set `ORCA_USER_DATA_PATH` for a nonstandard profile, or use `--settings <file>` with an exported settings object (`{}` for a host using only defaults). If this profile has no saved settings file, enrollment names the checked path, warns, and uses defaults. On Linux and Windows the plugin does not guess the profile folder: pass `--settings <file>` or set `ORCA_USER_DATA_PATH`. Unreadable or malformed settings and missing explicit `--settings` files stop enrollment. CLI flags override only the named settings for this reconciliation and never write the saved settings. Use `--help` to list the flags. Job templates and state records include names and values in the preview. A converged bot previews `nothing to change`; template, record and mirror steps appear only when they would change something (next-run times in mirrors do not count).
 
 `agentModels` IDs are specific to each agent. Confirm an ID against that agent’s available models before applying it. A dispatch failure is shown with its error in job health. If an `agentModels` value has already been rejected, enrollment prints that first error and activation holds launch updates so the rejection cannot spread to more jobs. The rejection must name the selected ID exactly, so an error about a different ID never holds a corrected value. A later successful run of any of the bot's jobs clears the hold, but only when orca-goals set that job to the model before the run and Orca still lists it; a job you switched in Orca itself needs a new run first. A hold is logged as a warning in `orca plugin logs`, apart from errors. Correct the setting, or verify the model with a successful dispatch, before retrying; reconciliation does not guess a replacement model.
 
@@ -231,6 +231,12 @@ What migrates automatically on the first update after upgrading to 1.2.3:
 - Coverage state moves to schema 3: each job's progress and each batch is stored in its own small file, so busy hours write much less and unused files are cleaned up within minutes, also on idle bots. An update that changes nothing writes nothing.
 - Rolling back: do not downgrade below 1.2.3. Once a bot's state is on schema 3, 1.2.2 and earlier cannot read it. Their jobs and the panel stop with "unsupported orca-goals state schema 3; upgrade the runtime" and change nothing, so no data is lost. To recover, install this version or newer again and run **orca-goals: Enroll or reconcile bots**.
 
+What changes on the first update after upgrading to 1.2.4:
+
+- Memory-removal cards still waiting in the decision inbox go stale unsent and leave the panel. A stored answer to one is discarded. Nothing is removed from `MEMORY.md` because of them.
+- Stale `MEMORY.md` lines now go to the bot's next Dream, which rechecks each one and runs `orca bot memory forget` or drops it. On Windows the command keeps its exact arguments, including for `.cmd` and `.bat` agent shims.
+- On Linux and Windows, headless `enroll.mjs` needs `--settings <file>` or `ORCA_USER_DATA_PATH` (see [Install](#install)).
+
 ### Moving from a development folder
 
 The plugin identity is now `omarshahine.goals`. If you loaded an older copy as a development folder (`local.orca-goals`), keep the bot homes as they are and run:
@@ -278,7 +284,7 @@ The plugin reads enrolled bots' configuration, memory, skills, goal files and re
 
 In each bot home it writes `USER.md`, `dreams/`, `goals/`, `proposals/`, read-only automation mirrors in `cron.d/`, and runtime, digests, reports, banks, Ideas and state in `mind/`. The shared `~/.orca-goals/USER-CORE.md` is created once and then belongs to you. It never writes `SOUL.md`, `MEMORY.md`, `memory/`, `skills/`, `AGENTS.md`, `CLAUDE.md` or `bot.json`; it proposes changes instead. Keep bot homes and their backups private, because digests can contain personal information.
 
-Collected chat and source text passes through a credential filter before it is cached or written to a digest. It masks credential-bearing URLs, common API key formats, bearer tokens, labelled secrets and grouped license codes. It is a pattern filter, not a guarantee. Automation prompts, Orca's runtime notes, agent mail, bot replies that end with `NO_REPLY` and bot replies to any of these are left out of digests. When Orca wraps your message in its notes, the notes are dropped and your words stay. Space left where an earlier version blanked those notes in cached messages is read as a single space, so it does not use up a job's reading budget. Your own messages stay in, even when they start like a job prompt.
+Collected chat and source text passes through a credential filter before it is cached or written to a digest. It masks credential-bearing URLs (including link parameters such as `clientSecret` or `session_token` in any case or separator style), common API key formats, bearer tokens and `Authorization` values, labelled secrets and grouped license codes. Ordinary text, such as a postcode or barcode parameter or the word bearer in a sentence, stays readable. It is a pattern filter, not a guarantee. Automation prompts, Orca's runtime notes, agent mail, bot replies that end with `NO_REPLY` and bot replies to any of these are left out of digests. When Orca wraps your message in its notes, the notes are dropped and your words stay. Space left where an earlier version blanked those notes in cached messages is read as a single space, so it does not use up a job's reading budget. Your own messages stay in, even when they start like a job prompt.
 
 To remove a specific value from generated digests and the cache, use the local `plugin/scripts/scrub-digests.mjs` command. It previews first and applies only with that preview's fingerprint. Chat never triggers a scrub. Rules are kept only as fingerprints keyed to the bot home. See the [plugin README](plugin/README.md#digest-privacy-and-storage) for input format and matching rules. Original transcripts and owner memory files are not changed.
 
@@ -299,7 +305,7 @@ Uninstalling without unenrolling leaves the bot jobs and MCP registrations behin
 - Orca run history has no token or cost data, so the plugin cannot report what a job cost.
 - Runs that end with `NO_REPLY` (Dream, Study, Skill review, Inbox delivery) have no output snapshot in Orca. Each run's result is in its report under `mind/reports/`.
 - Orca rules updates and memory-file snapshots that reach a chat are still read as owner input, so they can show up in job input ([issue 101](https://github.com/omarshahine/orca-goals/issues/101)).
-- Small review follow-ups are tracked in [issue 86](https://github.com/omarshahine/orca-goals/issues/86) and [issue 91](https://github.com/omarshahine/orca-goals/issues/91).
+- Small review follow-ups are tracked in [issue 103](https://github.com/omarshahine/orca-goals/issues/103) and [issue 104](https://github.com/omarshahine/orca-goals/issues/104).
 
 ## Development
 
@@ -314,5 +320,3 @@ orca plugin check plugin
 ```
 
 Tests use synthetic homes and fake source responses; they never enroll or connect a real bot. One upgrade proof needs full Git history and is skipped in a shallow checkout. See [CONTRIBUTING](CONTRIBUTING.md) for the personal-data guard, [the design](docs/design.md) for storage and approval contracts, and [the job alignment trace](docs/job-alignment.md) for Studying details. Licensed under [MIT](LICENSE).
-
-On Linux and Windows, headless enrollment requires `--settings <file>` or an explicit `ORCA_USER_DATA_PATH`. The plugin does not guess an unconfirmed default profile folder on those platforms.
