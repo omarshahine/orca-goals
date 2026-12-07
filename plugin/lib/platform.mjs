@@ -179,7 +179,8 @@ export function botCommandLine(args, shell = botShell()) {
 // native argument rewriting. Only a base64 payload crosses that shell boundary.
 export function exactBotCommandLine(args, node = process.execPath, shell = botShell()) {
   if (shell !== 'powershell') return botCommandLine(args, shell)
-  const program = `const {spawnSync}=require('node:child_process');const bin=process.env.ORCA_CLI_COMMAND||'orca';if(/\\.(cmd|bat)$/i.test(bin))throw new Error('Use the native Orca CLI executable');const r=spawnSync(bin,${JSON.stringify(args)},{stdio:'inherit',windowsHide:true});if(r.error)throw r.error;process.exit(r.status??1);`
+  const resolver = new URL('./orca.mjs', import.meta.url).href
+  const program = `const {spawnSync}=require('node:child_process');import(${JSON.stringify(resolver)}).then(({findOrca})=>{const bin=findOrca(process.env,{platform:'win32'});const r=spawnSync(bin,${JSON.stringify(args)},{stdio:'inherit',windowsHide:true});if(r.error)throw r.error;process.exit(r.status??1);}).catch(error=>{console.error(error.message);process.exit(1);});`
   const payload = Buffer.from(program, 'utf8').toString('base64')
   const bootstrap = 'eval(Buffer.from(process.argv[1],process.argv[2]).toString())'
   return '& ' + [node, '-e', bootstrap, payload, 'base64'].map(a => psq(a, { keepQuotes: true })).join(' ')

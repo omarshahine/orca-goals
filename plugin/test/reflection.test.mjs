@@ -4,6 +4,7 @@ import { botCommandLine, exactBotCommandLine, HOST } from '../lib/platform.mjs'
 import { test } from 'node:test'
 import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync, readdirSync, chmodSync } from 'node:fs'
 import { join } from 'node:path'
+import { findOrca } from '../lib/orca.mjs'
 import { allTools } from '../lib/tools/index.mjs'
 import { DREAM_SECTIONS } from '../lib/tools/dream.mjs'
 import { jobHealth } from '../lib/health.mjs'
@@ -541,7 +542,7 @@ test('Windows forget transport preserves quotes, Unicode, newlines and shell met
   const w = world()
   const cli = join(w.root, 'configured cli')
   const preload = join(w.root, 'capture.cjs')
-  writeFileSync(preload, `require('node:child_process').spawnSync = (bin, args) => { process.stdout.write(JSON.stringify({ bin, args })); return { status: 0 }; };`)
+  writeFileSync(preload, `const fs = require('node:fs'); const exists = fs.existsSync; fs.existsSync = path => path === ${JSON.stringify(cli)} || exists(path); require('node:module').syncBuiltinESMExports(); require('node:child_process').spawnSync = (bin, args) => { process.stdout.write(JSON.stringify({ bin, args })); return { status: 0 }; };`)
   const fact = "The owner prefers \"tea\" and apostrophe's.\nUnicode: 茶; $HOME; backtick: `; slash: \\."
   const expected = ['bot', 'memory', 'forget', '--fact', fact, '--bot', w.bot]
   const saved = HOST.platform
@@ -575,3 +576,23 @@ test('an older Dream snapshot cannot acknowledge the same fact queued again afte
   older.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Reviewed older snapshot.' })
   assert.deepEqual(readState(w.home, w.env).forgetSuggestions, report.forget)
 })
+
+
+for (const extension of ['cmd', 'bat']) {
+  test(`Windows forget commands use the native resolver fallback for a configured .${extension} shim`, () => {
+    const w = world()
+    const local = 'C:\\Synthetic\\AppData\\Local'
+    const native = `${local}\\Programs\\orca\\resources\\bin\\orca.exe`
+    const shim = `C:\\Synthetic\\orca.${extension}`
+    const env = { PATH: '', LOCALAPPDATA: local, ORCA_CLI_COMMAND: shim }
+    const expectedBin = findOrca(env, { platform: 'win32', exists: path => path === native })
+    assert.equal(expectedBin, native)
+    const preload = join(w.root, 'capture-shim.cjs')
+    writeFileSync(preload, `const fs = require('node:fs'); const exists = fs.existsSync; fs.existsSync = path => path === ${JSON.stringify(native)} || exists(path); require('node:module').syncBuiltinESMExports(); require('node:child_process').spawnSync = (bin, args) => { process.stdout.write(JSON.stringify({ bin, args })); return { status: 0 }; };`)
+    const args = ['bot', 'memory', 'forget', '--fact', 'The owner prefers "tea".\nSynthetic second line.', '--bot', w.bot]
+    const command = exactBotCommandLine(args, process.execPath, 'powershell')
+    const tokens = command.match(/'(?:[^']|'')*'|[^\s]+/g).map(token => token.startsWith("'") ? token.slice(1, -1).replace(/''/g, "'") : token)
+    const actual = JSON.parse(execFileSync(process.execPath, ['--require', preload, ...tokens.slice(2)], { env, encoding: 'utf8' }))
+    assert.deepEqual(actual, { bin: expectedBin, args })
+  })
+}
