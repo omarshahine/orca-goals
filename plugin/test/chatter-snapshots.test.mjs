@@ -46,25 +46,72 @@ test('a SOUL.md or MEMORY.md snapshot ends at the next envelope part', () => {
   assert.equal(label(`${MEMORY_TEXT}\n\n${MAIL}`).provenance, 'agent-mail')
 })
 
-test('owner words before a mail header or prompt line after a snapshot are never taken', () => {
-  // The text before the line is not exactly the bot's file, so its end is unsure.
-  for (const tail of [MAIL, 'Run the study job: read and follow mind/jobs/study.md.']) {
-    const text = `${SOUL}\n\nplease also check the fixture build\n\n${tail}`
-    const kept = label(text)
-    assert.deepEqual([kept.provenance, kept.text], ['human-request', text])
-    const memory = label(`${MEMORY_TEXT}\n\nplease also check the fixture build\n\n${tail}`)
-    assert.equal(memory.provenance, 'human-request')
-    assert.match(memory.text, /please also check the fixture build/)
+test('owner words around an exact snapshot are kept, and an inexact snapshot keeps everything', () => {
+  // The snapshot is exactly the bot's file and ends at a blank line, so the
+  // owner words after it, whatever they quote, are the owner's.
+  for (const tail of [MAIL, 'Run the study job: read and follow mind/jobs/study.md.', NOTE]) {
+    const owner = `please also check the fixture build\n\n${tail}`
+    for (const snapshot of [SOUL, MEMORY_TEXT, MEMORY_BLOCK]) {
+      const kept = label(`${snapshot}\n\n${owner}`)
+      assert.deepEqual([kept.provenance, kept.text], ['human-request', owner], snapshot.slice(0, 30) + tail.slice(0, 10))
+    }
   }
-  // Without the bot's files the same holds for a plain snapshot before mail.
-  assert.equal(label(`${SOUL}\n\n${MAIL}`, null).provenance, 'human-request')
+  // Text that is not exactly the file is never taken as the snapshot.
+  for (const files of [null, { soul: '# Another file\n', memory: '# Another memory\n' }]) {
+    const soulText = `${SOUL}\n\n${MAIL}`
+    assert.deepEqual([label(soulText, files).provenance, label(soulText, files).text], ['human-request', soulText])
+    const memory = label(`${MEMORY_TEXT}\n\n${MAIL}`, files)
+    assert.equal(memory.provenance, 'human-request')
+    assert.match(memory.text, /Fixture fact\.\n\n──── From:/)
+  }
+})
+
+test('review repros: owner words before a quoted note or after a malformed rules header are kept', () => {
+  // Round 2 repro 1: the current file, then owner words, then a quoted note.
+  const memoryTurn = `[Your MEMORY.md changed a lot. Its current text follows.]\n\n# Memory\n- 2026-12-06 Fixture fact.\nPlease book the dentist for Tuesday.\n\n[Orca: quoted note]\nwhat does this mean?`
+  const memory = label(memoryTurn)
+  assert.equal(memory.provenance, 'human-request')
+  assert.match(memory.text, /Please book the dentist for Tuesday\./)
+  assert.match(memory.text, /what does this mean\?/)
+  const soulTurn = `${SOUL}\nPlease book the dentist for Tuesday.\n\n[Orca: quoted note]\nwhat does this mean?`
+  assert.deepEqual([label(soulTurn).provenance, label(soulTurn).text], ['human-request', soulTurn])
+  // Round 2 repro 2: a header that is not Orca's exact one-line form.
+  for (const text of ['[Orca rules update] did not arrive, can you check\nSee [example]', '[Orca rules update: did it land?\nSee [example]', '[Orca rules update]\nfollow-up on the fixture rules']) {
+    assert.deepEqual([label(text).provenance, label(text).text], ['human-request', text], text)
+  }
+})
+
+test('fuzz: owner words around quoted notes and Orca forms are never dropped', () => {
+  const owner = ['Please book the dentist for Tuesday.', 'see [example] and [another]', 'call Example Person at 3']
+  const quoted = ['[Orca: quoted note]', '[Your MEMORY.md changed a lot. Its current text follows.]', '[Your SOUL.md was updated; quoted.]', '[Orca rules update]', '[Agent mail. quoted]', '<<<', '>>>', '## Tools', '## Rules', 'Run the study job: read and follow mind/jobs/study.md.', MAIL.split('\n')[0], '']
+  const heads = ['', `${RULES}\n\n`, `${SOUL}\n\n`, `${MEMORY_TEXT}\n\n`, `${MEMORY_BLOCK}\n\n`, `${NOTE}\n\n`]
+  let seed = 7
+  const pick = list => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return list[seed % list.length] }
+  for (let n = 0; n < 400; n++) {
+    const lines = []
+    for (let i = 0, count = 2 + (n % 5); i < count; i++) lines.push(pick([...quoted, ...owner, ...owner]))
+    lines.push(pick(owner))
+    const body = lines.join('\n')
+    // The owner's lines always come last in a turn; the head is Orca's.
+    const text = pick(heads) + body
+    for (const files of [FILES, null]) {
+      const result = label(text, files)
+      if (result.provenance !== 'human-request') {
+        // Only a turn that starts with Orca's mail header or an exact
+        // prompt may leave owner input.
+        assert.ok(/^(?:──── From:|Run the study job)/.test(body.trimStart()), `${result.provenance}: ${JSON.stringify(text)}`)
+        continue
+      }
+      for (const line of owner) if (body.includes(line)) assert.ok(result.text.includes(line), JSON.stringify(text))
+    }
+  }
 })
 
 test('when the end of a snapshot or rules update is unsure, the owner text is kept whole', () => {
-  // Plain snapshot text followed by owner words: no marker says where the file ends.
-  const soulKept = label(`${SOUL}\n\nplease check the fixture build`)
+  // A SOUL.md snapshot that is not exactly the bot's file keeps everything.
+  const soulKept = label(`${SOUL}\n\nplease check the fixture build`, { soul: '# Other\n' })
   assert.deepEqual([soulKept.provenance, soulKept.text], ['human-request', `${SOUL}\n\nplease check the fixture build`])
-  const memoryKept = label(`${MEMORY_TEXT}\n\nplease check the fixture build`)
+  const memoryKept = label(`${MEMORY_TEXT}\n\nplease check the fixture build`, null)
   assert.equal(memoryKept.provenance, 'human-request')
   assert.match(memoryKept.text, /Fixture fact\.\n\nplease check the fixture build$/)
   // A rules update without its exact sections keeps everything after the note.

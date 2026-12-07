@@ -10,14 +10,15 @@
 //    like Orca text. Extra chatter is acceptable; lost owner words are not.
 // Orca's routine prompts are recognized only by their exact shape, and so
 // are the bodies Orca puts after a note: a rules update's "## Tools" and
-// "## Rules" sections, and a SOUL.md or MEMORY.md snapshot, which ends only
-// where another envelope part starts after a blank line.
+// "## Rules" sections, and a SOUL.md or MEMORY.md snapshot, taken only when
+// it is exactly the bot's current file. A span is never extended past text
+// that fails the exact check; that text stays owner text.
 
 // Runtime notes Orca adds. "[Your ..." is limited to the known file-change
 // notices so an owner sentence such as "[Your call] ..." stays owner text.
 const NOTE = /^\[(?:Orca: |Orca rules update(?:\]|: )|Agent mail\. |Since your last message: |Your (?:SOUL\.md|MEMORY\.md|USER\.md|AGENTS\.md|memory\/)[^\]\n]{0,80}?(?:was updated|changed|were updated)\b)/
 // These notices are followed by the whole file (a SOUL.md replacement, or
-// MEMORY.md when too much changed for a diff), up to the next envelope part.
+// MEMORY.md when too much changed for a diff).
 const SNAPSHOT_NOTICE = /^\[(?:Your SOUL\.md was updated\b|Your MEMORY\.md [^\]\n]{0,80}\bIts current text follows\.\]\s*$)/
 const SOUL_NOTICE = /^\[Your SOUL\.md was updated\b/
 // Orca's rules update: the note, a blank line, the bot's name line, then its
@@ -26,8 +27,7 @@ const SOUL_NOTICE = /^\[Your SOUL\.md was updated\b/
 const RULES_NOTE = /^\[Orca rules update(?:\]|: [^\]\n]*\])\s*$/
 const TOOLS_HEAD = /^## Tools\s*$/
 const RULES_HEAD = /^## Rules\s*$/
-// A job's own automation prompt, as the plugin writes it.
-const JOB_PROMPT = /^Run the (?:dream|study|skill-review|goal-checkin|inbox-delivery|memory-upkeep|relationships|ideas) job\b/
+const RULES_START = /^\[Orca rules update\b/
 const MAIL_HEAD = /^──── From: .*────\s*$/
 const BLOCK_OPEN = /^<<<\s*$/
 const BLOCK_CLOSE = /^>>>\s*$/
@@ -67,7 +67,25 @@ function noteEnd(lines, i) {
 
 const skipBlank = (lines, i) => { while (i < lines.length && !lines[i].trim()) i++; return i }
 
-const snapshotBoundary = line => NOTE.test(line) || MAIL_HEAD.test(line) || TIDY_UP_HEAD.test(line) || LOOK_AROUND_HEAD.test(line) || JOB_PROMPT.test(line)
+// Index after the bot's file that starts after the blank line at j, or -1
+// unless the lines are exactly the file (Orca sends it trimmed), plain or
+// as one <<< >>> block, followed by a blank line or the end of the turn.
+function snapshotEnd(lines, j, file) {
+  if (typeof file !== 'string' || !file.trim() || j >= lines.length || lines[j].trim()) return -1
+  const line = k => (lines[k] ?? '').replace(/\r$/, '')
+  let k = j + 1
+  const quoted = BLOCK_OPEN.test(line(k))
+  if (quoted) k++
+  for (const want of file.trim().split(/\r?\n/)) {
+    if (k >= lines.length || line(k) !== want) return -1
+    k++
+  }
+  if (quoted) {
+    if (!BLOCK_CLOSE.test(line(k))) return -1
+    k++
+  }
+  return k >= lines.length || !line(k).trim() ? k : -1
+}
 
 // Index after a rules update's body that starts at line i (the line after the
 // note), or -1 when it is not exactly: blank, name line, blank, "## Tools",
@@ -107,31 +125,28 @@ function envelopePrefix(lines, files) {
     const attached = parts > 0 && start === i
     let j
     if (NOTE.test(line)) {
+      // A rules update counts only with Orca's exact one-line header;
+      // anything else that starts like one is owner text, all of it.
+      if (RULES_START.test(line) && !RULES_NOTE.test(line)) return { end: start, parts }
       j = noteEnd(lines, start)
       if (j < 0) return null
       if (RULES_NOTE.test(line)) {
         // Unsure of the shape: the note and all after it stay owner text.
         const k = rulesBodyEnd(lines, j)
-        if (k < 0) return parts ? { end: start, parts } : null
+        if (k < 0) return { end: start, parts }
         j = k
-      } else if (SNAPSHOT_NOTICE.test(line) && j + 1 < lines.length && !lines[j].trim() && BLOCK_OPEN.test(lines[j + 1])) {
-        // The file quoted as one data block.
-        j = blockEnd(lines, j + 1)
-        if (j < 0) return null
       } else if (SNAPSHOT_NOTICE.test(line)) {
-        // The file as plain text runs to the next envelope part after a
-        // blank line. Orca puts its notes before the rest of the turn, so a
-        // note there ends the file. Mail, a routine or a job prompt could
-        // follow owner words instead, so it ends the file only when the text
-        // up to it is exactly the bot's current file. Otherwise owner words
-        // could be inside it: a SOUL.md snapshot and all after it stay owner
-        // text, and a MEMORY.md notice is taken alone, as before version 4.
-        let k = j
-        while (k < lines.length && !(k > 0 && !lines[k - 1].trim() && snapshotBoundary(lines[k]))) k++
-        const file = SOUL_NOTICE.test(line) ? files?.soul : files?.memory
-        const exact = k < lines.length && (NOTE.test(lines[k]) || typeof file === 'string' && file.trim() && lines.slice(j, k).join('\n').trim() === file.trim())
-        if (!exact && SOUL_NOTICE.test(line)) return parts ? { end: start, parts } : null
-        if (exact) j = k
+        // The file counts only when its notice is one line and what follows
+        // is exactly the bot's current file (plain or as one <<< >>> block),
+        // ending at a blank line or the end of the turn. Otherwise owner
+        // words could be inside it: a SOUL.md snapshot and all after it stay
+        // owner text, and a MEMORY.md notice is taken alone, as before
+        // version 4, so its text stays owner text.
+        const k = j === start + 1 ? snapshotEnd(lines, j, SOUL_NOTICE.test(line) ? files?.soul : files?.memory) : -1
+        if (k >= 0) j = k
+        // A lone MEMORY.md notice needs a blank line or the end of the turn
+        // after it, so nothing glued to it is read as a new envelope part.
+        else if (SOUL_NOTICE.test(line) || j !== start + 1 || (lines[j] ?? '').trim()) return { end: start, parts }
       }
     } else if ((LABEL.test(line) && attached || IDLE_LABEL.test(line) && parts) && BLOCK_OPEN.test(lines[start + 1] || '')) {
       j = blockEnd(lines, start + 1)
@@ -158,7 +173,7 @@ function routinePrompt(lines) {
 }
 
 // files: { soul, memory }, the current text of the bot's SOUL.md and
-// MEMORY.md when known; it lets a plain snapshot end at mail or a prompt.
+// MEMORY.md when known; a snapshot is taken only when it is exactly one.
 // Returns null when the text carries no envelope or the parse is unsure.
 // Otherwise { owner, ownerStart, mail, routine }: owner is the trimmed text
 // after the notes (possibly empty), ownerStart its UTF-16 offset, mail says

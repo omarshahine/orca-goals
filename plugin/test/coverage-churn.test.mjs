@@ -3,7 +3,7 @@
 // and unreferenced parts must be collected soon and on an idle bot.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { chmodSync, existsSync, mkdirSync, readdirSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fakeWorld } from './helpers.mjs'
 import { maintainCoverage } from '../lib/coverage.mjs'
@@ -183,6 +183,27 @@ test('a retry after a lost link reuses the parts the first try wrote', () => {
   assert.equal(readState(w.home, w.env).paused, true)
   // One ideas entry and one manifest, though both tries published.
   assert.equal(added(w, before).length, 2)
+})
+
+test('a writer restores a reused part the collector set aside right before its link', () => {
+  const w = fakeWorld()
+  updateState(w.home, s => ({ ...s, coverage: busyCoverage() }), w.env)
+  const before = [...listing(w)]
+  // A collector quarantines every older part after the writer's pre-link
+  // freshen; most of them are entries the new head reuses unchanged.
+  updateState(w.home, s => ({ ...s, coverage: { ...s.coverage, jobs: { ...s.coverage.jobs, ideas: { offsets: { late: 1 } } } } }), w.env, {
+    beforeLink: () => { for (const f of before) renameSync(join(partsDir(w), f), join(partsDir(w), `.gc-${f}`)) },
+  })
+  // Only the replaced ideas entry and the old manifest stay set aside.
+  const aside = [...listing(w)].filter(f => f.startsWith('.gc-'))
+  assert.equal(aside.length, 2)
+  // Without the set-aside copies the head still reads in full, so every part
+  // it reuses is back under its own name.
+  for (const f of aside) unlinkSync(join(partsDir(w), f))
+  const coverage = readState(w.home, w.env).coverage
+  assert.equal(Object.keys(coverage.jobs.dream.offsets).length, 3000)
+  assert.equal(coverage.batches.first.chunks.length, 400)
+  assert.deepEqual(coverage.jobs.ideas, { offsets: { late: 1 } })
 })
 
 test('a committed update is never reported failed or applied twice when its restore step fails', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, () => {
