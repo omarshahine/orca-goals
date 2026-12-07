@@ -14,13 +14,13 @@ export function redact(text, literals = [], preserveLength = false) {
     .replace(/https?:\/\/[^\s<>"')]+/gi, value => {
       try {
         const url = new URL(value)
-        if (url.username || url.password || [...url.searchParams.keys()].some(key => /^(?:(?:access|refresh|auth|webhook)[_-]?)?token$|^(?:api[_-]?)?key$|^(?:secret|password|signature|sig|auth|code)$/i.test(key)) || /(?:webhooks?|hooks)\//i.test(url.pathname) || url.hostname === 'hooks.slack.com' && /^\/services\//.test(url.pathname)) return hide(value)
+        if (url.username || url.password || [...url.searchParams.keys()].some(key => /(?:^|[_-])(?:token|secret|signature|sig|password|key|credential|auth|code)$|^(?:api[_-]?key|(?:access|refresh|auth|webhook)[_-]?token)$/i.test(key)) || /(?:webhooks?|hooks)\//i.test(url.pathname) || url.hostname === 'hooks.slack.com' && /^\/services\//.test(url.pathname)) return hide(value)
       } catch {}
       return value
     })
     .replace(/\b(?:sk-[A-Za-z0-9_-]{16,}|(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{16,}|AKIA[A-Z0-9]{16})\b/g, hide)
     .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, hide)
-    .replace(/\b((?:[Aa]uthorization\s*:\s*)?[Bb]earer\s+)([A-Za-z0-9._~+/-]{8,}=*)/g, (_, prefix, value) => /[Aa]uthorization|Bearer/.test(prefix) || /[0-9._~+\/-]/.test(value) ? prefix + hide(value) : prefix + value)
+    .replace(/\b((?:authorization\s*:\s*)?bearer\s+)([A-Za-z0-9._~+/-]{8,}=*)/gi, (_, prefix, value) => !/^bearer\s+$/.test(prefix) || /[0-9._~+\/-]/.test(value) ? prefix + hide(value) : prefix + value)
     .replace(/\b((?:api[_ -]?key|(?:(?:access|refresh|auth|webhook)[_ -]?)?token|secret|password|license(?:[_ -]?(?:key|code))?)["']?\s*[:=]\s*)(["']?[^\s,"';]{8,}["']?)/gi, (_, prefix, value) => prefix + hide(value))
     .replace(/(?<![A-Z0-9-])[A-Z0-9]{4,8}(?:-[A-Z0-9]{4,8}){3,7}(?![A-Z0-9-])/g, value => /^[A-F0-9]{8}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{12}$/.test(value) ? value : hide(value))
 }

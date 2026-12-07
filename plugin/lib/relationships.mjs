@@ -19,6 +19,14 @@ export function relationshipId(kind, ref) {
   if (!['person', 'group'].includes(kind) || !refOK(ref)) throw new Error('invalid source-qualified relationship identity')
   return `${kind}-${hash(ref).slice(0, 24)}`
 }
+// Bind the displayed name to its chat-local identity before using it as
+// evidence. A model cannot substitute a common word for a different name.
+function matchesOwnerName(scope, label) {
+  const key = scope.slice(scope.lastIndexOf(':') + 1)
+  const name = label.normalize('NFKC').trim()
+  const slug = name.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
+  return Boolean(slug && key.replace(/_/g, '-') === slug) || /^[a-f0-9]{16,64}$/i.test(key) && hash(name).startsWith(key.toLowerCase())
+}
 function facts(entity, lookup) {
   return [...new Map(entity.claim_ids.map(lookup).filter(c => c && entity.refs.includes(c.scope)).map(c => [c.id, c])).values()]
 }
@@ -168,7 +176,8 @@ export function updateRelationships(home, { entities = [], expected_revision } =
           let reason = null; let unavailable = false
           if (!chat || !c.uncertain || chat !== /^\[chat:([^\s\]]+)(?: [^\]]+)?\]$/.exec(c.source)?.[1]) reason = 'owner-chat identity needs uncertain evidence citing the same chat'
           else if (c.speaker.toLowerCase() !== 'owner') reason = 'owner-chat identity requires owner-declared speech'
-          else if (!hasOwnerChatMention(home, s, chat, c.scope.slice(c.scope.lastIndexOf(':') + 1).replace(/[-_]+/g, ' '), () => { unavailable = true }, mentionCache)) reason = unavailable ? 'owner-chat coverage archive unavailable; retry after source recovery' : 'owner-chat identity requires a human-request message naming this identity'
+          else if (!matchesOwnerName(c.scope, input.label)) reason = 'owner-chat identity label does not match its name slug or hash; a human-request message naming this identity is required'
+          else if (!hasOwnerChatMention(home, s, chat, input.label, () => { unavailable = true }, mentionCache)) reason = unavailable ? 'owner-chat coverage archive unavailable; retry after source recovery' : 'owner-chat identity requires a human-request message naming this identity'
           if (reason) { skipped.push({ ref: input.ref, claim_id: cid, reason }); continue }
         }
         accepted.push(cid)

@@ -248,3 +248,30 @@ test('one source-sidecar cleanup failure does not stop independent files from be
  assert.equal(fs.existsSync(join(w.home, `mind/coverage/sources/${first}.json`)), true)
  assert.equal(fs.existsSync(join(w.home, `mind/coverage/sources/${second}.json`)), false)
 })
+
+for (const key of ['client_secret', 'X-Amz-Signature', 'X-Goog-Signature', 'X-Amz-Security-Token', 'session_token', 'id_token', 'private_token', 'access_token', 'api_key', 'apiKey', 'accessToken', 'credential']) test(`credential URL query ${key} is masked`, () => {
+ const url = `https://example.com/download?${key}=synthetic-private-value`
+ assert.equal(redact(url), '[REDACTED]')
+ assert.equal(redact(url, [], true), '*'.repeat(url.length))
+})
+
+for (const prefix of ['BEARER', 'Bearer', 'bEaReR', 'AUTHORIZATION: bearer', 'authorization: BEARER', 'Authorization: Bearer']) test(`credential prefix ${prefix} retains case-insensitive masking`, () => {
+ const text = `${prefix} fixturetokenletters`
+ assert.equal(redact(text), `${prefix} [REDACTED]`)
+ assert.equal(redact(text, [], true), `${prefix} ${'*'.repeat('fixturetokenletters'.length)}`)
+ assert.equal(redact('bearer responsibility'), 'bearer responsibility')
+})
+
+for (const [label, key] of [
+ ['Fíxture Example', 'fixture-example'],
+ ["Fixture O'Example", 'fixture-o-example'],
+ ['Fixture Example', sha('Fixture Example')],
+ ['Fixture Example', sha('Fixture Example').slice(0, 24)],
+]) test(`owner-chat name admission supports ${key.length > 30 ? 'hashed names' : key}`, () => {
+ const w = fakeWorld(), scope = `owner-chat:fixture:${key}`
+ archiveSources(w.home, [{ id: 'fixture', messages: [{ role: 'user', text: `The owner mentioned ${label} in a synthetic example.`, at: now.getTime() }] }], w.env)
+ updateMemory(w.home, { claims: [{ id: 'named-claim', bank: 'world', text: 'Synthetic identity observation.', scope, source: '[chat:fixture 2026-12-07]', date: '2026-12-07', speaker: 'owner' }] }, w.env, now)
+ const result = updateRelationships(w.home, { entities: [{ kind: 'person', ref: scope, label, claim_ids: ['named-claim'] }] }, w.env, now)
+ assert.deepEqual(result.skipped, [])
+ assert.ok(Object.values(readState(w.home, w.env).relationships.entities).some(e => e.claim_ids.includes('named-claim')))
+})
