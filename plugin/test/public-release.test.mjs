@@ -34,6 +34,16 @@ test('repository install manifest matches the development plugin', () => {
   const cover = png(plugin.cover.path)
   assert.deepEqual([cover.width, cover.height], [1600, 1000])
   assert.ok(cover.size <= 1024 * 1024)
+  assert.ok(plugin.screenshots.length >= 1 && plugin.screenshots.length <= 6)
+  let total = icon.size + cover.size
+  for (const shot of plugin.screenshots) {
+    assert.ok(shot.alt && shot.alt.length > 0, `${shot.path} needs alt text`)
+    const image = png(shot.path)
+    assert.ok(image.width >= 1280 && image.height >= 800, `${shot.path} is smaller than 1280x800`)
+    assert.ok(image.size <= 1536 * 1024, `${shot.path} is over 1536 KB`)
+    total += image.size
+  }
+  assert.ok(total <= 8 * 1024 * 1024)
   assert.equal(plugin.id, 'goals')
   assert.equal(plugin.name, 'orca-goals')
   assert.equal(plugin.contributes.settings.find((s) => s.key === 'bots').default, '@enrolled')

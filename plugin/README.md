@@ -6,7 +6,7 @@ Job templates live in `templates/jobs/`: Memory upkeep, Relationships, Ideas, Dr
 
 Headless scripts live in `scripts/`: `enroll.mjs` previews and applies enrollment (the mirrors step names the files it writes and removes; on Linux and Windows pass `--settings <file>` or set `ORCA_USER_DATA_PATH`), `run-now.mjs` starts a job with the panel's guarded Run now (for inbox-delivery with nothing due it exits 0 with `"result": "nothing_to_deliver"`; for a goal check-in with no job it names the reason, such as no check-in schedule), and `scrub-digests.mjs` removes an exact value from generated digests (see below).
 
-Listing art for the Orca plugin directory lives in `assets/`: `icon.png` (512×512) and `cover.png` (1600×1000), rendered from the SVG sources in `assets/src/` with `rsvg-convert`. Both manifests name them, with the `plugin/` prefix in the root one.
+Listing art for the Orca plugin directory lives in `assets/`: `icon.png` (512×512) and `cover.png` (1600×1000), rendered from the SVG sources in `assets/src/` with `rsvg-convert`. The `screenshot-*.png` files (1280×963) are `orca plugin shot --scenario` captures of the panel with the synthetic fixtures in `src/fixtures.ts`. All of them are named in both manifests, with the `plugin/` prefix in the root one.
 
 See the [project README](../README.md) for what each job does, install and upgrade steps, settings, privacy and uninstall. See the [design](../docs/design.md) for storage and approval contracts.
 

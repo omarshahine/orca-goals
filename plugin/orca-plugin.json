@@ -15,6 +15,23 @@
     "path": "assets/cover.png",
     "alt": "orca-goals: a background mind for your bots, with nightly Dreaming, daily Ideas, goals with check-ins and cited memory"
   },
+  "screenshots": [
+    {
+      "path": "assets/screenshot-overview-dark.png",
+      "alt": "The background mind panel in dark theme with synthetic data: a bot with three items awaiting, Run now buttons, a lead, a skill proposal, goals and job status",
+      "caption": "Goals, proposals and job health at a glance"
+    },
+    {
+      "path": "assets/screenshot-decisions-dark.png",
+      "alt": "The background mind panel in dark theme with synthetic data, showing a snoozed lead and a delivered repair decision with its item number",
+      "caption": "Decisions waiting for your answer"
+    },
+    {
+      "path": "assets/screenshot-overview-light.png",
+      "alt": "The background mind panel in light theme with the same synthetic overview",
+      "caption": "Light theme"
+    }
+  ],
   "execution": "trusted-worker",
   "engines": {
     "orca": ">=1.4.283"
