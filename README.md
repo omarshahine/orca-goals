@@ -2,9 +2,9 @@
 
 ![orca-goals: a background mind for your bots](plugin/assets/cover.png)
 
-Your Orca bots forget what happened between chats. orca-goals gives them a background mind: scheduled jobs that keep cited memory, people pages, daily Ideas, a nightly reflection and research for the goals you set, all as plain files in each bot's home.
+Your Orca bots forget what happened between chats. orca-goals gives them a background mind: scheduled jobs that keep cited memory, people pages, daily Ideas, a nightly reflection and research for the goals you set, all as plain local files you can read and edit.
 
-**Who it's for:** anyone who runs one or more Orca bots and wants them to learn from past chats and work toward standing goals, without handing them new permissions.
+**Who it's for:** anyone who runs one or more Orca bots and wants them to learn from past chats and work toward standing goals you approve.
 
 ## At a glance
 
@@ -31,11 +31,11 @@ Your Orca bots forget what happened between chats. orca-goals gives them a backg
 
 ## Privacy and safety
 
-- **What runs:** a trusted worker on your host (the source is all in this repository, unminified), plus scheduled jobs that use each bot's own agent, model and tools. A cheap local precheck skips a job when there is nothing new, without starting a model session.
-- **Where data lives:** in local plain files you can read, edit or delete. Generated pages and state go in each bot's home (`USER.md`, `dreams/`, `goals/`, `proposals/`, `mind/`). One shared owner profile, `~/.orca-goals/USER-CORE.md`, is created once at enrollment and after that only you edit it. The bot's agent provider sees what a job reads, exactly as it does in chat.
-- **No tracking:** no analytics, telemetry or data collection. The plugin's only network call of its own is to the GitHub API, for issue comments and labels you approved for a goal.
-- **What runs without asking:** scheduled jobs write their own files: memory and people pages, Ideas, the `USER.md` portrait and Dream, goal research and skill proposals. One change reaches Orca's own memory: when a `MEMORY.md` line looks stale, Dream rechecks it and removes it with `orca bot memory forget`, without asking you.
-- **What needs your OK:** goal setup, pause, stop, completion and retirement; outward actions; connected-source scopes; job switches; and corrections to memory and people pages. Each is an approval on an Orca item. It never edits `SOUL.md`, `skills/` or identity files, and never installs a proposed skill. Connected sources are off by default and read-only.
+- **What runs:** a trusted worker on your host (the source is all in this repository, unminified), plus scheduled Orca jobs that run each bot's own agent with the tools it already has. Each job has a default model you can change in settings. A cheap local precheck skips a job when it has no work, without starting a model session. One exception: when an approved connected source is due for a check, the job starts a real bot turn even if nothing changed, because Orca has no headless connector read yet.
+- **Where data lives:** in local plain files you can read, edit or delete. Generated pages and state go in each bot's home (`USER.md`, `dreams/`, `goals/`, `proposals/`, `cron.d/`, `mind/`). One shared owner profile, `~/.orca-goals/USER-CORE.md`, is created once at enrollment and after that only you edit it. Enrollment also creates the bot's jobs and registers its `orca-goals` MCP tools in Orca. The bot's agent provider sees what a job reads, exactly as it does in chat.
+- **No tracking:** no analytics, telemetry or data collection. The plugin's only network calls of its own go to the GitHub API: reading GitHub issues you approved as connected sources, and posting issue comments and labels under an action grant you approved.
+- **What runs without asking:** scheduled jobs write their own files (memory and people pages, Ideas, the `USER.md` portrait and Dream, goal research and notes, skill proposals) and post questions to you on Orca items. One change reaches Orca's own memory: when a `MEMORY.md` line looks stale, Dream rechecks it and removes it with `orca bot memory forget`, without asking you.
+- **What needs your OK:** goal setup, pause, stop, completion and retirement; outward-action grants; connected-source scopes; job switches; and corrections to memory and people pages. Each is an approval on an Orca item. An action grant is scoped and expiring: it covers one kind of action on exact targets, and actions within its scope and budget then run without another question. It never edits `SOUL.md`, `skills/` or identity files, and never installs a proposed skill. Connected sources are off by default and read-only.
 - **Free and open source:** MIT licensed, with no paid features. orca-goals is a community plugin. It is not made or endorsed by the makers of Orca.
 
 Details: [Privacy and files](#privacy-and-files), [Approvals](#approvals), [Uninstall](#uninstall).

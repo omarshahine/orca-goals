@@ -21,6 +21,19 @@ test('repository install manifest matches the development plugin', () => {
   if (!plugin.screenshots) delete root.screenshots
   assert.deepEqual(root, plugin)
   assert.ok(images(plugin).every((path) => path && !path.includes('..')))
+  // Listing images exist and are PNGs of the documented size, within Orca's directory limits.
+  const png = (path) => {
+    const bytes = readFileSync(new URL(`../${path}`, import.meta.url))
+    assert.equal(bytes.subarray(0, 8).toString('hex'), '89504e470d0a1a0a', `${path} is not a PNG`)
+    assert.equal(bytes.subarray(12, 16).toString('latin1'), 'IHDR')
+    return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20), size: bytes.length }
+  }
+  const icon = png(plugin.icon)
+  assert.deepEqual([icon.width, icon.height], [512, 512])
+  assert.ok(icon.size <= 256 * 1024)
+  const cover = png(plugin.cover.path)
+  assert.deepEqual([cover.width, cover.height], [1600, 1000])
+  assert.ok(cover.size <= 1024 * 1024)
   assert.equal(plugin.id, 'goals')
   assert.equal(plugin.name, 'orca-goals')
   assert.equal(plugin.contributes.settings.find((s) => s.key === 'bots').default, '@enrolled')
