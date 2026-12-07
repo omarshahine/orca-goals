@@ -83,17 +83,29 @@ export const GENERATED_REPORT_MARKER = /^<!-- orca-goals (?:upkeep|report) sha25
 export const REPORT_SECTION_SEPARATOR = '\n---\n\n'
 const RUN_MARKER = /<!-- orca-goals run ([a-f0-9-]{36}) -->\n/
 const RUN_BOUNDARY = /(?:^|\n---\n\n)(?=<!-- orca-goals run [a-f0-9-]{36} -->\n)/
-const escapeRunMarker = text => text.replace(/<!-- orca-goals run /g, '<!-- orca-goals: run ')
+// A run written before run sections (1.2.0) starts with its report header,
+// optionally behind the 1.2.0 upkeep hash that runtime copied mid-file. 1.2.1
+// appended such a run under its own section without a marker, so it parses as
+// that section's tail. LEGACY_BOUNDARY finds it there; run content cannot forge
+// it, because saveDayReport writes the separator in content as "- - -", which
+// renders as the same rule.
+const LEGACY_HEADER = '(?:<!-- orca-goals (?:upkeep|report) sha256:[a-f0-9]{64} -->\\n)?# [a-z][a-z-]*[a-z](?: [a-z0-9][a-z0-9-]{0,63})? run \\d{4}-\\d{2}-\\d{2}\\n'
+const LEGACY_BOUNDARY = new RegExp(`\\n---\\n\\n(?=${LEGACY_HEADER})`)
+const LEGACY_SEPARATOR = new RegExp(`\\n---\\n\\n(?=${LEGACY_HEADER})`, 'g')
+const STALE_HASH = /^<!-- orca-goals (?:upkeep|report) sha256:[a-f0-9]{64} -->\n/
+const escapeRunMarker = text => text.replace(/<!-- orca-goals run /g, '<!-- orca-goals: run ').replace(LEGACY_SEPARATOR, '\n- - -\n\n')
 function parseSections(body) {
-  return body.split(RUN_BOUNDARY).filter((piece, i) => i > 0 || piece).map(piece => {
+  return body.split(RUN_BOUNDARY).filter((piece, i) => i > 0 || piece).flatMap(piece => {
     const m = new RegExp(`^${RUN_MARKER.source}`).exec(piece)
-    return m ? { id: m[1], text: piece.slice(m[0].length) } : { id: null, text: piece }
+    const [head, ...legacy] = (m ? piece.slice(m[0].length) : piece).split(LEGACY_BOUNDARY)
+    // The stale hash of a 1.2.0 run no longer verifies anything; the section
+    // keeps the run's text without it.
+    return [{ id: m ? m[1] : null, text: head }, ...legacy.map(text => ({ id: null, text: text.replace(STALE_HASH, '') }))]
   })
 }
-// A section without a run marker (a report body from a runtime before
-// sections) gets its own marker when it is written back. Unmarked, it would
-// parse as the tail of the section above it, and that run's later rewrite of
-// its own section would drop it.
+// Every section without a run marker (a run from a runtime before sections)
+// gets its own marker when it is written back, so a later rewrite of the
+// section above it replaces only that section and never drops the older run.
 const joinSections = sections => sections.map(s => `<!-- orca-goals run ${s.id || randomUUID()} -->\n${s.text}`).join(REPORT_SECTION_SEPARATOR)
 export function reportSections(text) {
   return parseSections(String(text ?? '').replace(/^<!-- orca-goals (?:upkeep|report) sha256:[a-f0-9]{64} -->\n/, '')).map(s => s.text)

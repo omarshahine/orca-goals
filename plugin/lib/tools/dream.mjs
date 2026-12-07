@@ -162,6 +162,16 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
         messageGoal = null
       }
       const key = healthKey(job, goal)
+      // A repeated report for a batch this session already committed (a
+      // Copilot session can call run_report again after its final batch) is
+      // idempotent: no new report section, no health change, and the run
+      // keeps the result its real report earned.
+      const repeat = coverage_batch && session.reportedBatches?.get(`${key}:${coverage_batch}`)
+      if (repeat) {
+        const current = readState(home, env).healthRuns?.[repeat.run]
+        const ignored = (message ? 1 : 0) + (Array.isArray(forget) ? forget.length : 0)
+        return { report: repeat.report, status: current?.status || repeat.status, already_reported: true, note: `Batch ${coverage_batch} was already reported; this report changed nothing${ignored ? ' and its suggestion and removals were not recorded' : ''}. Read the next batch with digest_read next:true, or end the run.`, message: 'none', forget: [] }
+      }
       const state = readState(home, env)
       const binding = session.reportContracts?.get(key)
       const inputId = binding || session.reportInputContracts?.get(key) || state.health?.[key]?.id
@@ -370,6 +380,11 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       // A continuation batch authorizes one committed report.
       if (coverage_batch) session.continuationBatches?.delete(`${job}:${coverage_batch}`)
       const outcome = ownOutcome || jobHealth(home, key, null, env, now.getTime())?.status
+      if (status === 'ok' && coverage_batch) {
+        const run = reportFacts?.id || readState(home, env).health?.[key]?.id || null
+        session.reportedBatches ||= new Map()
+        session.reportedBatches.set(`${key}:${coverage_batch}`, { report: saved?.rel ?? null, run, status: outcome })
+      }
       // The run is committed: a report rewrite problem is only a warning and
       // never asks for a retry.
       let reportWarning = null
