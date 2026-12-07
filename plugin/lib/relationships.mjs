@@ -176,7 +176,7 @@ export function updateRelationships(home, { entities = [], expected_revision } =
           let reason = null; let unavailable = false
           if (!chat || !c.uncertain || chat !== /^\[chat:([^\s\]]+)(?: [^\]]+)?\]$/.exec(c.source)?.[1]) reason = 'owner-chat identity needs uncertain evidence citing the same chat'
           else if (c.speaker.toLowerCase() !== 'owner') reason = 'owner-chat identity requires owner-declared speech'
-          else if (!matchesOwnerName(c.scope, input.label)) reason = 'owner-chat identity label does not match its name slug or hash; a human-request message naming this identity is required'
+          else if (!matchesOwnerName(c.scope, input.label)) reason = prior ? 'legacy owner-chat identity naming is incompatible; existing evidence is retained; create an identity with the current name slug or hash and use owner-approved relationship merge to migrate' : 'owner-chat identity label does not match its name slug or hash; a human-request message naming this identity is required'
           else if (!hasOwnerChatMention(home, s, chat, input.label, () => { unavailable = true }, mentionCache)) reason = unavailable ? 'owner-chat coverage archive unavailable; retry after source recovery' : 'owner-chat identity requires a human-request message naming this identity'
           if (reason) { skipped.push({ ref: input.ref, claim_id: cid, reason }); continue }
         }

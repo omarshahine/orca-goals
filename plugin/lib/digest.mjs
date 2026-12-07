@@ -337,6 +337,7 @@ export function layoutDigest(sessions, { date, sinceMs, source = 'transcripts', 
   let size = out.join('\n').length
   for (let i = 0; i < sessions.length; i++) {
     const s = sessions[i]
+    if (!s.messages.some(m => m.text?.trim())) continue
     const head = `## ${redact(s.title || 'Untitled chat')} (chat:${s.id}${s.lastActivityAt ? `, last active ${new Date(s.lastActivityAt).toISOString()}` : ''})`
     out.push(head, '')
     size += head.length
@@ -344,7 +345,7 @@ export function layoutDigest(sessions, { date, sinceMs, source = 'transcripts', 
     for (let j = 0; j < s.messages.length; j++) {
       const m = s.messages[j]
       const classified = labels[j]
-      if (!classified || UNREAD_PROVENANCE.includes(classified.provenance)) continue
+      if (!classified?.text?.trim() || UNREAD_PROVENANCE.includes(classified.provenance)) continue
       const line = `- ${m.at ? `${new Date(m.at).toISOString()} ` : ''}${m.role === 'user' ? 'the owner' : 'Bot'}: ${redact(classified.text).replace(/\n+/g, ' ')}`
       if (size + line.length > MAX_DIGEST) {
         out.push('', '[digest cut at size limit]')
@@ -394,7 +395,7 @@ export function writeDigest(home, sinceMs, { now = new Date(), env = process.env
   const rel = `mind/digest/${date}${name ? `-${name}` : ''}.md`
   const path = writeInHome(home, rel, text, env)
   prune(home, now, env)
-  return { path, rel, sessions: sessions.length, messages: sessions.reduce((n, s) => n + s.messages.length, 0), omittedFrom, read }
+  return { path, rel, sessions: sessions.filter(s => s.messages.some(m => m.text?.trim())).length, messages: sessions.reduce((n, s) => n + s.messages.filter(m => m.text?.trim()).length, 0), omittedFrom, read }
 }
 
 export function prune(home, now = new Date(), env = process.env) {
