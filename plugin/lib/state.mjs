@@ -19,6 +19,7 @@
 // to reuse a number.
 import { closeSync, constants, lstatSync, openSync, readdirSync, renameSync, unlinkSync, utimesSync, writeSync } from 'node:fs'
 import { createHash, randomBytes } from 'node:crypto'
+import { hostname } from 'node:os'
 import { join } from 'node:path'
 import { ensureDirIn, parentIdentity, readJson, writeInHome } from './files.mjs'
 import { resolveWritable } from './guard.mjs'
@@ -221,12 +222,14 @@ function loadCoverage(home, root, env) {
 }
 
 // Every part a manifest names, the manifest included.
+// False when the manifest cannot be read, so its children are unknown.
 function manifestRefs(home, root, env, into) {
   into.add(root)
   const manifest = readStored(home, root, env)
-  if (![1, 2, 3].includes(manifest?.format)) return
+  if (![1, 2, 3].includes(manifest?.format)) return false
   for (const part of Object.values(manifest.parts || {})) into.add(part)
   for (const list of Object.values(manifest.entries || {})) if (Array.isArray(list)) for (const pair of list) if (Array.isArray(pair)) into.add(pair[1])
+  return true
 }
 
 export function readState(home, env = process.env) {
@@ -267,6 +270,9 @@ function commit(home, v, base, body, env, published = new Map(), hooks = {}) {
   const own = []
   const reused = []
   if (body.state.coverage) {
+    // Announce this writer before its first part, so a collector holds off
+    // until it has committed or gone.
+    if (hooks.mark) hooks.mark()
     const publish = (value, wrap = true) => {
       const key = wrap ? JSON.stringify(value) : null
       let part = key !== null ? published.get(key) : null
@@ -446,6 +452,8 @@ export function collectCoverageParts(home, env = process.env, { force = false, n
   const grace = env.ORCA_GOALS_COVERAGE_GRACE_MS !== undefined ? Number(env.ORCA_GOALS_COVERAGE_GRACE_MS) : 10 * 60000
   let files
   try { files = readdirSync(sideDir) } catch { return 0 }
+  // A writer in flight may link a head naming any part: collect nothing.
+  if (writersActive(home, sideDir, env, now)) return 0
   const before = liveRefs(home, env)
   if (!before) return 0
   // 1. Move aside every aged part no committed head names. Parts left aside
@@ -464,12 +472,14 @@ export function collectCoverageParts(home, env = process.env, { force = false, n
   //    A writer that committed meanwhile names its parts in a head read here,
   //    or, if it commits later still, rewrites or moves them back itself.
   const after = liveRefs(home, env)
+  // A writer that started during the pass may reuse what was set aside.
+  const keep = !after || writersActive(home, sideDir, env, now)
   let removed = 0
   for (const ref of aside) {
     // One file that cannot go now (held open, already gone) never ends the pass.
     try {
       const held = resolveWritable(home, quarantineRel(ref), env)
-      if (!after || after.has(ref)) {
+      if (keep || after.has(ref)) {
         try { lstatSync(resolveWritable(home, partRel(ref), env)); unlinkSync(held) } catch { renameSync(held, resolveWritable(home, partRel(ref), env)) }
       } else {
         unlinkSync(held)
@@ -481,20 +491,74 @@ export function collectCoverageParts(home, env = process.env, { force = false, n
 }
 
 // Every part any committed head names: the intact versions and the newest
-// readable state. null when the heads cannot be read right now.
+// readable state. null when any of it cannot be read right now (a version
+// or a manifest unreadable or unparsable), so the collector keeps every part
+// instead of guessing that nothing names it.
 function liveRefs(home, env) {
   const refs = new Set()
   try {
     for (const v of versions(home, env)) {
-      const root = parse(readForPrune(home, v, env))?.state?.coverageRef
-      if (root) manifestRefs(home, root, env, refs)
+      const text = readForPrune(home, v, env)
+      if (text === undefined) return null
+      if (text === null || text === '') continue
+      const head = parse(text)
+      if (!head) return null
+      const root = head.state.coverageRef
+      if (root && !manifestRefs(home, root, env, refs)) return null
     }
     const latest = readVersioned(home, env)
-    if (latest.coverageRoot) manifestRefs(home, latest.coverageRoot, env, refs)
+    if (latest.coverageRoot && !manifestRefs(home, latest.coverageRoot, env, refs)) return null
   } catch {
     return null
   }
   return refs
+}
+
+// Writers in flight announce themselves with an empty marker file next to
+// the parts, named for the host, the process and a nonce. A marker counts
+// while its process lives: in this process while its update runs, on this
+// host while the process id exists (or cannot be checked), and from another
+// host for a day. A marker whose writer is gone is removed. When unsure, the
+// writer counts, so the collector keeps every part.
+const WRITER_FILE = /^\.writer-([a-f0-9]{12})-(\d+)-[a-f0-9]+$/
+const FOREIGN_WRITER_MS = 86400000
+const HOST_ID = createHash('sha256').update(hostname()).digest('hex').slice(0, 12)
+const ownWriters = new Set()
+function coverageDirExists(home, env) {
+  try { lstatSync(resolveWritable(home, 'mind/coverage/state', env)); return true } catch { return false }
+}
+function markWriter(home, env) {
+  const name = `.writer-${HOST_ID}-${process.pid}-${randomBytes(6).toString('hex')}`
+  ownWriters.add(name)
+  try { writeInHome(home, `mind/coverage/state/${name}`, '', env) } catch {}
+  return name
+}
+function unmarkWriter(home, name, env) {
+  if (!name) return
+  try { unlinkSync(resolveWritable(home, `mind/coverage/state/${name}`, env)) } catch {}
+  ownWriters.delete(name)
+}
+function writersActive(home, sideDir, env, now) {
+  let files
+  try { files = readdirSync(sideDir) } catch { return true }
+  let active = false
+  for (const file of files) {
+    const m = WRITER_FILE.exec(file)
+    if (!m) continue
+    const pid = Number(m[2])
+    let alive
+    if (m[1] !== HOST_ID) {
+      const age = mtimeAge(join(sideDir, file))
+      alive = age < 0 || age < FOREIGN_WRITER_MS
+    } else if (pid === process.pid) {
+      alive = ownWriters.has(file)
+    } else {
+      try { process.kill(pid, 0); alive = true } catch (err) { alive = err.code !== 'ESRCH' }
+    }
+    if (alive) active = true
+    else try { unlinkSync(join(sideDir, file)) } catch {}
+  }
+  return active
 }
 
 // fn gets a copy of the current state and returns the next one. It runs again
@@ -507,28 +571,39 @@ function liveRefs(home, env) {
 // current, so no version or coverage part is written for it.
 export function updateState(home, fn, env = process.env, hooks = {}) {
   const published = new Map()
-  for (let attempt = 0; attempt < MAX_TRIES; attempt++) {
-    const base = readVersioned(home, env)
-    const next = fn(structuredClone(base.state)) || base.state
-    if (base.version > 0 && base.topText && JSON.stringify(next) === JSON.stringify(base.state)) return next
-    if (hooks.beforeCommit) hooks.beforeCommit(attempt)
-    const id = randomBytes(8).toString('hex')
-    const committed = commit(home, base.version + 1, base, { id, baseId: base.id, state: next }, env, published, { beforeLink: hooks.beforeLink && (() => hooks.beforeLink(attempt)) })
-    if (!committed) continue
-    // The commit is final from here on: nothing below may report it failed
-    // or run fn again. Restore any part a collector took meanwhile.
-    try {
-      if (committed !== true) freshen(home, committed.own, committed.reused, env)
-    } catch {}
-    if (hooks.afterCommit) hooks.afterCommit(attempt)
-    // The commit is final. Pruning is upkeep: an error there must never make
-    // the caller think the update failed and apply it again.
-    try {
-      prune(home, base.version + 1, env)
-    } catch {}
-    return next
+  // A writer marks itself before it reads the base whose parts it may reuse,
+  // and unmarks once its commit is final and its parts restored.
+  let mark = null
+  const markOnce = () => { if (!mark) mark = markWriter(home, env) }
+  if (coverageDirExists(home, env)) markOnce()
+  try {
+    for (let attempt = 0; attempt < MAX_TRIES; attempt++) {
+      const base = readVersioned(home, env)
+      const next = fn(structuredClone(base.state)) || base.state
+      if (base.version > 0 && base.topText && JSON.stringify(next) === JSON.stringify(base.state)) return next
+      if (hooks.beforeCommit) hooks.beforeCommit(attempt)
+      const id = randomBytes(8).toString('hex')
+      const committed = commit(home, base.version + 1, base, { id, baseId: base.id, state: next }, env, published, { mark: markOnce, beforeLink: hooks.beforeLink && (() => hooks.beforeLink(attempt)) })
+      if (!committed) continue
+      // The commit is final from here on: nothing below may report it failed
+      // or run fn again. Restore any part a collector took meanwhile.
+      try {
+        if (committed !== true) freshen(home, committed.own, committed.reused, env)
+      } catch {}
+      unmarkWriter(home, mark, env)
+      mark = null
+      if (hooks.afterCommit) hooks.afterCommit(attempt)
+      // The commit is final. Pruning is upkeep: an error there must never make
+      // the caller think the update failed and apply it again.
+      try {
+        prune(home, base.version + 1, env)
+      } catch {}
+      return next
+    }
+    throw new Error('orca-goals state update kept losing the race')
+  } finally {
+    unmarkWriter(home, mark, env)
   }
-  throw new Error('orca-goals state update kept losing the race')
 }
 
 export function writeState(home, state, env = process.env) {

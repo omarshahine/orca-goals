@@ -58,3 +58,32 @@ test('a claim this update changed survives even when its evidence is older than 
   assert.ok(result.delta.updated.includes('a-old') || result.delta.added.includes('a-old'))
   assert.match(user(), /Fixture claim a-old, revised\./)
 })
+
+test('the budget counts the real size of the empty-section markers, so a document that fits is not trimmed', () => {
+  for (const [count, size] of [[4, 95], [3, 150], [6, 60], [9, 40]]) {
+    const { t, user } = setup()
+    const claims = Array.from({ length: count }, (_, i) => claim(`fit-${i}`, '2026-12-01', { text: `Fixture claim fit-${i}. ${'x'.repeat(size)}` }))
+    const result = t.reflection_update({ target: 'user', claims, max_chars: 1000 })
+    const text = user()
+    assert.ok(text.length <= 1000, `${count}x${size}: ${text.length}`)
+    const shown = claims.filter(c => text.includes(`Fixture claim ${c.id}.`))
+    // Every omitted line was omitted because it does not fit, never because
+    // of a flat reserve.
+    const room = 1000 - text.length
+    for (const c of claims.filter(c => !shown.includes(c))) assert.ok(`- ${c.date}: ${c.text} ${c.source}`.length + 1 > room, `${c.id} fit in ${room}`)
+    if (count === 4) { assert.equal(shown.length, 4); assert.equal(result.omittedFresh, undefined) }
+  }
+})
+
+test('an update that changes nothing renders the same document after a new claim displaced an older one', () => {
+  const { t, user } = setup()
+  const older = ['a-one', 'b-two', 'c-three', 'd-four', 'e-five', 'f-six'].map((id, i) => claim(id, `2026-12-0${i + 1}`))
+  t.reflection_update({ target: 'user', claims: older, max_chars: 1000 })
+  // Dated before every shown line, so it is shown only as this update's claim.
+  t.reflection_update({ target: 'user', claims: [claim('z-new', '2026-11-01')] })
+  const after = user()
+  assert.match(after, /Fixture claim z-new\./)
+  const result = t.reflection_update({ target: 'user', claims: [] })
+  assert.equal(user(), after)
+  assert.equal(result.omittedFresh, undefined)
+})

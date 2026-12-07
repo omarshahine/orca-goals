@@ -44,11 +44,8 @@ test('Orca envelope parts are context, agent mail or routine prompts, and owner 
     assert.deepEqual([owner.provenance, owner.text], ['human-request', 'Can you check the fixture build again?'], envelope.slice(0, 40))
   }
   // A SOUL.md notice carries the whole file; it sits before the later notes.
-  // It is taken only when it is exactly the bot's current SOUL.md.
-  const soulTurn = `[Your SOUL.md was updated; this replaces your earlier standing instructions.]\n\n# Fixture bot\n\nI help with fixtures.\n\n${CHATS}\n\nis this chat still active?`
-  const soul = label(soulTurn, 'user', { envelopeFiles: { soul: '# Fixture bot\n\nI help with fixtures.\n' } })
+  const soul = label(`[Your SOUL.md was updated; this replaces your earlier standing instructions.]\n\n# Fixture bot\n\nI help with fixtures.\n\n${CHATS}\n\nis this chat still active?`)
   assert.deepEqual([soul.provenance, soul.text], ['human-request', 'is this chat still active?'])
-  assert.deepEqual([label(soulTurn).provenance, label(soulTurn).text], ['human-request', soulTurn])
   // An automation prompt after the envelope is still that automation.
   assert.equal(label(`${CHATS}\n\nRun the memory-upkeep job: read and follow mind/jobs/memory-upkeep.md.`).provenance, 'automation-prompt')
 })

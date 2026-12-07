@@ -132,15 +132,20 @@ function render(ledger, target, max, fresh = []) {
   const lineOf = c => c.legacyLine ?? `- ${c.date}: ${c.text} ${c.source}`
   const freshIds = new Set(fresh)
   const byValue = [...claims].sort((a, b) => Number(b.kind === 'correction') - Number(a.kind === 'correction') || Number(freshIds.has(b.id)) - Number(freshIds.has(a.id)) || String(b.importedAt || b.date).localeCompare(String(a.importedAt || a.date)) || (KIND_VALUE[a.kind] ?? 2) - (KIND_VALUE[b.kind] ?? 2) || DREAM_SECTIONS.indexOf(a.section) - DREAM_SECTIONS.indexOf(b.section) || a.id.localeCompare(b.id))
-  // The fixed document (headings, without the "- None." markers) plus 300
-  // characters of slack; each kept line adds itself and a newline.
+  // The exact rendered size: the fixed document (headings) plus, for each
+  // section, its kept lines or its "- None." marker, each with a newline.
+  // The first line kept in a section replaces that section's marker.
+  const NONE = '- None.'.length + 1
   const skeleton = [...head, ...DREAM_SECTIONS.flatMap(section => [`## ${section}`, '', ''])].join('\n').length
-  let used = skeleton + 300
+  let used = skeleton + NONE * DREAM_SECTIONS.length
   const kept = new Set()
+  const filled = new Set()
   for (const c of byValue) {
-    const size = lineOf(c).length + 1
+    const first = DREAM_SECTIONS.includes(c.section) && !filled.has(c.section)
+    const size = lineOf(c).length + 1 - (first ? NONE : 0)
     if (used + size > max) continue
     kept.add(c.id); used += size
+    if (first) filled.add(c.section)
   }
   const lines = [...head]
   for (const section of DREAM_SECTIONS) {
@@ -255,13 +260,20 @@ export function reflectionTools({ home, env = process.env, clock = () => new Dat
           }
         }
         expireAndArchive(home, target, entries, recentArchived, delta, today, env)
-        ledger = { ...old, capacityWarning: Object.keys(entries).length > 1000, claims: entries, recentArchived: recentArchived.slice(-20), max_chars: max_chars ?? old.max_chars }
+        // The claims the last changing update added or changed keep their
+        // priority in later renders, so an update that changes nothing
+        // renders the same document.
+        const changed = [...delta.added, ...delta.updated]
+        ledger = { ...old, capacityWarning: Object.keys(entries).length > 1000, claims: entries, recentArchived: recentArchived.slice(-20), max_chars: max_chars ?? old.max_chars, ...(changed.length ? { fresh: changed } : {}) }
         if (isDeepStrictEqual(ledger, {...old,capacityWarning:old.capacityWarning ?? false})) return { ...s, reflectionImports }
         ledger.rev++
         return { ...s, reflectionImports, reflection: { ...s.reflection, [target]: ledger } }
       }, env)
       writeReflectionDetail(home, target, ledger, env)
-      const rendered = render(ledger, target, ledger.max_chars, [...delta.added, ...delta.updated])
+      const rendered = render(ledger, target, ledger.max_chars, ledger.fresh || [])
+      // Only this update's own claims are reported as not fitting.
+      const changedNow = new Set([...delta.added, ...delta.updated])
+      rendered.omittedFresh = rendered.omittedFresh.filter(id => changedNow.has(id))
       if (target === 'user') validateUser(rendered.body); else validateDream(rendered.body)
       const result = writeReflection(home, target, rendered.body, env, ledger.rev)
       if (target === 'dream' && !result.superseded && !result.conflict && result.written) updateState(home, s => s.reflection?.dream?.rev !== ledger.rev ? s : ({ ...s, reflectionImports: { ...s.reflectionImports, dream: reflectionHash(rendered.body) } }), env)

@@ -5,6 +5,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { chmodSync, existsSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { spawnSync } from 'node:child_process'
 import { fakeWorld } from './helpers.mjs'
 import { maintainCoverage } from '../lib/coverage.mjs'
 import { collectCoverageParts, readState, readVersioned, updateState } from '../lib/state.mjs'
@@ -160,15 +161,72 @@ test('the collector never removes a part a head committed during its pass names'
   assert.deepEqual(readState(w.home, w.env).coverage.sources, { one: 'first' })
 })
 
-test('a writer stalled past the grace restores its parts right after its commit', () => {
+test('a collector takes nothing from a writer stalled past the grace before its link', () => {
   const w = fakeWorld()
   updateState(w.home, s => ({ ...s, coverage: busyCoverage() }), w.env)
-  // The writer stalls between its last check and link(): its new parts age
-  // and a collector, which cannot see the uncommitted head, takes them.
+  // The writer stalls between its last check and link(): every part ages,
+  // and a collector, which cannot see the uncommitted head, runs.
+  let during
   updateState(w.home, s => ({ ...s, coverage: { ...s.coverage, jobs: { ...s.coverage.jobs, ideas: { offsets: { late: 1 } } } } }), w.env, {
-    beforeLink: () => { age(w); collectCoverageParts(w.home, w.env, { force: true }) },
+    beforeLink: () => {
+      age(w)
+      const before = [...listing(w)].filter(f => /^[a-f0-9]{64}\.json$/.test(f))
+      assert.equal(collectCoverageParts(w.home, w.env, { force: true }), 0)
+      during = { before, after: [...listing(w)].filter(f => /^[a-f0-9]{64}\.json$/.test(f)), aside: [...listing(w)].filter(f => f.startsWith('.gc-')) }
+    },
   })
+  // Nothing was set aside or removed while the writer was in flight, so its
+  // head never depended on a restore after link().
+  assert.deepEqual(during.after, during.before)
+  assert.deepEqual(during.aside, [])
   assert.deepEqual(readState(w.home, w.env).coverage.jobs.ideas, { offsets: { late: 1 } })
+  // Done writing, the writer no longer holds the collector off.
+  assert.deepEqual([...listing(w)].filter(f => f.startsWith('.writer-')), [])
+})
+
+test('a writer in another live process holds the collector off; a dead one does not', () => {
+  const w = fakeWorld()
+  updateState(w.home, s => ({ ...s, coverage: { sources: { one: 'first' }, transport: {} } }), w.env)
+  for (let i = 0; i < 4; i++) updateState(w.home, s => ({ ...s, coverage: { ...s.coverage, transport: { revision: i } } }), w.env)
+  // Learn this host's marker prefix from a writer of this process.
+  let prefix
+  updateState(w.home, s => ({ ...s, paused: true }), w.env, { beforeLink: () => { prefix = [...listing(w)].find(f => f.startsWith('.writer-')).split('-').slice(0, 2).join('-') } })
+  age(w)
+  const marker = pid => join(partsDir(w), `${prefix}-${pid}-abcdef`)
+  // The parent process of this test is alive.
+  writeFileSync(marker(process.ppid), '')
+  assert.equal(collectCoverageParts(w.home, w.env, { force: true }), 0)
+  assert.ok(existsSync(marker(process.ppid)))
+  unlinkSync(marker(process.ppid))
+  // A process that has exited: its marker is removed and the pass runs.
+  const gone = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))']).stdout.toString()
+  writeFileSync(marker(gone), '')
+  assert.ok(collectCoverageParts(w.home, w.env, { force: true }) > 0)
+  assert.equal(existsSync(marker(gone)), false)
+})
+
+test('a version or manifest the collector cannot read keeps every part', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, () => {
+  for (const which of ['version', 'manifest']) {
+    const w = fakeWorld()
+    updateState(w.home, s => ({ ...s, coverage: { sources: { one: 'first' }, transport: {} } }), w.env)
+    const first = readVersioned(w.home, w.env)
+    updateState(w.home, s => ({ ...s, coverage: { ...s.coverage, sources: { one: 'second' } } }), w.env)
+    updateState(w.home, s => ({ ...s, coverage: { ...s.coverage, transport: { revision: 1 } } }), w.env)
+    age(w)
+    // Only the first version names its sources part and manifest.
+    const file = which === 'version'
+      ? join(w.home, 'mind/state', `${String(first.version).padStart(12, '0')}.json`)
+      : join(partsDir(w), `${first.coverageRoot}.json`)
+    const parts = [...listing(w)].filter(f => /^[a-f0-9]{64}\.json$/.test(f))
+    chmodSync(file, 0)
+    try {
+      assert.equal(collectCoverageParts(w.home, w.env, { force: true }), 0, which)
+    } finally {
+      chmodSync(file, 0o644)
+    }
+    assert.deepEqual([...listing(w)].filter(f => /^[a-f0-9]{64}\.json$/.test(f)).sort(), parts.sort(), which)
+    assert.deepEqual(readVersioned(w.home, w.env).state.coverage?.sources ?? readState(w.home, w.env).coverage.sources, { one: 'second' })
+  }
 })
 
 test('a retry after a lost link reuses the parts the first try wrote', () => {
