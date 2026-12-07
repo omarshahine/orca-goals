@@ -352,3 +352,23 @@ for (const mode of ['missing', 'corrupt']) test(`unchanged recollection replaces
  const batch = prepareCoverage(w.home, 'dream', { env: w.env, now: now.getTime() })
  assert.match(readCoverageChunk(w.home, 'dream', batch.id, batch.chunks[0].id, w.env).text, /Verified synthetic observation/)
 })
+
+test('run_context tolerates a transient EPERM while reading pending marker metadata', async () => {
+ const w = fakeWorld(), env = { ...w.env, ORCA_AGENT_SESSION_ID: 'fixture-session' }
+ const orca = fakeOrca({ automations: [automation] })
+ orca.automationRuns = async () => [{ id: 'fixture-run', automationId: automation.id, chatSessionId: env.ORCA_AGENT_SESSION_ID, status: 'dispatched', trigger: 'manual' }]
+ const pending = runCorrelationPath(`pending:${automation.id}:fixture-precheck`)
+ writeInHome(w.home, pending, JSON.stringify({ automationId: automation.id, at: Date.now() }), w.env)
+ const stat = fs.statSync
+ let refused = 0, result
+ fs.statSync = (path, ...args) => {
+  if (String(path).endsWith(pending.split('/').at(-1))) { refused++; throw Object.assign(new Error('Synthetic transient marker access refusal'), { code: 'EPERM' }) }
+  return stat(path, ...args)
+ }
+ syncBuiltinESMExports()
+ try { await assert.doesNotReject(async () => { result = await runContextTools({ ...w, env, orca })[0].handler({ job: 'dream' }) }) }
+ finally { fs.statSync = stat; syncBuiltinESMExports() }
+ assert.ok(refused > 0, 'the pending marker stat exercised the transient error')
+ assert.ok(result.precheck_id)
+ assert.equal(readState(w.home, w.env).healthRuns[result.precheck_id].automationRun, 'fixture-run')
+})

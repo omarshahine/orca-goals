@@ -68,7 +68,7 @@ export function runContextTools({ bot, home, env = process.env, session = {}, or
               const value = readJson(path)
               markerCache.set(path, { signature, value })
               return value
-            } catch (error) { if (error.code === 'ENOENT') { markerCache.delete(path); return null }; throw error }
+            } catch { markerCache.delete(path); return null }
           }
           const pending = () => {
             const live = marker => { const age = Date.now() - marker?.at; return age >= 0 && age < 60000 }
