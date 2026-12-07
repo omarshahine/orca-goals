@@ -30,6 +30,16 @@ test('snoozed leads stay visible without counting as fresh requests, alongside q
   assert.equal(view.awaiting, 1)
 })
 
+test('legacy memory-removal entries never show as decisions awaiting the owner', () => {
+  const w = fakeWorld()
+  const now = new Date('2026-12-04T10:00:00')
+  const legacy = id => ({ id, kind: 'forget', source: { kind: 'forget', fact: 'The owner likes tea.' }, subject: 'Review a proposed memory removal', body: 'Suggested removal.', status: id === 'queued' ? 'pending' : 'delivered', item: id === 'queued' ? null : 7, createdAt: now.getTime(), priority: 1 })
+  updateState(w.home, s => ({ ...s, inbox: { queued: legacy('queued'), posted: legacy('posted') } }), w.env)
+  const view = botOverview(w.bot, { env: w.env, now })
+  assert.deepEqual(view.decisions, [])
+  assert.equal(view.awaiting, 0)
+})
+
 async function enrolled() {
   const w = fakeWorld()
   const orca = fakeOrca()

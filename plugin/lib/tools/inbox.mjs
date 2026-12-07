@@ -1,10 +1,11 @@
 import { defaultOrca, requireChat, itemEvents } from '../approval.mjs'
-import { deliverInbox, enqueueProposal, resolveDecision, seedLeadInbox, seedRetirementInbox } from '../inbox.mjs'
+import { deliverInbox, enqueueProposal, resolveDecision, retireForgetDecisions, seedLeadInbox, seedRetirementInbox } from '../inbox.mjs'
 import { readState, updateState } from '../state.mjs'
 import { publishLeads } from './study.mjs'
 import { pendingProposals, proposalStatusFile } from './proposals.mjs'
 
 export function seedDecisionInbox(home, env, now) {
+  retireForgetDecisions(home, env)
   seedLeadInbox(home, env, now)
   seedRetirementInbox(home, env, now)
   for (const proposal of pendingProposals(home, readState(home, env))) {

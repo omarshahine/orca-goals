@@ -23,14 +23,19 @@ export function runContextTools({ bot, home, env = process.env, session = {}, or
     handler: async ({ job, goal }) => {
       if (!JOBS.includes(job) || job === 'goal-checkin' && !/^[a-z0-9][a-z0-9-]{0,63}$/.test(goal || '')) throw validationError('valid job and goal slug required')
       const key = healthKey(job, goal)
+      const suggestionState = job === 'dream' ? readState(home, env) : {}
+      const suggestions = [...(suggestionState.forgetSuggestions || [])]
+      if (job === 'dream') { session.forgetSuggestions = suggestions; session.forgetSuggestionTokens = { ...suggestionState.forgetSuggestionTokens } }
+      const handoff = suggestions.length ? { forget_suggestions: suggestions, forget_note: 'Review these queued suggestions against MEMORY.md and evidence. Include only clearly stale exact facts in run_report forget; omit the rest. A successful Dream report acknowledges this snapshot. Never ask the owner.' } : {}
+
       const warning = detail => {
         const current = readState(home, env).health?.[key]
         if (current?.id) { session.reportInputContracts.set(key, current.id); session.reportInputSnapshots.set(key, { ...current, inputs: readState(home, env).healthRuns?.[current.id]?.inputs || runInputs(readState(home, env), job) }) }
-        session.reportContracts.set(key, null); return { warning: `${detail}; report completion cannot be verified against an invocation snapshot.` } }
+        session.reportContracts.set(key, null); return { ...handoff, warning: `${detail}; report completion cannot be verified against an invocation snapshot.` } }
       const bound = session.reportContracts.get(key)
       if (bound) {
         const gap = readState(home, env).healthRuns?.[bound]?.inputGap || session.reportInputSnapshots.get(key)?.inputGap
-        return { precheck_id: bound, ...(gap ? { warning: gap } : {}) }
+        return { ...handoff, precheck_id: bound, ...(gap ? { warning: gap } : {}) }
       }
       if (!env.ORCA_AGENT_SESSION_ID) return warning('Orca session identity unavailable')
       const cli = orca || defaultOrca(env)
@@ -128,7 +133,7 @@ export function runContextTools({ bot, home, env = process.env, session = {}, or
       session.reportContracts.set(key, id)
       session.reportInputContracts.set(key, id)
       session.reportInputSnapshots.set(key, facts)
-      return { precheck_id: id, ...(facts.inputGap ? { warning: facts.inputGap } : {}) }
+      return { ...handoff, precheck_id: id, ...(facts.inputGap ? { warning: facts.inputGap } : {}) }
     },
   }]
 }

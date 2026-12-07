@@ -19,7 +19,7 @@ const LEASE_MS = 5 * 60000
 const RECOVERY_ATTEMPTS = 3
 const RETRY_MS = 5 * 60000
 const WEEK_MS = 7 * 86400000
-const PRIORITY = { repair: 4, lead: 3, proposal: 2, retirement: 5, idea: 0, forget: 1 }
+const PRIORITY = { repair: 4, lead: 3, proposal: 2, retirement: 5, idea: 0 }
 const approvalDecision = entry => entry?.kind === 'retirement' && entry.source?.kind === 'retirement'
 const byPriority = (a, b) => Number(approvalDecision(b)) - Number(approvalDecision(a)) || b.priority - a.priority || a.createdAt - b.createdAt || a.id.localeCompare(b.id)
 const hash = text => createHash('sha256').update(text).digest('hex')
@@ -73,7 +73,7 @@ export function sourceCurrent(home, state, entry, env, now, forAnswer = false) {
     const doc = readText(join(home, 'goals', source.slug, 'GOAL.md'), null)
     return Boolean(goal?.status === 'active' && goal.retirementEpoch === source.epoch && goal.checkin === source.schedule && doc !== null && hash(doc) === source.goalHash && retirementThreshold(doc) === source.threshold && goal.quietCadences >= source.threshold)
   }
-  if (source.kind === 'forget') return readText(join(home, 'MEMORY.md'), '').includes(source.fact)
+  // Memory removals are no longer owner decisions; legacy 'forget' entries go stale unsent.
   return false
 }
 
@@ -348,6 +348,7 @@ export async function recordInboxAnswers({ home, orca, env = process.env, now = 
       } finally { clearTimeout(timer) }
     }
   }
+  retireForgetDecisions(home, env)
   const archivedScans = archivedAnswerScans(home, env, now)
   // Consume authenticated owner decisions before considering refreshed lead snapshots.
   const entries = Object.values(readState(home, env).inbox || {}).sort((a, b) => (a.answerScanAt || 0) - (b.answerScanAt || 0))
@@ -475,7 +476,19 @@ async function cleanupRetirement({ home, entry, orca, env, now }) {
   return cleanup
 }
 
+// Retire old memory questions before any owner-answer lookup. Keep unrelated cards.
+export function retireForgetDecisions(home, env = process.env) {
+  const legacy = entry => entry.kind === 'forget' || entry.source?.kind === 'forget'
+  if (!Object.values(readState(home, env).inbox || {}).some(entry => legacy(entry) && (entry.status !== 'stale' || ['answer', 'answerHistory', 'answerRetryAt', 'answerError'].some(key => Object.hasOwn(entry, key))))) return
+  updateState(home, s => ({ ...s, inbox: Object.fromEntries(Object.entries(s.inbox || {}).map(([id, entry]) => {
+    if (!legacy(entry)) return [id, entry]
+    const { answer, answerHistory, answerRetryAt, answerError, ...rest } = entry
+    return [id, { ...rest, status: 'stale', staleReason: 'Memory removals are bot housekeeping, never owner decisions' }]
+  })) }), env)
+}
+
 export async function resolveDecision({ home, id, orca, itemOrca = orca, env = process.env, now = new Date() }) {
+  retireForgetDecisions(home, env)
   let entry = readState(home, env).inbox?.[id]
   if (!entry) {
     const archived = readArchivedIdeaDecision(home, id)

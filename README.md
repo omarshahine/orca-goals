@@ -43,7 +43,7 @@ Accept starts a discussion. It does not start an action or a goal. Dismiss keeps
 
 Reads recent chats, cited memory, the current owner portrait and the last reflection. Writes `USER.md`, dated files under `dreams/alignment/` and `dreams/alignment/latest.md`. The reflection covers the owner portrait, how to work together, current friction, relationship guidance and interactions to repair.
 
-Claims keep citations and dates. Your edits and deletions win. Proposed instruction changes, memory removals and repairs go to your decision inbox. Dreaming never edits core memory or identity files. Unread chat input stays visible as backlog, so a new portrait is not proof that everything was read.
+Claims keep citations and dates. Your edits and deletions win. Proposed instruction changes and repairs go to your decision inbox. You are never asked about memory: when a MEMORY.md line looks stale, the bot rechecks it and removes it with Orca's own `orca bot memory forget`, or leaves it. Dreaming never edits identity files. Unread chat input stays visible as backlog, so a new portrait is not proof that everything was read.
 
 A nightly Dream update builds on the previous reflection instead of replacing it. Carried-over lines keep their citations and drop out 14 days after the Dream's date, or after the line's own date when that is later. When `USER.md` or the Dream is over its size budget, lines are kept by value: your corrections first, then the claims the latest update added or changed, then newer before older, then preferences and observations before provisional readings. Kept lines are shown in the usual order. A new or changed claim that still does not fit stays in `mind/reflection/`, and the tool warning names it. Each complete earlier version is archived under `mind/reflection/archive/dream-documents/`. This also works on bots that only publish a whole Dream, such as bots upgraded from 1.1.0: each published Dream is added to the store under `mind/reflection/`, and the Markdown is never rewritten.
 
@@ -67,7 +67,7 @@ New bots review daily. Existing weekly schedules stay weekly until you turn on *
 
 ### Inbox delivery
 
-Delivers queued suggestions as Orca item questions during waking hours. It handles Ideas, leads, proposals, repairs, memory removals and goal retirement questions. See [notifications and limits](#notifications-and-limits).
+Delivers queued suggestions as Orca item questions during waking hours. It handles Ideas, leads, proposals, repairs and goal retirement questions. Memory removals never reach you; older queued ones go stale unsent. See [notifications and limits](#notifications-and-limits).
 
 ### Goal check-ins
 
@@ -126,7 +126,7 @@ Suggestions made overnight wait in an inbox and go out during waking hours, 08:0
 
 - New bots get up to two ordinary posts per day. Bots enrolled before this setting keep one per day.
 - You can choose 0, 1 or 2 per day, a different window and a time zone, with approval.
-- Zero holds proactive Ideas, leads, proposals, repairs and memory-removal cards. Action approvals still work.
+- Zero holds proactive Ideas, leads, proposals and repair cards. Action approvals still work.
 - Goal retirement questions go first and do not count against the daily limit.
 - A slot is spent only after the post is confirmed. Limits are per bot, per host.
 - Muting a goal holds its new cards until you unmute it.

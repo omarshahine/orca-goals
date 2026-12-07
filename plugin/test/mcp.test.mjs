@@ -93,8 +93,11 @@ test('AE4: a stale MEMORY.md line becomes a forget command; MEMORY.md is unchang
   const before = readFileSync(join(home, 'MEMORY.md'), 'utf8')
   const r = onMac(() => t.run_report({ job: 'dream', status: 'ok', summary: 'Done.', forget: ["The owner likes tea, it's true"] }))
   assert.equal(readFileSync(join(home, 'MEMORY.md'), 'utf8'), before)
-  assert.deepEqual(r.forget, [`orca bot memory forget --fact 'The owner likes tea, it'\\''s true' --bot Testbot`])
-  assert.match(readFileSync(join(home, r.report), 'utf8'), /orca bot memory forget --fact/)
+  assert.deepEqual(r.forget, [`"\${ORCA_CLI_COMMAND:-orca}" bot memory forget --fact 'The owner likes tea, it'\\''s true' --bot Testbot`])
+  assert.match(r.forget_note, /not the owner/)
+  const report = readFileSync(join(home, r.report), 'utf8')
+  assert.match(report, /bot memory forget --fact/)
+  assert.match(report, /the owner is not asked/)
 })
 
 test('AE5: one message per day; the second one holds (R22)', () => {
