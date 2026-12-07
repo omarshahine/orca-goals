@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "goals",
   "name": "orca-goals",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "description": "A background mind for Orca bots: cited memory, people pages, daily Ideas, nightly Dreaming and goal research, owner-approved goals with check-ins, skill proposals and a review panel, all as files in each bot's home.",
   "author": {
     "name": "orca-goals contributors"

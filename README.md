@@ -45,7 +45,7 @@ Reads recent chats, cited memory, the current owner portrait and the last reflec
 
 Claims keep citations and dates. Your edits and deletions win. Proposed instruction changes, memory removals and repairs go to your decision inbox. Dreaming never edits core memory or identity files. Unread chat input stays visible as backlog, so a new portrait is not proof that everything was read.
 
-A nightly Dream update builds on the previous reflection instead of replacing it. Carried-over lines keep their citations, fit the size budget (newest first) and drop out 14 days after the Dream's date, or after the line's own date when that is later. Each complete earlier version is archived under `mind/reflection/archive/dream-documents/`. This also works on bots that only publish a whole Dream, such as bots upgraded from 1.1.0: each published Dream is added to the store under `mind/reflection/`, and the Markdown is never rewritten.
+A nightly Dream update builds on the previous reflection instead of replacing it. Carried-over lines keep their citations and drop out 14 days after the Dream's date, or after the line's own date when that is later. When `USER.md` or the Dream is over its size budget, lines are kept by value: your corrections first, then the claims the latest update added or changed, then newer before older, then preferences and observations before provisional readings. Kept lines are shown in the usual order. A new or changed claim that still does not fit stays in `mind/reflection/`, and the tool warning names it. Each complete earlier version is archived under `mind/reflection/archive/dream-documents/`. This also works on bots that only publish a whole Dream, such as bots upgraded from 1.1.0: each published Dream is added to the store under `mind/reflection/`, and the Markdown is never rewritten.
 
 ### Studying and research
 
@@ -112,7 +112,7 @@ node plugin/scripts/run-now.mjs --bot ExampleBot --job dream
 node plugin/scripts/run-now.mjs --bot ExampleBot --job goal-checkin --goal example-goal
 ```
 
-Enrollment previews the reconcile plan before `--apply`. Any job name works with `--job`. A goal check-in Run now says why there is nothing to run: the goal has no check-in schedule, is not active, has no linked item or does not exist. For Inbox delivery with nothing due, Run now exits 0 and prints `"result": "nothing_to_deliver"` instead of failing. Run now uses the panel's forced precheck and refuses an already in-flight job or another preparing plugin request. When history is unavailable on an older build or a history request fails, Run now proceeds with a visible warning that in-flight runs could not be checked. A schedule can still start after that history check; direct Orca automation Run now bypasses this guard.
+Enrollment previews the reconcile plan before `--apply`. Its mirrors step names the mirror files it writes and removes. Any job name works with `--job`. A goal check-in Run now says why there is nothing to run: the goal has no check-in schedule, is not active, has no linked item or does not exist. For Inbox delivery with nothing due, Run now exits 0 and prints `"result": "nothing_to_deliver"` instead of failing. Run now uses the panel's forced precheck and refuses an already in-flight job or another preparing plugin request. When history is unavailable on an older build or a history request fails, Run now proceeds with a visible warning that in-flight runs could not be checked. A schedule can still start after that history check; direct Orca automation Run now bypasses this guard.
 
 If a manual run cannot read every chat in time, it keeps the chats it has, says which input is unread, and its health shows a history gap. A job launch that fails to dispatch shows as `dispatch_failed` with the error in job health, instead of waiting forever for a report.
 
@@ -222,14 +222,14 @@ What migrated automatically on the first update after upgrading to 1.2.1:
 What migrates automatically on the first update after upgrading to 1.2.2:
 
 - Cached chat labels are reclassified once more. Cached bot replies that end with `NO_REPLY` leave job input. Owner messages, including ones that mention `NO_REPLY`, stay owner input.
-- Report sections from an older version get their own run marker the next time a run writes that day's file. Sections already lost cannot be recovered. In 1.2.2 this missed a 1.2.0 run that 1.2.1 had filed under its own section; from the next release each such 1.2.0 run gets its own marker on the next write when its header, day and finish time prove it was a separate run. Anything less certain stays in that section, and no text is lost.
+- Report sections from an older version get their own run marker the next time a run writes that day's file. Sections already lost cannot be recovered. In 1.2.2 this missed a 1.2.0 run that 1.2.1 had filed under its own section; from 1.2.3 each such 1.2.0 run gets its own marker on the next write when its header, day and finish time prove it was a separate run. Anything less certain stays in that section, and no text is lost.
 - The next Dream publish on a bot with no Dream store, such as one upgraded from 1.1.0, adds the current and new Dream to the store and archive.
 - Jobs with no launch record, such as upkeep jobs from older versions, get one from their current launch. No job is edited. A launch that differs from what orca-goals would set is kept as your choice.
 
-What migrates automatically on the first update after upgrading past 1.2.2:
+What migrates automatically on the first update after upgrading to 1.2.3:
 
-- Coverage state moves to schema 3: each job's progress and each batch is stored in its own small file, so busy hours write much less and unused files are cleaned up within minutes, also on idle bots.
-- Rolling back: once a bot's state is on schema 3, 1.2.2 and earlier cannot read it. Their jobs and the panel stop with "unsupported orca-goals state schema 3; upgrade the runtime" and change nothing, so no data is lost. To recover, install this version or newer again and run **orca-goals: Enroll or reconcile bots**.
+- Coverage state moves to schema 3: each job's progress and each batch is stored in its own small file, so busy hours write much less and unused files are cleaned up within minutes, also on idle bots. An update that changes nothing writes nothing.
+- Rolling back: do not downgrade below 1.2.3. Once a bot's state is on schema 3, 1.2.2 and earlier cannot read it. Their jobs and the panel stop with "unsupported orca-goals state schema 3; upgrade the runtime" and change nothing, so no data is lost. To recover, install this version or newer again and run **orca-goals: Enroll or reconcile bots**.
 
 ### Moving from a development folder
 
@@ -263,7 +263,7 @@ Per-job `default` means Background model and effort if you set them, otherwise t
 
 ## Troubleshooting
 
-- **Job health** shows quiet skips, unread backlog, history gaps, failed reads, timeouts, failed dispatches, blocked work and missing reports. Reports live under `mind/reports/`, one file per job per day. Each run and continuation adds a section on top, newest first. If you edit the day's file, it is left alone and the next run starts a new `~<n>` file. A run that reads more than one batch keeps verified health, including a later batch that writes the Dream or `goals/STUDYING.md`. A report written by an older version keeps its run as its own section, so a later rewrite cannot drop it.
+- **Job health** shows quiet skips, unread backlog, history gaps, failed reads, timeouts, failed dispatches, blocked work and missing reports. Reports live under `mind/reports/`, one file per job per day. Each run and continuation adds a section on top, newest first. If you edit the day's file, it is left alone and the next run starts a new `~<n>` file. A run that reads more than one batch keeps verified health, including a later batch that writes the Dream or `goals/STUDYING.md`. A report written by an older version keeps its run as its own section, so a later rewrite cannot drop it. If an agent reports the same batch again, the repeat changes nothing: no new section and no health change.
 - **Rejected model:** if the agent rejects an `agentModels` value, health shows the first provider error and activation holds model changes on every job until you correct the value or a later run of any of the bot's jobs dispatches with that model. An error about a different model ID never holds a corrected value. Scheduled changes you approved still apply. Missing jobs, including ones you re-enable from chat, are created after the hold clears.
 - **Quiet skip message:** Orca shows "Precheck exited with code 1" for every quiet skip. Plugin health shows `quiet_skip` for these runs.
 - **Older chats:** for Codex and Copilot bots, the first Dream and Study look back 48 hours and Skill review seven days. To prepare older context, run `node plugin/bin/precheck.mjs --bot ExampleBot --job dream --backfill --since 30d` on the bot's host, then Run now. Claude bots read local transcripts and do not support this flag.
@@ -298,6 +298,7 @@ Uninstalling without unenrolling leaves the bot jobs and MCP registrations behin
 - Orca shows a quiet skip as a failed run with a generic exit-code message. Plugin health shows `quiet_skip`. A clearer message needs an Orca precheck-result API.
 - Orca run history has no token or cost data, so the plugin cannot report what a job cost.
 - Runs that end with `NO_REPLY` (Dream, Study, Skill review, Inbox delivery) have no output snapshot in Orca. Each run's result is in its report under `mind/reports/`.
+- Orca rules updates and memory-file snapshots that reach a chat are still read as owner input, so they can show up in job input ([issue 101](https://github.com/omarshahine/orca-goals/issues/101)).
 - Small review follow-ups are tracked in [issue 86](https://github.com/omarshahine/orca-goals/issues/86) and [issue 91](https://github.com/omarshahine/orca-goals/issues/91).
 
 ## Development
