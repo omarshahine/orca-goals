@@ -249,7 +249,7 @@ test('one source-sidecar cleanup failure does not stop independent files from be
  assert.equal(fs.existsSync(join(w.home, `mind/coverage/sources/${second}.json`)), false)
 })
 
-for (const key of ['client_secret', 'X-Amz-Signature', 'X-Goog-Signature', 'X-Amz-Security-Token', 'session_token', 'id_token', 'private_token', 'access_token', 'api_key', 'apiKey', 'accessToken', 'credential']) test(`credential URL query ${key} is masked`, () => {
+for (const key of ['client_secret', 'X-Amz-Signature', 'X-Goog-Signature', 'X-Amz-Security-Token', 'session_token', 'id_token', 'private_token', 'access_token', 'api_key', 'apiKey', 'accessToken', 'credential', 'clientSecret', 'sessionToken', 'idToken', 'privateKey', 'secretKey', 'userPassword', 'CLIENTSECRET', 'clientsecret', 'Client_Secret', 'client-secret', 'secretValue', 'secret_value', 'secret-value', 'tokenValue', 'privateKeyId', 'X-Custom-Private-Key-Value']) test(`credential URL query ${key} is masked`, () => {
  const url = `https://example.com/download?${key}=synthetic-private-value`
  assert.equal(redact(url), '[REDACTED]')
  assert.equal(redact(url, [], true), '*'.repeat(url.length))
@@ -274,4 +274,12 @@ for (const [label, key] of [
  const result = updateRelationships(w.home, { entities: [{ kind: 'person', ref: scope, label, claim_ids: ['named-claim'] }] }, w.env, now)
  assert.deepEqual(result.skipped, [])
  assert.ok(Object.values(readState(w.home, w.env).relationships.entities).some(e => e.claim_ids.includes('named-claim')))
+})
+
+
+test('ordinary code query names remain readable across casing and separators', () => {
+ for (const key of ['postcode', 'POSTCODE', 'post_code', 'post-code', 'barcode', 'barCode', 'BAR_CODE', 'bar-code', 'design']) {
+  const url = `https://example.com/search?${key}=EXAMPLE123`
+  assert.equal(redact(url), url)
+ }
 })

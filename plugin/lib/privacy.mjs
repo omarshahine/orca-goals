@@ -6,6 +6,14 @@ import { readText, readJson, writeInHome, ensureDirIn, parentIdentity } from './
 import { resolveWritable } from './guard.mjs'
 import { retryTransient } from './platform.mjs'
 
+// Credential-bearing query names vary by provider, casing and separator.
+// Normalize before matching so prefixes/suffixes cannot hide a credential.
+// These ordinary code fields are explicitly preserved for readable URLs.
+function credentialQueryKey(key) {
+  const normalized = key.toLowerCase().replace(/[^a-z0-9]/g, '')
+  return !['postcode', 'barcode'].includes(normalized) && /token|secret|signature|password|key|credential|^(?:sig|auth|code)|(?:sig|auth|code)$/.test(normalized)
+}
+
 export function redact(text, literals = [], preserveLength = false) {
   const hide = value => preserveLength ? '*'.repeat(value.length) : '[REDACTED]'
   let out = String(text)
@@ -14,7 +22,7 @@ export function redact(text, literals = [], preserveLength = false) {
     .replace(/https?:\/\/[^\s<>"')]+/gi, value => {
       try {
         const url = new URL(value)
-        if (url.username || url.password || [...url.searchParams.keys()].some(key => /(?:^|[_-])(?:token|secret|signature|sig|password|key|credential|auth|code)$|^(?:api[_-]?key|(?:access|refresh|auth|webhook)[_-]?token)$/i.test(key)) || /(?:webhooks?|hooks)\//i.test(url.pathname) || url.hostname === 'hooks.slack.com' && /^\/services\//.test(url.pathname)) return hide(value)
+        if (url.username || url.password || [...url.searchParams.keys()].some(credentialQueryKey) || /(?:webhooks?|hooks)\//i.test(url.pathname) || url.hostname === 'hooks.slack.com' && /^\/services\//.test(url.pathname)) return hide(value)
       } catch {}
       return value
     })
