@@ -462,6 +462,7 @@ for (const answered of [false, true]) {
     assert.deepEqual(await resolveDecision({ ...w, id: legacy.id, now: morning }), { id: legacy.id, status: 'stale' })
     assert.equal(w.orca.calls.length, calls)
     const saved = readState(w.home, w.env).inbox[legacy.id]
+    assert.deepEqual(saved.retirementAudit, { item: posted.item, askEvent: posted.askEvent, note: 'Previously posted memory question retired internally; no owner answer is required. The original item question may remain visible.' })
     assert.equal(saved.answer, undefined)
     assert.equal(saved.answerRetryAt, undefined)
     assert.equal(readState(w.home, w.env).inbox[repair.id].status, 'delivered')

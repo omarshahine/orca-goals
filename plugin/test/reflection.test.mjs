@@ -140,7 +140,7 @@ test('memory-removal suggestions go back to the bot, deduplicated, and never bec
   const w = world(); const report = forget => w.tools().run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Reviewed a stale fact.', forget })
   const first = report(['A synthetic stale fact.', ' A synthetic stale fact. '])
   assert.equal(first.forget.length, 1)
-  assert.equal(first.forget[0], botCommandLine(['bot', 'memory', 'forget', '--fact', 'A synthetic stale fact.', '--bot', w.bot]))
+  assert.equal(first.forget[0], exactBotCommandLine(['bot', 'memory', 'forget', '--fact', 'A synthetic stale fact.', '--bot', w.bot]))
   w.setTime('2026-12-06T10:00:00')
   assert.equal(report(['A materially different stale fact.']).forget.length, 1)
   assert.equal(Object.values(readState(w.home, w.env).inbox || {}).filter(e => e.kind === 'forget').length, 0)
@@ -596,3 +596,56 @@ for (const extension of ['cmd', 'bat']) {
     assert.deepEqual(actual, { bin: expectedBin, args })
   })
 }
+
+
+test('Dream bounds direct facts by UTF-8 bytes before generating commands', () => {
+  const w = world(), tools = w.tools()
+  for (const fact of ['x'.repeat(4001), '茶'.repeat(1334)]) assert.throws(() => tools.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Review.', forget: [fact] }), /4000 UTF-8 bytes/)
+  const result = tools.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Review.', forget: ['x'.repeat(4000)] })
+  assert.equal(result.forget.length, 1)
+  assert.ok(exactBotCommandLine(['bot', 'memory', 'forget', '--fact', 'x'.repeat(4000), '--bot', w.bot], process.execPath, 'powershell').length < 32767)
+})
+
+test('Dream returns shell and readable exact facts with review acknowledgement timing', async () => {
+  const w = world(), source = w.tools(), dream = w.tools()
+  source.run_report({ job: 'study', status: 'ok', no_change: true, summary: 'Review.', forget: ['Synthetic stale fact.'] })
+  await dream.run_context({ job: 'dream' })
+  const fact = 'Synthetic "quoted" fact.\nSecond line.'
+  const result = dream.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Review.', forget: [fact] })
+  assert.deepEqual(readState(w.home, w.env).forgetSuggestions, [])
+  assert.deepEqual(result.forget_facts, [fact])
+  assert.equal(result.forget_shell, HOST.platform === 'win32' ? 'powershell' : 'bash')
+  assert.match(result.forget_note, /acknowledges review.*before these commands run/)
+  assert.match(result.forget_note, /commands remain in the Markdown report/)
+  const report = readFileSync(join(w.home, result.report), 'utf8')
+  assert.ok(report.includes(JSON.stringify(fact)))
+  assert.ok(report.includes(`Command (${result.forget_shell})`))
+})
+
+for (const status of ['failed', 'blocked']) test(`Dream ${status} report prohibits executing returned commands`, () => {
+  const w = world()
+  const result = w.tools().run_report({ job: 'dream', status, summary: 'Review incomplete.', forget: ['Synthetic stale fact.'] })
+  assert.match(result.forget_note, /do not execute these commands: complete a successful Dream review first/)
+})
+
+test('suggestion queue deduplicates trimmed identity while retaining first exact fact and token', () => {
+  const w = world(), tools = w.tools()
+  const report = forget => tools.run_report({ job: 'study', status: 'ok', no_change: true, summary: 'Review.', forget })
+  report([' Synthetic stale fact. '])
+  const token = readState(w.home, w.env).forgetSuggestionTokens[' Synthetic stale fact. ']
+  const result = report(['Synthetic stale fact.'])
+  assert.deepEqual(result.forget_suggestions, [' Synthetic stale fact. '])
+  assert.deepEqual(readState(w.home, w.env).forgetSuggestions, [' Synthetic stale fact. '])
+  assert.equal(readState(w.home, w.env).forgetSuggestionTokens[' Synthetic stale fact. '], token)
+})
+
+for (const mode of ['script', 'missing']) test(`Windows native forget diagnostics explain ${mode} executable failure`, () => {
+  const w = world(), preload = join(w.root, 'capture-error.cjs')
+  writeFileSync(preload, `require('node:child_process').spawnSync = () => ({ error: Object.assign(new Error('synthetic failure'), { code: 'ENOENT' }) });`)
+  const command = exactBotCommandLine(['bot', 'memory', 'forget'], process.execPath, 'powershell')
+  const tokens = command.match(/'(?:[^']|'')*'|[^\s]+/g).map(token => token.startsWith("'") ? token.slice(1, -1).replace(/''/g, "'") : token)
+  assert.throws(() => execFileSync(process.execPath, ['--require', preload, ...tokens.slice(2)], { env: { PATH: '', ORCA_GOALS_ORCA_BIN: mode === 'script' ? 'synthetic.cmd' : 'synthetic.exe' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }), error => {
+    assert.match(String(error.stderr), mode === 'script' ? /Native CLI required.*ORCA_GOALS_ORCA_BIN/ : /Native CLI could not run \(ENOENT\).*ORCA_GOALS_ORCA_BIN/)
+    return true
+  })
+})

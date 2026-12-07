@@ -180,7 +180,7 @@ export function botCommandLine(args, shell = botShell()) {
 export function exactBotCommandLine(args, node = process.execPath, shell = botShell()) {
   if (shell !== 'powershell') return botCommandLine(args, shell)
   const resolver = new URL('./orca.mjs', import.meta.url).href
-  const program = `const {spawnSync}=require('node:child_process');import(${JSON.stringify(resolver)}).then(({findOrca})=>{const bin=findOrca(process.env,{platform:'win32'});const r=spawnSync(bin,${JSON.stringify(args)},{stdio:'inherit',windowsHide:true});if(r.error)throw r.error;process.exit(r.status??1);}).catch(error=>{console.error(error.message);process.exit(1);});`
+  const program = `const {spawnSync}=require('node:child_process');import(${JSON.stringify(resolver)}).then(({findOrca})=>{const bin=findOrca(process.env,{platform:'win32'});if(/\\.(cmd|bat)$/i.test(bin))throw new Error('Native CLI required: set ORCA_GOALS_ORCA_BIN to orca.exe, not a .cmd or .bat script');const r=spawnSync(bin,${JSON.stringify(args)},{stdio:'inherit',windowsHide:true});if(r.error)throw new Error('Native CLI could not run ('+(r.error.code||'unknown')+'); check ORCA_GOALS_ORCA_BIN and the native Orca installation');process.exit(r.status??1);}).catch(error=>{console.error(error.message);process.exit(1);});`
   const payload = Buffer.from(program, 'utf8').toString('base64')
   const bootstrap = 'eval(Buffer.from(process.argv[1],process.argv[2]).toString())'
   return '& ' + [node, '-e', bootstrap, payload, 'base64'].map(a => psq(a, { keepQuotes: true })).join(' ')
