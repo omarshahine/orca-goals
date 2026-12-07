@@ -83,7 +83,7 @@ Accept starts a discussion. It does not start an action or a goal. Dismiss keeps
 
 Reads recent chats, cited memory, the current owner portrait and the last reflection. Writes `USER.md`, dated files under `dreams/alignment/` and `dreams/alignment/latest.md`. The reflection covers the owner portrait, how to work together, current friction, relationship guidance and interactions to repair.
 
-Claims keep citations and dates. Your edits and deletions win. Proposed instruction changes and repairs go to your decision inbox. You are never asked about memory: when a MEMORY.md line looks stale, the bot rechecks it and removes it with Orca's own `orca bot memory forget`, or leaves it. Other jobs queue such suggestions for the next Dream, which runs even with no new chats while one is waiting. A suggestion the queue cannot take is named in that job's report. Dreaming never edits identity files. Unread chat input stays visible as backlog, so a new portrait is not proof that everything was read.
+Claims keep citations and dates. Your edits and deletions win. Proposed instruction changes and repairs go to your decision inbox. You are never asked about memory: when a MEMORY.md line looks stale, the bot rechecks it and removes it with Orca's own `orca bot memory forget`, or leaves it. Other jobs queue such suggestions for the next Dream, which runs even with no new chats while one is waiting. A suggestion the queue cannot take is named in that job's report. Reports show each fact beside its command, and a fact longer than 4,000 bytes is left for a separate review instead of becoming a command. After a failed report, Dream does not run the commands it got back. Dreaming never edits identity files. Unread chat input stays visible as backlog, so a new portrait is not proof that everything was read.
 
 A nightly Dream update builds on the previous reflection instead of replacing it. Carried-over lines keep their citations and drop out 14 days after the Dream's date, or after the line's own date when that is later. When `USER.md` or the Dream is over its size budget, lines are kept by value: your corrections first, then the claims the latest update added or changed, then newer before older, then preferences and observations before provisional readings. Kept lines are shown in the usual order. A new or changed claim that still does not fit stays in `mind/reflection/`, and the tool warning names it. Each complete earlier version is archived under `mind/reflection/archive/dream-documents/`. This also works on bots that only publish a whole Dream, such as bots upgraded from 1.1.0: each published Dream is added to the store under `mind/reflection/`, and the Markdown is never rewritten.
 
@@ -277,6 +277,13 @@ What changes on the first update after upgrading to 1.2.4:
 - Stale `MEMORY.md` lines now go to the bot's next Dream, which rechecks each one and runs `orca bot memory forget` or drops it. On Windows the command keeps its exact arguments, including for `.cmd` and `.bat` agent shims.
 - On Linux and Windows, headless `enroll.mjs` needs `--settings <file>` or `ORCA_USER_DATA_PATH` (see [Install](#install)).
 
+What changes on the first update after upgrading to 1.2.6:
+
+- Retained source text is rescrubbed once with the updated credential filter. A source archive that cannot be read yet is retried on later upkeep instead of being skipped.
+- Memory-removal questions an older version already posted may stay visible in their Orca item. They need no answer, and the Feed and overview no longer show them.
+- Digests no longer show empty headings or counts for turns without text.
+- On Windows, a memory-removal command that can only find a `.cmd` or `.bat` Orca CLI stops with a message to point `ORCA_GOALS_ORCA_BIN` at `orca.exe`, instead of a generic failure.
+
 ### Moving from a development folder
 
 The plugin identity is now `omarshahine.goals`. If you loaded an older copy as a development folder (`local.orca-goals`), keep the bot homes as they are and run:
@@ -324,7 +331,7 @@ The plugin reads enrolled bots' configuration, memory, skills, goal files and re
 
 In each bot home it writes `USER.md`, `dreams/`, `goals/`, `proposals/`, read-only automation mirrors in `cron.d/`, and runtime, digests, reports, banks, Ideas and state in `mind/`. The shared `~/.orca-goals/USER-CORE.md` is created once and then belongs to you. It never writes `SOUL.md`, `MEMORY.md`, `memory/`, `skills/`, `AGENTS.md`, `CLAUDE.md` or `bot.json`; it proposes changes instead. Keep bot homes and their backups private, because digests can contain personal information.
 
-Collected chat and source text passes through a credential filter before it is cached or written to a digest. It masks credential-bearing URLs (including link parameters such as `clientSecret` or `session_token` in any case or separator style), common API key formats, bearer tokens and `Authorization` values, labelled secrets and grouped license codes. Ordinary text, such as a postcode or barcode parameter or the word bearer in a sentence, stays readable. It is a pattern filter, not a guarantee. Automation prompts, Orca's runtime notes, agent mail, bot replies that end with `NO_REPLY` and bot replies to any of these are left out of digests. When Orca wraps your message in its notes, the notes are dropped and your words stay. Space left where an earlier version blanked those notes in cached messages is read as a single space, so it does not use up a job's reading budget. Your own messages stay in, even when they start like a job prompt.
+Collected chat and source text passes through a credential filter before it is cached or written to a digest. It masks credential-bearing URLs (including link parameters such as `clientSecret` or `session_token` in any case or separator style), common API key formats, bearer tokens and `Authorization` values, labelled secrets and grouped license codes. Ordinary text, such as a postcode, barcode, keyword, author or country code parameter or the word bearer in a sentence, stays readable. It is a pattern filter, not a guarantee. Automation prompts, Orca's runtime notes, agent mail, bot replies that end with `NO_REPLY` and bot replies to any of these are left out of digests. When Orca wraps your message in its notes, the notes are dropped and your words stay. Space left where an earlier version blanked those notes in cached messages is read as a single space, so it does not use up a job's reading budget. Your own messages stay in, even when they start like a job prompt.
 
 To remove a specific value from generated digests and the cache, use the local `plugin/scripts/scrub-digests.mjs` command. It previews first and applies only with that preview's fingerprint. Chat never triggers a scrub. Rules are kept only as fingerprints keyed to the bot home. See the [plugin README](plugin/README.md#digest-privacy-and-storage) for input format and matching rules. Original transcripts and owner memory files are not changed.
 
@@ -345,7 +352,7 @@ Uninstalling without unenrolling leaves the bot jobs and MCP registrations behin
 - Orca run history has no token or cost data, so the plugin cannot report what a job cost.
 - Runs that end with `NO_REPLY` (Dream, Study, Skill review, Inbox delivery) have no output snapshot in Orca. Each run's result is in its report under `mind/reports/`.
 - Orca rules updates and memory-file snapshots that reach a chat are still read as owner input, so they can show up in job input ([issue 101](https://github.com/omarshahine/orca-goals/issues/101)).
-- Small review follow-ups are tracked in [issue 103](https://github.com/omarshahine/orca-goals/issues/103) and [issue 104](https://github.com/omarshahine/orca-goals/issues/104).
+- Small review follow-ups are tracked in [issue 110](https://github.com/omarshahine/orca-goals/issues/110).
 
 ## Development
 
