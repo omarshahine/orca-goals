@@ -303,11 +303,17 @@ export function recoverCheckin(home, slug, env) {
     for (const event of events) lines.push(`- ${event.at} ${event.result.status}: ${event.result.status === 'blocked' ? `${event.reason} Next: ${event.nextStep}` : `${event.result.checkpoint} (inputs: ${event.inputs.length})`} <!-- checkin:${event.id} -->`.replace(/[\r\n]+/g, ' '))
     return (lines.length > 520 ? [lines[0], '', ...lines.slice(-500)] : lines).join('\n')
   }, env)
-  const indexText = JSON.stringify(receiptIndex) + '\n'
-  let indexFile = `mind/checkin-index/${slug}/${createHash('sha256').update(indexText).digest('hex')}.json`
-  // A damaged/edited index is evidence, never an overwrite target.
-  if (existsSync(join(home, indexFile)) && readText(join(home, indexFile)) !== indexText) indexFile = `mind/checkin-index/${slug}/${createHash('sha256').update(indexText + randomUUID()).digest('hex')}.json`
-  if (!existsSync(join(home, indexFile))) createAtomicExclusiveInHome(home, indexFile, indexText, env)
+  let indexText = JSON.stringify(receiptIndex) + '\n'
+  let indexFile
+  // Preserve damaged files, but keep every replacement content-addressed so
+  // the normal predecessor cleanup can retire it on the next publication.
+  for (;;) {
+    indexFile = `mind/checkin-index/${slug}/${createHash('sha256').update(indexText).digest('hex')}.json`
+    const existing = readText(join(home, indexFile))
+    if (existing === indexText) break
+    if (existing === null && createAtomicExclusiveInHome(home, indexFile, indexText, env)) break
+    indexText += '\n'
+  }
   publishGoalStatus(home, slug, env)
   let previousIndex
   updateState(home, s => {

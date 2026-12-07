@@ -141,6 +141,7 @@ export function updateRelationships(home, { entities = [], expected_revision } =
     const knownCitation = id => Object.hasOwn(s.memoryBank?.claims || {}, id) || archiveIndex.has(id)
     if (old.schema !== 1) throw new Error('unsupported relationship schema')
     if (expected_revision !== undefined && expected_revision !== old.revision) throw new Error('stale relationship revision')
+    const mentionCache = new Map()
     for (const input of entities) {
       let id = relationshipId(input.kind, input.ref); let prior = next.entities[id]
       const seen = new Set()
@@ -167,7 +168,7 @@ export function updateRelationships(home, { entities = [], expected_revision } =
           let reason = null; let unavailable = false
           if (!chat || !c.uncertain || chat !== /^\[chat:([^\s\]]+)(?: [^\]]+)?\]$/.exec(c.source)?.[1]) reason = 'owner-chat identity needs uncertain evidence citing the same chat'
           else if (c.speaker.toLowerCase() !== 'owner') reason = 'owner-chat identity requires owner-declared speech'
-          else if (!hasOwnerChatMention(home, s, chat, input.label, () => { unavailable = true })) reason = unavailable ? 'owner-chat coverage archive unavailable; retry after source recovery' : 'owner-chat identity requires a human-request message naming this identity'
+          else if (!hasOwnerChatMention(home, s, chat, c.scope.slice(c.scope.lastIndexOf(':') + 1).replace(/[-_]+/g, ' '), () => { unavailable = true }, mentionCache)) reason = unavailable ? 'owner-chat coverage archive unavailable; retry after source recovery' : 'owner-chat identity requires a human-request message naming this identity'
           if (reason) { skipped.push({ ref: input.ref, claim_id: cid, reason }); continue }
         }
         accepted.push(cid)

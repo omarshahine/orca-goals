@@ -1,4 +1,4 @@
-import { readdirSync } from 'node:fs'
+import { readdirSync, statSync } from 'node:fs'
 import { isLiveRun } from '../run-status.mjs'
 import { validationError } from '../validation.mjs'
 import { signalDue } from '../source-signals.mjs'
@@ -59,13 +59,24 @@ export function runContextTools({ bot, home, env = process.env, session = {}, or
         id = Object.entries(state.healthRuns || {}).find(([, facts]) => facts.key === key && facts.automationRun === run.id)?.[0]
         if (!id) {
           let receipt = readJson(join(home, runCorrelationPath(run.id)))
+          const markerCache = new Map()
+          const readMarker = path => {
+            try {
+              const stat = statSync(path)
+              const signature = `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`
+              if (markerCache.get(path)?.signature === signature) return markerCache.get(path).value
+              const value = readJson(path)
+              markerCache.set(path, { signature, value })
+              return value
+            } catch (error) { if (error.code === 'ENOENT') { markerCache.delete(path); return null }; throw error }
+          }
           const pending = () => {
             const live = marker => { const age = Date.now() - marker?.at; return age >= 0 && age < 60000 }
-            if (live(readJson(join(home, runCorrelationPath(`pending:${automationId}`))))) return true
+            if (live(readMarker(join(home, runCorrelationPath(`pending:${automationId}`))))) return true
             let files
             try { files = readdirSync(join(home, 'mind/run-correlations')) } catch (error) { if (error.code === 'ENOENT') return false; throw error }
             return files.filter(file => /^[a-f0-9]{64}\.json$/.test(file)).some(file => {
-              const marker = readJson(join(home, 'mind/run-correlations', file))
+              const marker = readMarker(join(home, 'mind/run-correlations', file))
               return marker?.automationId === automationId && live(marker)
             })
           }

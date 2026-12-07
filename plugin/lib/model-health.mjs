@@ -38,7 +38,7 @@ async function mapLimited(items, limit, fn) {
 // in Orca after the run cannot turn an older success into evidence.
 function acceptedSince(automation, record, since, history, selected, agent) {
   const launch = launchOf(automation, record)
-  if (record?.model !== selected || launch.model !== selected || since?.model !== selected || typeof since?.at !== 'number') return -Infinity
+  if (!launch.listed || record?.model !== selected || launch.model !== selected || since?.model !== selected || typeof since?.at !== 'number') return -Infinity
   if ([record.agent, launch.agent, since.agent].some(a => a && a !== agent)) return -Infinity
   let newest = -Infinity
   for (const run of history || []) {

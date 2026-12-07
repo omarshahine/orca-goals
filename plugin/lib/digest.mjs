@@ -69,7 +69,7 @@ export function readSession(path, sinceMs, { fullText = false, includeToolOutcom
     const at = Date.parse(d.timestamp)
     if (Number.isFinite(at) && at <= sinceMs) {
       const earlier = textOf(d.message?.content)
-      if (earlier.trim()) before.push({ at, role: d.type, text: earlier, ...(d.type === 'assistant' ? endTurnOf(d) : {}) })
+      if (earlier.trim() || d.type === 'assistant' && endTurnOf(d).endTurn) before.push({ at, role: d.type, text: earlier, ...(d.type === 'assistant' ? endTurnOf(d) : {}) })
       continue
     }
     if (!Number.isFinite(at)) continue
@@ -79,12 +79,12 @@ export function readSession(path, sinceMs, { fullText = false, includeToolOutcom
     }
     const rawText = textOf(d.message?.content)
     const text = fullText ? rawText : rawText.trim()
-    if (!text.trim()) continue
+    if (!text.trim() && !(d.type === 'assistant' && endTurnOf(d).endTurn)) continue
     messages.push({ at, role: d.type, text: fullText ? text : cut(text), ...(d.type === 'assistant' ? endTurnOf(d) : {}) })
   }
   // Classified after the whole file is read, so a title set late still counts.
   for (const entry of before) track(entry, classifyMessage(entry, { title }))
-  return { id, title, messages, priorTurn: { ...track.turn } }
+  return { id, title, messages, priorMessages: before, priorTurn: { ...track.turn } }
 }
 
 export { isMaintenanceRun } from './maintenance.mjs'
@@ -124,6 +124,12 @@ export function collect(home, sinceMs, env = process.env, options = {}) {
     s.transportVersion = version
     s.collectionSince = sinceMs
     s.automationPrompt = automationOf(s.title, options.automations || [])?.prompt || null
+    if (s.priorMessages?.length) {
+      const tracker = turnTracker()
+      for (const message of s.priorMessages) tracker(message, classifyMessage(message, s))
+      s.priorTurn = { ...tracker.turn }
+    }
+    delete s.priorMessages
     if (isOwnRun(s.title) && !options.includeWorkOutcomes && !(options.includeHumanFollowups && s.messages.some((m, i) => (m.order ?? i) > 0 && m.role === 'user' && provenance(m, s) === 'human-request'))) continue
     if (options.includeToolOutcomes && isMaintenanceRun(s.title) && !(options.includeHumanFollowups && s.messages.some((m, i) => (m.order ?? i) > 0 && m.role === 'user' && provenance(m, s) === 'human-request'))) continue
     if (s.messages.length === 0) continue
@@ -291,8 +297,8 @@ export async function collectFromOrca(
     const entries = r && Array.isArray(r.entries) ? r.entries : []
     collected.push({ chat: c.id, activity: c.lastActivityAt, limited: r?.limited === true, ...(res.cached ? { cached: true } : { readStartedAt: res.readStartedAt, readEndedAt: res.readEndedAt }) })
     const messages = entries
-      .filter((e) => e && e.kind === 'message' && (e.role === 'user' || e.role === 'assistant') && typeof e.text === 'string' && e.text.trim())
-      .map((e) => ({ at: null, role: e.role, text: fullText ? e.text : cut(e.text.trim()), ...(res.cached ? { provenance: e.provenance, onlyJob: e.onlyJob, order: e.order, sourceId: e.sourceId } : {}) }))
+      .filter((e) => e && e.kind === 'message' && (e.role === 'user' || e.role === 'assistant') && typeof e.text === 'string' && (e.text.trim() || e.role === 'assistant' && e.endTurn === true))
+      .map((e) => ({ at: null, role: e.role, text: fullText ? e.text : cut(e.text.trim()), ...(e.endTurn === true ? { endTurn: true } : {}), ...(res.cached ? { provenance: e.provenance, provenanceExplicit: e.provenanceExplicit, classifierVersion: e.classifierVersion, onlyJob: e.onlyJob, order: e.order, sourceId: e.sourceId } : {}) }))
     if (messages.length === 0) continue
     sessions.push({ id: c.id, title: typeof c.title === 'string' ? c.title : null, lastActivityAt: c.lastActivityAt, messages, limited: r?.limited === true, automationPrompt: automationOf(c.title, automations)?.prompt || null, ...(res.cached ? { transportCached: true } : { readStartedAt: res.readStartedAt, readEndedAt: res.readEndedAt }) })
   }

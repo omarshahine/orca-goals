@@ -379,3 +379,16 @@ test('migration blanks the envelope inside a legacy archive that holds several m
   assert.equal(hasOwnerChatMention(w.home, state, 'fixture-home', 'Example Person'), true)
   assert.equal(hasOwnerChatMention(w.home, state, 'fixture-home', 'Other Person'), false)
 })
+
+test('a registered prompt before the watermark cannot keep an owner turn open', () => {
+ const w = fakeWorld(), prompt = 'Perform the synthetic scheduled check.'
+ transcript(w, '00000000-0000-4000-8000-00000000c0c3', 'Fixture task run 1', [
+  ['user', at - 30, prompt],
+  ['user', at - 10, NOTE],
+  ['assistant', at, 'Runtime-only answer.', 'end_turn'],
+ ])
+ const sessions = collect(w.home, at - 5, w.env, { fullText: true, automations: [{ name: 'Fixture task', prompt }] })
+ assert.ok(sessions.length)
+ const digest = layoutDigest(sessions, { date: '2026-12-06', sinceMs: at - 5 })
+ assert.ok(!digest.text.includes('Runtime-only answer.'))
+})

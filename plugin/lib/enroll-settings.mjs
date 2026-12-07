@@ -6,6 +6,7 @@ import { pathFor } from './platform.mjs'
 import { DEFAULTS } from './jobs.mjs'
 
 export function savedSettingsPath({ env = process.env, platform = process.platform, home = homedir() } = {}) {
+  if (platform !== 'darwin' && !env.ORCA_USER_DATA_PATH) throw new Error('Set ORCA_USER_DATA_PATH or use --settings <file> on this platform; the default profile location is unconfirmed')
   const p = pathFor(platform)
   const profile = env.ORCA_USER_DATA_PATH || (platform === 'darwin' ? p.join(home, 'Library', 'Application Support', 'orca') : platform === 'win32' ? env.APPDATA && p.join(env.APPDATA, 'orca') : p.join(env.XDG_CONFIG_HOME || p.join(home, '.config'), 'orca'))
   if (!profile) throw new Error('Cannot locate Orca settings; set ORCA_USER_DATA_PATH or use --settings <file>')

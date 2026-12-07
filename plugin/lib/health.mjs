@@ -158,13 +158,13 @@ function runHealth(home, key, run, env, now) {
   if (run?.status === 'dispatch_failed') {
     try { dispatchPrecheck = JSON.parse(run.precheckResult?.stdout?.trim().split('\n').at(-1)).precheck?.id } catch {}
   }
-  if (run?.status === 'dispatch_failed' && (!facts || bound || dispatchAt >= facts.started || dispatchPrecheck && dispatchPrecheck === facts.id)) {
+  if (run?.status === 'dispatch_failed' && (!facts || bound || (!Number.isFinite(facts.started) || dispatchAt >= facts.started) || dispatchPrecheck && dispatchPrecheck === facts.id)) {
     const error = typeof run.error === 'string' ? run.error : run.error?.message || 'Automation dispatch failed; check the agentModels setting against the agent’s available models'
     const failed = { started: dispatchAt, finished: dispatchAt, status: 'failed_run', reason: error, dispatchFailed: true }
     if (facts?.status !== failed.status || facts?.started !== dispatchAt || facts?.reason !== error) updateState(home, s => {
       const entryId = boundEntry?.[0] || (facts?.id && s.healthRuns?.[facts.id]?.key === key ? facts.id : null)
       const latest = s.health?.[key]
-      const updateLatest = !latest || facts?.id && latest.id === facts.id || dispatchAt >= latest.started
+      const updateLatest = !latest || facts?.id && latest.id === facts.id || (!Number.isFinite(latest.started) || dispatchAt >= latest.started)
       return { ...s, ...(entryId ? { healthRuns: { ...s.healthRuns, [entryId]: { ...s.healthRuns[entryId], ...failed, automationRun: run.id || s.healthRuns[entryId].automationRun } } } : {}), ...(updateLatest ? { health: { ...s.health, [key]: failed } } : {}) }
     }, env)
     return failed

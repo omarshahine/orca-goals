@@ -2,7 +2,7 @@
 import { readdirSync, readFileSync, openSync, writeFileSync, closeSync, linkSync, unlinkSync, constants } from 'node:fs'
 import { join } from 'node:path'
 import { createHash, createHmac, randomBytes } from 'node:crypto'
-import { readText, writeInHome, ensureDirIn, parentIdentity } from './files.mjs'
+import { readText, readJson, writeInHome, ensureDirIn, parentIdentity } from './files.mjs'
 import { resolveWritable } from './guard.mjs'
 import { retryTransient } from './platform.mjs'
 
@@ -14,15 +14,15 @@ export function redact(text, literals = [], preserveLength = false) {
     .replace(/https?:\/\/[^\s<>"')]+/gi, value => {
       try {
         const url = new URL(value)
-        if (url.username || url.password || /(?:token|key|secret|password|signature|sig|auth|code)=/i.test(url.search) || /(?:webhooks?|hooks|services)\//i.test(url.pathname)) return hide(value)
+        if (url.username || url.password || [...url.searchParams.keys()].some(key => /^(?:(?:access|refresh|auth|webhook)[_-]?)?token$|^(?:api[_-]?)?key$|^(?:secret|password|signature|sig|auth|code)$/i.test(key)) || /(?:webhooks?|hooks)\//i.test(url.pathname) || url.hostname === 'hooks.slack.com' && /^\/services\//.test(url.pathname)) return hide(value)
       } catch {}
       return value
     })
     .replace(/\b(?:sk-[A-Za-z0-9_-]{16,}|(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{16,}|AKIA[A-Z0-9]{16})\b/g, hide)
     .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, hide)
-    .replace(/\b(Bearer\s+)([A-Za-z0-9._~+/-]{8,}=*)/gi, (_, prefix, value) => prefix + hide(value))
+    .replace(/\b((?:[Aa]uthorization\s*:\s*)?[Bb]earer\s+)([A-Za-z0-9._~+/-]{8,}=*)/g, (_, prefix, value) => /[Aa]uthorization|Bearer/.test(prefix) || /[0-9._~+\/-]/.test(value) ? prefix + hide(value) : prefix + value)
     .replace(/\b((?:api[_ -]?key|(?:(?:access|refresh|auth|webhook)[_ -]?)?token|secret|password|license(?:[_ -]?(?:key|code))?)["']?\s*[:=]\s*)(["']?[^\s,"';]{8,}["']?)/gi, (_, prefix, value) => prefix + hide(value))
-    .replace(/\b[A-Z0-9]{4,8}(?:-[A-Z0-9]{4,8}){3,7}\b/g, hide)
+    .replace(/(?<![A-Z0-9-])[A-Z0-9]{4,8}(?:-[A-Z0-9]{4,8}){3,7}(?![A-Z0-9-])/g, value => /^[A-F0-9]{8}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{12}$/.test(value) ? value : hide(value))
 }
 
 export const scrubHash = value => createHash('sha256').update(value).digest('hex')
@@ -219,14 +219,23 @@ export function scrubDigests(home, env = process.env, literals = [], hashes = []
     if (!/^(?:\d{4}-\d{2}-\d{2}(?:-[a-z-]+)?|backfill-(?:dream|study|skill-review|memory-upkeep|relationships|ideas))\.md$/.test(name)) continue
     const rel = `mind/digest/${name}`
     const before = readText(join(home, rel), '')
+    const recoveryRel = `mind/privacy/digest-scrubs/${scrubHash(rel)}.json`
+    const recovery = readJson(resolveWritable(home, recoveryRel, env), null)
+    // A prior file write may have succeeded while its state commit failed.
+    // Only exact recorded bytes may repair ownership on the next pass.
+    if (!preview && recovery?.rel === rel && recovery.beforeHash === owned[rel] && recovery.hash === scrubHash(before)) changes.push(recovery)
     if (!/^# (?:Chat digest|Consumed chat digest)/.test(before)) continue
     // Routine upkeep may only rewrite the exact published digest. An explicit
     // owner scrub authorizes targeted redaction of older generated digests too.
     if (!explicit && owned[rel] !== scrubHash(before)) continue
     const after = redactHashes(redact(before, literals, true), context.rules, true, context.fingerprint)
     if (after !== before) {
-      if (!preview) writeInHome(home, rel, after, env)
-      changes.push({ rel, beforeHash: scrubHash(before), hash: scrubHash(after), ranges: maskRanges(before, after) })
+      const change = { rel, beforeHash: scrubHash(before), hash: scrubHash(after), ranges: maskRanges(before, after) }
+      if (!preview) {
+        writeInHome(home, recoveryRel, JSON.stringify(change) + '\n', env)
+        writeInHome(home, rel, after, env)
+      }
+      changes.push(change)
       changed++
     }
   }
