@@ -83,17 +83,72 @@ export const GENERATED_REPORT_MARKER = /^<!-- orca-goals (?:upkeep|report) sha25
 export const REPORT_SECTION_SEPARATOR = '\n---\n\n'
 const RUN_MARKER = /<!-- orca-goals run ([a-f0-9-]{36}) -->\n/
 const RUN_BOUNDARY = /(?:^|\n---\n\n)(?=<!-- orca-goals run [a-f0-9-]{36} -->\n)/
-const escapeRunMarker = text => text.replace(/<!-- orca-goals run /g, '<!-- orca-goals: run ')
+// Runs written before run sections. Only 1.2.0 memory-upkeep reports carried a
+// content hash, so only they were ever extended by a later runtime: 1.2.0
+// joined a run to the earlier one as "<run>\n---\n\n<hash of the rest>\n<rest>",
+// and 1.2.1 appended that body, without a run marker, under its own section,
+// which was then the only (so now the last) section of the file. Such runs are
+// split out only on that evidence; anything ambiguous stays in its section.
+// The one shape that still passes is a summary that ends with a verbatim,
+// complete earlier upkeep run of the same day in the file's oldest section;
+// it becomes its own upkeep section (never a Feed card) and no text is lost.
+const LEGACY_RUN = /^# memory-upkeep run (\d{4}-\d{2}-\d{2})\n\n- status: [a-z_]+\n- no_change: (?:true|false)\n- finished: (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\n- message: [^\n]*\n\n## Summary\n\n/
+const HASHED = /^<!-- orca-goals upkeep sha256:([a-f0-9]{64}) -->\n([\s\S]*)$/
+const hashedBody = text => { const m = HASHED.exec(text); return m && createHash('sha256').update(m[2]).digest('hex') === m[1] ? m[2] : null }
+// A 1.2.0 upkeep body split at the joins 1.2.0 wrote: a rule, then the rest
+// under a hash that still verifies it.
+function legacyRuns(text) {
+  const runs = []
+  for (let rest = text; ;) {
+    let at = -1
+    let inner = null
+    for (let i = rest.indexOf('\n---\n\n<!-- orca-goals upkeep sha256:'); i >= 0; i = rest.indexOf('\n---\n\n<!-- orca-goals upkeep sha256:', i + 1)) {
+      inner = hashedBody(rest.slice(i + 6))
+      if (inner !== null) { at = i; break }
+    }
+    if (at < 0) return [...runs, rest]
+    runs.push(rest.slice(0, at))
+    rest = inner
+  }
+}
+// The 1.2.0 runs 1.2.1 appended under the last section, or null. Each must be
+// a whole 1.2.0 upkeep run of the section's day, finished before it.
+function appendedLegacy(text) {
+  const own = LEGACY_RUN.exec(text)
+  if (!own) return null
+  for (let i = text.indexOf('\n---\n\n# memory-upkeep run '); i >= 0; i = text.indexOf('\n---\n\n# memory-upkeep run ', i + 1)) {
+    const runs = legacyRuns(text.slice(i + 6))
+    let last = Date.parse(own[2])
+    const valid = runs.every(run => {
+      const m = LEGACY_RUN.exec(run)
+      const ok = m && m[1] === own[1] && Date.parse(m[2]) < last
+      if (ok) last = Date.parse(m[2])
+      return ok
+    })
+    if (valid) return [text.slice(0, i), ...runs]
+  }
+  return null
+}
+// New content cannot look like such a join: a rule followed by a report
+// header is written as "- - -", which renders as the same rule.
+const FORGED_JOIN = /\n---\n\n(?=(?:<!-- orca-goals (?:upkeep|report) sha256:[a-f0-9]{64} -->\n)?# [a-z][a-z-]*[a-z](?: [a-z0-9][a-z0-9-]{0,63})? run \d{4}-\d{2}-\d{2}\n)/g
+const escapeRunMarker = text => text.replace(/<!-- orca-goals run /g, '<!-- orca-goals: run ').replace(FORGED_JOIN, '\n- - -\n\n')
 function parseSections(body) {
-  return body.split(RUN_BOUNDARY).filter((piece, i) => i > 0 || piece).map(piece => {
+  const sections = body.split(RUN_BOUNDARY).filter((piece, i) => i > 0 || piece).map(piece => {
     const m = new RegExp(`^${RUN_MARKER.source}`).exec(piece)
     return m ? { id: m[1], text: piece.slice(m[0].length) } : { id: null, text: piece }
   })
+  const last = sections.at(-1)
+  if (!last) return sections
+  // An unmarked body is a whole 1.2.0 report; a marked last section may hold
+  // the 1.2.0 runs 1.2.1 appended under it.
+  const split = last.id === null ? legacyRuns(last.text) : appendedLegacy(last.text)
+  if (!split || split.length < 2) return sections
+  return [...sections.slice(0, -1), { id: last.id, text: split[0] }, ...split.slice(1).map(text => ({ id: null, text }))]
 }
-// A section without a run marker (a report body from a runtime before
-// sections) gets its own marker when it is written back. Unmarked, it would
-// parse as the tail of the section above it, and that run's later rewrite of
-// its own section would drop it.
+// Every section without a run marker (a run from a runtime before sections)
+// gets its own marker when it is written back, so a later rewrite of the
+// section above it replaces only that section and never drops the older run.
 const joinSections = sections => sections.map(s => `<!-- orca-goals run ${s.id || randomUUID()} -->\n${s.text}`).join(REPORT_SECTION_SEPARATOR)
 export function reportSections(text) {
   return parseSections(String(text ?? '').replace(/^<!-- orca-goals (?:upkeep|report) sha256:[a-f0-9]{64} -->\n/, '')).map(s => s.text)
