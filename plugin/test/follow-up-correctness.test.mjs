@@ -16,7 +16,7 @@ import { updateMemory } from '../lib/memory.mjs'
 import { updateRelationships } from '../lib/relationships.mjs'
 import { runNow } from '../lib/enroll.mjs'
 import { jobHealth, runCorrelationPath } from '../lib/health.mjs'
-import { archiveSources, cachedSession, maintainCoverage, prepareCoverage, previewCoverageScrub, scrubCoverage, sessionLabels } from '../lib/coverage.mjs'
+import { archiveSources, cachedSession, maintainCoverage, prepareCoverage, previewCoverageScrub, scrubCoverage, sessionLabels, readCoverageChunk } from '../lib/coverage.mjs'
 import { redact } from '../lib/privacy.mjs'
 import { savedSettingsPath } from '../lib/enroll-settings.mjs'
 const now = new Date('2026-12-07T12:00:00Z')
@@ -282,4 +282,35 @@ test('ordinary code query names remain readable across casing and separators', (
   const url = `https://example.com/search?${key}=EXAMPLE123`
   assert.equal(redact(url), url)
  }
+})
+
+test('failed overlapping collection cannot delete another writer pending archive', () => {
+ const w = fakeWorld(), sessions = [{ id: 'fixture-shared-chat', messages: [{ role: 'user', text: 'Shared synthetic observation.', at: now.getTime() }] }]
+ const link = fsOps.link
+ let nested = false, injected = false, pendingArchives = [], survivedFailure = false
+ fsOps.link = (from, to) => {
+  if (/[\\/]state[\\/]\d{12}\.json$/.test(String(to))) {
+   if (nested) throw new Error('Synthetic second-writer state outage')
+   if (!injected) {
+    injected = true
+    pendingArchives = fs.readdirSync(join(w.home, 'mind/coverage/sources'))
+    assert.ok(pendingArchives.length)
+    nested = true
+    try { assert.throws(() => archiveSources(w.home, sessions, w.env), /second-writer state outage/) }
+    finally { nested = false }
+    survivedFailure = pendingArchives.every(file => fs.existsSync(join(w.home, 'mind/coverage/sources', file)))
+   }
+  }
+  return link(from, to)
+ }
+ try { archiveSources(w.home, sessions, w.env) }
+ finally { fsOps.link = link }
+ assert.ok(injected)
+ assert.equal(survivedFailure, true, 'the first writer still owns its pending archive after the second fails')
+ const sources = Object.values(readState(w.home, w.env).coverage.sources)
+ assert.equal(sources.length, 1)
+ for (const source of sources) assert.ok(fs.existsSync(join(w.home, `mind/coverage/sources/${source.archive}.json`)))
+ const batch = prepareCoverage(w.home, 'dream', { env: w.env, now: now.getTime() })
+ assert.ok(batch.chunks.length)
+ assert.match(readCoverageChunk(w.home, 'dream', batch.id, batch.chunks[0].id, w.env).text, /Shared synthetic observation/)
 })

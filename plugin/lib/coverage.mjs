@@ -256,6 +256,10 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
   for (const [id, entry] of Object.entries(entries)) if (previous.sources?.[id] && previous.sources[id].length !== entry.length) { kept.push(entry); delete entries[id] }
   if (admit && !admit(readState(home, env), entries)) throw new Error('source signal publication fenced or cache capacity reached')
   const accepted = boundedCoverage({ ...previous, sources: { ...(previous.sources || {}), ...entries } }, now, limits)
+  // Two collectors may publish identical text before either commits. Give
+  // each collection its own immutable names so its cleanup can retire losing
+  // retries without removing a different writer's pending archive.
+  const archiveOwner = randomUUID()
   const publishedArchives = new Set()
   try { updateState(home, s => {
     if (admit && !admit(s, entries)) throw new Error('source signal publication fenced or cache capacity reached')
@@ -265,10 +269,11 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
     // current rules to text and titles together before publishing any blob.
     const currentEntries = Object.fromEntries(Object.entries(entries).map(([id, entry]) => {
       const text = redactHashes(JSON.parse(bodies.get(entry.archive)).text, currentPrivacy.rules, true, currentPrivacy.fingerprint)
-      const archive = digest(JSON.stringify(text))
+      const hash = digest(JSON.stringify(text))
+      const archive = digest(JSON.stringify([archiveOwner, hash]))
       const body = JSON.stringify({ text }) + '\n'
       if (accepted.sources[id]) { writeInHome(home, sourcePath(archive), body, env); publishedArchives.add(archive) }
-      return [id, { ...entry, title: redactHashes(entry.title || '', currentPrivacy.rules, false, currentPrivacy.fingerprint), archive, hash: archive, bytes: Buffer.byteLength(body) }]
+      return [id, { ...entry, title: redactHashes(entry.title || '', currentPrivacy.rules, false, currentPrivacy.fingerprint), archive, hash, bytes: Buffer.byteLength(body) }]
     }))
     const collections = { ...(coverage.collections || {}) }
     if (job) collections[job] = { ...(collections[job] || {}), ...Object.fromEntries(collected.map(c => [c.chat, c.activity])) }
