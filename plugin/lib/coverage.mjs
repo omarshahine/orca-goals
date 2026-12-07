@@ -256,9 +256,9 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
   for (const [id, entry] of Object.entries(entries)) if (previous.sources?.[id] && previous.sources[id].length !== entry.length) { kept.push(entry); delete entries[id] }
   if (admit && !admit(readState(home, env), entries)) throw new Error('source signal publication fenced or cache capacity reached')
   const accepted = boundedCoverage({ ...previous, sources: { ...(previous.sources || {}), ...entries } }, now, limits)
-  // Two collectors may publish identical text before either commits. Give
-  // each collection its own immutable names so its cleanup can retire losing
-  // retries without removing a different writer's pending archive.
+  // Two collectors may publish identical new text before either commits.
+  // New or changed content gets collection-owned names so cleanup cannot
+  // remove another writer's pending file. Verified existing files are reused.
   const archiveOwner = randomUUID()
   const publishedArchives = new Set()
   try { updateState(home, s => {
@@ -270,10 +270,20 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
     const currentEntries = Object.fromEntries(Object.entries(entries).map(([id, entry]) => {
       const text = redactHashes(JSON.parse(bodies.get(entry.archive)).text, currentPrivacy.rules, true, currentPrivacy.fingerprint)
       const hash = digest(JSON.stringify(text))
+      const title = redactHashes(entry.title || '', currentPrivacy.rules, false, currentPrivacy.fingerprint)
+      const existing = coverage.sources?.[id]
+      const expectedHash = existing?.hashEncoding === 'json-string' ? hash : digest(text)
+      if (existing?.hash === expectedHash) {
+        try {
+          // Keep published links and readers holding an earlier state valid.
+          // Reuse only verified bytes that the current scrub rules still allow.
+          if (verifiedSource(home, existing).source.text === text) return [id, { ...entry, title, archive: existing.archive, hash: existing.hash, hashEncoding: existing.hashEncoding, index: existing.index, bytes: existing.bytes }]
+        } catch { /* Missing or corrupt archives need a new owned publication. */ }
+      }
       const archive = digest(JSON.stringify([archiveOwner, hash]))
       const body = JSON.stringify({ text }) + '\n'
       if (accepted.sources[id]) { writeInHome(home, sourcePath(archive), body, env); publishedArchives.add(archive) }
-      return [id, { ...entry, title: redactHashes(entry.title || '', currentPrivacy.rules, false, currentPrivacy.fingerprint), archive, hash, bytes: Buffer.byteLength(body) }]
+      return [id, { ...entry, title, archive, hash, bytes: Buffer.byteLength(body) }]
     }))
     const collections = { ...(coverage.collections || {}) }
     if (job) collections[job] = { ...(collections[job] || {}), ...Object.fromEntries(collected.map(c => [c.chat, c.activity])) }

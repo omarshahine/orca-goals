@@ -16,7 +16,7 @@ import { updateMemory } from '../lib/memory.mjs'
 import { updateRelationships } from '../lib/relationships.mjs'
 import { runNow } from '../lib/enroll.mjs'
 import { jobHealth, runCorrelationPath } from '../lib/health.mjs'
-import { archiveSources, cachedSession, maintainCoverage, prepareCoverage, previewCoverageScrub, scrubCoverage, sessionLabels, readCoverageChunk } from '../lib/coverage.mjs'
+import { archiveSources, cachedSession, maintainCoverage, prepareCoverage, previewCoverageScrub, scrubCoverage, sessionLabels, readCoverageChunk, writeCoverageDigest, hasOwnerChatMention, consumeCoverageChunk, finishCoverage } from '../lib/coverage.mjs'
 import { redact } from '../lib/privacy.mjs'
 import { savedSettingsPath } from '../lib/enroll-settings.mjs'
 const now = new Date('2026-12-07T12:00:00Z')
@@ -313,4 +313,42 @@ test('failed overlapping collection cannot delete another writer pending archive
  const batch = prepareCoverage(w.home, 'dream', { env: w.env, now: now.getTime() })
  assert.ok(batch.chunks.length)
  assert.match(readCoverageChunk(w.home, 'dream', batch.id, batch.chunks[0].id, w.env).text, /Shared synthetic observation/)
+})
+
+test('unchanged recollection preserves verified archive names and published source links', () => {
+ const w = fakeWorld(), sessions = [{ id: 'fixture-stable-chat', messages: [{ role: 'user', text: 'The owner mentions Fixture Example. '.repeat(100), at: now.getTime() }] }]
+ const written = writeCoverageDigest(w.home, 'dream', 0, { sessions, now, env: w.env })
+ const batch = readState(w.home, w.env).coverage.batches[written.coverage]
+ for (const chunk of batch.chunks) consumeCoverageChunk(w.home, 'dream', batch.id, chunk.id, w.env)
+ assert.equal(finishCoverage(w.home, 'dream', batch.id, w.env).complete, true)
+ const before = readState(w.home, w.env), source = Object.values(before.coverage.sources)[0]
+ const linkText = `../coverage/sources/${source.archive}.json`
+ assert.ok(fs.readFileSync(join(w.home, written.rel), 'utf8').includes(linkText))
+ const rename = fsOps.rename
+ let archiveWrites = 0
+ fsOps.rename = (from, to) => { if (String(to).replaceAll('\\', '/').includes('/coverage/sources/')) archiveWrites++; return rename(from, to) }
+ try { archiveSources(w.home, sessions, w.env) }
+ finally { fsOps.rename = rename }
+ const after = readState(w.home, w.env).coverage.sources[source.id]
+ assert.equal(after.hash, source.hash)
+ assert.equal(after.archive, source.archive)
+ assert.equal(archiveWrites, 0)
+ assert.ok(fs.existsSync(join(w.home, `mind/coverage/sources/${source.archive}.json`)))
+ assert.ok(fs.readFileSync(join(w.home, written.rel), 'utf8').includes(linkText))
+ assert.equal(hasOwnerChatMention(w.home, before, 'fixture-stable-chat', 'Fixture Example'), true, 'the reader holding the earlier state still reads its archive')
+})
+
+for (const mode of ['missing', 'corrupt']) test(`unchanged recollection replaces a ${mode} archive instead of trusting its metadata hash`, () => {
+ const w = fakeWorld(), sessions = [{ id: 'fixture-repair-chat', messages: [{ role: 'user', text: 'Verified synthetic observation.', at: now.getTime() }] }]
+ archiveSources(w.home, sessions, w.env)
+ const source = Object.values(readState(w.home, w.env).coverage.sources)[0]
+ const path = join(w.home, `mind/coverage/sources/${source.archive}.json`)
+ if (mode === 'missing') fs.renameSync(path, `${path}.unavailable`)
+ else fs.writeFileSync(path, JSON.stringify({ text: 'Different synthetic bytes.' }))
+ archiveSources(w.home, sessions, w.env)
+ const after = readState(w.home, w.env).coverage.sources[source.id]
+ assert.equal(after.hash, source.hash)
+ assert.notEqual(after.archive, source.archive)
+ const batch = prepareCoverage(w.home, 'dream', { env: w.env, now: now.getTime() })
+ assert.match(readCoverageChunk(w.home, 'dream', batch.id, batch.chunks[0].id, w.env).text, /Verified synthetic observation/)
 })
