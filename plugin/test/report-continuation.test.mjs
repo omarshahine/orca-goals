@@ -181,12 +181,18 @@ test('a stale session on a closed binding cannot regain verified health through 
  assert.equal(readState(w.home, w.env).healthRuns[id].status, 'unverified')
 })
 
-test('a replayed continuation report is unverified', async () => {
- const { t, first } = await threeBatchRun()
+test('a replayed continuation report changes nothing and gains nothing', async () => {
+ const { w, t, id, first } = await threeBatchRun()
  const next = t.digest_read({ job: 'dream', batch: first.id, next: true })
  consume(t, next)
- assert.notEqual(t.run_report({ job: 'dream', status: 'ok', no_change: true, coverage_batch: next.id, summary: 'Continuation.' }).status, 'unverified')
- assert.equal(t.run_report({ job: 'dream', status: 'ok', no_change: true, coverage_batch: next.id, summary: 'Replay.' }).status, 'unverified')
+ const once = t.run_report({ job: 'dream', status: 'ok', no_change: true, coverage_batch: next.id, summary: 'Continuation.' })
+ assert.notEqual(once.status, 'unverified')
+ const before = readState(w.home, w.env).healthRuns[id]
+ const replay = t.run_report({ job: 'dream', status: 'ok', no_change: true, coverage_batch: next.id, summary: 'Replay.' })
+ assert.equal(replay.already_reported, true)
+ assert.equal(replay.status, once.status)
+ assert.deepEqual(readState(w.home, w.env).healthRuns[id], before)
+ assert.doesNotMatch(readFileSync(join(w.home, once.report), 'utf8'), /Replay\./)
 })
 
 test('the Feed keeps a separate reflection card for every same-day Dream run', async () => {

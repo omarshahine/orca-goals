@@ -162,6 +162,16 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
         messageGoal = null
       }
       const key = healthKey(job, goal)
+      // A repeated report for a batch this session already committed (a
+      // Copilot session can call run_report again after its final batch) is
+      // idempotent: no new report section, no health change, and the run
+      // keeps the result its real report earned.
+      const repeat = coverage_batch && session.reportedBatches?.get(`${key}:${coverage_batch}`)
+      if (repeat) {
+        const current = readState(home, env).healthRuns?.[repeat.run]
+        const ignored = (message ? 1 : 0) + (Array.isArray(forget) ? forget.length : 0)
+        return { report: repeat.report, status: current?.status || repeat.status, already_reported: true, note: `Batch ${coverage_batch} was already reported; this report changed nothing${ignored ? ' and its suggestion and removals were not recorded' : ''}. Read the next batch with digest_read next:true, or end the run.`, message: 'none', forget: [] }
+      }
       const state = readState(home, env)
       const binding = session.reportContracts?.get(key)
       const inputId = binding || session.reportInputContracts?.get(key) || state.health?.[key]?.id
@@ -376,6 +386,13 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       if (status === 'ok' && pendingCoverageState(readState(home, env), job)) {
         try { saveReport(lines.join('\n').replace('- status: ok', `- status: ${outcome}`) + '\nUnread digest input remains for continuation.\n') }
         catch (err) { reportWarning = `Run committed; its report status line was not updated: ${String(err.message).slice(0, 300)}` }
+      }
+      // Recorded after the backlog rewrite, which can move the section to a
+      // new file, so a repeat returns the final report path.
+      if (status === 'ok' && coverage_batch) {
+        const run = reportFacts?.id || readState(home, env).health?.[key]?.id || null
+        session.reportedBatches ||= new Map()
+        session.reportedBatches.set(`${key}:${coverage_batch}`, { report: saved?.rel ?? null, run, status: outcome })
       }
       if (status === 'ok' && coverage_batch) {
         try { compactConsumedDigest(home, job, coverage_batch, env) } catch { /* Retention is best effort after the committed report. */ }
