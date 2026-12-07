@@ -5,7 +5,7 @@ import { readdirSync, utimesSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { fakeWorld } from './helpers.mjs'
 import { scrubContext, scrubHash, redactHashes } from '../lib/privacy.mjs'
-import { readState, readVersioned, updateState } from '../lib/state.mjs'
+import { collectCoverageParts, readState, readVersioned, updateState } from '../lib/state.mjs'
 
 // A linear-time guard that holds under load: a quadratic scan grows about
 // 100x from 30k to 300k characters, a linear one about 10x. Each size takes
@@ -72,18 +72,20 @@ test('round 4: scanner preserves the existing short-input token shapes', () => {
 
 test('round 4: coverage-part GC preserves shared parts and removes aged orphans', () => {
   const w = fakeWorld()
-  updateState(w.home, s => ({ ...s, coverage: { sources: { fixture: { length: 10 } }, jobs: {} } }), w.env)
+  updateState(w.home, s => ({ ...s, coverage: { sources: { fixture: { length: 10 } }, transport: {} } }), w.env)
   const initial = readVersioned(w.home, w.env)
   const shared = initial.coverageParts.sources
-  const orphan = initial.coverageParts.jobs
+  const orphan = initial.coverageParts.transport
+  assert.ok(shared && orphan)
   const dir = join(w.home, 'mind/coverage/state')
   const stale = new Date(Date.now() - 2 * 3600000)
   for (let i = 0; i < 70; i++) {
     for (const file of readdirSync(dir)) utimesSync(join(dir, file), stale, stale)
-    updateState(w.home, s => ({ ...s, coverage: { ...s.coverage, jobs: { revision: i } } }), w.env)
+    updateState(w.home, s => ({ ...s, coverage: { ...s.coverage, transport: { revision: i } } }), w.env)
   }
+  collectCoverageParts(w.home, w.env, { force: true })
   assert.equal(existsSync(join(dir, `${shared}.json`)), true)
   assert.equal(existsSync(join(dir, `${orphan}.json`)), false)
   assert.equal(readVersioned(w.home, w.env).coverageParts.sources, shared)
-  assert.equal(readState(w.home, w.env).coverage.jobs.revision, 69)
+  assert.equal(readState(w.home, w.env).coverage.transport.revision, 69)
 })

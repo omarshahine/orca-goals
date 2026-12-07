@@ -8,13 +8,26 @@
 //    mail; other agents write mail bodies, so no owner tail is taken from it.
 // 3. Otherwise everything after the notes is owner text, even when it looks
 //    like Orca text. Extra chatter is acceptable; lost owner words are not.
-// Orca's routine prompts are recognized only by their exact shape.
+// Orca's routine prompts are recognized only by their exact shape, and so
+// are the bodies Orca puts after a note: a rules update's "## Tools" and
+// "## Rules" sections, and a SOUL.md or MEMORY.md snapshot, which ends only
+// where another envelope part starts after a blank line.
 
 // Runtime notes Orca adds. "[Your ..." is limited to the known file-change
 // notices so an owner sentence such as "[Your call] ..." stays owner text.
-const NOTE = /^\[(?:Orca: |Agent mail\. |Since your last message: |Your (?:SOUL\.md|MEMORY\.md|USER\.md|AGENTS\.md|memory\/)[^\]\n]{0,80}?(?:was updated|changed|were updated)\b)/
-// This notice is followed by the whole new file, up to the next note.
+const NOTE = /^\[(?:Orca: |Orca rules update(?:\]|: )|Agent mail\. |Since your last message: |Your (?:SOUL\.md|MEMORY\.md|USER\.md|AGENTS\.md|memory\/)[^\]\n]{0,80}?(?:was updated|changed|were updated)\b)/
+// These notices are followed by the whole file (a SOUL.md replacement, or
+// MEMORY.md when too much changed for a diff), up to the next envelope part.
+const SNAPSHOT_NOTICE = /^\[(?:Your SOUL\.md was updated\b|Your MEMORY\.md [^\]\n]{0,80}\bIts current text follows\.\]\s*$)/
 const SOUL_NOTICE = /^\[Your SOUL\.md was updated\b/
+// Orca's rules update: the note, a blank line, the bot's name line, then its
+// "## Tools" and "## Rules" sections, each a header, a blank line and one
+// block of lines. Only that exact shape is taken as the note's body.
+const RULES_NOTE = /^\[Orca rules update(?:\]|: [^\]\n]*\])\s*$/
+const TOOLS_HEAD = /^## Tools\s*$/
+const RULES_HEAD = /^## Rules\s*$/
+// A job's own automation prompt, as the plugin writes it.
+const JOB_PROMPT = /^Run the (?:dream|study|skill-review|goal-checkin|inbox-delivery|memory-upkeep|relationships|ideas) job\b/
 const MAIL_HEAD = /^──── From: .*────\s*$/
 const BLOCK_OPEN = /^<<<\s*$/
 const BLOCK_CLOSE = /^>>>\s*$/
@@ -54,6 +67,32 @@ function noteEnd(lines, i) {
 
 const skipBlank = (lines, i) => { while (i < lines.length && !lines[i].trim()) i++; return i }
 
+const snapshotBoundary = line => NOTE.test(line) || MAIL_HEAD.test(line) || TIDY_UP_HEAD.test(line) || LOOK_AROUND_HEAD.test(line) || JOB_PROMPT.test(line)
+
+// Index after a rules update's body that starts at line i (the line after the
+// note), or -1 when it is not exactly: blank, name line, blank, "## Tools",
+// blank, lines, blank, "## Rules", blank, lines, then a blank line or the end.
+function rulesBodyEnd(lines, i) {
+  const blank = k => k < lines.length && !lines[k].trim()
+  const text = k => k < lines.length && Boolean(lines[k].trim())
+  // One section: its header at k, a blank line, then one block of lines.
+  const section = (k, head) => {
+    if (!head.test(lines[k] || '') || !blank(k + 1) || !text(k + 2)) return -1
+    k += 2
+    while (text(k)) k++
+    return k
+  }
+  if (!blank(i)) return -1
+  let k = i + 1
+  if (!TOOLS_HEAD.test(lines[k] || '')) {
+    if (!text(k) || lines[k].startsWith('[') || !blank(k + 1)) return -1
+    k += 2
+  }
+  k = section(k, TOOLS_HEAD)
+  if (k < 0 || !blank(k)) return -1
+  return section(k + 1, RULES_HEAD)
+}
+
 // The leading notes: { end (line index after them), parts } or null
 // when a part is unterminated.
 function envelopePrefix(lines) {
@@ -70,12 +109,25 @@ function envelopePrefix(lines) {
     if (NOTE.test(line)) {
       j = noteEnd(lines, start)
       if (j < 0) return null
-      if (SOUL_NOTICE.test(line)) {
-        // The new file runs to the next note after a blank line.
-        let k = j
-        while (k < lines.length && !(NOTE.test(lines[k]) && k > 0 && !lines[k - 1].trim())) k++
-        if (k >= lines.length) return parts ? { end: start, parts } : null
+      if (RULES_NOTE.test(line)) {
+        // Unsure of the shape: the note and all after it stay owner text.
+        const k = rulesBodyEnd(lines, j)
+        if (k < 0) return parts ? { end: start, parts } : null
         j = k
+      } else if (SNAPSHOT_NOTICE.test(line) && j + 1 < lines.length && !lines[j].trim() && BLOCK_OPEN.test(lines[j + 1])) {
+        // The file quoted as one data block.
+        j = blockEnd(lines, j + 1)
+        if (j < 0) return null
+      } else if (SNAPSHOT_NOTICE.test(line)) {
+        // The file as plain text runs to the next envelope part after a
+        // blank line: a note, Orca's mail header or one of Orca's or the
+        // plugin's own prompts. With none, owner words could be inside it,
+        // so it all stays owner text.
+        let k = j
+        while (k < lines.length && !(k > 0 && !lines[k - 1].trim() && snapshotBoundary(lines[k]))) k++
+        // A MEMORY.md notice is then taken alone, as before version 4.
+        if (k >= lines.length && SOUL_NOTICE.test(line)) return parts ? { end: start, parts } : null
+        if (k < lines.length) j = k
       }
     } else if ((LABEL.test(line) && attached || IDLE_LABEL.test(line) && parts) && BLOCK_OPEN.test(lines[start + 1] || '')) {
       j = blockEnd(lines, start + 1)
@@ -128,4 +180,21 @@ export function splitEnvelope(text) {
 // summary and a verbatim copy of a memory file.
 export function generatedContext(text) {
   return /^This session is being continued from a previous conversation that ran out of context\./.test(text) || /^BEGIN ([A-Za-z0-9_./-]{1,64}\.md)\r?\n[\s\S]*\r?\nEND \1\s*$/.test(text)
+}
+
+// Forms that envelope versions before 4 did not take, so a cached owner
+// record may start with one: Orca's rules update and a SOUL.md or MEMORY.md
+// snapshot. Returns splitEnvelope's result for the text from its first
+// non-blank character at or after from (ownerStart counted from the start of
+// text), or null when the text does not start with one of these forms or the
+// parse is unsure.
+const LEAKED = /^\[(?:Orca rules update(?:\]|: )|Your SOUL\.md was updated\b|Your MEMORY\.md [^\]\n]{0,80}\bIts current text follows\.\])/
+export function leakedEnvelope(text, from = 0) {
+  if (typeof text !== 'string') return null
+  let start = Math.max(0, from)
+  while (start < text.length && /\s/.test(text[start])) start++
+  const tail = text.slice(start)
+  if (!LEAKED.test(tail)) return null
+  const envelope = splitEnvelope(tail)
+  return envelope ? { ...envelope, ownerStart: start + envelope.ownerStart } : null
 }

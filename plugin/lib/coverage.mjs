@@ -1,17 +1,18 @@
 import { redact, redactHashes, scrubHash, scrubDigests, maskRanges, scrubContext } from './privacy.mjs'
 import { validationError } from './validation.mjs'
-import { generatedContext, splitEnvelope } from './chatter.mjs'
+import { generatedContext, leakedEnvelope, splitEnvelope } from './chatter.mjs'
 // Available source text and per-job consumption are separate durable records.
 import { readdirSync, statSync } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { readJson, readText, removeInHome, writeInHome } from './files.mjs'
 import { JOB_PREFIX, localDate } from './paths.mjs'
-import { readState, updateState } from './state.mjs'
+import { collectCoverageParts, readState, updateState } from './state.mjs'
 const digest = text => createHash('sha256').update(text).digest('hex')
 export const COVERAGE_LIMITS = { maxSources: 2048, maxBytes: 32 * 1024 * 1024, maxBatches: 16, maxCollections: 4096, maxConsumed: 8192, consumedKeepMs: 90 * 86400000, keepMs: 14 * 86400000 }
-// 2: Orca's runtime envelope; 3: bot replies that end with NO_REPLY.
-export const CLASSIFIER_VERSION = 3
+// 2: Orca's runtime envelope; 3: bot replies that end with NO_REPLY;
+// 4: Orca's rules update and SOUL.md or MEMORY.md snapshots.
+export const CLASSIFIER_VERSION = 4
 const JOBS = new Set(['dream', 'study', 'skill-review', 'memory-upkeep', 'relationships', 'ideas'])
 function jobName(job) { if (!JOBS.has(job)) throw validationError('unknown coverage job'); return job }
 const ranges = chunk => chunk.ranges || [chunk]
@@ -187,6 +188,9 @@ export function maintainCoverage(home, env = process.env, { now = Date.now(), li
     return { ...s, coverage: boundedCoverage({ ...coverage, sources }, now, limits) }
   }, env)
   collectGarbage(home, env, previouslyReferenced)
+  // Prechecks run on every schedule, even quiet ones, so an idle bot's
+  // unreferenced state parts are collected without waiting for a busy write.
+  collectCoverageParts(home, env, { force: true })
 }
 
 export function archiveSources(home, sessions, env = process.env, job = null, { now = Date.now(), limits = COVERAGE_LIMITS, admit = null } = {}) {
@@ -362,9 +366,16 @@ export function scrubCoverage(home, values = [], env = process.env, { hashes: re
       // rule applies to its bot replies, and a non-owner user label is
       // checked again so owner input is never dropped.
       const envelopeStale = (metadata.classifierVersion ?? 0) < 2
+      // A version 2 or 3 owner record that starts with a form those versions
+      // did not know (Orca's rules update, a SOUL.md or MEMORY.md snapshot)
+      // is parsed again from its own start, with only the exact shapes taken.
+      const leaked = stale && !envelopeStale && (metadata.classifierVersion ?? 0) < 4 && metadata.role === 'user' && metadata.provenance === 'human-request' && !metadata.provenanceExplicit
+        ? leakedEnvelope(original, metadata.blankPrefix || 0) : null
       const reclassify = stale && (envelopeStale || metadata.role === 'user' && metadata.provenance !== 'human-request')
       const noReply = stale && !envelopeStale && !metadata.provenanceExplicit && metadata.role !== 'user' && ['bot-response', 'context-reply'].includes(metadata.provenance) && NO_REPLY_END.test(original.trim())
-      const classified = reclassify
+      const classified = leaked
+        ? (leaked.routine ? { provenance: 'automation-prompt', quiet: true } : leaked.owner ? { ...classifyMessage({ role: 'user', text: leaked.owner }, { title: metadata.title }), quiet: false } : { provenance: leaked.mail ? 'agent-mail' : 'system-context', quiet: true })
+        : reclassify
         ? classifyMessage({ role: metadata.role, text: original, ...(metadata.provenanceExplicit ? { provenance: metadata.provenance } : {}) }, { kind: metadata.provenance === 'legacy-context' ? 'legacy-digest' : undefined, title: metadata.title })
         : noReply ? { provenance: 'automation-prompt', quiet: false }
         : { provenance: provenance({ role: metadata.role, text: original, provenance: metadata.provenance }, {}), quiet: false }
@@ -374,6 +385,7 @@ export function scrubCoverage(home, values = [], env = process.env, { hashes: re
       // records written since are stored without it.
       const ownEnvelope = envelopeStale && metadata.role === 'user' ? splitEnvelope(original) : null
       const blankPrefix = ownEnvelope?.owner ? ownEnvelope.ownerStart
+        : leaked?.owner ? leaked.ownerStart
         : stale && !envelopeStale && metadata.role === 'user' ? leadingBlank(original)
         : metadata.blankPrefix || 0
       if (metadata.role === 'user' && (classified.quiet || ['system-context', 'agent-mail'].includes(classified.provenance))) quietUsers.add(id)
@@ -386,10 +398,12 @@ export function scrubCoverage(home, values = [], env = process.env, { hashes: re
         const envelope = envelopeStale && role === 'user' && typeof text === 'string' ? splitEnvelope(text) : null
         return envelope?.owner ? ' '.repeat(envelope.ownerStart) + text.slice(envelope.ownerStart) : text
       }
-      const safe = mask(blank(original, metadata.role))
+      // The leaked form is blanked in place in this record's own text only.
+      const unleak = text => leaked?.owner && typeof text === 'string' ? ' '.repeat(leaked.ownerStart) + text.slice(leaked.ownerStart) : text
+      const safe = mask(unleak(blank(original, metadata.role)))
       const title = redactHashes(redact(metadata.title || '', values, true), allHashes, true, currentPrivacy.fingerprint)
       sources[id] = { ...metadata, classifierVersion: CLASSIFIER_VERSION, provenance: classified.provenance, ...(blankPrefix ? { blankPrefix } : {}) }
-      const nextBlob = typeof blob.text === 'string' ? { ...blob, ...(typeof blob.title === 'string' ? { title: mask(blob.title) } : {}), text: safe } : { ...blob, title: mask(blob.title || ''), messages: blob.messages.map((m, i) => typeof m.text === 'string' ? { ...m, text: mask(blank(m.text, i === metadata.index ? metadata.role : m.role)) } : m) }
+      const nextBlob = typeof blob.text === 'string' ? { ...blob, ...(typeof blob.title === 'string' ? { title: mask(blob.title) } : {}), text: safe } : { ...blob, title: mask(blob.title || ''), messages: blob.messages.map((m, i) => typeof m.text === 'string' ? { ...m, text: mask(i === metadata.index ? unleak(blank(m.text, metadata.role)) : blank(m.text, m.role)) } : m) }
       if (JSON.stringify(nextBlob) === JSON.stringify(blob) && title === (metadata.title || '')) continue
       const body = JSON.stringify(nextBlob) + '\n'
       const archive = digest(body)

@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import { atomicWriteAbs, botAgentOf, ensureDirIn, readJson, readText, removeInHome, writeInHome } from './files.mjs'
-import { mirrorsCurrent, writeMirrors } from './mirror.mjs'
+import { mirrorChanges, writeMirrors } from './mirror.mjs'
 import { CHECKIN_JOB, DEFAULTS, LAUNCH_SETTING_KEYS, launchRecord, SYSTEM_JOBS, WEEKDAYS, checkinName, checkinSpec, createArgs, findJob, jobSpec, launchFor, launchOf, launchSettingsKey, parseAgentModels, recordLaunch, reconcileJob, rrule, stableNode } from './jobs.mjs'
 import { commandLine } from './orca.mjs'
 import { HOST, commandString, pathFor } from './platform.mjs'
@@ -232,7 +232,11 @@ export async function plan({ bot, orca, pluginRoot, nodePath = null, settings = 
   if (!sameJson(state.jobLaunchRequests, requests) || (state.jobModelWarning || null) !== (modelWarning || null)) steps.push({ kind: 'record-launch-requests', warning: modelWarning, requests })
   // Mirrors follow any automation change; otherwise only missing, extra or
   // outdated mirror files (next-run times alone do not count).
-  if (steps.some(step => step.args) || !mirrorsCurrent(home, botId, automations, { goalItems: goalItems(home, env), env })) steps.push({ kind: 'mirrors' })
+  // The step names the mirror files it writes and removes; after automation
+  // changes it also refreshes the mirrors of the automations changed above.
+  const mirrors = mirrorChanges(home, botId, automations, { goalItems: goalItems(home, env), env })
+  const automationChanges = steps.some(step => step.args)
+  if (automationChanges || mirrors.write.length || mirrors.remove.length) steps.push({ kind: 'mirrors', ...(mirrors.write.length ? { write: mirrors.write } : {}), ...(mirrors.remove.length ? { remove: mirrors.remove } : {}), ...(automationChanges ? { refresh: 'mirrors of the automations changed above' } : {}) })
   return { bot, botId, home, version, agent, nodePath: node, steps, automations }
 }
 

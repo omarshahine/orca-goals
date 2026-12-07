@@ -83,9 +83,11 @@ test('inline coverage migrates safely and unchanged metadata is shared outside s
   const live = readdirSync(join(w.home, 'mind/state')).map(f => readFileSync(join(w.home, 'mind/state', f), 'utf8')).filter(Boolean)
   assert.ok(live.length <= 3)
   assert.ok(live.every(text => text.length < 1000 && !text.includes('sources')))
-  assert.equal(readdirSync(join(w.home, 'mind/coverage/state')).length, 3)
+  // The shared sources part and one manifest: the empty jobs map has no
+  // entries, and an unchanged manifest has the same address.
+  assert.equal(readdirSync(join(w.home, 'mind/coverage/state')).length, 2)
   const newest = JSON.parse(live.at(-1))
-  assert.equal(newest.state.version, 2)
+  assert.equal(newest.state.version, 3)
   writeFileSync(join(w.home, `mind/coverage/state/${newest.state.coverageRef}.json`), '{}')
   assert.throws(() => readState(w.home, w.env), /coverage snapshot missing or corrupt/)
 })

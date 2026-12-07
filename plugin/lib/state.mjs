@@ -135,34 +135,86 @@ export function readVersioned(home, env = process.env) {
     for (const v of vs) {
       const f = parse(v === vs[0] ? topText : readText(home, v, env))
       if (f) {
-        if (f.state.version !== undefined && ![1, 2].includes(f.state.version)) throw new Error(`unsupported orca-goals state schema ${f.state.version}; upgrade the runtime before reading or writing`)
+        if (f.state.version !== undefined && ![1, 2, 3].includes(f.state.version)) throw new Error(`unsupported orca-goals state schema ${f.state.version}; upgrade the runtime before reading or writing`)
         found = f
         break
       }
     }
     const loaded = { ...emptyState(), ...(found ? found.state : {}) }
     loaded.version = 1
-    let coverageParts = null
+    let hydrated = null
     if (loaded.coverageRef) {
-      if (!/^[a-f0-9]{64}$/.test(loaded.coverageRef)) throw new Error('invalid coverage reference')
-      const coverage = readJson(resolveWritable(home, `mind/coverage/state/${loaded.coverageRef}.json`, env), null)
-      if (!coverage || createHash('sha256').update(JSON.stringify(coverage)).digest('hex') !== loaded.coverageRef) throw new Error('coverage snapshot missing or corrupt')
-      if ([1, 2].includes(coverage.format) && coverage.parts) {
-        loaded.coverage = {}
-        if (coverage.format === 2) coverageParts = coverage.parts
-        for (const [key, ref] of Object.entries(coverage.parts)) {
-          if (!/^[a-f0-9]{64}$/.test(ref)) throw new Error('invalid coverage part reference')
-          const value = readJson(resolveWritable(home, `mind/coverage/state/${ref}.json`, env), undefined)
-          if (value === undefined || createHash('sha256').update(JSON.stringify(value)).digest('hex') !== ref) throw new Error('coverage part missing or corrupt')
-          if (coverage.format === 2 && (!value || !Object.hasOwn(value, 'value'))) throw new Error('invalid coverage part')
-          loaded.coverage[key] = coverage.format === 2 ? value.value : value
-        }
-      } else loaded.coverage = coverage
+      try {
+        hydrated = loadCoverage(home, loaded.coverageRef, env)
+      } catch (err) {
+        // A reader that listed an older top can find its parts already
+        // collected after newer writers moved on. Read the new top instead.
+        if (err.code === 'COVERAGE_GONE' && versions(home, env)[0] !== vs[0]) continue
+        throw err
+      }
+      loaded.coverage = hydrated.coverage
       delete loaded.coverageRef
     }
-    return { state: loaded, version: vs[0], topText, id: found ? found.id || null : null, coverageParts, coverageRoot: found?.state.coverageRef }
+    return { state: loaded, version: vs[0], topText, id: found ? found.id || null : null, coverageParts: hydrated?.parts || null, coverageEntries: hydrated?.entries || null, coverageRoot: found?.state.coverageRef }
   }
   throw new Error('orca-goals state kept changing while reading')
+}
+
+const gone = message => Object.assign(new Error(message), { code: 'COVERAGE_GONE' })
+const sha = text => createHash('sha256').update(text).digest('hex')
+const partRel = ref => `mind/coverage/state/${ref}.json`
+const isRef = ref => typeof ref === 'string' && /^[a-f0-9]{64}$/.test(ref)
+
+// One coverage part, checked against its content address.
+function readPart(home, ref, env) {
+  if (!isRef(ref)) throw new Error('invalid coverage part reference')
+  const value = readJson(resolveWritable(home, partRel(ref), env), undefined)
+  if (value === undefined) throw gone('coverage part missing or corrupt')
+  if (sha(JSON.stringify(value)) !== ref) throw new Error('coverage part missing or corrupt')
+  return value
+}
+
+// Coverage from its manifest. Format 1 and 2 keep one part per key. Format 3
+// also splits the large per-job and per-batch maps into one part per entry,
+// in order, so a receipt for one job rewrites only that job's part.
+function loadCoverage(home, root, env) {
+  if (!isRef(root)) throw new Error('invalid coverage reference')
+  const manifest = readJson(resolveWritable(home, partRel(root), env), null)
+  if (!manifest) throw gone('coverage snapshot missing or corrupt')
+  if (sha(JSON.stringify(manifest)) !== root) throw new Error('coverage snapshot missing or corrupt')
+  if (![1, 2, 3].includes(manifest.format) || !manifest.parts) return { coverage: manifest, parts: null, entries: null }
+  const coverage = {}
+  const wrapped = manifest.format >= 2
+  for (const [key, ref] of Object.entries(manifest.parts)) {
+    const value = readPart(home, ref, env)
+    if (wrapped && (!value || !Object.hasOwn(value, 'value'))) throw new Error('invalid coverage part')
+    coverage[key] = wrapped ? value.value : value
+  }
+  const entries = {}
+  if (manifest.format === 3) {
+    for (const [key, list] of Object.entries(manifest.entries || {})) {
+      if (!Array.isArray(list)) throw new Error('invalid coverage part')
+      coverage[key] = {}
+      entries[key] = {}
+      for (const pair of list) {
+        if (!Array.isArray(pair) || typeof pair[0] !== 'string') throw new Error('invalid coverage part')
+        const value = readPart(home, pair[1], env)
+        if (!value || !Object.hasOwn(value, 'value')) throw new Error('invalid coverage part')
+        coverage[key][pair[0]] = value.value
+        entries[key][pair[0]] = pair[1]
+      }
+    }
+  }
+  return { coverage, parts: manifest.format >= 2 ? manifest.parts : null, entries: manifest.format === 3 ? entries : null }
+}
+
+// Every part a manifest names, the manifest included.
+function manifestRefs(home, root, env, into) {
+  into.add(root)
+  const manifest = readJson(join(resolveWritable(home, 'mind/coverage/state', env), `${root}.json`), null)
+  if (![1, 2, 3].includes(manifest?.format)) return
+  for (const part of Object.values(manifest.parts || {})) into.add(part)
+  for (const list of Object.values(manifest.entries || {})) if (Array.isArray(list)) for (const pair of list) if (Array.isArray(pair)) into.add(pair[1])
 }
 
 export function readState(home, env = process.env) {
@@ -187,30 +239,53 @@ export function writeTemp(dir, text, write = writeSync) {
   return tmp
 }
 
+// Coverage maps whose entries change one at a time (one job's offsets, one
+// batch). Format 3 stores each entry as its own part.
+const SPLIT = new Set(['jobs', 'batches'])
+const plainObject = value => value !== null && typeof value === 'object' && !Array.isArray(value)
+
 // Try to commit body as version v on top of base (the number read and its
-// exact text). True if this call created v.
-function commit(home, v, base, body, env) {
+// exact text). True if this call created v. published maps part JSON to the
+// ref this update already wrote, so a writer that loses a race and retries
+// reuses its own fresh parts instead of writing them again.
+function commit(home, v, base, body, env, published = new Map()) {
+  // A writer that already lost writes nothing: someone moved on.
+  if (versions(home, env)[0] >= v) return false
   // Serialize first, so a bad state never leaves a temp file behind.
+  const own = []
   if (body.state.coverage) {
+    const publish = (value, wrap = true) => {
+      const key = wrap ? JSON.stringify(value) : null
+      let part = key !== null ? published.get(key) : null
+      if (!part) {
+        const json = JSON.stringify(wrap ? { nonce: randomBytes(16).toString('hex'), value } : value)
+        part = { ref: sha(json), json }
+        writeInHome(home, partRel(part.ref), json, env)
+        if (key !== null) published.set(key, part)
+      }
+      own.push(part)
+      return part.ref
+    }
+    // Reuse only a part protected by this CAS base. Reusing an old orphan
+    // would race GC between its age check and this writer's commit. Changed
+    // parts get a nonce, so they can never alias an orphan being collected.
+    const same = (a, b) => b !== undefined && JSON.stringify(a) === JSON.stringify(b)
     const parts = {}
-    const publish = value => {
-      const json = JSON.stringify(value)
-      const ref = createHash('sha256').update(json).digest('hex')
-      const rel = `mind/coverage/state/${ref}.json`
-      writeInHome(home, rel, json, env)
-      return ref
-    }
+    const entries = {}
     for (const [key, value] of Object.entries(body.state.coverage)) if (value !== undefined) {
-      // Reuse only a part protected by this CAS base. Reusing an old orphan
-      // would race GC between its age check and this writer's commit. Changed
-      // parts get a nonce, so they can never alias an orphan being collected.
-      parts[key] = base.coverageParts?.[key] && JSON.stringify(value) === JSON.stringify(base.state.coverage?.[key])
-        ? base.coverageParts[key]
-        : publish({ nonce: randomBytes(16).toString('hex'), value })
+      const before = base.state.coverage?.[key]
+      if (SPLIT.has(key) && plainObject(value)) {
+        entries[key] = Object.entries(value).filter(([, item]) => item !== undefined).map(([id, item]) => {
+          const ref = base.coverageEntries?.[key]?.[id]
+          return [id, ref && plainObject(before) && same(item, before[id]) ? ref : publish(item)]
+        })
+      } else {
+        parts[key] = base.coverageParts?.[key] && same(value, before) ? base.coverageParts[key] : publish(value)
+      }
     }
-    const ref = publish({ format: 2, parts })
+    const ref = publish({ format: 3, parts, entries }, false)
     const { coverage, ...rest } = body.state
-    body = { ...body, state: { ...rest, version: 2, coverageRef: ref } }
+    body = { ...body, state: { ...rest, version: 3, coverageRef: ref } }
   }
   const text = JSON.stringify(body, null, 2) + '\n'
   // The folder goes through the guard. File names are built from a number,
@@ -230,9 +305,14 @@ function commit(home, v, base, body, env) {
     if (versions(home, env)[0] >= v) return false
     if (base.version > 0 && readText(home, base.version, env) !== base.topText) return false
     if (parentIdentity(home, rel, env) !== identity) throw new Error('mind/state changed during the write')
+    // Parts reused from this update's earlier tries, or a writer stalled past
+    // the GC grace, may have been collected: rewrite them (same bytes, same
+    // address) just before the commit and again right after it.
+    heal(home, own, env)
     // A failed link() created nothing, so retrying a transient failure can
     // never commit twice.
     retryTransient(() => fsOps.link(tmp, join(dir, fileName(v))))
+    heal(home, own, env)
     return true
   } catch (err) {
     if (err.code === 'EEXIST') return false
@@ -245,6 +325,15 @@ function commit(home, v, base, body, env) {
     try {
       unlinkSync(tmp)
     } catch {}
+  }
+}
+
+// Rewrite any of this writer's parts that are gone. Content addressing means
+// the rewrite is byte-identical. Parts reused from the base are not this
+// writer's to restore; the base's own commit protects them.
+function heal(home, parts, env) {
+  for (const { ref, json } of parts) {
+    try { lstatSync(resolveWritable(home, partRel(ref), env)) } catch { writeInHome(home, partRel(ref), json, env) }
   }
 }
 
@@ -300,27 +389,8 @@ function prune(home, newest, env) {
     } catch {}
   }
 
-  // Immutable sidecars are shared by unchanged state versions. A grace period
-  // protects writers that published a sidecar before their state CAS.
-  // Amortize snapshot scanning across receipt writes. The grace period still
-  // protects unpublished parts between collection passes.
-  if (newest % 32 === 0) {
-    const refs = new Set(versions(home, env).map(v => parse(readForPrune(home, v, env))?.state?.coverageRef).filter(Boolean))
-    try {
-      // The historical listing can have been tombstoned by concurrent writers.
-      // Protect a hydrated current snapshot too. Newly changed parts use fresh
-      // nonces and cannot age into this GC pass; unchanged parts stay protected.
-      const latest = readVersioned(home, env)
-      if (latest.coverageRoot) refs.add(latest.coverageRoot)
-      for (const part of Object.values(latest.coverageParts || {})) refs.add(part)
-      const sideDir = resolveWritable(home, 'mind/coverage/state', env)
-      for (const ref of [...refs]) {
-        const manifest = readJson(join(sideDir, `${ref}.json`), null)
-        if ([1, 2].includes(manifest?.format)) for (const part of Object.values(manifest.parts || {})) refs.add(part)
-      }
-      for (const file of readdirSync(sideDir)) if (/^[a-f0-9]{64}\.json$/.test(file) && !refs.has(file.slice(0, -5)) && mtimeAge(join(sideDir, file)) >= HOUR) unlinkSync(resolveWritable(home, `mind/coverage/state/${file}`, env))
-    } catch {}
-  }
+  // Unreferenced coverage parts, at most once a minute per process.
+  collectCoverageParts(home, env)
 
   // 3. Temp files left by a crashed writer.
   for (const n of listDir(home, env)) {
@@ -332,18 +402,64 @@ function prune(home, newest, env) {
   }
 }
 
+// Immutable coverage parts are shared by unchanged state versions; a part no
+// intact version names is garbage once it is older than the writer grace,
+// which protects a writer between publishing a part and its CAS commit (and
+// such a writer also rewrites any of its parts that went missing). Runs after
+// a commit (throttled) and from maintenance, so an idle bot is collected too.
+// A reader that held an older manifest retries from the newer top.
+const GC_EVERY_MS = 60000
+const lastCollected = new Map()
+export function collectCoverageParts(home, env = process.env, { force = false, now = Date.now() } = {}) {
+  let sideDir
+  try { sideDir = resolveWritable(home, 'mind/coverage/state', env) } catch { return 0 }
+  if (!force && now - (lastCollected.get(sideDir) ?? -Infinity) < GC_EVERY_MS) return 0
+  lastCollected.set(sideDir, now)
+  const grace = env.ORCA_GOALS_COVERAGE_GRACE_MS !== undefined ? Number(env.ORCA_GOALS_COVERAGE_GRACE_MS) : 10 * 60000
+  let files
+  try { files = readdirSync(sideDir) } catch { return 0 }
+  const refs = new Set()
+  try {
+    for (const v of versions(home, env)) {
+      const root = parse(readForPrune(home, v, env))?.state?.coverageRef
+      if (root) manifestRefs(home, root, env, refs)
+    }
+    // The listing can have been tombstoned by concurrent writers. Protect a
+    // hydrated current snapshot too.
+    const latest = readVersioned(home, env)
+    if (latest.coverageRoot) manifestRefs(home, latest.coverageRoot, env, refs)
+  } catch {
+    return 0
+  }
+  let removed = 0
+  for (const file of files) {
+    if (!/^[a-f0-9]{64}\.json$/.test(file) || refs.has(file.slice(0, -5)) || mtimeAge(join(sideDir, file)) < grace) continue
+    // One file that cannot go now (held open, already gone) never ends the pass.
+    try {
+      unlinkSync(resolveWritable(home, `mind/coverage/state/${file}`, env))
+      removed++
+    } catch {}
+  }
+  return removed
+}
+
 // fn gets a copy of the current state and returns the next one. It runs again
 // only when this writer lost the race (nothing was committed), so a committed
 // change is never applied twice. hooks.beforeCommit runs between the read and
 // the commit, hooks.afterCommit right after a successful commit (tests use them
 // to force interleavings).
+//
+// An update that changes nothing commits nothing: the state read is already
+// current, so no version or coverage part is written for it.
 export function updateState(home, fn, env = process.env, hooks = {}) {
+  const published = new Map()
   for (let attempt = 0; attempt < MAX_TRIES; attempt++) {
     const base = readVersioned(home, env)
     const next = fn(structuredClone(base.state)) || base.state
+    if (base.version > 0 && base.topText && JSON.stringify(next) === JSON.stringify(base.state)) return next
     if (hooks.beforeCommit) hooks.beforeCommit(attempt)
     const id = randomBytes(8).toString('hex')
-    if (!commit(home, base.version + 1, base, { id, baseId: base.id, state: next }, env)) continue
+    if (!commit(home, base.version + 1, base, { id, baseId: base.id, state: next }, env, published)) continue
     if (hooks.afterCommit) hooks.afterCommit(attempt)
     // The commit is final. Pruning is upkeep: an error there must never make
     // the caller think the update failed and apply it again.
