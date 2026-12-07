@@ -6,12 +6,15 @@ import { readText, readJson, writeInHome, ensureDirIn, parentIdentity } from './
 import { resolveWritable } from './guard.mjs'
 import { retryTransient } from './platform.mjs'
 
+// Bump whenever built-in redaction patterns change so retained sources rescrub.
+export const REDACT_VERSION = 2
+
 // Credential-bearing query names vary by provider, casing and separator.
 // Normalize before matching so prefixes/suffixes cannot hide a credential.
-// These ordinary code fields are explicitly preserved for readable URLs.
+// Known ordinary query fields are explicitly preserved for readable URLs.
 function credentialQueryKey(key) {
   const normalized = key.toLowerCase().replace(/[^a-z0-9]/g, '')
-  return !['postcode', 'barcode'].includes(normalized) && /token|secret|signature|password|key|credential|^(?:sig|auth|code)|(?:sig|auth|code)$/.test(normalized)
+  return !['postcode', 'barcode', 'keyword', 'keywords', 'keys', 'sortkey', 'author', 'authority', 'signup', 'codec', 'countrycode', 'currencycode'].includes(normalized) && /token|secret|signature|password|key|credential|^(?:sig|auth|code)|(?:sig|auth|code)$/.test(normalized)
 }
 
 export function redact(text, literals = [], preserveLength = false) {
@@ -231,16 +234,17 @@ export function scrubDigests(home, env = process.env, literals = [], hashes = []
     const recovery = readJson(resolveWritable(home, recoveryRel, env), null)
     // A prior file write may have succeeded while its state commit failed.
     // Only exact recorded bytes may repair ownership on the next pass.
-    if (!preview && recovery?.rel === rel && recovery.beforeHash === owned[rel] && recovery.hash === scrubHash(before)) changes.push(recovery)
+    const recovered = recovery?.rel === rel && recovery.beforeHash === owned[rel] && recovery.hash === scrubHash(before)
+    if (!preview && (recovered || recovery?.rel === rel && recovery.hash === owned[rel] && recovery.hash === scrubHash(before))) changes.push(recovery)
     if (!/^# (?:Chat digest|Consumed chat digest)/.test(before)) continue
     // Routine upkeep may only rewrite the exact published digest. An explicit
     // owner scrub authorizes targeted redaction of older generated digests too.
-    if (!explicit && owned[rel] !== scrubHash(before)) continue
+    if (!explicit && !recovered && owned[rel] !== scrubHash(before)) continue
     const after = redactHashes(redact(before, literals, true), context.rules, true, context.fingerprint)
     if (after !== before) {
       const change = { rel, beforeHash: scrubHash(before), hash: scrubHash(after), ranges: maskRanges(before, after) }
       if (!preview) {
-        writeInHome(home, recoveryRel, JSON.stringify(change) + '\n', env)
+        writeInHome(home, recoveryRel, JSON.stringify(recovered ? { ...change, beforeHash: recovery.beforeHash, ranges: [...(recovery.ranges || []), ...change.ranges] } : change) + '\n', env)
         writeInHome(home, rel, after, env)
       }
       changes.push(change)

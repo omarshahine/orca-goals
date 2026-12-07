@@ -421,8 +421,7 @@ export async function runNow({ bot, job, goal = null, orca, env = process.env, o
   }, env)
   // Renew while awaiting history, precheck or dispatch; verify ownership again
   // immediately before dispatch so a stalled caller cannot use a reclaimed lease.
-  let renewalError
-  const renewal = setInterval(() => { try { renew() } catch (error) { renewalError = error } }, 30000)
+  const renewal = setInterval(() => { try { renew() } catch { /* The synchronous ownership checks retry transient failures. */ } }, 30000)
   renewal.unref?.()
   try {
     let runs
@@ -431,6 +430,7 @@ export async function runNow({ bot, job, goal = null, orca, env = process.env, o
     const active = runs?.find(isLiveRun)
     if (active) throw new Error(`${name}: ${typeof active.trigger === 'string' && /^[a-z_-]{1,32}$/.test(active.trigger) ? `${active.trigger} ` : ''}run ${active.id} is already in flight`)
     // Run now bypasses Orca's precheck, so write the digest here first.
+    renew()
     const r = await runPrecheck({ bot, job, goal, home, orca, env, force: true })
     // An empty delivery window is an expected outcome, not a failure.
     if (!r.run) throw Object.assign(new Error(`${name}: ${r.reason}`), r.nothingToDeliver ? { code: 'nothing_to_deliver', reason: r.reason } : {})
@@ -439,7 +439,6 @@ export async function runNow({ bot, job, goal = null, orca, env = process.env, o
     const facts = readState(home, env).healthRuns?.[r.precheck.id] || { ...r.precheck, key: goal ? `${job} ${goal}` : job, inputs: r.inputs || runInputs(readState(home, env), job) }
     writeInHome(home, pendingPath, JSON.stringify({ automationId: a.id, precheck: r.precheck.id, at: Date.now() }), env)
     try {
-      if (renewalError) throw renewalError
       renew()
       const dispatched = await orca.runAutomation(a.id)
       if (dispatched?.run?.id) {
