@@ -67,7 +67,11 @@ test('direct manual context leaves a concurrent scheduled health and coverage un
  assert.notEqual(context.precheck_id, first.precheck.id)
  const after = readState(w.home, w.env)
  assert.deepEqual(after.health, before.health)
- assert.equal(after.coverage.jobs.dream.pending, before.coverage.jobs.dream.pending)
+ for (const [key, value] of Object.entries(before.coverage)) {
+  if (!['batches', 'jobs', 'receipts', 'runReceipts'].includes(key)) assert.deepEqual(after.coverage[key], value, key)
+ }
+ assert.deepEqual(after.coverage.jobs, before.coverage.jobs)
+ assert.deepEqual(after.coverage.receipts, before.coverage.receipts)
  assert.deepEqual(after.coverage.batches[first.digest.coverage], before.coverage.batches[first.digest.coverage])
  assert.deepEqual(after.pendingActivity, before.pendingActivity)
 })

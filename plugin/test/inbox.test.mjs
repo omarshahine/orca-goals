@@ -15,19 +15,27 @@ function world() {
   return { ...w, orca }
 }
 
-test('a budget-limited owner answer retries in minutes instead of waiting a day', async () => {
+test('a budget-limited owner answer retries in minutes instead of waiting a day', async t => {
+  let elapsed = 0
+  t.mock.method(performance, 'now', () => elapsed)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const reading = Promise.withResolvers()
   const w = world(); const entry = enqueueDecision(w.home, { kind: 'repair', subject: 'Example', body: 'Evidence.' }, w.env, early)
   const posted = await deliverInbox({ ...w, now: morning })
   const answer = w.orca.comment(posted.item, 'Review', { at: '2026-12-04T08:06:00' }); answer.data.answers = posted.askEvent
   const show = w.orca.itemShow.bind(w.orca); let release
-  w.orca.itemShow = () => new Promise(resolve => { release = resolve })
-  await runPrecheck({ ...w, job: 'inbox-delivery', now: morning, answerBudgetMs: 100 })
+  w.orca.itemShow = () => new Promise(resolve => { release = resolve; reading.resolve() })
+  const pending = runPrecheck({ ...w, job: 'inbox-delivery', now: morning, answerBudgetMs: 100 })
+  await reading.promise
+  elapsed = 100
+  t.mock.timers.tick(100)
+  await pending
   assert.equal(readState(w.home, w.env).inbox[entry.id].answerRetryAt, morning.getTime() + 5 * 60000)
   w.orca.itemShow = show
   await runPrecheck({ ...w, job: 'inbox-delivery', now: new Date(morning.getTime() + 6 * 60000) })
   assert.equal(readState(w.home, w.env).inbox[entry.id].status, 'confirmed')
-  // Under CPU contention the budget may expire before issuing the read.
-  if (release) release(await show(posted.item))
+  assert.equal(typeof release, 'function')
+  release(await show(posted.item))
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(readState(w.home, w.env).inbox[entry.id].status, 'confirmed')
 })

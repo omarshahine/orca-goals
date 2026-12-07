@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { apply, plan, reconcileLaunches, reconcileMemoryUpkeep } from '../lib/enroll.mjs'
 import { previewStep } from '../lib/enroll-settings.mjs'
-import { namesModel, rejectedAgentModel } from '../lib/model-health.mjs'
+import { namesModel, rejectedAgentModel, seedLaunchSince } from '../lib/model-health.mjs'
 import { recordLaunch } from '../lib/jobs.mjs'
 import { resolveNode } from '../lib/platform.mjs'
 import { readState, updateState } from '../lib/state.mjs'
@@ -206,7 +206,7 @@ test('activation logs a held model update as a warning, not an error (N1)', asyn
   await requests['mind.overview']({})
   assert.ok(warnings.some(line => /Job model update held: .*rejected-model/.test(line)), warnings.join('\n'))
   assert.ok(!logs.some(line => line.includes('Job model update failed')))
-  assert.match(logs.find(line => line.startsWith('activation:')), /errors=0, model holds=1/)
+  assert.match(logs.find(line => line.startsWith('activation:')), /bots refreshed=0.*errors=0, model holds=1/)
   assert.match(readState(w.home, w.env).jobModelWarning, /held/)
 })
 
@@ -374,4 +374,30 @@ test('activation counts failed bots as errors only, and reconcile counts launch 
   await requests['mind.overview']({})
   await handlers.reconcile()
   assert.match(logs.findLast(line => line.startsWith('reconcile:')), /launches changed=0/)
+})
+
+
+test('an unlisted launch cannot turn a success into proof of model acceptance', async () => {
+ const settings = { agentModels: 'copilot=selected-model' }, w = await enrolled('copilot', settings)
+ const failing = byName(w, 'ideas'), working = byName(w, 'dream'), at = Date.now() + 10000
+ updateState(w.home, s => ({ ...s, launchSince: { ...s.launchSince, dream: { agent: 'copilot', model: 'selected-model', at } } }), w.env)
+ delete working.model; delete working.effort; delete working.agent
+ w.orca.automationRuns = async id => id === failing.id ? [{ status: 'dispatch_failed', startedAt: at + 1, error: 'Invalid modelId selected-model' }] : id === working.id ? [{ status: 'completed', startedAt: at + 2 }] : []
+ assert.match(await rejectedAgentModel({ ...w, agent: 'copilot', settings, automations: w.orca.state.automations, botId: failing.bot.botId }), /held/)
+})
+
+test('seeding a current launch stamp never moves its acceptance boundary forward', async () => {
+ const w = await enrolled('copilot', { agentModels: 'copilot=selected-model' })
+ const before = readState(w.home, w.env).launchSince
+ assert.equal(seedLaunchSince({ ...w, automations: w.orca.state.automations, botId: w.orca.state.automations[0].bot.botId, now: Date.now() + 100000 }), false)
+ assert.deepEqual(readState(w.home, w.env).launchSince, before)
+})
+
+
+test('activation forgets launch request keys for check-in automations that no longer exist', async () => {
+ const w = await enrolled()
+ updateState(w.home, s => ({ ...s, jobLaunchRequests: { ...s.jobLaunchRequests, 'goal-checkin retired': { agent: 'claude', model: 'old-model' } } }), w.env)
+ await reconcileLaunches(w)
+ assert.equal(readState(w.home, w.env).jobLaunchRequests['goal-checkin retired'], undefined)
+ assert.ok(readState(w.home, w.env).jobLaunchRequests.dream)
 })

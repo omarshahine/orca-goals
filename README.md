@@ -295,7 +295,7 @@ Uninstalling without unenrolling leaves the bot jobs and MCP registrations behin
 - Connected sources are checked in scheduled bot turns, not by a cheap headless read or an instant wake. Orca has no bot-scoped headless connector API yet.
 - Orca has no reliable "conversation idle" signal, so delivery uses time windows and daily limits.
 - Action adapters cover GitHub issue comments and labels only.
-- Orca shows a quiet skip as a failed run with a generic exit-code message. Plugin health shows `quiet_skip`. A clearer message needs an Orca precheck-result API.
+- Orca shows a quiet skip as a failed run with a generic exit-code message. Plugin health shows `quiet_skip`. The host contract treats exit 0 as dispatch and every other exit, error or timeout as `skipped_precheck`, so a distinct quiet exit code cannot improve that display. The structured stdout includes `run:false` and `precheck.status:quiet_skip`; `Precheck exited with code 1.` is expected for these skips. A clearer message needs an Orca precheck-result API.
 - Orca run history has no token or cost data, so the plugin cannot report what a job cost.
 - Runs that end with `NO_REPLY` (Dream, Study, Skill review, Inbox delivery) have no output snapshot in Orca. Each run's result is in its report under `mind/reports/`.
 - Orca rules updates and memory-file snapshots that reach a chat are still read as owner input, so they can show up in job input ([issue 101](https://github.com/omarshahine/orca-goals/issues/101)).
@@ -314,3 +314,5 @@ orca plugin check plugin
 ```
 
 Tests use synthetic homes and fake source responses; they never enroll or connect a real bot. One upgrade proof needs full Git history and is skipped in a shallow checkout. See [CONTRIBUTING](CONTRIBUTING.md) for the personal-data guard, [the design](docs/design.md) for storage and approval contracts, and [the job alignment trace](docs/job-alignment.md) for Studying details. Licensed under [MIT](LICENSE).
+
+On Linux and Windows, headless enrollment requires `--settings <file>` or an explicit `ORCA_USER_DATA_PATH`. The plugin does not guess an unconfirmed default profile folder on those platforms.

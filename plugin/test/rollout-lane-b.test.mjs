@@ -38,7 +38,7 @@ test('enrollment loads owner settings and reports only explicit overrides withou
   assert.deepEqual(absent.settings, {})
   assert.ok(absent.warning.includes(join(w.root, 'absent')))
   assert.equal(savedSettingsPath({ env: { ORCA_USER_DATA_PATH: '/profile' }, platform: 'darwin' }), '/profile/plugins-data/omarshahine.goals/settings.json')
-  assert.equal(savedSettingsPath({ env: { APPDATA: 'C:\\Data' }, platform: 'win32' }), 'C:\\Data\\orca\\plugins-data\\omarshahine.goals\\settings.json')
+  assert.equal(savedSettingsPath({ env: { ORCA_USER_DATA_PATH: 'C:\\Data\\orca' }, platform: 'win32' }), 'C:\\Data\\orca\\plugins-data\\omarshahine.goals\\settings.json')
 })
 
 test('enrollment help exits cleanly and preview names jobs and record values (14)', () => {

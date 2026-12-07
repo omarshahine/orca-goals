@@ -86,7 +86,7 @@ export function sessionLabels(session) {
   const track = turnTracker(session.priorTurn)
   const usable = m => m.provenance !== 'tool-outcome' && typeof m.text === 'string' && m.text
   return session.messages.map(m => {
-    if (!usable(m)) return null
+    if (!usable(m)) { if (m.role === 'assistant' && m.endTurn === true) track(m, { provenance: 'unknown-context' }); return null }
     const classified = classifyMessage(m, session)
     return { ...classified, provenance: track(m, classified) }
   })
@@ -169,12 +169,16 @@ function collectGarbage(home, env, previouslyReferenced = new Set()) {
       // New blobs may still be between publication and their state commit.
       try { if (!previouslyReferenced.has(file.slice(0, -5)) && Date.now() - statSync(join(home, 'mind/coverage/sources', file)).mtimeMs < 3600000) continue } catch { continue }
       // Recheck live references before removing an immutable plugin-owned blob.
-      if (!Object.values(readState(home, env).coverage?.sources || {}).some(s => s.archive === file.slice(0, -5))) removeInHome(home, `mind/coverage/sources/${file}`, env)
+      try { if (!Object.values(readState(home, env).coverage?.sources || {}).some(s => s.archive === file.slice(0, -5))) removeInHome(home, `mind/coverage/sources/${file}`, env) } catch { /* Continue collecting independent files. */ }
     }
   }
 }
 export function maintainCoverage(home, env = process.env, { now = Date.now(), limits = COVERAGE_LIMITS } = {}) {
-  scrubCoverage(home, [], env)
+  const current = readState(home, env).coverage
+  if (current) {
+    const digestsOnly = current.scrubVersion === 1 && !Object.values(current.sources || {}).some(source => (source.classifierVersion ?? 0) < CLASSIFIER_VERSION)
+    scrubCoverage(home, [], env, { digestsOnly })
+  }
   const previouslyReferenced = new Set(Object.values(readState(home, env).coverage?.sources || {}).map(s => s.archive))
   updateState(home, s => {
     const coverage = s.coverage || {}
@@ -214,7 +218,7 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
     for (const [order, message] of session.messages.entries()) {
       // Tool-return metadata belongs only in the bounded work ledger. It
       // must never spend the shared source budget or evict unread owner input.
-      const classified = labels[order]
+      const classified = message.sourceId && previous.sources?.[message.sourceId] ? { text: message.text, provenance: previous.sources[message.sourceId].provenance } : labels[order]
       if (!classified) continue
       const label = classified.provenance
       if (!readable({ provenance: label })) continue
@@ -237,7 +241,7 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
       const archive = digest(JSON.stringify(safeText))
       bodies.set(archive, body)
       const blankPrefix = previous.sources?.[id]?.length === safeText.length ? previous.sources[id].blankPrefix : undefined
-      entries[id] = { ...(blankPrefix ? { blankPrefix } : {}), id, title: typeof session.title === 'string' ? redactHashes(session.title, privacy.rules, false, privacy.fingerprint).slice(0, 240) : null, role: message.role, chat: session.kind === 'legacy-digest' ? null : session.id, reference: session.reference || `chat:${session.id}`, onlyJob, ...(session.sourceSignal ? { sourceSignal: true, signalBotId: session.signalBotId } : {}), capturedFor: job, at: eventAt ?? activityAt ?? archiveAt ?? 0, eventAt, activityAt, archiveAt, timeBasis, order, length: safeText.length, provenance: label, classifierVersion: CLASSIFIER_VERSION, provenanceExplicit: message.provenanceExplicit ?? Boolean(message.provenance && message.classifierVersion === undefined), hash: archive, hashEncoding: 'json-string', archive, bytes: Buffer.byteLength(body), retainedAt: now }
+      entries[id] = { ...(blankPrefix ? { blankPrefix } : {}), id, title: typeof session.title === 'string' ? redactHashes(session.title, privacy.rules, false, privacy.fingerprint).slice(0, 240) : null, role: message.role, chat: session.kind === 'legacy-digest' ? null : session.id, reference: session.reference || `chat:${session.id}`, onlyJob, ...(session.sourceSignal ? { sourceSignal: true, signalBotId: session.signalBotId } : {}), capturedFor: job, at: eventAt ?? activityAt ?? archiveAt ?? 0, eventAt, activityAt, archiveAt, timeBasis, order: message.order ?? order, length: safeText.length, provenance: label, classifierVersion: CLASSIFIER_VERSION, provenanceExplicit: message.provenanceExplicit ?? Boolean(message.provenance && message.classifierVersion === undefined), hash: archive, hashEncoding: 'json-string', archive, bytes: Buffer.byteLength(body), retainedAt: now }
     }
   }
   const collected = sessions.collected || sessions.map(s => ({ chat: s.id, activity: s.lastActivityAt || s.messages.reduce((at, m) => Math.max(at, m.at || 0), 0), limited: s.limited === true, gapReason: s.gapReason }))
@@ -252,11 +256,35 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
   for (const [id, entry] of Object.entries(entries)) if (previous.sources?.[id] && previous.sources[id].length !== entry.length) { kept.push(entry); delete entries[id] }
   if (admit && !admit(readState(home, env), entries)) throw new Error('source signal publication fenced or cache capacity reached')
   const accepted = boundedCoverage({ ...previous, sources: { ...(previous.sources || {}), ...entries } }, now, limits)
-  for (const source of Object.values(accepted.sources)) if (bodies.has(source.archive)) writeInHome(home, sourcePath(source.archive), bodies.get(source.archive), env)
-  updateState(home, s => {
+  // Two collectors may publish identical new text before either commits.
+  // New or changed content gets collection-owned names so cleanup cannot
+  // remove another writer's pending file. Verified existing files are reused.
+  const archiveOwner = randomUUID()
+  const publishedArchives = new Set()
+  try { updateState(home, s => {
     if (admit && !admit(s, entries)) throw new Error('source signal publication fenced or cache capacity reached')
     const coverage = s.coverage || {}
     const currentPrivacy = scrubContext(home, coverage.scrubHashes || [], env)
+    // The transform retries when a scrub commits concurrently. Reapply its
+    // current rules to text and titles together before publishing any blob.
+    const currentEntries = Object.fromEntries(Object.entries(entries).map(([id, entry]) => {
+      const text = redactHashes(JSON.parse(bodies.get(entry.archive)).text, currentPrivacy.rules, true, currentPrivacy.fingerprint)
+      const hash = digest(JSON.stringify(text))
+      const title = redactHashes(entry.title || '', currentPrivacy.rules, false, currentPrivacy.fingerprint)
+      const existing = coverage.sources?.[id]
+      const expectedHash = existing?.hashEncoding === 'json-string' ? hash : digest(text)
+      if (existing?.hash === expectedHash) {
+        try {
+          // Keep published links and readers holding an earlier state valid.
+          // Reuse only verified bytes that the current scrub rules still allow.
+          if (verifiedSource(home, existing).source.text === text) return [id, { ...entry, title, archive: existing.archive, hash: existing.hash, hashEncoding: existing.hashEncoding, index: existing.index, bytes: existing.bytes }]
+        } catch { /* Missing or corrupt archives need a new owned publication. */ }
+      }
+      const archive = digest(JSON.stringify([archiveOwner, hash]))
+      const body = JSON.stringify({ text }) + '\n'
+      if (accepted.sources[id]) { writeInHome(home, sourcePath(archive), body, env); publishedArchives.add(archive) }
+      return [id, { ...entry, title, archive, hash, bytes: Buffer.byteLength(body) }]
+    }))
     const collections = { ...(coverage.collections || {}) }
     if (job) collections[job] = { ...(collections[job] || {}), ...Object.fromEntries(collected.map(c => [c.chat, c.activity])) }
     const nextGaps = { ...(coverage.gaps || {}), ...gaps }
@@ -269,14 +297,15 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
       const session = sessions.find(s => s.id === c.chat)
       transport[c.chat] = { version: session?.transportVersion || `orca:${c.activity}`, since: session?.collectionSince ?? 0, at: now, title: session?.title ? redactHashes(session.title, currentPrivacy.rules, false, currentPrivacy.fingerprint) : null, activity: c.activity, limited: c.limited, sources: [...Object.values(entries), ...kept].filter(e => e.chat === c.chat).sort((a, b) => a.order - b.order).map(e => e.id) }
     }
-    const retained = Object.fromEntries(Object.entries(entries).filter(([id]) => accepted.sources[id]))
+    const retained = Object.fromEntries(Object.entries(currentEntries).filter(([id]) => accepted.sources[id]))
     const result = boundedCoverage({ ...coverage, sources: { ...(coverage.sources || {}), ...retained }, gaps: nextGaps, collections, recovery, transport }, now, limits)
     const discarded = Object.values(entries).filter(source => !accepted.sources[source.id])
     if (job) for (const source of discarded) delete result.collections[job][source.chat]
     if (discarded.length) result.retention = retentionAfter(result.retention, { messages: discarded.length, owner: discarded.filter(ownerInput).length, bytes: discarded.reduce((n, source) => n + source.bytes, 0), jobs: affectedJobsFor(discarded, coverage), now })
     return { ...s, coverage: { ...result, ...(coverage.scrubHashes?.length ? { scrubHashes: currentPrivacy.rules } : {}) } }
-  }, env)
-  collectGarbage(home, env, new Set(Object.values(previous.sources || {}).map(s => s.archive)))
+  }, env) } finally {
+    collectGarbage(home, env, new Set([...Object.values(previous.sources || {}).map(s => s.archive), ...publishedArchives]))
+  }
 }
 
 function verifiedSource(home, metadata) {
@@ -316,7 +345,7 @@ export function previewCoverageScrub(home, values = [], env = process.env, reque
       const key = `${metadata.archive}:${field}`
       if (before === after || seen.has(key)) continue
       seen.add(key)
-      changes.push({ rel: sourcePath(metadata.archive), field, beforeHash: scrubHash(before), hash: scrubHash(after), ranges: maskRanges(before, after) })
+      changes.push({ rel: sourcePath(metadata.archive), field, ranges: maskRanges(before, after) })
     }
   }
   for (const [section, records] of [['sources', coverage.sources], ['transport', coverage.transport]]) {
@@ -324,18 +353,18 @@ export function previewCoverageScrub(home, values = [], env = process.env, reque
       if (section === 'sources' && skipped.includes(record.id)) continue
       const before = record.title || ''
       const after = redactHashes(redact(before, values, true), hashes, true, privacy.fingerprint)
-      if (before !== after) changes.push({ rel: 'mind/coverage/state', field: `${section}.${id}.title`, beforeHash: scrubHash(before), hash: scrubHash(after), ranges: maskRanges(before, after) })
+      if (before !== after) changes.push({ rel: 'mind/coverage/state', field: `${section}.${id}.title`, ranges: maskRanges(before, after) })
     }
   }
   changes.sort((a, b) => a.rel.localeCompare(b.rel) || (a.field || '').localeCompare(b.field || ''))
-  const plan = { hashes, changes, skipped: skipped.sort(), coverage: scrubHash(JSON.stringify(coverage)) }
+  const plan = { hashes, changes, skipped: skipped.sort() }
   return { preview: scrubHash(JSON.stringify(plan)), hashes, matching: hashes.map(r => ({ hash: r.hash, mode: r.length ? 'embedded' : 'whole-token' })), changes, skipped: plan.skipped }
 }
 
 // Rewrite only the plugin's source cache, retaining offsets by masking each
 // removed value to its original UTF-16 length. Receipts and pending ranges
 // stay valid. Missing or corrupt legacy blobs fail closed on subsequent reads.
-export function scrubCoverage(home, values = [], env = process.env, { hashes: requestedHashes = [], explicit = values.length > 0, preview: expectedPreview = null } = {}) {
+export function scrubCoverage(home, values = [], env = process.env, { hashes: requestedHashes = [], explicit = values.length > 0, preview: expectedPreview = null, digestsOnly = false } = {}) {
   if (expectedPreview && previewCoverageScrub(home, values, env, requestedHashes).preview !== expectedPreview) throw new Error('Scrub preview changed; preview again before applying')
   const previouslyReferenced = new Set(Object.values(readState(home, env).coverage?.sources || {}).map(s => s.archive))
   const privacy = scrubContext(home, [...(readState(home, env).coverage?.scrubHashes || []), ...requestedHashes], env, values)
@@ -350,7 +379,7 @@ export function scrubCoverage(home, values = [], env = process.env, { hashes: re
     const sources = { ...coverage.sources }
     const staleIds = new Set()
     const quietUsers = new Set()
-    for (const [id, metadata] of Object.entries(sources)) {
+    for (const [id, metadata] of digestsOnly ? [] : Object.entries(sources)) {
       let verified
       try { verified = verifiedSource(home, metadata) } catch { continue }
       const { blob, source } = verified
@@ -421,21 +450,30 @@ export function scrubCoverage(home, values = [], env = process.env, { hashes: re
       const change = digestChanges.find(c => c.rel === batch.digest?.rel && c.beforeHash === batch.digest.hash)
       if (change && scrubHash(readText(join(home, change.rel), '')) === change.hash) batches[id] = { ...batch, digest: { ...batch.digest, hash: change.hash } }
     }
-    return { ...s, coverage: { ...coverage, sources, transport, batches, scrubHashes: allHashes } }
+    return { ...s, coverage: { ...coverage, sources, transport, batches, scrubVersion: 1, scrubHashes: allHashes } }
   }, env)
   collectGarbage(home, env, previouslyReferenced)
 }
 
 // A chat citation alone also covers assistant replies and external records.
 // Require a retained human message naming this person, not just the chat id.
-export function hasOwnerChatMention(home, state, chat, label, onUnavailable = () => {}) {
+export function hasOwnerChatMention(home, state, chat, label, onUnavailable = () => {}, cache = new Map()) {
   const normalize = text => text.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim()
   const name = normalize(label)
   if (!name) return false
   const pattern = new RegExp(`(?<![\\p{L}\\p{N}_])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}_])`, 'u')
   return Object.values(state.coverage?.sources || {}).some(source => {
     if (source.chat !== chat || source.role !== 'user' || source.provenance !== 'human-request' || source.sourceSignal) return false
-    try { return pattern.test(normalize(sourceText(home, source).text)) }
+    try {
+      const key = `${source.archive}:${source.hash}:${source.hashEncoding || ''}`
+      if (!cache.has(key)) {
+        try { cache.set(key, { text: normalize(sourceText(home, source).text) }) }
+        catch (error) { cache.set(key, { error }) }
+      }
+      const value = cache.get(key)
+      if (value.error) throw value.error
+      return pattern.test(value.text)
+    }
     catch { onUnavailable(); return false }
   })
 }

@@ -398,6 +398,7 @@ function missingJobReason({ bot, home, job, goal, name, env }) {
     if (!g.checkin) return `goal ${goal} has no check-in schedule, so it has no check-in to run; agree a schedule with the owner (goal_checkin_schedule) to create one`
     if (!g.item) return `goal ${goal} has no linked item, so it has no check-in to run`
   }
+  if (readState(home, env).jobModelWarning) return `${bot} has no ${name} automation; clear the model hold first, then reconcile`
   return `${bot} has no ${name} automation; reconcile first`
 }
 
@@ -414,6 +415,15 @@ export async function runNow({ bot, job, goal = null, orca, env = process.env, o
     if (lease && lease.expires > Date.now()) throw new Error(`${name}: Run now is already preparing a run; inspect automation history before retrying`)
     return { ...s, manualDispatches: { ...s.manualDispatches, [a.id]: { token, expires: Date.now() + 120000 } } }
   }, env)
+  const renew = () => updateState(home, s => {
+    if (s.manualDispatches?.[a.id]?.token !== token || s.manualDispatches[a.id].expires <= Date.now()) throw new Error(`${name}: Run now lease expired; inspect automation history before retrying`)
+    return { ...s, manualDispatches: { ...s.manualDispatches, [a.id]: { token, expires: Date.now() + 120000 } } }
+  }, env)
+  // Renew while awaiting history, precheck or dispatch; verify ownership again
+  // immediately before dispatch so a stalled caller cannot use a reclaimed lease.
+  let renewalError
+  const renewal = setInterval(() => { try { renew() } catch (error) { renewalError = error } }, 30000)
+  renewal.unref?.()
   try {
     let runs
     try { runs = await orca.automationRuns?.(a.id) } catch { /* Older or unavailable history must not disable manual runs. */ }
@@ -429,6 +439,8 @@ export async function runNow({ bot, job, goal = null, orca, env = process.env, o
     const facts = readState(home, env).healthRuns?.[r.precheck.id] || { ...r.precheck, key: goal ? `${job} ${goal}` : job, inputs: r.inputs || runInputs(readState(home, env), job) }
     writeInHome(home, pendingPath, JSON.stringify({ automationId: a.id, precheck: r.precheck.id, at: Date.now() }), env)
     try {
+      if (renewalError) throw renewalError
+      renew()
       const dispatched = await orca.runAutomation(a.id)
       if (dispatched?.run?.id) {
         let bound = false
@@ -447,6 +459,7 @@ export async function runNow({ bot, job, goal = null, orca, env = process.env, o
       try { removeInHome(home, pendingPath, env) } catch { /* Expiry handles failed cleanup without masking dispatch. */ }
     }
   } finally {
+    clearInterval(renewal)
     try { updateState(home, s => {
       if (s.manualDispatches?.[a.id]?.token !== token) return s
       const manualDispatches = { ...s.manualDispatches }; delete manualDispatches[a.id]
@@ -568,7 +581,7 @@ export async function reconcileLaunches({ bot, orca, settings = {}, env = proces
     updateState(home, s => ({ ...s, jobModelWarning: warning }), env)
     throw modelHoldError(warning)
   }
-  const requests = { ...state.jobLaunchRequests }
+  const requests = {}
   let changed = false
   for (const job of [...SYSTEM_JOBS, 'memory-upkeep', 'relationships', 'ideas', CHECKIN_JOB]) {
     const requested = { agent, ...launchFor(agent, settings, job) }
