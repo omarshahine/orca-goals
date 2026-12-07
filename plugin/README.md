@@ -1,4 +1,4 @@
-# orca-goals plugin
+# Goals for Orca plugin
 
 This folder holds the manifest, trusted worker, bot runtime, MCP tools, job templates and review panel.
 

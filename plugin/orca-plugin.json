@@ -1,11 +1,11 @@
 {
   "manifestVersion": 2,
   "id": "goals",
-  "name": "orca-goals",
-  "version": "1.2.6",
+  "name": "Goals for Orca",
+  "version": "1.2.7",
   "description": "Gives your Orca bots a background mind: cited memory, people pages, daily Ideas, nightly reflection and goal research, kept as plain files you can read, edit and approve.",
   "author": {
-    "name": "orca-goals contributors"
+    "name": "Goals for Orca contributors"
   },
   "repository": "https://github.com/omarshahine/orca-goals",
   "license": "MIT",
@@ -13,7 +13,7 @@
   "icon": "assets/icon.png",
   "cover": {
     "path": "assets/cover.png",
-    "alt": "orca-goals: a background mind for your bots, with nightly Dreaming, daily Ideas, goals with check-ins and cited memory"
+    "alt": "Goals for Orca: a background mind for your bots, with nightly Dreaming, daily Ideas, goals with check-ins and cited memory"
   },
   "screenshots": [
     {
@@ -49,39 +49,39 @@
     "commands": [
       {
         "id": "reconcile",
-        "title": "orca-goals: Enroll or reconcile bots"
+        "title": "Goals for Orca: Enroll or reconcile bots"
       },
       {
         "id": "pause",
-        "title": "orca-goals: Pause background mind"
+        "title": "Goals for Orca: Pause background mind"
       },
       {
         "id": "resume",
-        "title": "orca-goals: Resume background mind"
+        "title": "Goals for Orca: Resume background mind"
       },
       {
         "id": "dream-now",
-        "title": "orca-goals: Run Dream now"
+        "title": "Goals for Orca: Run Dream now"
       },
       {
         "id": "study-now",
-        "title": "orca-goals: Run Study now"
+        "title": "Goals for Orca: Run Study now"
       },
       {
         "id": "unenroll",
-        "title": "orca-goals: Unenroll bots (remove jobs and runtime, keep files)"
+        "title": "Goals for Orca: Unenroll bots (remove jobs and runtime, keep files)"
       },
       {
         "id": "skill-review-now",
-        "title": "orca-goals: Run Skill review now"
+        "title": "Goals for Orca: Run Skill review now"
       },
       {
         "id": "refresh-status",
-        "title": "orca-goals: Refresh the awaiting count"
+        "title": "Goals for Orca: Refresh the awaiting count"
       },
       {
         "id": "show-panel",
-        "title": "orca-goals: Show or hide the background mind panel",
+        "title": "Goals for Orca: Show or hide the background mind panel",
         "action": "sidebar.right.toggle"
       }
     ],
@@ -371,7 +371,7 @@
         "text": "Mind",
         "icon": "lightbulb",
         "tone": "neutral",
-        "tooltip": "orca-goals: things awaiting you on this host",
+        "tooltip": "Goals for Orca: things awaiting you on this host",
         "command": "show-panel"
       }
     ]

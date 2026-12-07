@@ -36,7 +36,7 @@
   <path d="M214 70 l4 9 9 4 -9 4 -4 9 -4 -9 -9 -4 9 -4z" fill="#ffffff" opacity="0.7"/>
   </g>
   <g font-family="Helvetica Neue, Helvetica, Arial, sans-serif" fill="#ffffff">
-    <text x="420" y="250" font-size="104" font-weight="700">orca-goals</text>
+    <text x="420" y="250" font-size="104" font-weight="700">Goals for Orca</text>
     <text x="424" y="320" font-size="42" fill="#c9ccff">A background mind for your bots</text>
     <g font-size="38" fill="#e8e9ff">
       <circle cx="152" cy="507" r="9" fill="#ffd27a"/><text x="182" y="520">Nightly Dreaming and goal research</text>

@@ -1,8 +1,8 @@
-# orca-goals
+# Goals for Orca
 
-![orca-goals: a background mind for your bots](plugin/assets/cover.png)
+![Goals for Orca: a background mind for your bots](plugin/assets/cover.png)
 
-Your Orca bots forget what happened between chats. orca-goals gives them a background mind: scheduled jobs that keep cited memory, people pages, daily Ideas, a nightly reflection and research for the goals you set, all as plain local files you can read and edit.
+Your Orca bots forget what happened between chats. Goals for Orca gives them a background mind: scheduled jobs that keep cited memory, people pages, daily Ideas, a nightly reflection and research for the goals you set, all as plain local files you can read and edit.
 
 **Who it's for:** anyone who runs one or more Orca bots and wants them to learn from past chats and work toward standing goals you approve.
 
@@ -24,9 +24,9 @@ Your Orca bots forget what happened between chats. orca-goals gives them a backg
    ```
 
 2. Review the approval request. The plugin runs a trusted worker on that host with your user account's access, so install it only from a source you trust. The only Orca capabilities it asks for are its own settings and desktop notifications.
-3. In **Settings → Plugins → orca-goals**, set **Bots** to the bot names you want.
-4. Run **orca-goals: Enroll or reconcile bots** from the command palette, then review the `SOUL.md` line it proposes.
-5. Run **orca-goals: Show or hide the background mind panel** and press **Run now** on Dream to see a first result.
+3. In **Settings → Plugins → Goals for Orca**, set **Bots** to the bot names you want.
+4. Run **Goals for Orca: Enroll or reconcile bots** from the command palette, then review the `SOUL.md` line it proposes.
+5. Run **Goals for Orca: Show or hide the background mind panel** and press **Run now** on Dream to see a first result.
 6. Tell a bot about a goal in chat. It previews the goal and asks you to approve it on an item.
 
 ## Privacy and safety
@@ -36,7 +36,7 @@ Your Orca bots forget what happened between chats. orca-goals gives them a backg
 - **No tracking:** no analytics, telemetry or data collection. The plugin's only network calls of its own go to the GitHub API: reading GitHub issues you chose as connected sources or goal research sources, and posting issue comments and labels under an action grant you approved. Adding an approved label can create that label in the repository if it is missing.
 - **What runs without asking:** scheduled jobs write their own files (memory and people pages, Ideas, the `USER.md` portrait and Dream, goal research and notes, skill proposals) and post questions to you on Orca items. One change reaches Orca's own memory: when a `MEMORY.md` line looks stale, Dream rechecks it and removes it with `orca bot memory forget`, without asking you.
 - **What needs your OK:** goal setup, pause, stop, completion and retirement; outward-action grants; connected-source scopes for Memory upkeep, Relationships and Ideas; job switches; and corrections to memory and people pages. Each is an approval on an Orca item. An action grant is scoped and expiring: it covers one kind of action on exact targets, and actions within its scope and budget then run without another question. It never edits `SOUL.md`, `skills/` or identity files, and never installs a proposed skill. Connected sources are off by default and read-only. Goals read within their own scopes: check-ins read the bot's mail, items and chats within the source scope you approved with the goal, and Study reads up to five research sources you list in the goal's `GOAL.md` frontmatter, without an item question.
-- **Free and open source:** MIT licensed, with no paid features. orca-goals is a community plugin. It is not made or endorsed by the makers of Orca.
+- **Free and open source:** MIT licensed, with no paid features. Goals for Orca is a community plugin. It is not made or endorsed by the makers of Orca.
 
 Details: [Privacy and files](#privacy-and-files), [Approvals](#approvals), [Uninstall](#uninstall).
 
@@ -141,7 +141,7 @@ Open the **Background mind on this host** panel from the status bar's **Mind** i
 - **Run now** buttons start Dream, Study and Skill review. The palette has the same three commands. Other jobs can be started from Orca's own automation Run now. Direct manual Dream, Study, Skill review and Memory upkeep collect fresh digest inputs when their job calls `run_context`.
 - **Pause** and **Resume** stop or restart all of a bot's background jobs.
 - Task details show the schedule, the next run, up to 20 recent runs, health, delivery decisions and goal grants.
-- If a bot's runtime is out of date, the panel says so. Run **orca-goals: Enroll or reconcile bots** to fix it.
+- If a bot's runtime is out of date, the panel says so. Run **Goals for Orca: Enroll or reconcile bots** to fix it.
 
 For headless use, run these from a checkout of the plugin on the bot's host:
 
@@ -210,7 +210,7 @@ orca plugin install omarshahine/orca-goals
 
 This installs the newest release tag. To follow every merged change instead, add `--ref main`. Review the approval request: the plugin runs trusted code on that host.
 
-In plugin settings, set **Bots** to the bot names you want, then run **orca-goals: Enroll or reconcile bots**. Enrollment copies the runtime and job templates into each bot's home, creates the jobs, registers the bot's `orca-goals` MCP tools and proposes a `SOUL.md` line for you to review. From a source checkout you can preview first:
+In plugin settings, set **Bots** to the bot names you want, then run **Goals for Orca: Enroll or reconcile bots**. Enrollment copies the runtime and job templates into each bot's home, creates the jobs, registers the bot's `orca-goals` MCP tools and proposes a `SOUL.md` line for you to review. From a source checkout you can preview first:
 
 ```sh
 node plugin/scripts/enroll.mjs --bot ExampleBot
@@ -219,7 +219,7 @@ node plugin/scripts/enroll.mjs --bot ExampleBot --apply
 
 The script reads this profile’s saved plugin settings and shows a settings diff before the plan. Set `ORCA_USER_DATA_PATH` for a nonstandard profile, or use `--settings <file>` with an exported settings object (`{}` for a host using only defaults). If this profile has no saved settings file, enrollment names the checked path, warns, and uses defaults. On Linux and Windows the plugin does not guess the profile folder: pass `--settings <file>` or set `ORCA_USER_DATA_PATH`. Unreadable or malformed settings and missing explicit `--settings` files stop enrollment. CLI flags override only the named settings for this reconciliation and never write the saved settings. Use `--help` to list the flags. Job templates and state records include names and values in the preview. A converged bot previews `nothing to change`; template, record and mirror steps appear only when they would change something (next-run times in mirrors do not count).
 
-`agentModels` IDs are specific to each agent. Confirm an ID against that agent’s available models before applying it. A dispatch failure is shown with its error in job health. If an `agentModels` value has already been rejected, enrollment prints that first error and activation holds launch updates so the rejection cannot spread to more jobs. The rejection must name the selected ID exactly, so an error about a different ID never holds a corrected value. A later successful run of any of the bot's jobs clears the hold, but only when orca-goals set that job to the model before the run and Orca still lists it; a job you switched in Orca itself needs a new run first. A hold is logged as a warning in `orca plugin logs`, apart from errors. Correct the setting, or verify the model with a successful dispatch, before retrying; reconciliation does not guess a replacement model.
+`agentModels` IDs are specific to each agent. Confirm an ID against that agent’s available models before applying it. A dispatch failure is shown with its error in job health. If an `agentModels` value has already been rejected, enrollment prints that first error and activation holds launch updates so the rejection cannot spread to more jobs. The rejection must name the selected ID exactly, so an error about a different ID never holds a corrected value. A later successful run of any of the bot's jobs clears the hold, but only when Goals for Orca set that job to the model before the run and Orca still lists it; a job you switched in Orca itself needs a new run first. A hold is logged as a warning in `orca plugin logs`, apart from errors. Correct the setting, or verify the model with a successful dispatch, before retrying; reconciliation does not guess a replacement model.
 
 ## Upgrade
 
@@ -227,7 +227,7 @@ The script reads this profile’s saved plugin settings and shows a settings dif
 orca plugin update omarshahine.goals
 ```
 
-A tag install moves to the newest release; a `--ref main` install moves to the newest commit. When the plugin starts, it refreshes each enrolled bot's runtime and templates. The panel flags any bot whose refresh did not finish. Run **orca-goals: Enroll or reconcile bots** to finish it.
+A tag install moves to the newest release; a `--ref main` install moves to the newest commit. When the plugin starts, it refreshes each enrolled bot's runtime and templates. The panel flags any bot whose refresh did not finish. Run **Goals for Orca: Enroll or reconcile bots** to finish it.
 
 What existing installs keep:
 
@@ -257,19 +257,19 @@ What migrated automatically on the first update after upgrading to 1.2.1:
 - Cached chat labels are reclassified again with the envelope parser. Cached Orca notes, agent mail and routine prompts leave the cache. Cached bot replies to them are relabeled as context and left out of job input.
 - Owner messages that 1.2.0 cached together with Orca's notes have those notes blanked in place, at the same length, so receipts and citations stay valid. The owner's words stay.
 - Upkeep jobs that older versions created without a launch record, and that still run plain `sonnet`, move to the per-job defaults.
-- Each job whose Orca launch matches what orca-goals recorded gets a timestamp for its current agent and model. Model holds use it to decide whether a later successful run proves the model. No job or setting changes.
+- Each job whose Orca launch matches what Goals for Orca recorded gets a timestamp for its current agent and model. Model holds use it to decide whether a later successful run proves the model. No job or setting changes.
 
 What migrates automatically on the first update after upgrading to 1.2.2:
 
 - Cached chat labels are reclassified once more. Cached bot replies that end with `NO_REPLY` leave job input. Owner messages, including ones that mention `NO_REPLY`, stay owner input.
 - Report sections from an older version get their own run marker the next time a run writes that day's file. Sections already lost cannot be recovered. In 1.2.2 this missed a 1.2.0 run that 1.2.1 had filed under its own section; from 1.2.3 each such 1.2.0 run gets its own marker on the next write when its header, day and finish time prove it was a separate run. Anything less certain stays in that section, and no text is lost.
 - The next Dream publish on a bot with no Dream store, such as one upgraded from 1.1.0, adds the current and new Dream to the store and archive.
-- Jobs with no launch record, such as upkeep jobs from older versions, get one from their current launch. No job is edited. A launch that differs from what orca-goals would set is kept as your choice.
+- Jobs with no launch record, such as upkeep jobs from older versions, get one from their current launch. No job is edited. A launch that differs from what Goals for Orca would set is kept as your choice.
 
 What migrates automatically on the first update after upgrading to 1.2.3:
 
 - Coverage state moves to schema 3: each job's progress and each batch is stored in its own small file, so busy hours write much less and unused files are cleaned up within minutes, also on idle bots. An update that changes nothing writes nothing.
-- Rolling back: do not downgrade below 1.2.3. Once a bot's state is on schema 3, 1.2.2 and earlier cannot read it. Their jobs and the panel stop with "unsupported orca-goals state schema 3; upgrade the runtime" and change nothing, so no data is lost. To recover, install this version or newer again and run **orca-goals: Enroll or reconcile bots**.
+- Rolling back: do not downgrade below 1.2.3. Once a bot's state is on schema 3, 1.2.2 and earlier cannot read it. Their jobs and the panel stop with "unsupported orca-goals state schema 3; upgrade the runtime" and change nothing, so no data is lost. To recover, install this version or newer again and run **Goals for Orca: Enroll or reconcile bots**.
 
 What changes on the first update after upgrading to 1.2.4:
 
@@ -337,7 +337,7 @@ To remove a specific value from generated digests and the cache, use the local `
 
 ## Uninstall
 
-1. Run **orca-goals: Unenroll bots** while **Bots** still lists them. This removes jobs, MCP registrations and the copied runtime. Your files stay.
+1. Run **Goals for Orca: Unenroll bots** while **Bots** still lists them. This removes jobs, MCP registrations and the copied runtime. Your files stay.
 2. Run `orca plugin uninstall omarshahine.goals` (check the key with `orca plugin list`).
 
 Uninstalling without unenrolling leaves the bot jobs and MCP registrations behind. Delete the retained files yourself if you no longer want them.

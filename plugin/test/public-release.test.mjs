@@ -45,7 +45,7 @@ test('repository install manifest matches the development plugin', () => {
   }
   assert.ok(total <= 8 * 1024 * 1024)
   assert.equal(plugin.id, 'goals')
-  assert.equal(plugin.name, 'orca-goals')
+  assert.equal(plugin.name, 'Goals for Orca')
   assert.equal(plugin.contributes.settings.find((s) => s.key === 'bots').default, '@enrolled')
 })
 
