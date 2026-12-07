@@ -222,7 +222,7 @@ What migrated automatically on the first update after upgrading to 1.2.1:
 What migrates automatically on the first update after upgrading to 1.2.2:
 
 - Cached chat labels are reclassified once more. Cached bot replies that end with `NO_REPLY` leave job input. Owner messages, including ones that mention `NO_REPLY`, stay owner input.
-- Report sections from an older version get their own run marker the next time a run writes that day's file. Sections already lost cannot be recovered. In 1.2.2 this missed a 1.2.0 run that 1.2.1 had filed under its own section; from the next release every such run gets its own marker on the next write, and its text is kept.
+- Report sections from an older version get their own run marker the next time a run writes that day's file. Sections already lost cannot be recovered. In 1.2.2 this missed a 1.2.0 run that 1.2.1 had filed under its own section; from the next release each such 1.2.0 run gets its own marker on the next write when its header, day and finish time prove it was a separate run. Anything less certain stays in that section, and no text is lost.
 - The next Dream publish on a bot with no Dream store, such as one upgraded from 1.1.0, adds the current and new Dream to the store and archive.
 - Jobs with no launch record, such as upkeep jobs from older versions, get one from their current launch. No job is edited. A launch that differs from what orca-goals would set is kept as your choice.
 

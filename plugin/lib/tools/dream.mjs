@@ -380,17 +380,19 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       // A continuation batch authorizes one committed report.
       if (coverage_batch) session.continuationBatches?.delete(`${job}:${coverage_batch}`)
       const outcome = ownOutcome || jobHealth(home, key, null, env, now.getTime())?.status
-      if (status === 'ok' && coverage_batch) {
-        const run = reportFacts?.id || readState(home, env).health?.[key]?.id || null
-        session.reportedBatches ||= new Map()
-        session.reportedBatches.set(`${key}:${coverage_batch}`, { report: saved?.rel ?? null, run, status: outcome })
-      }
       // The run is committed: a report rewrite problem is only a warning and
       // never asks for a retry.
       let reportWarning = null
       if (status === 'ok' && pendingCoverageState(readState(home, env), job)) {
         try { saveReport(lines.join('\n').replace('- status: ok', `- status: ${outcome}`) + '\nUnread digest input remains for continuation.\n') }
         catch (err) { reportWarning = `Run committed; its report status line was not updated: ${String(err.message).slice(0, 300)}` }
+      }
+      // Recorded after the backlog rewrite, which can move the section to a
+      // new file, so a repeat returns the final report path.
+      if (status === 'ok' && coverage_batch) {
+        const run = reportFacts?.id || readState(home, env).health?.[key]?.id || null
+        session.reportedBatches ||= new Map()
+        session.reportedBatches.set(`${key}:${coverage_batch}`, { report: saved?.rel ?? null, run, status: outcome })
       }
       if (status === 'ok' && coverage_batch) {
         try { compactConsumedDigest(home, job, coverage_batch, env) } catch { /* Retention is best effort after the committed report. */ }
