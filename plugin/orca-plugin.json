@@ -3,12 +3,18 @@
   "id": "goals",
   "name": "orca-goals",
   "version": "1.2.4",
-  "description": "A background mind for Orca bots: cited memory, people pages, daily Ideas, nightly Dreaming and goal research, owner-approved goals with check-ins, skill proposals and a review panel, all as files in each bot's home.",
+  "description": "Gives your Orca bots a background mind: cited memory, people pages, daily Ideas, nightly reflection and goal research, kept as plain files you can read, edit and approve.",
   "author": {
     "name": "orca-goals contributors"
   },
   "repository": "https://github.com/omarshahine/orca-goals",
   "license": "MIT",
+  "homepage": "https://github.com/omarshahine/orca-goals#readme",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "orca-goals: a background mind for your bots, with nightly Dreaming, daily Ideas, goals with check-ins and cited memory"
+  },
   "execution": "trusted-worker",
   "engines": {
     "orca": ">=1.4.283"
