@@ -433,12 +433,13 @@ test('a malformed settings reply keeps Knowledge enrollment; a valid empty one a
 
 // --- Module boundary --------------------------------------------------------
 
-test('the knowledge module keeps a clean boundary and loads no SQLite', () => {
+test('the knowledge module keeps a clean boundary and never imports SQLite statically', () => {
   const dir = fileURLToPath(new URL('../lib/knowledge/', import.meta.url))
   for (const file of readdirSync(dir)) {
     const source = readFileSync(join(dir, file), 'utf8')
     const imports = [...source.matchAll(/^import[^'"]*['"]([^'"]+)['"]/gm)].map(m => m[1])
-    assert.equal(imports.some(spec => /sqlite/i.test(spec)), false, `${file} imports SQLite`)
+    // node:sqlite is loaded only by the adapter's dynamic import, never statically.
+    assert.equal(imports.includes('node:sqlite'), false, `${file} imports node:sqlite statically`)
     if (file === 'host.mjs') continue
     for (const spec of imports) assert.ok(spec.startsWith('./') || spec.startsWith('node:'), `${file} imports ${spec} outside the module`)
   }

@@ -2,16 +2,16 @@
 // corrections and exclusions (docs/design/knowledge.md). All data is synthetic.
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
-import { hostname } from 'node:os'
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import { decide } from '../lib/knowledge/authority.mjs'
-import { orcaGoalsHost, processStart, storeIo } from '../lib/knowledge/host.mjs'
+import { openStore, orcaGoalsHost } from '../lib/knowledge/host.mjs'
 import { KNOWLEDGE_GUIDANCE, TOOL_NAMES, knowledgeTools } from '../lib/knowledge/index.mjs'
 import { LIMITS, PolicyError } from '../lib/knowledge/policy.mjs'
-import { LOCK_FILE, STATE_FILE, loadState, read as storeRead, write as storeWrite } from '../lib/knowledge/store.mjs'
+import { DB_FILE, read as storeRead, write as storeWrite } from '../lib/knowledge/store.mjs'
+import { NODE_FLOOR, StorageUnavailable, hasFts5, loadSqlite, nodeSupported, openDatabase } from '../lib/knowledge/sqlite.mjs'
 import { updateState } from '../lib/state.mjs'
 import { allTools } from '../lib/tools/index.mjs'
 import { BOT_ID, fakeOrca, fakeWorld } from './helpers.mjs'
@@ -52,7 +52,8 @@ async function approved(wd, call) {
 }
 
 const noSecret = () => false
-const rmLock = path => { try { unlinkSync(path) } catch {} }
+const none = () => ({ memory: {}, entity: {} })
+const count = (ctx, table, where = '') => Number(ctx.db.get(`SELECT COUNT(*) AS n FROM ${table} ${where}`).n)
 const expiry = wd => new Date(wd.clock.t + 24 * 3600000).toISOString()
 
 async function openSession(wd, operations = ['read', 'write']) {
@@ -105,12 +106,13 @@ test('exit test: remember a decision, read it back after a restart citing the or
   // Files on disk: one source, one record revision, the manifest.
   const store = join(wd.w.home, 'mind/knowledge')
   assert.deepEqual(readdirSync(join(store, 'sources')), [`${src.hash}.txt`])
-  assert.deepEqual(readdirSync(join(store, 'records', id)), ['1.md'])
-  assert.equal(existsSync(join(store, LOCK_FILE)), false)
+  assert.equal(readdirSync(join(store, 'records')).length, 1)
+  assert.match(readdirSync(join(store, 'records'))[0], /^[0-9a-f]{64}\.md$/)
+  assert.ok(existsSync(join(store, DB_FILE)))
   // A backup of the store folder restores into another home with evidence intact.
   const other = world()
   cpSync(store, join(other.w.home, 'mind/knowledge'), { recursive: true })
-  const restored = storeRead(storeIo(other.w.home, other.env), { args: { id, section: 'evidence' }, facts: { provider: 'codex' }, now: new Date(), linkStatus: () => ({ memory: {}, entity: {} }) })
+  const restored = storeRead(await openStore(other.w.home, other.env), { args: { id, section: 'evidence' }, facts: { provider: 'codex' }, now: new Date(), linkStatus: () => ({ memory: {}, entity: {} }) })
   assert.equal(restored.passages[0].text, ev.passages[0].text)
 })
 
@@ -248,30 +250,30 @@ test('missing or damaged evidence withholds the record instead of answering with
   assert.match(rec.reason, /damaged/)
   assert.equal((await wd.k.knowledge_list({})).withheld, 1)
   // A damaged manifest fails closed and is never reset.
-  writeFileSync(join(wd.w.home, 'mind/knowledge', STATE_FILE), '{not json')
-  await assert.rejects(() => wd.k.knowledge_list({}), { code: 'access_denied' })
-  assert.equal(readFileSync(join(wd.w.home, 'mind/knowledge', STATE_FILE), 'utf8'), '{not json')
+  // A database with another schema fails closed and is never reset.
+  const ctx = await openStore(wd.w.home, wd.env)
+  ctx.db.run("UPDATE meta SET value = 'other-schema' WHERE key = 'schema'")
+  await assert.rejects(() => openStore(wd.w.home, wd.env), { code: 'state_unreadable' })
+  assert.equal(ctx.db.get("SELECT value FROM meta WHERE key = 'schema'").value, 'other-schema')
 })
 
 test('an interrupted publication leaves no record, and the retry publishes exactly once', async () => {
   const wd = world()
   await openSession(wd)
-  const io = storeIo(wd.w.home, wd.env)
+  const ctx = await openStore(wd.w.home, wd.env)
   const src = await wd.k.knowledge_ingest({ request_id: 's', source: { kind: 'text', title: 'Chat', text: DECISION } })
   const args = { request_id: 'w1', records: [{ kind: 'page', title: 'Review', body: 'Friday.', evidence: [{ source_id: src.source_id, start_line: 2, end_line: 2 }] }] }
-  const linkStatus = () => ({ memory: {}, entity: {} })
   let crash = true
-  const failing = { ...io, write(name, text, ...rest) { if (name === STATE_FILE && crash) { crash = false; throw new Error('power cut') } return io.write(name, text, ...rest) } }
-  assert.throws(() => storeWrite(failing, { args, now: new Date(wd.clock.t), linkStatus, secretCheck: noSecret }), /power cut/)
-  assert.equal(Object.keys(loadState(io).records).length, 0)
-  assert.equal(existsSync(join(wd.w.home, 'mind/knowledge', LOCK_FILE)), false)
-  const done = storeWrite(io, { args, now: new Date(wd.clock.t), linkStatus, secretCheck: noSecret })
+  const failing = { ...ctx, io: { ...ctx.io, write(name, text) { if (name.startsWith('records/') && crash) { crash = false; throw new Error('power cut') } return ctx.io.write(name, text) } } }
+  assert.throws(() => storeWrite(failing, { args, now: new Date(wd.clock.t), linkStatus: none, secretCheck: noSecret }), /power cut/)
+  assert.equal(count(ctx, 'records'), 0)
+  assert.equal(count(ctx, 'requests', "WHERE ns = 'write'"), 0)
+  const done = storeWrite(ctx, { args, now: new Date(wd.clock.t), linkStatus: none, secretCheck: noSecret })
   assert.equal(done.records.length, 1)
-  assert.equal(storeWrite(io, { args, now: new Date(wd.clock.t), linkStatus, secretCheck: noSecret }).replayed, true)
-  assert.equal(Object.keys(loadState(io).records).length, 1)
+  assert.equal(storeWrite(ctx, { args, now: new Date(wd.clock.t), linkStatus: none, secretCheck: noSecret }).replayed, true)
+  assert.equal(count(ctx, 'records'), 1)
 })
-
-test('concurrent writers in separate processes all land, and a stale lock is cleared', async () => {
+test('concurrent writers in separate processes all land, serialized by BEGIN IMMEDIATE', async () => {
   const wd = world()
   await openSession(wd)
   const src = await wd.k.knowledge_ingest({ request_id: 's', source: { kind: 'text', title: 'Chat', text: DECISION } })
@@ -279,99 +281,41 @@ test('concurrent writers in separate processes all land, and a stale lock is cle
   const hostUrl = new URL('../lib/knowledge/host.mjs', import.meta.url).href
   const script = `
     const { write } = await import(${JSON.stringify(storeUrl)})
-    const { storeIo } = await import(${JSON.stringify(hostUrl)})
+    const { openStore } = await import(${JSON.stringify(hostUrl)})
     const [home, n, source] = process.argv.slice(1)
-    const io = storeIo(home, process.env)
-    for (let i = 0; i < 5; i++) write(io, { args: { request_id: 'p' + n + '-' + i, records: [{ kind: 'page', title: 'Note ' + n + '-' + i, body: 'Body ' + n + '-' + i, evidence: [{ source_id: source, start_line: 1, end_line: 1 }] }] }, now: new Date(), linkStatus: () => ({ memory: {}, entity: {} }), secretCheck: () => false })
+    const ctx = await openStore(home, process.env)
+    for (let i = 0; i < 5; i++) write(ctx, { args: { request_id: 'p' + n + '-' + i, records: [{ kind: 'page', title: 'Note ' + n + '-' + i, body: 'Body ' + n + '-' + i, evidence: [{ source_id: source, start_line: 1, end_line: 1 }] }] }, now: new Date(), linkStatus: () => ({ memory: {}, entity: {} }), secretCheck: () => false })
   `
   const run = n => new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ['--input-type=module', '-e', script, wd.w.home, String(n), src.source_id], { env: { ...process.env, ...wd.env } })
+    const child = spawn(process.execPath, ['--no-warnings', '--input-type=module', '-e', script, wd.w.home, String(n), src.source_id], { env: { ...process.env, ...wd.env } })
     let err = ''
     child.stderr.on('data', d => (err += d))
     child.on('exit', code => (code === 0 ? resolve() : reject(new Error(err))))
   })
   await Promise.all([1, 2, 3, 4].map(run))
-  const state = loadState(storeIo(wd.w.home, wd.env))
-  assert.equal(Object.keys(state.records).length, 20)
-  // A lock left by a writer process that has exited on this host is cleared.
-  const dead = await new Promise(resolve => { const c = spawn(process.execPath, ['-e', '']); c.on('exit', () => resolve(c.pid)) })
-  const lock = join(wd.w.home, 'mind/knowledge', LOCK_FILE)
-  writeFileSync(lock, JSON.stringify({ token: 'crashed', host: hostname(), pid: dead, started: '2026-12-08T00:00:00Z' }))
-  await wd.k.knowledge_write({ request_id: 'after-crash', records: [{ kind: 'page', title: 'After', body: 'After a crash.', evidence: [{ source_id: src.source_id, start_line: 1, end_line: 1 }] }] })
-  assert.equal(existsSync(lock), false)
+  const ctx = await openStore(wd.w.home, wd.env)
+  assert.equal(count(ctx, 'records'), 20)
+  assert.equal(Number(ctx.db.get("SELECT value FROM meta WHERE key = 'generation'").value), count(ctx, 'requests') + count(ctx, 'receipts'))
+  assert.deepEqual(readdirSync(join(wd.w.home, 'mind/knowledge')).filter(f => /lock/.test(f)), [])
 })
 
-test('a paused live writer keeps its lock however old, and a commit is a compare-and-swap', async () => {
+test('a writer waiting on another transaction gets busy and changes nothing; edits re-check revisions inside the transaction', async () => {
   const wd = world()
   await openSession(wd)
-  const io = storeIo(wd.w.home, wd.env)
-  const src = await wd.k.knowledge_ingest({ request_id: 's', source: { kind: 'text', title: 'Chat', text: DECISION } })
-  const args = n => ({ request_id: `w-${n}`, records: [{ kind: 'page', title: `Note ${n}`, body: `Body ${n}`, evidence: [{ source_id: src.source_id, start_line: 1, end_line: 1 }] }] })
-  const linkStatus = () => ({ memory: {}, entity: {} })
-  const lock = join(wd.w.home, 'mind/knowledge', LOCK_FILE)
-  // A live writer on this host (this process), paused for an hour: never taken.
-  for (const owner of [{ token: 'paused', host: hostname(), pid: process.pid, started: processStart(process.pid) }, { token: 'remote', host: 'another-host.invalid', pid: 12345 }, 'not json']) {
-    writeFileSync(lock, typeof owner === 'string' ? owner : JSON.stringify({ started: null, ...owner }))
-    const old = new Date(Date.now() - 3600000)
-    utimesSync(lock, old, old)
-    assert.throws(() => storeWrite(io, { args: args(1), now: new Date(wd.clock.t), linkStatus, secretCheck: noSecret, waitMs: 100 }), err => err.code === 'busy')
-    assert.ok(existsSync(lock))
-  }
-  // A live pid whose start time differs is a reused pid: that lock is dead,
-  // reclaimed by renaming it aside, and nothing else is left behind.
-  writeFileSync(lock, JSON.stringify({ token: 'reused', host: hostname(), pid: process.pid, started: 'Thu Jan  1 00:00:00 1970' }))
-  storeWrite(io, { args: args(9), now: new Date(wd.clock.t), linkStatus, secretCheck: noSecret, waitMs: 100 })
-  assert.equal(existsSync(lock), false)
-  assert.deepEqual(readdirSync(join(wd.w.home, 'mind/knowledge')).filter(f => f.startsWith('state.lock')), [])
-  // Another writer commits while this one is between reading and publishing:
-  // this commit is refused and the other writer's records survive.
-  const committed = storeWrite(io, { args: args(2), now: new Date(wd.clock.t), linkStatus, secretCheck: noSecret })
-  let raced = false
-  const racing = { ...io, write(name, text, ...rest) {
-    if (!raced && name.startsWith('records/')) {
-      raced = true
-      const state = loadState(io)
-      state.excludedTexts['0'.repeat(64)] = committed.records[0].id
-      state.generation += 1
-      io.write(STATE_FILE, JSON.stringify(state))
-    }
-    return io.write(name, text, ...rest)
-  } }
-  assert.throws(() => storeWrite(racing, { args: args(3), now: new Date(wd.clock.t), linkStatus, secretCheck: noSecret }), err => err.code === 'conflict')
-  const after = loadState(io)
-  assert.equal(after.excludedTexts['0'.repeat(64)], committed.records[0].id)
-  assert.equal(Object.values(after.records).some(r => r.title === 'Note 3'), false)
-  // Losing the lock before publishing is refused too.
-  const stolen = { ...io, write(name, text, ...rest) {
-    if (name.startsWith('records/')) io.write(LOCK_FILE, JSON.stringify({ token: 'thief', host: hostname(), pid: process.pid }))
-    return io.write(name, text, ...rest)
-  } }
-  assert.throws(() => storeWrite(stolen, { args: args(4), now: new Date(wd.clock.t), linkStatus, secretCheck: noSecret, waitMs: 100 }), err => err.code === 'conflict')
-  assert.equal(Object.values(loadState(io).records).some(r => r.title === 'Note 4'), false)
+  const { src, id, written } = await remember(wd.k)
+  const holder = await openStore(wd.w.home, wd.env)
+  const waiter = await openStore(wd.w.home, wd.env, { busyMs: 50 })
+  holder.db.exec('BEGIN IMMEDIATE')
+  try {
+    assert.throws(() => storeWrite(waiter, { args: { request_id: 'blocked', records: [{ kind: 'page', title: 'x', body: 'y', evidence: [{ source_id: src.source_id, start_line: 1, end_line: 1 }] }] }, now: new Date(wd.clock.t), linkStatus: none, secretCheck: noSecret }), { code: 'busy' })
+  } finally { holder.db.exec('ROLLBACK') }
+  assert.equal(count(holder, 'records'), 1)
+  // Two writers that both read revision 1: the second, serialized after the
+  // first, sees revision 2 inside its transaction and gets a conflict.
+  const edit = (rid, body) => ({ request_id: rid, records: [{ id, expected_revision: 1, expected_hash: written.records[0].hash, kind: 'claim', claim_kind: 'decision', origin: 'source', title: 'T', body, evidence: [{ source_id: src.source_id, start_line: 2, end_line: 2 }] }] })
+  storeWrite(holder, { args: edit('e1', 'First edit.'), now: new Date(wd.clock.t), linkStatus: none, secretCheck: noSecret })
+  assert.throws(() => storeWrite(waiter, { args: edit('e2', 'Second edit.'), now: new Date(wd.clock.t), linkStatus: none, secretCheck: noSecret }), { code: 'conflict' })
 })
-
-test('a manifest missing any field, fences included, is damaged, never empty', async () => {
-  const wd = world()
-  await openSession(wd)
-  const { id, written } = await remember(wd.k)
-  await approved(wd, () => wd.k.knowledge_control({ item: ITEM, operation: 'exclude', target: id, expected_hash: written.records[0].hash }))
-  const file = join(wd.w.home, 'mind/knowledge', STATE_FILE)
-  const good = readFileSync(file, 'utf8')
-  for (const drop of ['excludedTexts', 'correctedTexts', 'bytes', 'sourceByHash', 'requests', 'receipts', 'records', 'generation']) {
-    const state = JSON.parse(good)
-    delete state[drop]
-    writeFileSync(file, JSON.stringify(state))
-    assert.throws(() => loadState(storeIo(wd.w.home, wd.env)), err => err.code === 'state_unreadable' && err.message.includes('damaged'), drop)
-    // A write would otherwise accept the excluded wording again.
-    assert.throws(() => storeWrite(storeIo(wd.w.home, wd.env), { args: { request_id: `again-${drop}`, records: [{ kind: 'page', title: 'x', body: 'y', evidence: [{ source_id: '00000000-0000-4000-8000-000000000000', start_line: 1, end_line: 1 }] }] }, now: new Date(wd.clock.t), linkStatus: () => ({ memory: {}, entity: {} }), secretCheck: noSecret }), { code: 'state_unreadable' })
-    assert.equal(readFileSync(file, 'utf8'), JSON.stringify(state))
-  }
-  const typed = JSON.parse(good)
-  typed.excludedTexts = []
-  writeFileSync(file, JSON.stringify(typed))
-  assert.throws(() => loadState(storeIo(wd.w.home, wd.env)), { code: 'state_unreadable' })
-})
-
 test('a changed provider closes content and withholds provider-bound evidence', async () => {
   const wd = world()
   await openSession(wd)
@@ -379,7 +323,7 @@ test('a changed provider closes content and withholds provider-bound evidence', 
   writeFileSync(join(wd.w.home, 'bot.json'), JSON.stringify({ id: BOT_ID, name: wd.w.bot, agent: 'copilot' }))
   await assert.rejects(() => wd.k.knowledge_read({ id }), err => err.code === 'access_denied' && /provider changed/.test(err.message))
   // Even with access, a source captured for another provider shows no text.
-  const out = storeRead(storeIo(wd.w.home, wd.env), { args: { id, section: 'evidence' }, facts: { provider: 'copilot' }, now: new Date(wd.clock.t), linkStatus: () => ({ memory: {}, entity: {} }) })
+  const out = storeRead(await openStore(wd.w.home, wd.env), { args: { id, section: 'evidence' }, facts: { provider: 'copilot' }, now: new Date(wd.clock.t), linkStatus: () => ({ memory: {}, entity: {} }) })
   assert.equal(out.passages[0].text, null)
   assert.match(out.passages[0].withheld, /another provider/)
   // Nothing captured leaks with a withheld passage: no title, no text.
@@ -392,13 +336,13 @@ test('the same text captured by two providers gets a source per provider, stored
   const wd = world()
   await openSession(wd)
   const first = await wd.k.knowledge_ingest({ request_id: 'a', source: { kind: 'text', title: 'Chat', text: DECISION } })
-  const io = storeIo(wd.w.home, wd.env)
-  const bytes = loadState(io).bytes
-  const { ingest } = await import('../lib/knowledge/store.mjs')
+  const io = await openStore(wd.w.home, wd.env)
+  const { ingest, summary } = await import('../lib/knowledge/store.mjs')
+  const bytes = summary(io, new Date(wd.clock.t)).bytes
   const second = ingest(io, { args: { request_id: 'b', source: { kind: 'text', title: 'Chat', text: DECISION } }, facts: { provider: 'copilot', session: { id: CHAT } }, now: new Date(wd.clock.t), secretCheck: () => false })
   assert.notEqual(second.source_id, first.source_id)
   assert.equal(second.reused, false)
-  assert.equal(loadState(io).bytes, bytes)
+  assert.equal(summary(io, new Date(wd.clock.t)).bytes, bytes)
   assert.equal(readdirSync(join(wd.w.home, 'mind/knowledge/sources')).length, 1)
   const { records: [{ id }] } = storeWrite(io, { args: { request_id: 'w', records: [{ kind: 'page', title: 'Review', body: 'Friday.', evidence: [{ source_id: second.source_id, start_line: 2, end_line: 2 }] }] }, now: new Date(wd.clock.t), linkStatus: () => ({ memory: {}, entity: {} }), secretCheck: noSecret })
   const out = storeRead(io, { args: { id, section: 'evidence' }, facts: { provider: 'copilot' }, now: new Date(wd.clock.t), linkStatus: () => ({ memory: {}, entity: {} }) })
@@ -408,7 +352,7 @@ test('the same text captured by two providers gets a source per provider, stored
 test('history, list and evidence pages fit the full response in bytes', async () => {
   const wd = world()
   await openSession(wd)
-  const io = storeIo(wd.w.home, wd.env)
+  const io = await openStore(wd.w.home, wd.env)
   const src = await wd.k.knowledge_ingest({ request_id: 's', source: { kind: 'text', title: 'Chat', text: DECISION } })
   const linkStatus = () => ({ memory: {}, entity: {} })
   const ev = [{ source_id: src.source_id, start_line: 1, end_line: 1 }]
@@ -558,51 +502,35 @@ test('the real MCP launch adds Knowledge guidance only when the flag is on', asy
   assert.equal((await instructionsFor(true)).includes(KNOWLEDGE_GUIDANCE), true)
 })
 
-test('reclaiming a dead lock never takes a live writer\'s lock', async () => {
-  const wd = world()
-  await openSession(wd)
-  const io = storeIo(wd.w.home, wd.env)
-  const src = await wd.k.knowledge_ingest({ request_id: 's', source: { kind: 'text', title: 'Chat', text: DECISION } })
-  const lock = join(wd.w.home, 'mind/knowledge', LOCK_FILE)
-  const dead = JSON.stringify({ token: 'dead', host: hostname(), pid: process.pid, started: 'Thu Jan  1 00:00:00 1970' })
-  const live = JSON.stringify({ token: 'live', host: hostname(), pid: process.pid, started: processStart(process.pid) })
-  writeFileSync(lock, dead)
-  // Between this claimant's inspection and its rename, another claimant
-  // reclaimed the dead lock and a live writer created a new one.
-  let swapped = false
-  const late = { ...io, rename(from, to) { if (!swapped) { swapped = true; writeFileSync(lock, live) } return io.rename(from, to) } }
-  assert.throws(() => storeWrite(late, { args: { request_id: 'late', records: [{ kind: 'page', title: 'x', body: 'y', evidence: [{ source_id: src.source_id, start_line: 1, end_line: 1 }] }] }, now: new Date(wd.clock.t), linkStatus: () => ({ memory: {}, entity: {} }), secretCheck: noSecret, waitMs: 100 }), { code: 'busy' })
-  assert.equal(readFileSync(lock, 'utf8'), live)
-  assert.deepEqual(readdirSync(join(wd.w.home, 'mind/knowledge')).filter(f => f.startsWith('state.lock.')), [])
-})
-
 test('manifest metadata is checked against the record and source files', async () => {
   const wd = world()
   await openSession(wd)
   const claim = { id: 'claim-x', bank: 'world', scope: 'owner-chat:home', text: 'Weekly review is on Friday', source: '[chat:chat-open-0001 2026-12-08]', date: '2026-12-08', speaker: 'owner', kind: 'observation', valid_until: null, supersedes: [], contradicts: [] }
-  updateState(wd.w.home, s => ({ ...s, memoryBank: { schema: 1, revision: 1, claims: { [claim.id]: claim }, exclusions: {}, excludedIds: { 'claim-gone': true } } }), wd.env)
+  updateState(wd.w.home, s => ({ ...s, memoryBank: { schema: 1, revision: 1, claims: { [claim.id]: claim }, exclusions: {} } }), wd.env)
   const src = await wd.k.knowledge_ingest({ request_id: 's', source: { kind: 'text', title: 'Chat', text: DECISION } })
   const { records: [{ id }] } = await wd.k.knowledge_write({ request_id: 'w', records: [{ kind: 'page', title: 'Review', body: 'Friday.', evidence: [{ source_id: src.source_id, start_line: 2, end_line: 2 }], memory_ids: [claim.id] }] })
-  const file = join(wd.w.home, 'mind/knowledge', STATE_FILE)
-  const good = readFileSync(file, 'utf8')
-  const tamper = fn => { const st = JSON.parse(good); fn(st); writeFileSync(file, JSON.stringify(st)) }
-  for (const [label, fn] of [
-    ['evidence emptied', st => { st.records[id].evidence = [] }],
-    ['links dropped', st => { delete st.records[id].memory_ids }],
-    ['title changed', st => { st.records[id].title = 'Other' }],
-    ['source size', st => { st.sources[src.source_id].bytes += 1 }],
-    ['source lines', st => { st.sources[src.source_id].lines += 1 }],
+  const ctx = await openStore(wd.w.home, wd.env)
+  const row = ctx.db.get('SELECT data FROM records WHERE id = ?', id)
+  const data = JSON.parse(row.data)
+  const source = ctx.db.get('SELECT bytes, lines FROM sources WHERE id = ?', src.source_id)
+  const restore = () => { ctx.db.run('UPDATE records SET data = ? WHERE id = ?', row.data, id); ctx.db.run('UPDATE sources SET bytes = ?, lines = ? WHERE id = ?', source.bytes, source.lines, src.source_id) }
+  for (const [label, sql, ...params] of [
+    ['evidence emptied', 'UPDATE records SET data = ? WHERE id = ?', JSON.stringify({ ...data, evidence: [] }), id],
+    ['links dropped', 'UPDATE records SET data = ? WHERE id = ?', JSON.stringify({ ...data, memory_ids: undefined }), id],
+    ['title changed', 'UPDATE records SET data = ? WHERE id = ?', JSON.stringify({ ...data, title: 'Other' }), id],
+    ['row unparseable', 'UPDATE records SET data = ? WHERE id = ?', '{', id],
+    ['source size', 'UPDATE sources SET bytes = bytes + 1 WHERE id = ?', src.source_id],
+    ['source lines', 'UPDATE sources SET lines = lines + 1 WHERE id = ?', src.source_id],
   ]) {
-    tamper(fn)
+    ctx.db.run(sql, ...params)
     const out = await wd.k.knowledge_read({ id })
     assert.equal(out.withheld, true, label)
     assert.equal(JSON.stringify(out).includes('Friday'), false, label)
     assert.equal((await wd.k.knowledge_list({})).withheld, 1, label)
+    restore()
   }
-  writeFileSync(file, good)
   assert.match((await wd.k.knowledge_read({ id })).body, /Friday/)
 })
-
 test('credentials are refused in records and corrections, before anything is stored or asked', async () => {
   const wd = world()
   await openSession(wd)
@@ -660,7 +588,7 @@ test('history is withheld with the record when a link or evidence fails', async 
 test('an ingest retry is bound to the provider that captured it', async () => {
   const wd = world()
   await openSession(wd)
-  const io = storeIo(wd.w.home, wd.env)
+  const io = await openStore(wd.w.home, wd.env)
   const { ingest } = await import('../lib/knowledge/store.mjs')
   const args = { request_id: 'same', source: { kind: 'text', title: 'Chat', text: DECISION } }
   const a = ingest(io, { args, facts: { provider: 'codex', session: { id: CHAT } }, now: new Date(wd.clock.t), secretCheck: noSecret })
@@ -669,25 +597,102 @@ test('an ingest retry is bound to the provider that captured it', async () => {
   const b = ingest(io, { args, facts: { provider: 'copilot', session: { id: CHAT } }, now: new Date(wd.clock.t), secretCheck: noSecret })
   assert.equal(b.replayed, undefined)
   assert.notEqual(b.source_id, a.source_id)
-  assert.equal(loadState(io).sources[b.source_id].provider, 'copilot')
+  assert.equal(io.db.get('SELECT provider FROM sources WHERE id = ?', b.source_id).provider, 'copilot')
 })
 
 test('lists reuse verified files by size and mtime; reads always rehash', async () => {
   const wd = world()
   await openSession(wd)
-  const io = storeIo(wd.w.home, wd.env)
+  const io = await openStore(wd.w.home, wd.env)
   const src = await wd.k.knowledge_ingest({ request_id: 's', source: { kind: 'text', title: 'Chat', text: DECISION } })
   await wd.k.knowledge_write({ request_id: 'w', records: Array.from({ length: 20 }, (_, i) => ({ kind: 'page', title: `R${i}`, body: `Body ${i}`, evidence: [{ source_id: src.source_id, start_line: 1, end_line: 1 }] })) })
   const { list } = await import('../lib/knowledge/store.mjs')
   let reads = 0
-  const counting = { ...io, read(name) { if (name.startsWith('sources/')) reads++; return io.read(name) } }
+  const counting = { ...io, io: { ...io.io, read(name) { if (name.startsWith('sources/')) reads++; return io.io.read(name) } } }
   list(counting, { args: {}, now: new Date(wd.clock.t), linkStatus: () => ({ memory: {}, entity: {} }) })
   assert.ok(reads <= 1, `first list read the shared source ${reads} times`)
   reads = 0
   list(counting, { args: { limit: 1 }, now: new Date(wd.clock.t), linkStatus: () => ({ memory: {}, entity: {} }) })
   assert.equal(reads, 0)
-  const rec = loadState(io)
-  const anyId = Object.keys(rec.records)[0]
+  const anyId = io.db.get('SELECT id FROM records LIMIT 1').id
   storeRead(counting, { args: { id: anyId }, facts: { provider: 'codex' }, now: new Date(wd.clock.t), linkStatus: () => ({ memory: {}, entity: {} }) })
   assert.ok(reads >= 1)
+})
+
+test('a missing correction field never lets a bot overwrite an owner correction', async () => {
+  const wd = world()
+  await openSession(wd)
+  const { src, id, written } = await remember(wd.k)
+  const change = { kind: 'claim', claim_kind: 'decision', origin: 'source', title: 'Weekly review moves to Thursday', body: 'Thursday mornings.', evidence: [{ source_id: src.source_id, start_line: 2, end_line: 2 }] }
+  const fixed = await approved(wd, () => wd.k.knowledge_control({ item: ITEM, operation: 'correct', target: id, expected_hash: written.records[0].hash, change: structuredClone(change) }))
+  const ctx = await openStore(wd.w.home, wd.env)
+  const edit = { ...change, id, expected_revision: fixed.revision, expected_hash: fixed.hash, body: 'Back to Friday, says the bot.' }
+  // The row loses its correction evidence: damaged, not a plain bot record.
+  ctx.db.run('UPDATE records SET corrected = NULL WHERE id = ?', id)
+  await assert.rejects(() => wd.k.knowledge_write({ request_id: 'overwrite-1', records: [edit] }), err => /owner correction evidence|damaged/.test(err.message))
+  // The row also claims a bot author: the revision history and the file still say owner.
+  ctx.db.run("UPDATE records SET author = 'bot' WHERE id = ?", id)
+  await assert.rejects(() => wd.k.knowledge_write({ request_id: 'overwrite-2', records: [edit] }), err => /damaged|owner corrected/.test(err.message))
+  ctx.db.run("UPDATE revisions SET author = 'bot' WHERE record_id = ?", id)
+  await assert.rejects(() => wd.k.knowledge_write({ request_id: 'overwrite-3', records: [edit] }), err => /damaged|owner corrected|does not match/.test(err.message))
+  assert.equal(ctx.db.get('SELECT hash FROM records WHERE id = ?', id).hash, fixed.hash)
+})
+
+test('fenced owner wording cannot come back through a capture', async () => {
+  const wd = world()
+  await openSession(wd)
+  const { id, written } = await remember(wd.k)
+  await approved(wd, () => wd.k.knowledge_control({ item: ITEM, operation: 'exclude', target: id, expected_hash: written.records[0].hash }))
+  const body = 'The owner decided to hold the weekly review on Friday mornings, because Mondays fill up with travel.'
+  for (const text of [body, `${body}\n`, `Notes\n\n${body}\n\nMore notes`, `intro line\n  ${body.toUpperCase()}  \noutro line`]) {
+    await assert.rejects(() => wd.k.knowledge_ingest({ request_id: `again-${text.length}`, source: { kind: 'text', title: 'Recapture', text } }), /owner excluded/)
+  }
+  // A cited passage that is fenced wording is refused too.
+  const mixed = await wd.k.knowledge_ingest({ request_id: 'mixed', source: { kind: 'text', title: 'Mixed', text: 'clean line\nanother clean line\n' } })
+  assert.equal(mixed.reused, false)
+})
+
+test('retry receipts are bounded by count and age, and write and ingest use separate namespaces', async () => {
+  const wd = world()
+  await openSession(wd)
+  const src = await wd.k.knowledge_ingest({ request_id: 'first', source: { kind: 'text', title: 'Chat', text: DECISION } })
+  // A write whose request_id looks like an ingest key does not collide with it.
+  const w = await wd.k.knowledge_write({ request_id: 'ingest:codex:first', records: [{ kind: 'page', title: 'R', body: 'B', evidence: [{ source_id: src.source_id, start_line: 1, end_line: 1 }] }] })
+  assert.equal(w.replayed, undefined)
+  assert.equal((await wd.k.knowledge_ingest({ request_id: 'first', source: { kind: 'text', title: 'Chat', text: DECISION } })).replayed, true)
+  const ctx = await openStore(wd.w.home, wd.env)
+  const old = new Date(wd.clock.t - (LIMITS.retryDays + 1) * 86400000).toISOString()
+  ctx.db.exec('BEGIN')
+  for (let i = 0; i < LIMITS.retryEntries + 50; i++) ctx.db.run("INSERT INTO requests (ns, request_id, digest, result, at) VALUES ('write', ?, ?, '{}', ?)", `filler-${i}`, '0'.repeat(64), i < 100 ? old : new Date(wd.clock.t - 1000).toISOString())
+  ctx.db.exec('COMMIT')
+  await wd.k.knowledge_ingest({ request_id: 'trigger', source: { kind: 'text', title: 'Other', text: 'Another passage.\n' } })
+  assert.ok(count(ctx, 'requests') <= LIMITS.retryEntries)
+  assert.equal(count(ctx, 'requests', `WHERE at < '${old.slice(0, 10)}T23:59:59.999Z' AND at <= '${old}'`), 0)
+  assert.equal(count(ctx, 'requests', "WHERE request_id = 'trigger'"), 1)
+  const status = await wd.k.knowledge_status({})
+  assert.ok(status.store.retry_receipts <= LIMITS.retryEntries)
+})
+
+test('the SQLite adapter: Node floor, lazy load, WAL and FTS5', async () => {
+  assert.equal(nodeSupported('20.6.0'), false)
+  assert.equal(nodeSupported('22.12.9'), false)
+  assert.equal(nodeSupported('22.13.0'), true)
+  assert.equal(nodeSupported('26.0.0'), true)
+  await assert.rejects(() => loadSqlite('20.6.0'), err => err instanceof StorageUnavailable && err.message.includes(NODE_FLOOR))
+  assert.equal(await hasFts5(), true)
+  const wd = world()
+  const ctx = await openStore(wd.w.home, wd.env)
+  assert.equal(ctx.db.get('PRAGMA journal_mode').journal_mode, 'wal')
+  // A bot without Knowledge never imports node:sqlite.
+  const child = spawn(process.execPath, ['--input-type=module', '-e', `
+    const { allTools } = await import(${JSON.stringify(new URL('../lib/tools/index.mjs', import.meta.url).href)})
+    allTools({ bot: process.argv[1], home: process.argv[2], env: process.env })
+    const { builtinModules } = await import('node:module')
+    process.stdout.write(String(process.moduleLoadList ? process.moduleLoadList.some(m => m.includes('sqlite')) : false))
+  `, 'Offbot', join(wd.w.root, 'off')], { env: { ...process.env, ...wd.env } })
+  let out = ''
+  child.stdout.on('data', d => (out += d))
+  await new Promise(resolve => child.on('exit', resolve))
+  assert.equal(out, 'false')
+  void openDatabase
 })

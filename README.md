@@ -216,7 +216,7 @@ An enabled bot gets these tools in new chats:
 | `knowledge_write` | Writes cited records (pages or claims) that point at line ranges of kept passages, linked to memory-bank claims and people where they apply. |
 | `knowledge_list`, `knowledge_read` | List records and read one, with the original cited passage and its revision history. |
 
-Content tools stay closed until you approve the bot's receipt question for that chat. Orca does not tell a plugin whether a chat is private, so the receipt is the only way in. A receipt is tied to the chat (or run), the bot's agent and the operations you approved; a new chat or a different agent needs a new one. A correction replaces a record's answer. An exclusion hides the record from reads and lists, and its wording cannot be stored again. Both need your approval. Everything stays under `mind/knowledge/` in the bot home. There is no search, database or background job yet.
+Content tools stay closed until you approve the bot's receipt question for that chat. Orca does not tell a plugin whether a chat is private, so the receipt is the only way in. A receipt is tied to the chat (or run), the bot's agent and the operations you approved; a new chat or a different agent needs a new one. A correction replaces a record's answer. An exclusion hides the record from reads and lists, and its wording cannot be stored again. Both need your approval. Everything stays under `mind/knowledge/` in the bot home, in a local SQLite file (`state.sqlite`) plus the kept passages and records. Knowledge needs **Node.js 22.13 or newer** on the host; with older Node the Knowledge tools refuse with a message, and everything else in the plugin keeps working on Node 20.6. There is no search or background job yet.
 
 ## Install
 

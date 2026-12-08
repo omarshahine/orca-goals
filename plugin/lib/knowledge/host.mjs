@@ -18,12 +18,10 @@
 //   never verified here.
 // - receipts: owner receipts that knowledge_control issued through the
 //   existing item-ask approval (lib/approval.mjs gate), read from the store.
-import { execFileSync } from 'node:child_process'
-import { existsSync, lstatSync, readFileSync, renameSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { existsSync, lstatSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { claudeSessionContext, defaultOrca, gate } from '../approval.mjs'
-import { atomicWriteAbs, botAgentOf, createExclusiveInHome, ensureDirIn, parentIdentity, readJson, recheckParent, removeInHome } from '../files.mjs'
+import { botAgentOf, ensureDirIn, readJson, writeInHome } from '../files.mjs'
 import { resolveWritable } from '../guard.mjs'
 import { explainMemory } from '../memory.mjs'
 import { JOB_PREFIX } from '../paths.mjs'
@@ -31,7 +29,8 @@ import { redact } from '../privacy.mjs'
 import { readState } from '../state.mjs'
 import { isLiveRun } from '../run-status.mjs'
 import { SESSION } from './policy.mjs'
-import { receipts as storedReceipts } from './store.mjs'
+import { openDatabase } from './sqlite.mjs'
+import { DB_FILE, prepare, receipts as storedReceipts } from './store.mjs'
 import { validAutomations, validChats, validRunsPage } from './validate.mjs'
 
 const MAX_AUTOMATIONS = 64
@@ -187,7 +186,8 @@ export const NO_AUDIENCE = Object.freeze({ verified: false, kind: null, reason: 
 export const STORE_REL = 'mind/knowledge'
 
 // File operations rooted at the store folder, through the guarded bot-home IO
-// (no symlinks, no hard-linked files, nothing outside the home).
+// (no symlinks, no hard-linked files, nothing outside the home). Vault files
+// are content-addressed and write-once, so no lock is involved.
 export function storeIo(home, env = process.env) {
   const rel = name => `${STORE_REL}/${name}`
   return {
@@ -196,39 +196,27 @@ export function storeIo(home, env = process.env) {
       try { path = resolveWritable(home, rel(name), env) } catch (err) { if (err && err.code === 'ENOENT') return null; throw err }
       try { return readFileSync(path, 'utf8') } catch (err) { if (err.code === 'ENOENT') return null; throw err }
     },
-    // Atomic replace: a new temp file renamed over the target. beforeRename
-    // runs right before the rename and may throw to abort it.
-    write(name, text, beforeRename = null) {
-      const r = rel(name)
-      ensureDirIn(home, dirname(r), env)
-      const path = resolveWritable(home, r, env)
-      const identity = parentIdentity(home, r, env)
-      const recheck = recheckParent(home, r, env, identity)
-      atomicWriteAbs(path, text, () => { recheck(); if (beforeRename) beforeRename() })
-    },
-    // O_CREAT|O_EXCL: true only for the one caller that made the file.
-    createExclusive: (name, text) => createExclusiveInHome(home, rel(name), text, env),
-    remove: name => { removeInHome(home, rel(name), env) },
-    // Atomic rename; throws ENOENT when from is already gone, so of several
-    // claimants only one moves a given file.
-    rename(from, to) { renameSync(resolveWritable(home, rel(from), env), resolveWritable(home, rel(to), env)) },
+    write: (name, text) => { writeInHome(home, rel(name), text, env) },
     stat(name) {
       try { const st = lstatSync(resolveWritable(home, rel(name), env)); return st.isFile() ? { size: st.size, mtimeMs: st.mtimeMs, ino: st.ino } : null } catch { return null }
     },
-    processStart,
   }
 }
 
-// A process's start time as the OS reports it, or null when it cannot be
-// read (no ps, as on Windows). Used with the pid to tell a live lock owner
-// from a reused pid.
-export function processStart(pid) {
-  if (!Number.isInteger(pid) || pid < 1 || process.platform === 'win32') return null
-  try {
-    const out = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'] }).trim()
-    return out || null
-  } catch { return null }
+// Open this bot's store: state.sqlite through the SQLite adapter (loaded only
+// here, so a bot without Knowledge never loads it), plus the file IO.
+export async function openStore(home, env = process.env, { busyMs } = {}) {
+  const db = await openDatabase(dbPath(home, env), busyMs === undefined ? {} : { busyMs })
+  prepare(db)
+  return { db, io: storeIo(home, env) }
 }
+
+function dbPath(home, env) {
+  ensureDirIn(home, STORE_REL, env)
+  return resolveWritable(home, `${STORE_REL}/${DB_FILE}`, env)
+}
+
+export const dbExists = home => existsSync(join(storePath(home), DB_FILE))
 
 // Status of linked memory-bank claims and relationship IDs, from the bot's
 // own state. active, superseded, merged, excluded, missing or unknown.
@@ -275,6 +263,11 @@ export function orcaGoalsHost({ bot, home, env = process.env, session = {}, orca
   let cli = orca
   const getOrca = () => (cli ||= defaultOrca(env))
   let enabled
+  let opened = null
+  // One store per server process, opened on first use. Opening creates the
+  // store folder and state.sqlite, so only content tools and an existing
+  // store call it.
+  const store = () => (opened ||= openStore(home, env).catch(err => { opened = null; throw err }))
   return {
     enabled() {
       if (enabled === undefined) enabled = knowledgeFlag(home)
@@ -284,7 +277,8 @@ export function orcaGoalsHost({ bot, home, env = process.env, session = {}, orca
     storePath: () => STORE_REL,
     storeExists: () => existsSync(storePath(home)),
     clock,
-    io: () => storeIo(home, env),
+    store,
+    dbExists: () => dbExists(home),
     linkStatus: linkStatusFor(home, env, clock),
     secretCheck: looksSecret,
     // The existing owner item-ask approval, bound to this chat session.
@@ -299,7 +293,13 @@ export function orcaGoalsHost({ bot, home, env = process.env, session = {}, orca
     async facts() {
       const launch = launchFacts(bot, home)
       const provider = providerOf(home)
-      const base = { launch, provider, audience: NO_AUDIENCE, receipts: launch.botId ? storedReceipts(storeIo(home, env), clock()) : [] }
+      // Receipts come from an existing store only; a missing store, an old
+      // Node or an unreadable database means no receipts (fail closed).
+      let receipts = []
+      if (launch.botId && dbExists(home)) {
+        try { receipts = storedReceipts(await store(), clock()) } catch {}
+      }
+      const base = { launch, provider, audience: NO_AUDIENCE, receipts }
       if (!launch.botId) return { ...base, session: { id: null, source: null, chat: false, background: false, reason: 'launch bot identity unavailable' }, run: unknownRun('launch bot identity unavailable') }
       const cache = (session.knowledgeVerified ||= {})
       const key = `${launch.botId}:${provider}`

@@ -13,13 +13,15 @@
 //   storeExists()        -> boolean, read-only check
 //   facts()              -> Promise<facts> for authority.mjs (cached per process)
 //   clock()              -> Date
-//   io()                 -> store file operations (store.mjs)
+//   store()              -> Promise<{ db, io }>, opened on first use (store.mjs)
+//   dbExists()           -> boolean, whether state.sqlite exists (read-only check)
 //   linkStatus(ids)      -> status of linked memory claims and relationship IDs
 //   secretCheck(text)    -> true when text looks like it holds a credential
 //   approve(request)     -> Promise, the owner item-ask approval (gate)
 //   findRun(runId)       -> Promise<{ state, id, chatSessionId }> for run receipts
 import { authoritySummary, decide } from './authority.mjs'
 import { KNOWLEDGE_SCHEMA, LIMITS, PolicyError, validateControl, validateIngest, validateList, validateRead, validateReceipt, validateWrite } from './policy.mjs'
+import { NODE_FLOOR, nodeSupported } from './sqlite.mjs'
 import * as store from './store.mjs'
 
 export const MILESTONE = 'M1'
@@ -61,6 +63,11 @@ export async function knowledgeStatus(host) {
   const gate = decide(facts, { operation: 'status' }, host.clock())
   if (!gate.allowed) return { schema: KNOWLEDGE_SCHEMA, enabled: true, denied: true, reason: gate.reason }
   const authority = authoritySummary(facts, host.clock())
+  // Counts from an existing store only; status never creates one.
+  let stats = null
+  if (host.dbExists()) {
+    try { stats = store.summary(await host.store(), host.clock()) } catch (err) { stats = { readable: false, reason: err.message } }
+  }
   const warnings = []
   if (!authority.audience.verified) warnings.push('Orca does not report a trusted conversation audience; content tools stay closed without an owner-approved session or run receipt.')
   if (authority.run.state === 'unknown') warnings.push(`Automation run binding unknown: ${authority.run.reason || 'run history unavailable'}.`)
@@ -68,8 +75,8 @@ export async function knowledgeStatus(host) {
     schema: KNOWLEDGE_SCHEMA,
     enabled: true,
     milestone: MILESTONE,
-    store: { path: host.storePath(), relative_to: 'bot home', exists: host.storeExists(), ...(host.storeExists() ? store.summary(host.io(), host.clock()) : { note: 'Created on the first capture.' }) },
-    storage: { sqlite: 'not loaded', note: 'Ranked search and its SQLite adapter arrive in PR-C and load only when Knowledge is on.' },
+    store: { path: host.storePath(), relative_to: 'bot home', exists: host.storeExists(), ...(stats || { note: 'Created on the first capture.' }) },
+    storage: { engine: 'node:sqlite', sqlite: stats ? 'loaded' : 'not loaded', node: process.versions.node, node_floor: NODE_FLOOR, supported: nodeSupported(), note: 'The store opens on first use. Ranked search arrives in PR-C.' },
     tools: TOOL_NAMES,
     limits: { ...LIMITS },
     authority,
@@ -148,7 +155,7 @@ async function issueReceipt(host, args) {
   })
   if (!approval.approved) return { needs_approval: true, ...approval }
   const receipt = validateReceipt({ ...bound, item: approval.evidence.item, event: approval.evidence.event, approved_at: approval.evidence.at })
-  return store.addReceipt(host.io(), receipt, host.clock())
+  return store.addReceipt(await host.store(), receipt, host.clock())
 }
 
 // knowledge_control correct or exclude: owner-approved, bound to the
@@ -157,8 +164,8 @@ async function ownerChange(host, args) {
   // Looking up the target reveals whether it exists and its current hash, so
   // both correct and exclude need write authority first, like any write.
   await allow(host, 'write')
-  const io = host.io()
-  const target = store.checkControl(io, { ...args, linkStatus: host.linkStatus, secretCheck: host.secretCheck })
+  const ctx = await host.store()
+  const target = store.checkControl(ctx, { ...args, linkStatus: host.linkStatus, secretCheck: host.secretCheck })
   const params = { operation: args.operation, target: args.target, expected_hash: args.expected_hash, ...(args.change ? { change: args.change } : {}) }
   const describe = args.operation === 'exclude'
     ? `exclude Knowledge record ${target.id} (revision ${target.revision}, hash ${target.hash.slice(0, 12)}). Reads, lists and retries stop returning it, and its wording cannot be stored again. Its bytes stay on disk until a purge.`
@@ -167,8 +174,8 @@ async function ownerChange(host, args) {
   if (!approval.approved) return { needs_approval: true, ...approval }
   const evidence = { item: approval.evidence.item, event: approval.evidence.event, at: approval.evidence.at }
   return args.operation === 'exclude'
-    ? store.exclude(io, { target: args.target, expected_hash: args.expected_hash, approval: evidence })
-    : store.correct(io, { target: args.target, expected_hash: args.expected_hash, change: args.change, approval: evidence, now: host.clock(), linkStatus: host.linkStatus, secretCheck: host.secretCheck })
+    ? store.exclude(ctx, { target: args.target, expected_hash: args.expected_hash, approval: evidence })
+    : store.correct(ctx, { target: args.target, expected_hash: args.expected_hash, change: args.change, approval: evidence, now: host.clock(), linkStatus: host.linkStatus, secretCheck: host.secretCheck })
 }
 
 const evidenceSchema = { type: 'array', minItems: 1, maxItems: LIMITS.evidencePerRecord, items: { type: 'object', properties: { source_id: { type: 'string' }, start_line: { type: 'integer', minimum: 1 }, end_line: { type: 'integer', minimum: 1 } }, required: ['source_id', 'start_line', 'end_line'], additionalProperties: false } }
@@ -213,7 +220,7 @@ export function knowledgeTools(host) {
     handler: async (args) => {
       validateIngest(args)
       const facts = await allow(host, 'write')
-      return capped('knowledge_ingest', store.ingest(host.io(), { args, facts, now: host.clock(), secretCheck: host.secretCheck }))
+      return capped('knowledge_ingest', store.ingest(await host.store(), { args, facts, now: host.clock(), secretCheck: host.secretCheck }))
     },
   }, {
     name: 'knowledge_write',
@@ -222,7 +229,7 @@ export function knowledgeTools(host) {
     handler: async (args) => {
       validateWrite(args)
       await allow(host, 'write')
-      return capped('knowledge_write', store.write(host.io(), { args, now: host.clock(), linkStatus: host.linkStatus, secretCheck: host.secretCheck }))
+      return capped('knowledge_write', store.write(await host.store(), { args, now: host.clock(), linkStatus: host.linkStatus, secretCheck: host.secretCheck }))
     },
   }, {
     name: 'knowledge_read',
@@ -231,7 +238,7 @@ export function knowledgeTools(host) {
     handler: async (args) => {
       validateRead(args)
       const facts = await allow(host, 'read')
-      return capped('knowledge_read', store.read(host.io(), { args, facts, now: host.clock(), linkStatus: host.linkStatus }))
+      return capped('knowledge_read', store.read(await host.store(), { args, facts, now: host.clock(), linkStatus: host.linkStatus }))
     },
   }, {
     name: 'knowledge_list',
@@ -240,7 +247,7 @@ export function knowledgeTools(host) {
     handler: async (args) => {
       const input = validateList(args)
       await allow(host, 'read')
-      return capped('knowledge_list', store.list(host.io(), { args: input, now: host.clock(), linkStatus: host.linkStatus }))
+      return capped('knowledge_list', store.list(await host.store(), { args: input, now: host.clock(), linkStatus: host.linkStatus }))
     },
   }, {
     name: 'knowledge_control',

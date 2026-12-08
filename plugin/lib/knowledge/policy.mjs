@@ -19,6 +19,8 @@ export const LIMITS = Object.freeze({
   linksPerRecord: 20,
   listPage: 50,
   receiptDays: 7,
+  retryEntries: 5000,
+  retryDays: 30,
 })
 
 // Operations the authority policy knows. Only status returns no corpus content.
