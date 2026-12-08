@@ -1,0 +1,410 @@
+// Knowledge search (PR-C, M2 first part in docs/design/knowledge.md): ranked
+// local retrieval over the vault with SQLite FTS5, and the disposable index
+// that serves it.
+//
+// index.sqlite (next to state.sqlite) is derived data only. Every search
+// first brings it to the manifest generation it reads, inside that one read
+// snapshot of state.sqlite and one write transaction of the index, so a result
+// page always describes one committed state. Deleting the file, or a damaged
+// one, costs a rebuild and nothing else; the vault and state.sqlite stay the
+// source of truth and the index never writes to them.
+//
+// Retrieval order (design, "Retrieval, privacy, and upkeep"):
+//   1. exact lookup: record ID, then normalized title or alias (ambiguity is
+//      reported, never resolved by guessing);
+//   2. FTS5 BM25 with title, alias and body weights 8, 6 and 1, ID tie-break;
+//      mode "all" (default) retries any-word only when no strict match exists;
+//   3. superseded wording: earlier revisions of a record (including wording
+//      the owner corrected) are indexed separately and lead to the current
+//      revision, never to the old text.
+// Scope and lifecycle filters (kind, links, expiry) run in SQL before rank.
+// Excluded records are never indexed, and a record or old revision line that
+// repeats excluded wording is left out of the index, so exclusions apply
+// before rank too. Every hit is verified again at query time, exactly like a
+// read, before anything is returned.
+//
+// Matching folds case and diacritics and applies a small built-in English
+// suffix folding (plurals, -ed, -ing, final e) to both the indexed text and
+// the query. Queries are literal: words are extracted and quoted, so no FTS5
+// or SQL syntax from the caller reaches the engine.
+//
+// Pure domain code: no imports outside lib/knowledge and Node built-ins.
+import { LIMITS, PolicyError } from './policy.mjs'
+import { AUTHORITY, StoreError, bodyOf, checkSource, digestOf, excludedHit, generation, inspect, passage, passageKeys, recordPath, textKeys, toRecord, verified } from './store.mjs'
+
+export const INDEX_SCHEMA = 'orca-goals.knowledge.index/1'
+export const INDEX_FILE = 'index.sqlite'
+// Title, aliases, body.
+export const WEIGHTS = [8, 6, 1]
+
+const TOKENIZE = "tokenize='unicode61 remove_diacritics 2'"
+const INDEX_TABLES = `
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+CREATE TABLE docs (n INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, revision INTEGER NOT NULL, hash TEXT NOT NULL, kind TEXT NOT NULL, valid_until TEXT) STRICT;
+CREATE TABLE links (n INTEGER NOT NULL, kind TEXT NOT NULL, link TEXT NOT NULL, PRIMARY KEY (n, kind, link)) STRICT;
+CREATE INDEX links_link ON links (kind, link);
+CREATE TABLE names (key TEXT NOT NULL, n INTEGER NOT NULL, field TEXT NOT NULL, superseded INTEGER NOT NULL, PRIMARY KEY (key, n, field, superseded)) STRICT;
+CREATE VIRTUAL TABLE fts USING fts5(title, aliases, body, ${TOKENIZE});
+CREATE VIRTUAL TABLE prior USING fts5(title, aliases, body, ${TOKENIZE});
+`
+const INDEX_NAMES = ['meta', 'docs', 'links', 'names', 'fts', 'prior']
+
+// --- Text folding ------------------------------------------------------------
+
+const WORD = /[\p{L}\p{N}][\p{L}\p{N}\p{M}]*/gu
+const fold = word => word.normalize('NFKD').replace(/\p{M}+/gu, '').toLowerCase()
+
+// A small English suffix folding, applied identically to indexed text and
+// queries; consistency matters more than linguistics here.
+export function stem(w) {
+  if (w.length <= 3 || !/^[a-z]+$/.test(w)) return w
+  if (w.endsWith('ies') && w.length > 4) w = `${w.slice(0, -3)}y`
+  else if (w.endsWith('sses')) w = w.slice(0, -2)
+  else if (w.endsWith('s') && !/(ss|us|is)$/.test(w)) w = w.slice(0, -1)
+  if (w.endsWith('ing') && w.length >= 6) w = w.slice(0, -3)
+  else if (w.endsWith('ed') && w.length >= 5) w = w.slice(0, -2)
+  if (/([b-df-hj-km-np-rt-y])\1$/.test(w)) w = w.slice(0, -1)
+  if (w.endsWith('e') && w.length > 3) w = w.slice(0, -1)
+  return w
+}
+
+// Words of a text with their positions in the original string.
+export function words(text, { stemmed = true } = {}) {
+  const out = []
+  for (const m of String(text).matchAll(WORD)) {
+    const f = fold(m[0])
+    if (!f) continue
+    out.push({ w: stemmed ? stem(f) : f, start: m.index, end: m.index + m[0].length })
+  }
+  return out
+}
+
+export const indexText = text => words(text).map(t => t.w).join(' ')
+// The exact-lookup key for a title, alias or query: folded words, no suffix
+// folding, single spaces.
+export const nameKey = text => words(text, { stemmed: false }).map(t => t.w).join(' ')
+
+// Dropped from all/any queries (never from phrases or exact lookups) unless
+// the query has nothing else.
+const STOP = new Set('a an and are as at be been but by did do does for from had has have how i if in is it its me my of on or our so that the their them they this to us was we were what when where which who whom why will with you your'.split(' '))
+
+export function queryTerms(query, mode) {
+  const all = [...new Set(words(query).map(t => t.w))]
+  if (all.length > LIMITS.queryTerms) throw new PolicyError(`query has ${all.length} distinct words; use at most ${LIMITS.queryTerms}`)
+  if (mode === 'phrase') return words(query).map(t => t.w)
+  const kept = [...new Set(words(query).filter(t => !STOP.has(fold(t.w)) && !STOP.has(t.w)).map(t => t.w))]
+  return kept.length ? kept : all
+}
+
+// FTS5 expressions from literal words only. Words hold letters and digits, so
+// quoting each is enough to keep FTS5 operators out.
+const quote = w => `"${w}"`
+const expression = (terms, how) => how === 'phrase' ? quote(terms.join(' ')) : terms.map(quote).join(how === 'any' ? ' OR ' : ' ')
+
+// --- Index lifecycle -----------------------------------------------------------
+
+// Create the index schema, or replace one with another schema. The index is
+// disposable: anything unexpected is dropped and rebuilt, never trusted.
+export function prepareIndex(idx) {
+  idx.immediate(() => {
+    const tables = new Set(idx.all("SELECT name FROM sqlite_master WHERE type = 'table'").map(r => r.name))
+    const schema = tables.has('meta') ? idx.get("SELECT value FROM meta WHERE key = 'schema'")?.value : null
+    if (schema === INDEX_SCHEMA && INDEX_NAMES.every(t => tables.has(t))) return
+    for (const t of INDEX_NAMES) if (tables.has(t)) idx.exec(`DROP TABLE ${t}`)
+    idx.exec(INDEX_TABLES)
+    idx.run("INSERT INTO meta (key, value) VALUES ('schema', ?)", INDEX_SCHEMA)
+    idx.run("INSERT INTO meta (key, value) VALUES ('generation', '-1')")
+    idx.run("INSERT INTO meta (key, value) VALUES ('fences', '-1')")
+  })
+}
+
+const metaValue = (idx, key) => idx.get('SELECT value FROM meta WHERE key = ?', key)?.value
+const setMeta = (idx, key, value) => idx.run('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value', key, String(value))
+const excludedFences = db => Number(db.get("SELECT COUNT(*) AS n FROM fences WHERE kind = 'excluded'").n)
+
+// Every link counts as current while indexing: link status lives outside the
+// vault and is checked again at query time.
+const allLinksActive = ({ memory_ids = [], entity_ids = [] }) => ({ memory: Object.fromEntries(memory_ids.map(id => [id, 'active'])), entity: Object.fromEntries(entity_ids.map(id => [id, 'active'])) })
+
+function clearIndex(idx) {
+  for (const t of ['docs', 'links', 'names']) idx.run(`DELETE FROM ${t}`)
+  idx.run('DELETE FROM fts')
+  idx.run('DELETE FROM prior')
+}
+
+function dropDoc(idx, n) {
+  idx.run('DELETE FROM fts WHERE rowid = ?', n)
+  idx.run('DELETE FROM prior WHERE rowid = ?', n)
+  idx.run('DELETE FROM links WHERE n = ?', n)
+  idx.run('DELETE FROM names WHERE n = ?', n)
+  idx.run('DELETE FROM docs WHERE n = ?', n)
+}
+
+// Lines, titles and aliases of earlier revisions, without anything that
+// repeats wording the owner excluded.
+function olderText(ctx, rec) {
+  const out = { titles: [], aliases: [], body: [] }
+  const clean = text => typeof text === 'string' && text.trim() && !excludedHit(ctx.db, textKeys(text))
+  for (const h of rec.history.slice(0, -1)) {
+    const f = inspect(ctx.io, recordPath(h.hash), { fresh: true })
+    if (!f.ok || f.hash !== h.hash) continue
+    if (f.meta && clean(f.meta.title) && f.meta.title !== rec.title) out.titles.push(f.meta.title)
+    for (const a of Array.isArray(f.meta?.aliases) ? f.meta.aliases : []) if (clean(a) && !(rec.aliases || []).includes(a)) out.aliases.push(a)
+    for (const line of bodyOf(f.text).split('\n')) if (clean(line)) out.body.push(line)
+  }
+  return out
+}
+
+function addDoc(ctx, idx, row) {
+  let rec
+  try { rec = toRecord(ctx.db, row) } catch (err) { return { error: err.message } }
+  const check = verified(ctx, rec, allLinksActive, { fresh: true })
+  if (!check.ok) return /owner excluded/.test(check.reason) ? { fenced: true } : { error: check.reason }
+  const body = bodyOf(check.text)
+  const info = idx.run('INSERT INTO docs (id, revision, hash, kind, valid_until) VALUES (?, ?, ?, ?, ?)', rec.id, rec.revision, rec.hash, rec.kind, rec.valid_until || null)
+  const n = Number(info.lastInsertRowid)
+  for (const link of rec.entity_ids || []) idx.run("INSERT OR IGNORE INTO links (n, kind, link) VALUES (?, 'entity', ?)", n, link)
+  for (const link of rec.memory_ids || []) idx.run("INSERT OR IGNORE INTO links (n, kind, link) VALUES (?, 'memory', ?)", n, link)
+  const name = (text, field, superseded) => { const key = nameKey(text); if (key) idx.run('INSERT OR IGNORE INTO names (key, n, field, superseded) VALUES (?, ?, ?, ?)', key, n, field, superseded) }
+  name(rec.title, 'title', 0)
+  for (const a of rec.aliases || []) name(a, 'alias', 0)
+  idx.run('INSERT INTO fts (rowid, title, aliases, body) VALUES (?, ?, ?, ?)', n, indexText(rec.title), indexText((rec.aliases || []).join('\n')), indexText(body))
+  const old = olderText(ctx, rec)
+  if (old.titles.length || old.aliases.length || old.body.length) {
+    for (const t of old.titles) name(t, 'title', 1)
+    for (const a of old.aliases) name(a, 'alias', 1)
+    idx.run('INSERT INTO prior (rowid, title, aliases, body) VALUES (?, ?, ?, ?)', n, indexText(old.titles.join('\n')), indexText(old.aliases.join('\n')), indexText(old.body.join('\n')))
+  }
+  return { n }
+}
+
+// Bring the index to the generation of the state snapshot the caller holds.
+// Runs inside the caller's index write transaction. A full rebuild runs when
+// asked, when the index is new, or when the set of excluded fences changed
+// (an exclusion can fence wording inside other records and old revisions).
+export function sync(ctx, idx, { full = false } = {}) {
+  const g = generation(ctx.db)
+  if (!Number.isInteger(g)) throw new StoreError('Knowledge state generation is damaged; nothing was indexed', 'state_unreadable')
+  const fences = excludedFences(ctx.db)
+  const indexedGen = Number(metaValue(idx, 'generation'))
+  const indexedFences = Number(metaValue(idx, 'fences'))
+  if (!full && indexedGen === g && indexedFences === fences) return { synced: 'none', errors: [] }
+  const rebuild = full || indexedGen < 0 || indexedFences !== fences
+  if (rebuild) clearIndex(idx)
+  const current = new Map(ctx.db.all("SELECT * FROM records WHERE status = 'active'").map(r => [r.id, r]))
+  const have = new Map(idx.all('SELECT n, id, hash FROM docs').map(d => [d.id, d]))
+  for (const [id, d] of have) if (current.get(id)?.hash !== d.hash) { dropDoc(idx, d.n); have.delete(id) }
+  const errors = []
+  for (const [id, row] of current) {
+    if (have.has(id)) continue
+    const out = addDoc(ctx, idx, row)
+    if (out.error) errors.push({ id, reason: out.error })
+  }
+  setMeta(idx, 'generation', g)
+  setMeta(idx, 'fences', fences)
+  return { synced: rebuild ? 'rebuilt' : 'incremental', errors }
+}
+
+// Index work as one unit: the state snapshot outside, the index write
+// transaction inside. A failure of the index itself is an error, never an
+// empty result.
+function withIndex(ctx, idx, fn) {
+  return ctx.db.snapshot(() => {
+    try {
+      return idx.immediate(() => fn())
+    } catch (err) {
+      if (err instanceof StoreError || err instanceof PolicyError || err?.code === 'busy') throw err
+      throw new StoreError(`the Knowledge search index failed (${err.message}); run knowledge_reindex. The vault is unchanged`, 'index_unavailable')
+    }
+  })
+}
+
+// knowledge_reindex: rebuild this bot's derived index from the vault.
+export function reindex(ctx, idx) {
+  return withIndex(ctx, idx, () => {
+    const out = sync(ctx, idx, { full: true })
+    return {
+      manifest_generation: generation(ctx.db),
+      indexed_generation: Number(metaValue(idx, 'generation')),
+      records: Number(idx.get('SELECT COUNT(*) AS n FROM docs').n),
+      superseded: Number(idx.get('SELECT COUNT(*) AS n FROM prior').n),
+      errors: out.errors.slice(0, 20),
+      errors_total: out.errors.length,
+    }
+  })
+}
+
+// Index facts for knowledge_status: no content.
+export function indexSummary(ctx, idx) {
+  try {
+    return ctx.db.snapshot(() => idx.snapshot(() => {
+      const g = Number(metaValue(idx, 'generation'))
+      return { exists: true, generation: g, current: g === generation(ctx.db) && Number(metaValue(idx, 'fences')) === excludedFences(ctx.db), records: Number(idx.get('SELECT COUNT(*) AS n FROM docs').n) }
+    }))
+  } catch (err) { return { exists: true, readable: false, reason: err.message } }
+}
+
+// --- Query -------------------------------------------------------------------
+
+function filters(args, today) {
+  const sql = []
+  const params = []
+  if (args.kind) { sql.push('d.kind = ?'); params.push(args.kind) }
+  if (!args.include_expired) { sql.push('(d.valid_until IS NULL OR d.valid_until >= ?)'); params.push(today) }
+  if (args.entity_id) { sql.push("EXISTS (SELECT 1 FROM links l WHERE l.n = d.n AND l.kind = 'entity' AND l.link = ?)"); params.push(args.entity_id) }
+  if (args.memory_id) { sql.push("EXISTS (SELECT 1 FROM links l WHERE l.n = d.n AND l.kind = 'memory' AND l.link = ?)"); params.push(args.memory_id) }
+  return { where: sql.length ? ` AND ${sql.join(' AND ')}` : '', params }
+}
+
+function ranked(idx, table, expr, f, cap) {
+  return idx.all(`SELECT d.n AS n, d.id AS id FROM ${table} JOIN docs d ON d.n = ${table}.rowid WHERE ${table} MATCH ?${f.where} ORDER BY bm25(${table}, ${WEIGHTS.join(', ')}), d.id LIMIT ?`, expr, ...f.params, cap)
+}
+
+// The ordered candidate list for one query: exact hits, then ranked current
+// wording, then records found only through superseded wording.
+function candidates(idx, args, today) {
+  const mode = args.mode || 'all'
+  const f = filters(args, today)
+  const cap = LIMITS.searchCandidates
+  const out = []
+  const seen = new Set()
+  const add = (row, match, extra = {}) => { if (seen.has(row.n) || out.length >= cap) return; seen.add(row.n); out.push({ n: row.n, id: row.id, match, ...extra }) }
+  const q = args.query.trim()
+  const byId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(q) ? idx.get(`SELECT d.n AS n, d.id AS id FROM docs d WHERE d.id = ?${f.where}`, q.toLowerCase(), ...f.params) : null
+  if (byId) add(byId, 'exact', { field: 'id' })
+  const key = nameKey(q)
+  let exactCurrent = byId ? 1 : 0
+  if (key) {
+    const rows = idx.all(`SELECT d.n AS n, d.id AS id, x.field AS field, MIN(x.superseded) AS superseded FROM names x JOIN docs d ON d.n = x.n WHERE x.key = ?${f.where} GROUP BY d.n ORDER BY MIN(x.superseded), CASE x.field WHEN 'title' THEN 0 ELSE 1 END, d.id`, key, ...f.params)
+    for (const r of rows) {
+      if (!r.superseded && !seen.has(r.n)) exactCurrent++
+      add(r, r.superseded ? 'superseded' : 'exact', { field: r.field })
+    }
+  }
+  let relaxed = false
+  if (mode !== 'exact') {
+    const terms = queryTerms(q, mode)
+    if (terms.length) {
+      const how = mode === 'phrase' ? 'phrase' : mode === 'any' ? 'any' : 'all'
+      const strict = expression(terms, how)
+      let current = ranked(idx, 'fts', strict, f, cap)
+      let older = ranked(idx, 'prior', strict, f, cap)
+      if (how === 'all' && !current.length && !older.length && terms.length > 1) {
+        const loose = expression(terms, 'any')
+        current = ranked(idx, 'fts', loose, f, cap)
+        older = ranked(idx, 'prior', loose, f, cap)
+        relaxed = current.length + older.length > 0
+      }
+      for (const r of current) add(r, 'ranked')
+      for (const r of older) add(r, 'superseded')
+    }
+  }
+  return { list: out, relaxed, ambiguous: exactCurrent > 1, truncated: out.length >= cap }
+}
+
+// The body window that holds the most distinct query words.
+export function snippet(body, terms) {
+  const max = LIMITS.snippetChars
+  if (body.length <= max) return { text: body, offset: 0 }
+  const want = new Set(terms)
+  const hits = words(body).filter(t => want.has(t.w))
+  let best = { start: 0, score: 0 }
+  for (const h of hits) {
+    const start = Math.max(0, h.start - 60)
+    const score = new Set(hits.filter(o => o.start >= start && o.end <= start + max).map(o => o.w)).size
+    if (score > best.score) best = { start, score }
+  }
+  let start = best.start
+  // Start and end on word boundaries.
+  if (start > 0) { const ws = body.lastIndexOf(' ', start); start = ws >= 0 && start - ws < 30 ? ws + 1 : start }
+  let end = Math.min(body.length, start + max)
+  if (end < body.length) { const ws = body.lastIndexOf(' ', end); if (ws > start + max / 2) end = ws }
+  return { text: `${start > 0 ? '…' : ''}${body.slice(start, end)}${end < body.length ? '…' : ''}`, offset: start }
+}
+
+// The first cited passage this provider may read, or why none is shown.
+function firstPassage(ctx, rec, facts) {
+  let reason = 'source unavailable'
+  for (const [i, e] of rec.evidence.entries()) {
+    const got = checkSource(ctx, e.source_id, { fresh: true })
+    const locator = { index: i, source_id: e.source_id, start_line: e.start_line, end_line: e.end_line }
+    if (!got.ok) { reason = 'source unavailable'; continue }
+    if (got.src.exposure !== 'agent_readable') { reason = 'the cited source is local_only; its text never reaches a model'; continue }
+    if (got.src.provider !== facts.provider) { reason = 'the cited source was captured for another provider; its text is withheld'; continue }
+    if (excludedHit(ctx.db, passageKeys(got, e))) { reason = 'the cited passage repeats wording the owner excluded'; continue }
+    return { passage: { ...locator, source_title: got.src.title, complete: Boolean(got.src.complete), text: passage(got.text, e.start_line, e.end_line) } }
+  }
+  return { passage: null, passage_withheld: reason }
+}
+
+// Cursors bind the manifest generation, the query and the next position.
+function cursorFor(g, digest, offset) {
+  return Buffer.from(JSON.stringify({ g, q: digest, o: offset })).toString('base64url')
+}
+function readCursor(cursor, g, digest) {
+  let c
+  try { c = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) } catch { c = null }
+  if (!c || typeof c !== 'object' || Object.keys(c).sort().join() !== 'g,o,q' || !Number.isInteger(c.g) || !Number.isInteger(c.o) || c.o < 0 || typeof c.q !== 'string') throw new PolicyError('cursor is not one this search returned')
+  if (c.q !== digest) throw new PolicyError('cursor belongs to a different query; search again without it')
+  if (c.g !== g) throw new StoreError('the vault changed since this cursor was issued; search again without it', 'stale_cursor', { current_generation: g })
+  return c.o
+}
+
+const fit = out => Buffer.byteLength(JSON.stringify(out, null, 2)) <= LIMITS.responseBytes
+
+// knowledge_search. The index is synced to the state snapshot, candidates are
+// ranked, and each candidate is verified like a read before it is shown.
+export function search(ctx, idx, { args, facts, now, linkStatus }) {
+  return withIndex(ctx, idx, () => {
+    const s = sync(ctx, idx)
+    const g = generation(ctx.db)
+    const today = now.toISOString().slice(0, 10)
+    const digest = digestOf({ query: args.query, mode: args.mode || 'all', kind: args.kind || null, entity_id: args.entity_id || null, memory_id: args.memory_id || null, include_expired: Boolean(args.include_expired) }).slice(0, 32)
+    const offset = args.cursor ? readCursor(args.cursor, g, digest) : 0
+    const limit = args.limit || LIMITS.searchDefault
+    const c = candidates(idx, args, today)
+    const terms = (args.mode || 'all') === 'exact' ? [] : queryTerms(args.query, args.mode || 'all')
+    const out = {
+      generation: g, mode: args.mode || 'all', relaxed: c.relaxed, ...(c.ambiguous ? { ambiguous: true } : {}),
+      total: c.list.length, ...(c.truncated ? { truncated: true } : {}), withheld: 0, results: [], next_cursor: null,
+      index: { synced: s.synced, ...(s.errors.length ? { unindexed: s.errors.length } : {}) },
+      authority: AUTHORITY,
+    }
+    let pos = offset
+    let scanned = 0
+    while (pos < c.list.length && out.results.length < limit && scanned < LIMITS.searchCandidates) {
+      const cand = c.list[pos]
+      pos++
+      scanned++
+      const row = ctx.db.get('SELECT * FROM records WHERE id = ?', cand.id)
+      if (!row || row.status !== 'active') { out.withheld++; continue }
+      let rec
+      try { rec = toRecord(ctx.db, row) } catch { out.withheld++; continue }
+      const check = verified(ctx, rec, linkStatus, { fresh: true })
+      if (!check.ok) { out.withheld++; continue }
+      const body = bodyOf(check.text)
+      const snip = snippet(body, terms)
+      const hit = {
+        id: rec.id, kind: rec.kind, title: rec.title, ...(rec.claim_kind ? { claim_kind: rec.claim_kind } : {}),
+        revision: rec.revision, hash: rec.hash, updated_at: rec.updated_at,
+        ...(rec.aliases?.length ? { aliases: rec.aliases } : {}),
+        ...(rec.event_date ? { event_date: rec.event_date } : {}), ...(rec.valid_until ? { valid_until: rec.valid_until } : {}),
+        ...(rec.valid_until && rec.valid_until < today ? { expired: true } : {}), ...(rec.corrected ? { corrected: true } : {}),
+        match: cand.match, ...(cand.field ? { field: cand.field } : {}),
+        ...(cand.match === 'superseded' ? { note: 'Matched earlier wording of this record; this is its current revision.' } : {}),
+        snippet: snip.text, snippet_offset: snip.offset, total_chars: body.length,
+        evidence: rec.evidence, ...firstPassage(ctx, rec, facts),
+        ...(check.warnings.length ? { warnings: check.warnings } : {}),
+      }
+      out.results.push(hit)
+      if (!fit(out)) {
+        out.results.pop()
+        if (!out.results.length) throw new StoreError(`search result ${cand.id} does not fit in one response; read it with knowledge_read`, 'too_large')
+        pos--
+        break
+      }
+    }
+    if (pos < c.list.length) out.next_cursor = cursorFor(g, digest, pos)
+    return out
+  })
+}

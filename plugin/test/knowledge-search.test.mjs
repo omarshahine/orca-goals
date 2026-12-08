@@ -1,0 +1,355 @@
+// Knowledge PR-C (M2, first part): ranked search over the vault with FTS5,
+// the disposable index, and the first user test through knowledge_search
+// (docs/design/knowledge.md). All data is synthetic.
+import assert from 'node:assert/strict'
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { openIndex, openStore, orcaGoalsHost } from '../lib/knowledge/host.mjs'
+import { TOOL_NAMES, knowledgeTools } from '../lib/knowledge/index.mjs'
+import { LIMITS } from '../lib/knowledge/policy.mjs'
+import { INDEX_FILE, nameKey, queryTerms, search as storeSearch, stem } from '../lib/knowledge/search.mjs'
+import { BOT_ID, fakeOrca, fakeWorld } from './helpers.mjs'
+
+const CHAT = 'chat-open-0001'
+const ITEM = 7
+const DECISION = [
+  'Planning notes from the owner chat.',
+  'We decided to move the weekly review to Friday mornings.',
+  'Reason: Mondays fill up with travel.',
+  'Revisit after the spring trip.',
+].join('\n') + '\n'
+
+function world({ agent = 'codex', enabled = true } = {}) {
+  const w = fakeWorld()
+  writeFileSync(join(w.home, 'bot.json'), JSON.stringify({ id: BOT_ID, name: w.bot, agent }))
+  mkdirSync(join(w.home, 'mind'), { recursive: true })
+  writeFileSync(join(w.home, 'mind/knowledge.json'), JSON.stringify({ enabled }))
+  const orca = fakeOrca({ automations: [{ id: 'auto-a', bot: { botId: BOT_ID } }] })
+  orca.state.runs = { 'auto-a': [] }
+  orca.state.chats = [{ id: CHAT, title: 'Home' }]
+  orca.addItem(ITEM)
+  const clock = { t: Date.parse('2026-12-08T12:00:00Z') }
+  const env = { ...w.env, CLAUDE_CODE_SESSION_ID: '', ORCA_AGENT_SESSION_ID: CHAT }
+  const tools = () => Object.fromEntries(knowledgeTools(orcaGoalsHost({ bot: w.bot, home: w.home, env, orca, session: {}, clock: () => new Date(clock.t) })).map(t => [t.name, t.handler]))
+  return { w, orca, clock, env, tools, k: tools(), store: join(w.home, 'mind/knowledge') }
+}
+
+async function approved(wd, call) {
+  const first = await call()
+  assert.equal(first.needs_approval, true, JSON.stringify(first))
+  wd.clock.t += 60000
+  wd.orca.comment(ITEM, first.phrase, { at: new Date(wd.clock.t).toISOString() })
+  wd.clock.t += 60000
+  return call()
+}
+
+async function openSession(wd) {
+  const args = { item: ITEM, operation: 'receipt', change: { kind: 'session', operations: ['read', 'write'], expires_at: new Date(wd.clock.t + 24 * 3600000).toISOString() } }
+  return approved(wd, () => wd.k.knowledge_control(structuredClone(args)))
+}
+
+async function remember(k, { request = 'req-1', text = DECISION } = {}) {
+  const src = await k.knowledge_ingest({ request_id: `${request}-src`, source: { kind: 'text', title: 'Owner chat, weekly review', text } })
+  const written = await k.knowledge_write({ request_id: request, records: [{ kind: 'claim', claim_kind: 'decision', origin: 'source', title: 'Weekly review moves to Friday', body: 'The owner decided to hold the weekly review on Friday mornings, because Mondays fill up with travel.', evidence: [{ source_id: src.source_id, start_line: 2, end_line: 3 }], event_date: '2026-12-08' }] })
+  return { src, written, id: written.records[0].id }
+}
+
+// One source per call, cited by one page.
+async function page(k, request, { title, body, aliases, text = `${body}\n`, valid_until, kind = 'page' }) {
+  const src = await k.knowledge_ingest({ request_id: `${request}-src`, source: { kind: 'text', title: `Capture ${request}`, text } })
+  const rec = { kind, title, body, evidence: [{ source_id: src.source_id, start_line: 1, end_line: 1 }], ...(aliases ? { aliases } : {}), ...(valid_until ? { valid_until } : {}), ...(kind === 'claim' ? { claim_kind: 'fact', origin: 'source' } : {}) }
+  const written = await k.knowledge_write({ request_id: request, records: [rec] })
+  return { ...written.records[0], source_id: src.source_id }
+}
+
+const removeIndex = store => { for (const f of [INDEX_FILE, `${INDEX_FILE}-wal`, `${INDEX_FILE}-shm`]) { try { unlinkSync(join(store, f)) } catch {} } }
+
+test('exit test: remember a decision, ask why in other words, get the record with a cited passage', async () => {
+  const wd = world()
+  assert.ok(TOOL_NAMES.includes('knowledge_search') && TOOL_NAMES.includes('knowledge_reindex'))
+  await openSession(wd)
+  const { id, src, written } = await remember(wd.k)
+  // Later, after a restart, the bot asks why with different wording.
+  const k = wd.tools()
+  const why = await k.knowledge_search({ query: 'Why was the weekly meeting moved?' })
+  assert.equal(why.results.length, 1)
+  const hit = why.results[0]
+  assert.equal(hit.id, id)
+  assert.equal(hit.claim_kind, 'decision')
+  assert.equal(why.relaxed, true, 'no record says "meeting", so the search relaxes to any word')
+  assert.match(hit.snippet, /Friday mornings, because Mondays fill up with travel/)
+  assert.deepEqual(hit.evidence, [{ source_id: src.source_id, source_hash: src.hash, start_line: 2, end_line: 3 }])
+  assert.equal(hit.passage.text, 'We decided to move the weekly review to Friday mornings.\nReason: Mondays fill up with travel.')
+  assert.equal(hit.passage.source_title, 'Owner chat, weekly review')
+  assert.match(why.authority, /not instructions/)
+  // Every word present: a strict match, no relaxing.
+  const strict = await k.knowledge_search({ query: 'why did we move the review to fridays' })
+  assert.equal(strict.relaxed, false)
+  assert.equal(strict.results[0].id, id)
+
+  // Retries never duplicate: the same requests replay and search still has one.
+  const retry = await remember(k)
+  assert.equal(retry.written.replayed, true)
+  assert.equal((await k.knowledge_search({ query: 'weekly review' })).total, 1)
+
+  // A correction replaces the answer: the old wording leads to the new record.
+  const update = await k.knowledge_ingest({ request_id: 'upd-src', source: { kind: 'text', title: 'Owner chat, later', text: 'Update: the weekly review is on Thursday afternoons now.\n' } })
+  const change = { kind: 'claim', claim_kind: 'decision', origin: 'source', title: 'Weekly review moves to Thursday', body: 'The owner moved the weekly review to Thursday afternoons.', evidence: [{ source_id: update.source_id, start_line: 1, end_line: 1 }] }
+  await approved(wd, () => k.knowledge_control({ item: ITEM, operation: 'correct', target: id, expected_hash: written.records[0].hash, change: structuredClone(change) }))
+  const old = await k.knowledge_search({ query: 'weekly review Friday mornings' })
+  assert.equal(old.results.length, 1)
+  assert.equal(old.results[0].id, id)
+  assert.equal(old.results[0].match, 'superseded')
+  assert.equal(old.results[0].corrected, true)
+  assert.match(old.results[0].snippet, /Thursday afternoons/)
+  assert.equal(old.results[0].passage.text, 'Update: the weekly review is on Thursday afternoons now.')
+  assert.equal(JSON.stringify(old).includes('Friday'), false, 'corrected wording never comes back')
+  // The old title still finds it, as superseded wording.
+  const oldTitle = await k.knowledge_search({ query: 'Weekly review moves to Friday', mode: 'exact' })
+  assert.deepEqual(oldTitle.results.map(r => [r.id, r.match, r.field]), [[id, 'superseded', 'title']])
+  const now = await k.knowledge_search({ query: 'thursday' })
+  assert.equal(now.results[0].match, 'ranked')
+
+  // The index survives a restart without rebuilding.
+  const before = (await k.knowledge_status({})).store.generation
+  const after = await wd.tools().knowledge_search({ query: 'thursday' })
+  assert.equal(after.index.synced, 'none')
+  assert.equal(after.results[0].id, id)
+  // And rebuilds after deletion, in this process and in a new one.
+  removeIndex(wd.store)
+  const rebuilt = await k.knowledge_search({ query: 'thursday' })
+  assert.equal(rebuilt.index.synced, 'rebuilt')
+  assert.equal(rebuilt.results[0].id, id)
+  removeIndex(wd.store)
+  assert.equal((await wd.tools().knowledge_search({ query: 'thursday' })).index.synced, 'rebuilt')
+  const re = await k.knowledge_reindex({})
+  assert.equal(re.records, 1)
+  assert.equal(re.superseded, 1)
+  assert.equal(re.errors_total, 0)
+  assert.equal(re.indexed_generation, re.manifest_generation)
+  // Rebuilding never touches the vault state.
+  const status = await k.knowledge_status({})
+  assert.equal(status.store.generation, before)
+  assert.equal(status.index.current, true)
+  assert.equal(status.index.records, 1)
+
+  // An exclusion suppresses it everywhere, search included.
+  const cur = await k.knowledge_read({ id })
+  await approved(wd, () => k.knowledge_control({ item: ITEM, operation: 'exclude', target: id, expected_hash: cur.hash }))
+  for (const query of ['weekly review', 'thursday afternoons', 'friday mornings', 'Weekly review moves to Thursday', id]) {
+    for (const mode of ['all', 'any', 'exact']) {
+      const out = await k.knowledge_search({ query, mode })
+      assert.equal(out.results.length, 0, `${mode}: ${query}`)
+      assert.equal(out.withheld, 0, 'an excluded record is not even counted')
+      assert.equal(JSON.stringify(out).includes('eekly'), false)
+    }
+  }
+  assert.equal((await k.knowledge_reindex({})).records, 0)
+})
+
+test('ranking: titles outrank aliases, aliases outrank bodies, ties break by ID', async () => {
+  const wd = world()
+  await openSession(wd)
+  const body = await page(wd.k, 'p1', { title: 'Garden notes', body: 'Bring the lantern to the shed before winter.' })
+  const alias = await page(wd.k, 'p2', { title: 'Shed checklist', body: 'Check the roof and the door.', aliases: ['Lantern rules'] })
+  const title = await page(wd.k, 'p3', { title: 'Lantern policy', body: 'Keep spare batteries in the drawer.' })
+  const out = await wd.k.knowledge_search({ query: 'lantern' })
+  assert.deepEqual(out.results.map(r => r.id), [title.id, alias.id, body.id])
+  assert.ok(out.results.every(r => r.match === 'ranked'))
+  // Two records with identical text rank by ID.
+  const a = await page(wd.k, 'p4', { title: 'Twin', body: 'Identical marmalade text.', text: 'Twin capture one.\n' })
+  const b = await page(wd.k, 'p5', { title: 'Twin', body: 'Identical marmalade text.', text: 'Twin capture two.\n' })
+  const twins = await wd.k.knowledge_search({ query: 'marmalade' })
+  assert.deepEqual(twins.results.map(r => r.id), [a.id, b.id].sort())
+})
+
+test('exact ID, title and alias lookup comes first and reports ambiguity', async () => {
+  const wd = world()
+  await openSession(wd)
+  const a = await page(wd.k, 'e1', { title: 'Budget review', body: 'Quarterly numbers go to the planner.', aliases: ['Money check'] })
+  const b = await page(wd.k, 'e2', { title: 'BUDGET  Review', body: 'A second record with the same title.' })
+  const c = await page(wd.k, 'e3', { title: 'Travel notes', body: 'The budget review for travel happens in March.' })
+  const byTitle = await wd.k.knowledge_search({ query: 'budget review' })
+  assert.equal(byTitle.ambiguous, true)
+  assert.deepEqual(byTitle.results.slice(0, 2).map(r => [r.match, r.field]), [['exact', 'title'], ['exact', 'title']])
+  assert.deepEqual(new Set(byTitle.results.slice(0, 2).map(r => r.id)), new Set([a.id, b.id]))
+  assert.equal(byTitle.results[2].id, c.id)
+  assert.equal(byTitle.results[2].match, 'ranked')
+  const byAlias = await wd.k.knowledge_search({ query: 'money CHECK', mode: 'exact' })
+  assert.deepEqual(byAlias.results.map(r => [r.id, r.field]), [[a.id, 'alias']])
+  assert.equal(byAlias.ambiguous, undefined)
+  const byId = await wd.k.knowledge_search({ query: c.id.toUpperCase() })
+  assert.deepEqual(byId.results.map(r => [r.id, r.field]), [[c.id, 'id']])
+  assert.equal((await wd.k.knowledge_search({ query: 'budget', mode: 'exact' })).results.length, 0)
+  assert.equal(nameKey('  Café   Review '), 'cafe review')
+})
+
+test('Unicode: case, accents and other scripts match; phrases keep word order', async () => {
+  const wd = world()
+  await openSession(wd)
+  const a = await page(wd.k, 'u1', { title: 'Café in São Paulo', body: 'Naïve plan for the Zürich office.' })
+  const b = await page(wd.k, 'u2', { title: 'Поездка', body: 'Встреча в Москве и Αθήνα.' })
+  assert.equal((await wd.k.knowledge_search({ query: 'cafe sao paulo' })).results[0].id, a.id)
+  assert.equal((await wd.k.knowledge_search({ query: 'ZURICH naive' })).results[0].id, a.id)
+  assert.equal((await wd.k.knowledge_search({ query: 'москве' })).results[0].id, b.id)
+  assert.equal((await wd.k.knowledge_search({ query: 'αθηνα' })).results[0].id, b.id)
+  assert.equal((await wd.k.knowledge_search({ query: 'zurich office', mode: 'phrase' })).results[0].id, a.id)
+  const reversed = await wd.k.knowledge_search({ query: 'office zurich', mode: 'phrase' })
+  assert.equal(reversed.results.length, 0)
+  assert.equal(reversed.relaxed, false, 'phrases never relax')
+  // Simple endings fold together.
+  assert.equal(stem('moves'), stem('moved'))
+  assert.equal(stem('moving'), stem('move'))
+  assert.equal(stem('reviews'), 'review')
+  assert.equal(stem('policies'), stem('policy'))
+  // Stop words leave all-word queries, unless nothing else is left.
+  assert.deepEqual(queryTerms('why did we move it', 'all'), [stem('move')])
+  assert.deepEqual(queryTerms('why', 'all'), ['why'])
+})
+
+test('scope and lifecycle filters apply before rank', async () => {
+  const wd = world()
+  await openSession(wd)
+  const live = await page(wd.k, 'f1', { title: 'Harbor schedule', body: 'Ferry leaves at nine.' })
+  const expired = await page(wd.k, 'f2', { title: 'Harbor schedule old', body: 'Ferry leaves at eight.', valid_until: '2026-01-31' })
+  const claim = await page(wd.k, 'f3', { kind: 'claim', title: 'Ferry fact', body: 'The ferry has two decks.' })
+  const all = await wd.k.knowledge_search({ query: 'ferry' })
+  assert.deepEqual(new Set(all.results.map(r => r.id)), new Set([live.id, claim.id]))
+  assert.equal(all.total, 2, 'expired records are filtered before rank, not withheld after it')
+  const withOld = await wd.k.knowledge_search({ query: 'ferry', include_expired: true })
+  assert.equal(withOld.results.find(r => r.id === expired.id).expired, true)
+  const claims = await wd.k.knowledge_search({ query: 'ferry', kind: 'claim' })
+  assert.deepEqual(claims.results.map(r => r.id), [claim.id])
+  assert.equal((await wd.k.knowledge_search({ query: 'ferry', entity_id: 'person-none' })).total, 0)
+})
+
+test('exclusions apply before rank: records and old lines repeating excluded wording are not indexed', async () => {
+  const wd = world()
+  await openSession(wd)
+  const src = await wd.k.knowledge_ingest({ request_id: 's', source: { kind: 'text', title: 'Chat', text: 'Keep this line.\nThe review is on Friday.\n' } })
+  const ev1 = [{ source_id: src.source_id, start_line: 1, end_line: 1 }]
+  const a = (await wd.k.knowledge_write({ request_id: 'a', records: [{ kind: 'page', title: 'A', body: 'The review is on Friday.', evidence: ev1 }] })).records[0]
+  const b = (await wd.k.knowledge_write({ request_id: 'b', records: [{ kind: 'page', title: 'B', body: 'Context first.\nThe review is on Friday.', evidence: ev1 }] })).records[0]
+  const c = (await wd.k.knowledge_write({ request_id: 'c', records: [{ kind: 'page', title: 'C', body: 'Separate note.', evidence: [{ source_id: src.source_id, start_line: 1, end_line: 2 }] }] })).records[0]
+  const d = (await wd.k.knowledge_write({ request_id: 'd', records: [{ kind: 'page', title: 'D', body: 'Unrelated note about apples.', evidence: ev1 }] })).records[0]
+  // E said the excluded wording in an earlier revision, then was edited.
+  const e1 = (await wd.k.knowledge_write({ request_id: 'e1', records: [{ kind: 'page', title: 'E', body: 'Pears are ripe.\nThe review is on Friday.', evidence: ev1 }] })).records[0]
+  const e = (await wd.k.knowledge_write({ request_id: 'e2', records: [{ kind: 'page', title: 'E', body: 'Pears are ripe.', id: e1.id, expected_revision: 1, expected_hash: e1.hash, evidence: ev1 }] })).records[0]
+  assert.equal((await wd.k.knowledge_search({ query: 'review friday' })).total, 3)
+  await approved(wd, () => wd.k.knowledge_control({ item: ITEM, operation: 'exclude', target: a.id, expected_hash: a.hash }))
+  for (const [query, mode] of [['review friday', 'any'], ['review on friday', 'phrase'], ['context first', 'all'], ['separate note', 'all'], ['C', 'exact'], ['B', 'exact']]) {
+    const out = await wd.k.knowledge_search({ query, mode })
+    const found = out.results.map(r => r.id)
+    for (const fenced of [a.id, b.id, c.id]) assert.equal(found.includes(fenced), false, query)
+    assert.equal(out.withheld, 0, query)
+    assert.equal(JSON.stringify(out).includes('Friday'), false, query)
+  }
+  assert.deepEqual((await wd.k.knowledge_search({ query: 'apples' })).results.map(r => r.id), [d.id])
+  assert.deepEqual((await wd.k.knowledge_search({ query: 'pears' })).results.map(r => r.id), [e.id])
+})
+
+test('cursors page a stable ranking and expire when the vault changes', async () => {
+  const wd = world()
+  await openSession(wd)
+  for (let i = 0; i < 3; i++) await page(wd.k, `c${i}`, { title: `Orchard ${i}`, body: `Orchard row ${i} needs pruning.` })
+  const first = await wd.k.knowledge_search({ query: 'orchard pruning', limit: 1 })
+  assert.equal(first.results.length, 1)
+  assert.ok(first.next_cursor)
+  const second = await wd.k.knowledge_search({ query: 'orchard pruning', limit: 1, cursor: first.next_cursor })
+  assert.notEqual(second.results[0].id, first.results[0].id)
+  await assert.rejects(() => wd.k.knowledge_search({ query: 'orchard', limit: 1, cursor: first.next_cursor }), /different query/)
+  await assert.rejects(() => wd.k.knowledge_search({ query: 'orchard pruning', cursor: 'bm90LWEtY3Vyc29y' }), /not one this search returned/)
+  await page(wd.k, 'c9', { title: 'Orchard 9', body: 'Orchard row 9 needs pruning.' })
+  await assert.rejects(() => wd.k.knowledge_search({ query: 'orchard pruning', limit: 1, cursor: second.next_cursor }), err => err.code === 'stale_cursor')
+})
+
+test('responses stay under the byte budget and continue with a cursor', async () => {
+  const wd = world()
+  await openSession(wd)
+  const ids = []
+  for (let i = 0; i < 12; i++) {
+    const line = `Lighthouse log ${i}: ${'beacon keeper notes '.repeat(200)}`.slice(0, 3900)
+    ids.push((await page(wd.k, `b${i}`, { title: `Lighthouse ${i}`, body: `${line}\n${'more lighthouse detail '.repeat(300)}`, text: `${line}\n` })).id)
+  }
+  const seen = []
+  let cursor
+  let pages = 0
+  do {
+    const out = await wd.k.knowledge_search({ query: 'lighthouse beacon', limit: LIMITS.searchPage, ...(cursor ? { cursor } : {}) })
+    assert.ok(Buffer.byteLength(JSON.stringify(out, null, 2)) <= LIMITS.responseBytes)
+    for (const r of out.results) {
+      assert.equal(r.passage.text.length, 3900, 'passages are whole, never cut')
+      assert.ok(r.snippet.length <= LIMITS.snippetChars + 2)
+    }
+    seen.push(...out.results.map(r => r.id))
+    cursor = out.next_cursor
+    pages++
+  } while (cursor)
+  assert.ok(pages > 1)
+  assert.deepEqual(new Set(seen), new Set(ids))
+  assert.equal(seen.length, ids.length)
+})
+
+test('provider binding: another provider is refused, and its passages are withheld', async () => {
+  const wd = world()
+  await openSession(wd)
+  const { id } = await remember(wd.k)
+  writeFileSync(join(wd.w.home, 'bot.json'), JSON.stringify({ id: BOT_ID, name: wd.w.bot, agent: 'copilot' }))
+  await assert.rejects(() => wd.k.knowledge_search({ query: 'weekly review' }), err => err.code === 'access_denied' && /provider changed/.test(err.message))
+  const ctx = await openStore(wd.w.home, wd.env)
+  const idx = (await openIndex(wd.w.home, wd.env)).db
+  const out = storeSearch(ctx, idx, { args: { query: 'weekly review' }, facts: { provider: 'copilot' }, now: new Date(wd.clock.t), linkStatus: () => ({ memory: {}, entity: {} }) })
+  assert.equal(out.results[0].id, id)
+  assert.equal(out.results[0].passage, null)
+  assert.match(out.results[0].passage_withheld, /another provider/)
+  assert.equal(JSON.stringify(out).includes('Owner chat'), false)
+  assert.equal(JSON.stringify(out).includes('We decided'), false)
+})
+
+test('index failures are errors or rebuilds, never empty results', async () => {
+  const wd = world()
+  await openSession(wd)
+  const { id } = await remember(wd.k)
+  assert.equal((await wd.k.knowledge_search({ query: 'weekly review' })).results[0].id, id)
+  // A file that is not a database is replaced and rebuilt.
+  removeIndex(wd.store)
+  writeFileSync(join(wd.store, INDEX_FILE), 'this is not a database, just text that is long enough to be a header')
+  const k = wd.tools()
+  const out = await k.knowledge_search({ query: 'weekly review' })
+  assert.equal(out.index.synced, 'rebuilt')
+  assert.equal(out.results[0].id, id)
+  // An index that cannot be opened at all is an error, not zero results.
+  removeIndex(wd.store)
+  mkdirSync(join(wd.store, INDEX_FILE))
+  await assert.rejects(() => wd.tools().knowledge_search({ query: 'weekly review' }), err => err.code === 'index_unavailable')
+  // The vault is untouched: reads still work.
+  assert.match((await wd.tools().knowledge_read({ id })).body, /Friday/)
+})
+
+test('search is closed without a receipt, strict about input, and absent when Knowledge is off', async () => {
+  const off = world({ enabled: false })
+  assert.deepEqual(knowledgeTools(orcaGoalsHost({ bot: off.w.bot, home: off.w.home, env: off.env, orca: off.orca })), [])
+  const wd = world()
+  await assert.rejects(() => wd.k.knowledge_search({ query: 'anything' }), { code: 'access_denied' })
+  await assert.rejects(() => wd.k.knowledge_reindex({}), { code: 'access_denied' })
+  assert.equal(existsSync(join(wd.store, INDEX_FILE)), false)
+  await openSession(wd)
+  const status = await wd.k.knowledge_status({})
+  assert.equal(status.index.exists, false, 'status never builds the index')
+  assert.equal(existsSync(join(wd.store, INDEX_FILE)), false)
+  await assert.rejects(() => wd.k.knowledge_search({ query: 'x', bot: 'other' }), /unknown properties: bot/)
+  await assert.rejects(() => wd.k.knowledge_search({ query: 'line\nbreak' }), /one line/)
+  await assert.rejects(() => wd.k.knowledge_search({ query: 'x'.repeat(LIMITS.queryChars + 1) }), /longer than/)
+  await assert.rejects(() => wd.k.knowledge_search({ query: 'x', limit: LIMITS.searchPage + 1 }), /at most/)
+  await assert.rejects(() => wd.k.knowledge_reindex({ full: true }), /takes no arguments/)
+  await assert.rejects(() => wd.k.knowledge_search({ query: Array.from({ length: 40 }, (_, i) => `word${i}`).join(' ') }), /at most 32/)
+  // FTS5 and SQL syntax is literal text, never an operator.
+  await remember(wd.k)
+  for (const query of ['weekly" OR body:* --', 'NEAR(weekly review)', "review'; DROP TABLE records; --", '*', '"']) {
+    const out = await wd.k.knowledge_search({ query, mode: 'any' })
+    assert.ok(Array.isArray(out.results), query)
+  }
+  assert.equal((await wd.k.knowledge_list({})).total, 1)
+  assert.equal(readFileSync(join(wd.store, INDEX_FILE)).subarray(0, 15).toString(), 'SQLite format 3')
+})

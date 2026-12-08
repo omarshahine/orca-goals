@@ -14,7 +14,7 @@ From the repository root, run `node scripts/run-tests.mjs`, `orca plugin test pl
 
 ## Knowledge module
 
-`lib/knowledge/` is self-contained so it can become its own plugin later. `policy.mjs` holds limits and strict schemas. `authority.mjs` decides who may read or write content. `store.mjs` is the local vault (sources, content-addressed record revisions, retry and owner receipts, correction and exclusion fences) over `state.sqlite`, and `sqlite.mjs` is the adapter that loads Node's built-in `node:sqlite` lazily for Knowledge-enabled bots (Node 22.13+). `index.mjs` registers tools only for bots with the Knowledge flag. `host.mjs` is the only file that imports the rest of the plugin, and `lib/tools/knowledge.mjs` joins it to `allTools`. See the [Knowledge design](../docs/design/knowledge.md#m0-result-pr-a-2026-12-08).
+`lib/knowledge/` is self-contained so it can become its own plugin later. `policy.mjs` holds limits and strict schemas. `authority.mjs` decides who may read or write content. `store.mjs` is the local vault (sources, content-addressed record revisions, retry and owner receipts, correction and exclusion fences) over `state.sqlite`, `search.mjs` is ranked search over a disposable FTS5 index (`index.sqlite`) rebuilt from the vault, and `sqlite.mjs` is the adapter that loads Node's built-in `node:sqlite` lazily for Knowledge-enabled bots (Node 22.13+). `index.mjs` registers tools only for bots with the Knowledge flag. `host.mjs` is the only file that imports the rest of the plugin, and `lib/tools/knowledge.mjs` joins it to `allTools`. See the [Knowledge design](../docs/design/knowledge.md#m0-result-pr-a-2026-12-08).
 
 ## Digest privacy and storage
 
