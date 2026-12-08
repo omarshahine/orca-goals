@@ -98,6 +98,36 @@ Estimates are engineer-days for one developer, with focused tests and documentat
 
 Total: **17-24 engineer-days**, with M0 as a stop/go decision.
 
+### M0 result (PR-A, 2026-12-08)
+
+PR-A adds `plugin/lib/knowledge/`, the per-bot `knowledgeBots` setting, and only `knowledge_status`. Reconcile records the flag in `mind/knowledge.json`, a small file read once at launch without loading the versioned bot state. An unread settings file keeps the recorded flag. Off means no Knowledge tools, files, SQLite, or jobs. `host.mjs` is the only module file that imports orca-goals code; `policy.mjs`, `authority.mjs`, and `index.mjs` take an injected host adapter. Tests: [`plugin/test/knowledge.test.mjs`](../../plugin/test/knowledge.test.mjs).
+
+What the MCP server can prove at launch, with tests:
+
+| Binding | Source | Result |
+| --- | --- | --- |
+| Bot | `--bot` launch argument, confirmed against that home's `bot.json` name and ID | Proven. Tools accept no bot, store, or path. A cross-bot request or a mismatched `bot.json` is refused. |
+| Provider | `bot.json` agent | Proven as an agent family (claude, codex, copilot). A missing or malformed agent is unknown and refuses content. Not the model: Orca does not expose a session's model to the MCP server. A receipt for another provider is refused. |
+| Session | `ORCA_AGENT_SESSION_ID` against this bot's open Orca chats; for Claude bots also the `CLAUDE_CODE_SESSION_ID` transcript | Proven. The bound ID is always the verified Orca chat ID, from a valid chat list where the chat is open, or a recognized orca-goals run. A Claude transcript is an extra check (it must exist and not be a background run), never the identity, because Orca does not map transcripts to chats. Another bot's session, a closed chat, a missing ID, a malformed chat list, or a CLI error leaves it unbound, so content is refused even with a matching run receipt. |
+| Run | `ORCA_AGENT_SESSION_ID` matched against the complete, paged run history of every automation this bot owns | Proven. This catches runs that are not orca-goals jobs, including event-woken runs. `bound` needs a valid run row with this session. `none` needs a valid automation list and every history read to its last page. A row without a session field, a malformed list or page, an error, a repeated cursor, more than 64 automations, or the 20-second scan deadline is `unknown`, and `unknown` refuses content. |
+| Owner approval | Owner-authored Orca item answers bound to a bot-authored ask (`lib/approval.mjs` `gate`) | Already proven for goals and memory. M0 adds the receipt shape it will issue: bot ID, session or run ID, provider, operations, item, event, and expiry. Each field is checked and extra fields are refused. |
+
+What Orca does not provide yet:
+
+- **Trusted audience.** `orca bot chats --json` gives each chat's ID, title, home flag, closed flag, and activity. It gives no participants, channel, or private/group marker. The server therefore cannot tell a private owner chat from a shared conversation. `audience.verified` is always false, and status says so.
+- **Run origin in the session list.** A chat is identified as a run only by matching run history (above) or by the `orca-goals:` title prefix. A run that has dropped out of Orca's retained history would look like a chat.
+- **Session model.** Provider pinning is per agent family until Orca reports the model.
+- **Filesystem isolation.** A bot with unrestricted file access can read or edit its own home, including the flag in `mind/knowledge.json`. These checks gate the MCP tools, not the disk.
+
+Host responses pass through `validate.mjs`: one validator each for run pages, automation lists, chat lists and settings replies. Each validator returns a fully valid typed value or invalid, and invalid is unknown. Policy in `authority.mjs`, fail closed: status (metadata only) needs a bound launch bot, and a denied status call returns only the refusal, with no store, session or run metadata. Content operations also need a known session. Group audiences are refused even with a receipt, and so are automation runs without a run receipt and unknown run state. A plain owner chat needs either a host-verified private audience (not available) or an unexpired owner receipt. That receipt must match this bot, session (or run), provider, and operation.
+
+**Recommendation: go for PR-B, with conditions.** Node support is unchanged: the module uses only Node built-ins and loads no SQLite. The authority model holds without a trusted audience if PR-B:
+
+1. Issues per-session (or per-run) owner receipts through `knowledge_control` and the existing item-ask gate, stored with the Knowledge state and never accepted from tool arguments.
+2. Gates every content read and write on `decide()`, with no content for unknown callers, background runs without run receipts, or unknown run state.
+3. Asks Orca for a trusted conversation audience (participants or a private flag on chats and runs) and the session model. Until then, receipts are the only content path. Automatic recall stays out of scope.
+
+
 ### Campaign
 
 Copilot CLI workers implement these PRs in order. Each PR covers one review session and preserves prior interfaces. Exit tests use synthetic sources, then one enabled pilot bot. The campaign retains M0-M3.

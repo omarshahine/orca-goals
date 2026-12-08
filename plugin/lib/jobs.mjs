@@ -15,7 +15,7 @@ export const JOB_DEFAULTS = Object.fromEntries(Object.entries(JOB_SETTINGS).map(
   return [key, { model: reading ? 'claude-sonnet-5-5' : 'claude-opus-5-5', effort: reading ? 'medium' : 'high' }]
 }))
 export const DEFAULTS = {
-  model: '', effort: '', agentModels: '', nodePath: '', dreamTime: '04:00', studyTime: '04:30', skillReviewDay: 'DAILY', skillReviewTime: '05:00',
+  model: '', effort: '', agentModels: '', nodePath: '', dreamTime: '04:00', studyTime: '04:30', skillReviewDay: 'DAILY', skillReviewTime: '05:00', knowledgeBots: '',
   ...Object.fromEntries(Object.keys(JOB_DEFAULTS).flatMap(key => [[`${key}Model`, 'default'], [`${key}Effort`, 'default']])),
 }
 export const LAUNCH_SETTING_KEYS = ['model', 'effort', 'agentModels', 'nodePath', ...Object.values(JOB_SETTINGS).flatMap(key => [`${key}Model`, `${key}Effort`])]

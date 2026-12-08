@@ -19,6 +19,7 @@ import { proposalTools } from './proposals.mjs'
 import { studyTools } from './study.mjs'
 import { setupTools } from './setup.mjs'
 import { inboxTools } from './inbox.mjs'
+import { knowledgeTools } from './knowledge.mjs'
 
 export function allTools(opts) {
   const session = opts.session || {}
@@ -31,7 +32,7 @@ export function allTools(opts) {
     return `${tool.name}:${missing ? 'validation' : createHash('sha256').update(JSON.stringify(canonical(args ?? {}))).digest('hex')}`
   }
   const o = { ...opts, session }
-  return [...runContextTools(o), ...sourceSignalTools(o), ...ideaTools(o), ...researchTools(o), ...relationshipTools(o), ...memoryTools(o), ...dreamTools(o), ...goalTools(o), ...studyTools(o), ...proposalTools(o), ...inboxTools(o), ...setupTools(o), ...coverageTools(o), ...actionTools(o), ...reflectionTools(o)].map(tool => ({
+  return [...runContextTools(o), ...sourceSignalTools(o), ...ideaTools(o), ...researchTools(o), ...relationshipTools(o), ...memoryTools(o), ...dreamTools(o), ...goalTools(o), ...studyTools(o), ...proposalTools(o), ...inboxTools(o), ...setupTools(o), ...coverageTools(o), ...actionTools(o), ...reflectionTools(o), ...knowledgeTools(o)].map(tool => ({
     ...tool,
     handler(args) {
       const failed = err => {

@@ -354,6 +354,14 @@
         "type": "string",
         "default": "05:00",
         "maxLength": 5
+      },
+      {
+        "key": "knowledgeBots",
+        "title": "Knowledge bots (preview)",
+        "description": "Comma-separated bot names that get Knowledge, a local evidence vault. Empty keeps it off for every bot. This preview adds only knowledge_status; run Enroll or reconcile bots after a change, and new bot sessions pick it up.",
+        "type": "string",
+        "default": "",
+        "maxLength": 400
       }
     ],
     "panels": [
