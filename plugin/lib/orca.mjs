@@ -19,6 +19,9 @@ export function findOrca(env = process.env, { platform = HOST.platform, exists =
   return 'orca'
 }
 
+// automationRuns returns only the newest page of this many runs.
+export const HISTORY_LIMIT = 20
+
 export class OrcaError extends Error {
   constructor(code, message, data) {
     super(`${code}: ${message}`)
@@ -61,9 +64,12 @@ export function createOrca(runner = execRunner()) {
 
   async function readHistory(id) {
     try {
-      const r = await call(['automations', 'runs', '--id', id, '--limit', '20'])
+      const r = await call(['automations', 'runs', '--id', id, '--limit', String(HISTORY_LIMIT)])
       historySupported = true
-      return Array.isArray(r) ? r : r.runs || []
+      // A response without a runs array is not an empty history.
+      const runs = Array.isArray(r) ? r : r?.runs
+      if (!Array.isArray(runs) || runs.some(row => !row || typeof row !== 'object')) throw new OrcaError('bad_response', 'automation run history has no readable runs list')
+      return runs
     } catch (err) {
       if (/unknown_command|unknown_option|unsupported/.test(err.code || '')) {
         historySupported = false
@@ -87,6 +93,17 @@ export function createOrca(runner = execRunner()) {
     // by default). The digest reads them; an approval needs an open chat.
     async botChats(bot, { all = false } = {}) {
       return (await call(['bot', 'chats', '--bot', bot, ...(all ? ['--all'] : [])])).chats || []
+    },
+    // Unnormalized responses for checks that must tell a malformed reply from
+    // an empty one (lib/knowledge/validate.mjs).
+    async automationsRaw() {
+      return call(['automations', 'list'])
+    },
+    async automationRunsPage(id, cursor = null, limit = 100) {
+      return call(['automations', 'runs', '--id', id, '--limit', String(limit), ...(cursor ? ['--cursor', cursor] : [])])
+    },
+    async botChatsRaw(bot) {
+      return call(['bot', 'chats', '--bot', bot])
     },
     async botTools(bot) {
       return call(['bot', 'tools', '--bot', bot])

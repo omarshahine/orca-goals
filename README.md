@@ -200,6 +200,12 @@ research_sources: [{"service":"gmail","resource":"gmail:thread:fixture","account
 
 Nightly quiet probes check for changes with at most 20 reads in 15 seconds. Unfinished probes resume on the next night without starting a model turn. A probe expires after 30 days and then shows a coverage gap. Changing the goal, its notes or its scopes resets progress. Sources outside the scopes are never read.
 
+## Knowledge (preview)
+
+Knowledge will be a local evidence vault for each bot: sources you choose, cited records, and explicit search, kept beside native memory rather than replacing it. The [design](docs/design/knowledge.md) covers the full plan.
+
+This version ships only the switch and a status tool. Knowledge is off for every bot. To turn it on for one bot, add its name to **Knowledge bots**, then run **Goals for Orca: Enroll or reconcile bots**. New chats with that bot get `knowledge_status`, which reports the store path, limits, and who may read or write content. Nothing is stored yet. The only file is the switch itself, `mind/knowledge.json`, and no jobs or databases are created. If Orca cannot read the plugin settings, reconcile and the other commands change nothing and say so. Bots that are not listed see no change.
+
 ## Install
 
 Requirements: Orca **1.4.283** or newer with its CLI, Node.js **20.6** or newer, and at least one Orca bot. Claude, Codex and Copilot bots are supported on macOS and Windows. Install on each host that runs bots.
@@ -284,6 +290,10 @@ What changes on the first update after upgrading to 1.2.6:
 - Digests no longer show empty headings or counts for turns without text.
 - On Windows, a memory-removal command that can only find a `.cmd` or `.bat` Orca CLI stops with a message to point `ORCA_GOALS_ORCA_BIN` at `orca.exe`, instead of a generic failure.
 
+What changes on the first update after upgrading to 1.2.10:
+
+- Nothing for existing bots. The new **Knowledge bots** setting is empty, so no bot gets Knowledge tools until you list it.
+
 ### Moving from a development folder
 
 The plugin identity is now `omarshahine.goals`. If you loaded an older copy as a development folder (`local.orca-goals`), keep the bot homes as they are and run:
@@ -311,6 +321,7 @@ The first command previews; `--apply` copies the saved settings. It never overwr
 | Use daily Skill review on existing bots | Off | Move existing weekly reviews to daily on reconcile |
 | Skill review frequency or weekday | `DAILY` | Daily, or a weekday `MO` to `SU` |
 | Skill review time | `05:00` | Daily or weekly time |
+| Knowledge bots (preview) | Empty | Bots that get Knowledge; see [Knowledge (preview)](#knowledge-preview) |
 
 Per-job `default` means Background model and effort if you set them, otherwise the job default in the table above (`claude-sonnet-5-5` or `claude-opus-5-5`). A per-job value you set wins. Clear both model values to use the bot's own model.
 

@@ -1,6 +1,7 @@
 // orca-goals plugin worker. It never thinks: it runs enrollment, reconcile,
 // pause, resume, run-now and unenroll through the orca CLI (KD7, KTD1), answers the
 // panel through orca.panels.handle and keeps the status bar count (R27, R28).
+import { validSettings } from './lib/settings-reply.mjs'
 import { taskDetails } from './lib/task-details.mjs'
 import { LAUNCH_SETTING_KEYS } from './lib/jobs.mjs'
 import { existsSync, readdirSync } from 'node:fs'
@@ -52,20 +53,33 @@ export function enrolledBots(env = process.env) {
 
 async function readSettings(orca, env, strict = false) {
   let s = {}
+  let failed = false
   try {
-    s = (await orca.host.call('settings.get')).settings || {}
+    // An invalid reply is a failed read: a strict (automatic) read stops, so
+    // nothing is refreshed from guessed defaults.
+    const got = validSettings(await orca.host.call('settings.get'))
+    if (!got.ok) throw new Error(got.reason)
+    s = got.value
   } catch (err) {
+    failed = true
     orca.log(`settings.get failed: ${err && err.message}`)
     if (strict) throw err
   }
   const settings = { bots: '@enrolled', ...DEFAULTS, ...s }
+  // An unread or malformed settings reply is not an owner choice: leave knowledgeBots absent
+  // so reconcile keeps each bot's recorded Knowledge flag.
+  if (failed) delete settings.knowledgeBots
   if (settings.bots === '@enrolled') settings.bots = enrolledBots(env).join(',')
   return settings
 }
 
 // Run fn for each enrolled bot; one bot's failure never stops the others.
 async function eachBot(orca, fn, env) {
-  const settings = await readSettings(orca, env)
+  // Commands write, so they never act on guessed defaults: an unreadable or
+  // invalid settings reply changes nothing.
+  let settings
+  try { settings = await readSettings(orca, env, true) }
+  catch (err) { return `Settings unavailable (${err && err.message}); nothing changed.` }
   const lines = []
   for (const bot of parseBots(settings.bots)) {
     try {
@@ -79,8 +93,10 @@ async function eachBot(orca, fn, env) {
 }
 
 // A panel request names one bot; it must be one in the Bots setting.
-async function settingsBot(orca, bot, env) {
-  const bots = parseBots((await readSettings(orca, env)).bots)
+// Actions read settings strictly; read-only requests (task details, feed)
+// keep the enrolled-bot fallback when settings are briefly unavailable.
+async function settingsBot(orca, bot, env, strict = true) {
+  const bots = parseBots((await readSettings(orca, env, strict)).bots)
   if (typeof bot !== 'string' || !bots.includes(bot)) {
     const err = new Error(`not a bot in the orca-goals Bots setting: ${bot}`)
     err.code = 'bad_bot'
@@ -192,7 +208,7 @@ export default function activate(orca, deps = {}) {
     if (runtimeErrors[bot]) throw new Error(`runtime upgrade incomplete: ${runtimeErrors[bot]}; run Enroll or reconcile bots`)
     if (readText(join(botHome(bot, env), 'mind/VERSION'), '').trim() !== expectedRuntime) throw new Error('runtime is incompatible; run Enroll or reconcile bots')
   }
-  const settingsOf = (s) => ({ ...Object.fromEntries(LAUNCH_SETTING_KEYS.map(key => [key, s[key]])), dreamTime: s.dreamTime, studyTime: s.studyTime, skillReviewDaily: s.skillReviewDaily, skillReviewDay: s.skillReviewDay, skillReviewTime: s.skillReviewTime })
+  const settingsOf = (s) => ({ ...Object.fromEntries(LAUNCH_SETTING_KEYS.map(key => [key, s[key]])), dreamTime: s.dreamTime, studyTime: s.studyTime, skillReviewDaily: s.skillReviewDaily, skillReviewDay: s.skillReviewDay, skillReviewTime: s.skillReviewTime, knowledgeBots: s.knowledgeBots })
 
   // The status bar counts what awaits the owner across bots. Reading files only:
   // no orca CLI call, no writes.
@@ -310,12 +326,12 @@ export default function activate(orca, deps = {}) {
 
   orca.panels.handle('mind.task.details', async input => {
     await runtimeReady
-    const bot = await settingsBot(orca, input?.bot, env)
+    const bot = await settingsBot(orca, input?.bot, env, false)
     requireRuntime(bot)
     return taskDetails(botHome(bot, env), input?.id, { env, history: cli.automationRuns ? readHistory : null })
   })
 
-  orca.panels.handle('mind.feed.read', async input => { await runtimeReady; const bot = await settingsBot(orca, input?.bot, env); requireRuntime(bot); return feedPage(botHome(bot, env), input, env) })
+  orca.panels.handle('mind.feed.read', async input => { await runtimeReady; const bot = await settingsBot(orca, input?.bot, env, false); requireRuntime(bot); return feedPage(botHome(bot, env), input, env) })
   orca.panels.handle('mind.feed.interact', async input => {
     await runtimeReady
     const bot = await settingsBot(orca, input?.bot, env)
