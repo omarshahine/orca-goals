@@ -214,3 +214,11 @@ export function retryTransient(fn, { platform = HOST.platform, tries = 6, delayM
     }
   }
 }
+
+// Bound the actual encoded command as well as raw fact bytes, on every host
+// so queued suggestions remain portable to Windows. Reserve the terminating NUL.
+export function forgetFactIssue(fact, bot, node = process.execPath) {
+  if (Buffer.byteLength(fact, 'utf8') > 4000) return 'fact exceeds 4000 UTF-8 bytes'
+  if (exactBotCommandLine(['bot', 'memory', 'forget', '--fact', fact, '--bot', bot], node, 'powershell').length >= 32767) return 'fact exceeds the encoded Windows command-line limit'
+  return null
+}

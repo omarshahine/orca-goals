@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { botCommandLine, exactBotCommandLine, HOST } from '../lib/platform.mjs'
+import { botCommandLine, exactBotCommandLine, forgetFactIssue, HOST } from '../lib/platform.mjs'
 import { test } from 'node:test'
 import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync, readdirSync, chmodSync } from 'node:fs'
 import { join } from 'node:path'
@@ -678,4 +678,73 @@ for (const status of ['failed', 'blocked']) test(`oversized ${status} Dream repo
   assert.throws(() => tools.run_report({ job: 'dream', status, summary: 'Review incomplete.', forget: ['茶'.repeat(1334)] }), /4000 UTF-8 bytes/)
   assert.deepEqual(readState(w.home, w.env), before)
   assert.deepEqual([...session.readChunks], readChunks)
+})
+
+
+test('JSON escape expansion is bounded before Dream report side effects', () => {
+  const w = world(), tools = w.tools(), fact = '\u0001'.repeat(4000)
+  assert.ok(exactBotCommandLine(['bot', 'memory', 'forget', '--fact', fact, '--bot', w.bot], process.execPath, 'powershell').length >= 32767)
+  const before = readState(w.home, w.env)
+  assert.throws(() => tools.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Review.', forget: [fact] }), /encoded Windows command-line limit/)
+  assert.deepEqual(readState(w.home, w.env), before)
+  const queued = tools.run_report({ job: 'study', status: 'ok', no_change: true, summary: 'Review.', forget: [fact, 'Synthetic valid fact.'] })
+  assert.deepEqual(queued.forget_suggestions, ['Synthetic valid fact.'])
+  assert.match(queued.forget_dropped[0].reason, /encoded Windows/)
+})
+
+test('repeated Dream batch ignores newly supplied oversized facts', () => {
+  const w = world(), session = {}, tools = Object.fromEntries(allTools({ ...w, session }).map(t => [t.name, t.handler]))
+  archiveSources(w.home, [{ id: 'repeat-dream', title: 'Synthetic input', lastActivityAt: 1234, messages: [{ role: 'user', at: 1234, text: 'Synthetic input.' }] }], w.env)
+  const batch = prepareCoverage(w.home, 'dream', { sinceMs: 0, env: w.env })
+  for (const chunk of batch.chunks) {
+    tools.digest_read({ job: 'dream', batch: batch.id, chunk: chunk.id })
+    tools.digest_consume({ job: 'dream', batch: batch.id, chunk: chunk.id })
+  }
+  const args = { job: 'dream', status: 'ok', no_change: true, coverage_batch: batch.id, summary: 'Review.' }
+  tools.run_report(args)
+  const before = readState(w.home, w.env)
+  const result = tools.run_report({ ...args, forget: ['茶'.repeat(4000), '\u0001'.repeat(4000)] })
+  assert.equal(result.already_reported, true)
+  assert.deepEqual(result.forget, [])
+  assert.deepEqual(readState(w.home, w.env), before)
+})
+
+test('Dream flags legacy uncommandable queue facts and explicitly acknowledges their review', async () => {
+  const w = world(), tools = w.tools(), oversized = '茶'.repeat(4000), expanded = '\u0001'.repeat(4000), valid = 'Synthetic valid fact.'
+  updateState(w.home, s => ({ ...s, forgetSuggestions: [oversized, expanded, valid] }), w.env)
+  const context = await tools.run_context({ job: 'dream' })
+  assert.deepEqual(context.forget_suggestions, [valid])
+  assert.deepEqual(context.forget_unavailable.map(entry => entry.fact), [oversized, expanded])
+  assert.match(context.forget_unavailable[0].reason, /4000 UTF-8 bytes/)
+  assert.match(context.forget_unavailable[1].reason, /encoded Windows/)
+  assert.match(context.forget_note, /omit them from run_report forget/)
+  tools.run_report({ job: 'dream', status: 'failed', summary: 'Interrupted.' })
+  assert.equal(readState(w.home, w.env).forgetSuggestions.length, 3)
+  const result = tools.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Reviewed unavailable facts separately and dropped them.', forget: [valid] })
+  assert.deepEqual(result.forget_facts, [valid])
+  assert.deepEqual(readState(w.home, w.env).forgetSuggestions, [])
+})
+
+test('trim-equivalent arrivals during a held snapshot share its review and generation token', async () => {
+  const w = world(), source = w.tools(), dream = w.tools()
+  const report = forget => source.run_report({ job: 'study', status: 'ok', no_change: true, summary: 'Review.', forget })
+  report([' Synthetic stale fact. '])
+  const context = await dream.run_context({ job: 'dream' })
+  const token = readState(w.home, w.env).forgetSuggestionTokens[' Synthetic stale fact. ']
+  report(['Synthetic stale fact.'])
+  assert.deepEqual(context.forget_suggestions, [' Synthetic stale fact. '])
+  assert.equal(readState(w.home, w.env).forgetSuggestionTokens[' Synthetic stale fact. '], token)
+  dream.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Reviewed snapshot.' })
+  assert.deepEqual(readState(w.home, w.env).forgetSuggestions, [])
+  report(['Synthetic stale fact.'])
+  assert.notEqual(readState(w.home, w.env).forgetSuggestionTokens['Synthetic stale fact.'], token)
+})
+
+
+test('encoded fact validation accounts for configured executable and bot lengths', () => {
+  const fact = '\u0001'.repeat(3900), bot = 'fixture'
+  assert.equal(forgetFactIssue(fact, bot, 'node.exe'), null)
+  const longNode = 'C:\\synthetic\\' + 'x'.repeat(1000) + '\\node.exe'
+  assert.match(forgetFactIssue(fact, bot, longNode), /encoded Windows/)
+  assert.match(forgetFactIssue(fact, 'x'.repeat(1000), 'node.exe'), /encoded Windows/)
 })
