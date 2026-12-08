@@ -60,6 +60,22 @@ export function fakeOrca({ automations = [], chats = [], tools = { own: [] } } =
     async botTools() {
       return structuredClone(state.tools)
     },
+    // Unnormalized replies, shaped like Orca's, for lib/knowledge/validate.mjs.
+    async automationsRaw() {
+      return { automations: structuredClone(state.automations) }
+    },
+    async botChatsRaw(bot) {
+      calls.push(['bot', 'chats', '--bot', String(bot)])
+      if (state.chatsError) throw new Error(state.chatsError)
+      return { bot: { name: bot }, chats: structuredClone(state.chats.filter(c => c.closed !== true)).map(c => ({ title: '', closed: false, ...c })) }
+    },
+    // state.runs: automation id -> rows, newest first; pages by index cursor.
+    async automationRunsPage(id, cursor = null, limit = 100) {
+      const rows = state.runs?.[id] || []
+      const start = cursor ? Number(cursor) : 0
+      const next = start + limit < rows.length ? String(start + limit) : null
+      return { runs: structuredClone(rows.slice(start, start + limit)), nextCursor: next }
+    },
     async editAutomation(id, args) {
       return api.call(['automations', 'edit', id, ...args])
     },

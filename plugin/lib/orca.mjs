@@ -19,7 +19,7 @@ export function findOrca(env = process.env, { platform = HOST.platform, exists =
   return 'orca'
 }
 
-// automationRuns returns at most this many newest runs and has no cursor.
+// automationRuns returns only the newest page of this many runs.
 export const HISTORY_LIMIT = 20
 
 export class OrcaError extends Error {
@@ -93,6 +93,17 @@ export function createOrca(runner = execRunner()) {
     // by default). The digest reads them; an approval needs an open chat.
     async botChats(bot, { all = false } = {}) {
       return (await call(['bot', 'chats', '--bot', bot, ...(all ? ['--all'] : [])])).chats || []
+    },
+    // Unnormalized responses for checks that must tell a malformed reply from
+    // an empty one (lib/knowledge/validate.mjs).
+    async automationsRaw() {
+      return call(['automations', 'list'])
+    },
+    async automationRunsPage(id, cursor = null, limit = 100) {
+      return call(['automations', 'runs', '--id', id, '--limit', String(limit), ...(cursor ? ['--cursor', cursor] : [])])
+    },
+    async botChatsRaw(bot) {
+      return call(['bot', 'chats', '--bot', bot])
     },
     async botTools(bot) {
       return call(['bot', 'tools', '--bot', bot])

@@ -1,6 +1,7 @@
 // orca-goals plugin worker. It never thinks: it runs enrollment, reconcile,
 // pause, resume, run-now and unenroll through the orca CLI (KD7, KTD1), answers the
 // panel through orca.panels.handle and keeps the status bar count (R27, R28).
+import { validSettings } from './lib/knowledge/validate.mjs'
 import { taskDetails } from './lib/task-details.mjs'
 import { LAUNCH_SETTING_KEYS } from './lib/jobs.mjs'
 import { existsSync, readdirSync } from 'node:fs'
@@ -53,14 +54,16 @@ async function readSettings(orca, env, strict = false) {
   let s = {}
   let failed = false
   try {
-    s = (await orca.host.call('settings.get')).settings || {}
+    const got = validSettings(await orca.host.call('settings.get'))
+    if (got.ok) s = got.value
+    else { failed = true; orca.log(`settings.get: ${got.reason}`) }
   } catch (err) {
     failed = true
     orca.log(`settings.get failed: ${err && err.message}`)
     if (strict) throw err
   }
   const settings = { bots: '@enrolled', ...DEFAULTS, ...s }
-  // An unread settings file is not an owner choice: leave knowledgeBots absent
+  // An unread or malformed settings reply is not an owner choice: leave knowledgeBots absent
   // so reconcile keeps each bot's recorded Knowledge flag.
   if (failed) delete settings.knowledgeBots
   if (settings.bots === '@enrolled') settings.bots = enrolledBots(env).join(',')

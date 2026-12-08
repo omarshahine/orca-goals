@@ -2,29 +2,30 @@
 // in lib/knowledge that imports the rest of the plugin; a standalone Knowledge
 // plugin would supply its own adapter with the same contract (index.mjs).
 //
-// What the MCP server knows at launch, and how each fact is checked:
+// Default is unknown. Only a response that validate.mjs accepts in full can
+// produce a bound session or run, or "none"; anything unreadable, malformed,
+// missing, unverifiable or late stays unknown and fails closed.
 // - bot: the --bot launch argument (orca bot tools add), never a tool argument,
 //   confirmed against that home's bot.json name and id.
-// - provider: bot.json agent (claude, codex, copilot).
-// - session: CLAUDE_CODE_SESSION_ID checked against this bot's own Claude
-//   transcripts, or ORCA_AGENT_SESSION_ID checked against this bot's own open
-//   chats (lib/approval.mjs sessionContext). orca-goals runs are recognized by
-//   their automation title.
-// - run: ORCA_AGENT_SESSION_ID matched against the run history of every
-//   automation this bot owns, which also catches runs that are not orca-goals
-//   jobs (other schedules and event-woken runs).
+// - provider: bot.json agent (claude, codex, copilot), or null.
+// - session: ORCA_AGENT_SESSION_ID, bound only as an open chat in this bot's
+//   valid chat list. For a Claude bot the transcript named by
+//   CLAUDE_CODE_SESSION_ID must also exist and not be a background run.
+// - run: ORCA_AGENT_SESSION_ID searched in the complete, paged run history of
+//   every automation this bot owns (orca-goals jobs and any other schedule or
+//   event-woken automation), under one overall deadline.
 // - audience: Orca reports no participants or privacy for a chat, so this is
 //   never verified here.
 // - receipts: none yet. Owner-approved receipts are issued by knowledge_control
 //   in PR-B through the existing item-ask approval (lib/approval.mjs gate).
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { defaultOrca, orcaSessionContext, sessionContext } from '../approval.mjs'
+import { claudeSessionContext, defaultOrca } from '../approval.mjs'
 import { botAgentOf, readJson } from '../files.mjs'
-import { HISTORY_LIMIT } from '../orca.mjs'
 import { JOB_PREFIX } from '../paths.mjs'
 import { isLiveRun } from '../run-status.mjs'
 import { SESSION } from './policy.mjs'
+import { validAutomations, validChats, validRunsPage } from './validate.mjs'
 
 const MAX_AUTOMATIONS = 64
 
@@ -64,50 +65,80 @@ export function launchFacts(bot, home) {
   return { bot, botId: ok ? json.id : null }
 }
 
+const unknownRun = reason => ({ state: 'unknown', reason })
+
+// The session is the Orca chat Orca launched the agent in (ORCA_AGENT_SESSION_ID).
+// It is bound only when a valid chat list shows it as an open chat of this
+// bot. The bound ID is always that Orca chat ID: a Claude transcript ID is a
+// separate fact that Orca does not map to a chat, so it only adds a check
+// (the transcript must exist and not be a background run), never the identity.
 export async function sessionFacts(home, env, { orca, bot }) {
-  const agent = botAgentOf(home) || 'claude'
-  const source = agent === 'claude' ? 'claude-transcript' : 'orca-chats'
-  let ctx
-  try { ctx = await sessionContext(home, env, { orca, bot }) } catch (err) { return { id: null, source, chat: false, background: false, reason: `session check failed: ${err && err.message}` } }
-  const background = Boolean(ctx.title && ctx.title.startsWith(JOB_PREFIX))
-  // An ID counts as bound only once it is verified: an open chat of this bot,
-  // or a positively identified orca-goals run. A launch-supplied ID whose
-  // transcript or chat is missing, closed or unreadable stays unbound.
-  let chat = ctx.chat === true
-  let reason = ctx.reason
-  // A retained Claude transcript does not prove the chat is still open. Confirm
-  // the Orca session is an open, non-background chat of this bot as well.
-  if (chat && agent === 'claude') {
-    let open
-    try { open = await orcaSessionContext(home, env, { orca, bot, agent }) } catch (err) { open = { chat: false, reason: `session check failed: ${err && err.message}` } }
-    if (!open.chat) { chat = false; reason = `cannot confirm an open Orca chat: ${open.reason}` }
+  const provider = providerOf(home)
+  const source = provider === 'claude' ? 'orca-chat+claude-transcript' : 'orca-chat'
+  const unbound = reason => ({ id: null, source, chat: false, background: false, reason })
+  const sid = env.ORCA_AGENT_SESSION_ID
+  if (typeof sid !== 'string' || !SESSION.test(sid)) return unbound('no Orca session id from the launch')
+  let raw
+  try { raw = await orca.botChatsRaw(bot) } catch (err) { return unbound(`could not read the bot's chats: ${err && err.message}`) }
+  const chats = validChats(raw)
+  if (!chats.ok) return unbound(`chat list unreadable: ${chats.reason}`)
+  const chat = chats.value.find(c => c.id === sid)
+  if (!chat || chat.closed) return unbound("this session is not one of the bot's open chats")
+  if (chat.title.startsWith(JOB_PREFIX)) return { id: sid, source, chat: false, background: true, reason: 'this is an orca-goals background run' }
+  if (provider === 'claude') {
+    const transcript = claudeSessionContext(home, env)
+    if (transcript.title?.startsWith(JOB_PREFIX)) return { id: sid, source, chat: false, background: true, reason: transcript.reason }
+    if (!transcript.chat) return unbound(`Claude transcript check failed: ${transcript.reason}`)
   }
-  const verified = chat || background
-  return { id: verified && ctx.sessionId ? ctx.sessionId : null, source, chat, background, ...(reason ? { reason } : {}) }
+  return { id: sid, source, chat: true, background: false }
 }
 
-export async function runFacts(env, botId, orca) {
+export const SCAN_DEADLINE_MS = 20000
+const RUN_PAGE = 100
+class DeadlineError extends Error {}
+
+// Whether an automation run of this bot owns the session. bound needs a valid
+// run row with this session; none needs valid, complete histories (paged to
+// the end) for every automation of a valid list; everything else is unknown.
+// The whole scan shares one deadline.
+export async function runFacts(env, botId, orca, { deadlineMs = SCAN_DEADLINE_MS } = {}) {
   const sid = env.ORCA_AGENT_SESSION_ID
-  if (typeof sid !== 'string' || !SESSION.test(sid)) return { state: 'unknown', reason: 'no Orca session id from the launch' }
-  if (!botId) return { state: 'unknown', reason: 'launch bot identity unavailable' }
-  let automations
-  try { automations = (await orca.listAutomations()).filter(a => a?.bot?.botId === botId) } catch (err) { return { state: 'unknown', reason: `automation list unavailable: ${err && err.message}` } }
-  if (automations.length > MAX_AUTOMATIONS) return { state: 'unknown', reason: `more than ${MAX_AUTOMATIONS} automations to check` }
-  // Check every automation for a positive match before settling on unknown, so
-  // the answer does not depend on list order.
-  let inconclusive = null
-  for (const a of automations) {
-    let runs
-    try { runs = await orca.automationRuns(a.id) } catch (err) { inconclusive ||= `automation history unavailable: ${err && err.message}`; continue }
-    if (runs === null) { inconclusive ||= 'this Orca does not report automation history'; continue }
-    if (!Array.isArray(runs) || runs.some(r => !r || typeof r !== 'object')) { inconclusive ||= 'automation history is malformed'; continue }
-    const run = runs.find(r => r.chatSessionId === sid)
-    if (run) return { state: 'bound', id: typeof run.id === 'string' ? run.id : null, automationId: a.id, trigger: typeof run.trigger === 'string' ? run.trigger : null, live: isLiveRun(run) }
-    // Orca returns only the newest runs, with no cursor. A full page without a
-    // match cannot rule out an older run of this automation.
-    if (runs.length >= HISTORY_LIMIT) inconclusive ||= `automation history is limited to the newest ${HISTORY_LIMIT} runs and may omit this session`
+  if (typeof sid !== 'string' || !SESSION.test(sid)) return unknownRun('no Orca session id from the launch')
+  if (!botId) return unknownRun('launch bot identity unavailable')
+  const deadline = Date.now() + deadlineMs
+  const timed = promise => {
+    let timer
+    const limit = new Promise((_, reject) => { timer = setTimeout(() => reject(new DeadlineError()), Math.max(0, deadline - Date.now())); timer.unref?.() })
+    return Promise.race([promise, limit]).finally(() => clearTimeout(timer))
   }
-  return inconclusive ? { state: 'unknown', reason: inconclusive } : { state: 'none' }
+  const late = `automation history scan exceeded ${deadlineMs / 1000} s`
+  let raw
+  try { raw = await timed(orca.automationsRaw()) } catch (err) { return unknownRun(err instanceof DeadlineError ? late : `automation list unavailable: ${err && err.message}`) }
+  const list = validAutomations(raw, botId)
+  if (!list.ok) return unknownRun(`automation list unreadable: ${list.reason}`)
+  if (list.value.length > MAX_AUTOMATIONS) return unknownRun(`more than ${MAX_AUTOMATIONS} automations to check`)
+  let inconclusive = null
+  for (const automation of list.value) {
+    const cursors = new Set()
+    let cursor = null
+    for (;;) {
+      let page
+      try { page = await timed(orca.automationRunsPage(automation.id, cursor, RUN_PAGE)) } catch (err) {
+        if (err instanceof DeadlineError) return unknownRun(late)
+        inconclusive ||= `automation history unavailable: ${err && err.message}`
+        break
+      }
+      const valid = validRunsPage(page, automation.id)
+      if (!valid.ok) { inconclusive ||= `automation history unreadable: ${valid.reason}`; break }
+      const run = valid.value.runs.find(r => r.chatSessionId === sid)
+      if (run) return { state: 'bound', id: run.id, automationId: automation.id, trigger: run.trigger, live: isLiveRun(run) }
+      if (valid.value.nextCursor === null) break
+      if (cursors.has(valid.value.nextCursor)) { inconclusive ||= 'automation history pagination repeated'; break }
+      cursors.add(valid.value.nextCursor)
+      cursor = valid.value.nextCursor
+    }
+  }
+  return inconclusive ? unknownRun(inconclusive) : { state: 'none' }
 }
 
 export const NO_AUDIENCE = Object.freeze({ verified: false, kind: null, reason: 'Orca reports no participants or privacy for a chat; a private owner conversation cannot be verified.' })
