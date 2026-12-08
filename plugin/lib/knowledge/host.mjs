@@ -16,15 +16,21 @@
 //   event-woken automation), under one overall deadline.
 // - audience: Orca reports no participants or privacy for a chat, so this is
 //   never verified here.
-// - receipts: none yet. Owner-approved receipts are issued by knowledge_control
-//   in PR-B through the existing item-ask approval (lib/approval.mjs gate).
-import { existsSync, readFileSync } from 'node:fs'
+// - receipts: owner receipts that knowledge_control issued through the
+//   existing item-ask approval (lib/approval.mjs gate), read from the store.
+import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { claudeSessionContext, defaultOrca } from '../approval.mjs'
-import { botAgentOf, readJson } from '../files.mjs'
+import { claudeSessionContext, defaultOrca, gate } from '../approval.mjs'
+import { botAgentOf, ensureDirIn, readJson, removeInHome, writeInHome } from '../files.mjs'
+import { resolveWritable } from '../guard.mjs'
+import { explainMemory } from '../memory.mjs'
 import { JOB_PREFIX } from '../paths.mjs'
+import { redact } from '../privacy.mjs'
+import { readState } from '../state.mjs'
 import { isLiveRun } from '../run-status.mjs'
 import { SESSION } from './policy.mjs'
+import { loadSqlite, openDatabase } from './sqlite.mjs'
+import { DB_FILE, StoreError, collectGarbage, prepare, receipts as storedReceipts, vaultHasFiles } from './store.mjs'
 import { validAutomations, validChats, validRunsPage } from './validate.mjs'
 
 const MAX_AUTOMATIONS = 64
@@ -132,6 +138,17 @@ const RUN_PAGE = 100
 export async function runFacts(env, botId, orca, { deadlineMs = SCAN_DEADLINE_MS, deadline = deadlineFor(deadlineMs) } = {}) {
   const sid = env.ORCA_AGENT_SESSION_ID
   if (typeof sid !== 'string' || !SESSION.test(sid)) return unknownRun('no Orca session id from the launch')
+  return scanRuns(botId, orca, deadline, r => r.chatSessionId === sid)
+}
+
+// One exact automation run of this bot, for a run receipt: bound with its
+// chat session, none, or unknown. Same complete, paged scan as runFacts.
+export async function runById(runId, botId, orca, { deadlineMs = SCAN_DEADLINE_MS, deadline = deadlineFor(deadlineMs) } = {}) {
+  if (typeof runId !== 'string' || !runId) return unknownRun('no run id')
+  return scanRuns(botId, orca, deadline, r => r.id === runId)
+}
+
+async function scanRuns(botId, orca, deadline, match) {
   if (!botId) return unknownRun('launch bot identity unavailable')
   const { timed, late } = deadline
   let raw
@@ -153,8 +170,8 @@ export async function runFacts(env, botId, orca, { deadlineMs = SCAN_DEADLINE_MS
       }
       const valid = validRunsPage(page, automation.id)
       if (!valid.ok) { inconclusive ||= `automation history unreadable: ${valid.reason}`; break }
-      const run = valid.value.runs.find(r => r.chatSessionId === sid)
-      if (run) return { state: 'bound', id: run.id, automationId: automation.id, trigger: run.trigger, live: isLiveRun(run) }
+      const run = valid.value.runs.find(match)
+      if (run) return { state: 'bound', id: run.id, automationId: automation.id, trigger: run.trigger, live: isLiveRun(run), chatSessionId: run.chatSessionId }
       if (valid.value.nextCursor === null) break
       if (cursors.has(valid.value.nextCursor)) { inconclusive ||= 'automation history pagination repeated'; break }
       cursors.add(valid.value.nextCursor)
@@ -168,10 +185,111 @@ export const NO_AUDIENCE = Object.freeze({ verified: false, kind: null, reason: 
 
 export const STORE_REL = 'mind/knowledge'
 
-export function orcaGoalsHost({ bot, home, env = process.env, session = {}, orca = null, clock = () => new Date(), deadlineMs = SCAN_DEADLINE_MS }) {
+// File operations rooted at the store folder, through the guarded bot-home IO
+// (no symlinks, no hard-linked files, nothing outside the home). Vault files
+// are content-addressed and write-once, so no lock is involved.
+export function storeIo(home, env = process.env) {
+  const rel = name => `${STORE_REL}/${name}`
+  return {
+    read(name) {
+      let path
+      try { path = resolveWritable(home, rel(name), env) } catch (err) { if (err && err.code === 'ENOENT') return null; throw err }
+      try { return readFileSync(path, 'utf8') } catch (err) { if (err.code === 'ENOENT') return null; throw err }
+    },
+    write: (name, text) => { writeInHome(home, rel(name), text, env) },
+    remove: name => { removeInHome(home, rel(name), env) },
+    // File names in one store folder (records or sources), or [] when absent.
+    list(dir) {
+      try { return readdirSync(resolveWritable(home, rel(dir), env)) } catch (err) { if (err && err.code === 'ENOENT') return []; throw err }
+    },
+    stat(name) {
+      try { const st = lstatSync(resolveWritable(home, rel(name), env)); return st.isFile() ? { size: st.size, mtimeMs: st.mtimeMs, ino: st.ino } : null } catch { return null }
+    },
+  }
+}
+
+// Open this bot's store: state.sqlite through the SQLite adapter (loaded only
+// here, so a bot without Knowledge never loads it), plus the file IO.
+export async function openStore(home, env = process.env, { busyMs, nodeVersion } = {}) {
+  // Check the adapter before touching the disk, so an unsupported Node never
+  // creates the store folder or database.
+  await loadSqlite(nodeVersion)
+  const io = storeIo(home, env)
+  // A missing or zero-byte database next to vault files is damage: refuse
+  // before SQLite creates an empty one, and never collect files then.
+  const file = join(storePath(home), DB_FILE)
+  let size = null
+  try { size = lstatSync(file).size } catch {}
+  if ((size === null || size === 0) && vaultHasFiles(io)) throw new StoreError('Knowledge state is missing or empty while the vault holds files; nothing was changed. Restore state.sqlite (with its -wal file) from a backup.', 'state_unreadable')
+  const db = await openDatabase(dbPath(home, env), { ...(busyMs === undefined ? {} : { busyMs }), nodeVersion })
+  const ctx = { db, io }
+  try {
+    prepare(db, io)
+    collectGarbage(ctx)
+  } catch (err) {
+    try { db.close() } catch {}
+    throw err
+  }
+  return ctx
+}
+
+function dbPath(home, env) {
+  ensureDirIn(home, STORE_REL, env)
+  return resolveWritable(home, `${STORE_REL}/${DB_FILE}`, env)
+}
+
+export const dbExists = home => existsSync(join(storePath(home), DB_FILE))
+
+// Status of linked memory-bank claims and relationship IDs, from the bot's
+// own state. active, superseded, merged, excluded, missing or unknown.
+export function linkStatusFor(home, env = process.env, clock = () => new Date()) {
+  return ({ memory_ids = [], entity_ids = [] }) => {
+    const out = { memory: {}, entity: {} }
+    if (!memory_ids.length && !entity_ids.length) return out
+    let state = null
+    try { state = readState(home, env) } catch {}
+    for (const id of memory_ids) {
+      try {
+        const m = explainMemory(home, id, env, clock())
+        out.memory[id] = m.excluded ? 'excluded' : !m.claim ? 'missing' : m.active ? 'active' : 'superseded'
+      } catch { out.memory[id] = 'unknown' }
+    }
+    const entities = state?.relationships?.entities
+    for (const id of entity_ids) out.entity[id] = !state ? 'unknown' : entityStatus(entities, id)
+    return out
+  }
+}
+
+// A relationship ID's status after following its merge chain to the
+// surviving entity: the survivor's exclusion or deletion applies to every ID
+// merged into it. A merged ID whose survivor is current is 'merged'.
+export function entityStatus(entities, id) {
+  const get = key => entities && typeof key === 'string' && Object.hasOwn(entities, key) ? entities[key] : null
+  let e = get(id)
+  const seen = new Set()
+  while (e) {
+    if (e.excluded) return 'excluded'
+    if (e.deleted) return 'missing'
+    if (!e.mergedInto) return e === get(id) ? 'active' : 'merged'
+    if (seen.has(e.mergedInto) || seen.size > 64) return 'unknown'
+    seen.add(e.mergedInto)
+    e = get(e.mergedInto)
+  }
+  return 'missing'
+}
+
+// True when the local credential filter would change the text.
+export const looksSecret = text => redact(text) !== text
+
+export function orcaGoalsHost({ bot, home, env = process.env, session = {}, orca = null, clock = () => new Date(), deadlineMs = SCAN_DEADLINE_MS, nodeVersion }) {
   let cli = orca
   const getOrca = () => (cli ||= defaultOrca(env))
   let enabled
+  let opened = null
+  // One store per server process, opened on first use. Opening creates the
+  // store folder and state.sqlite, so only content tools and an existing
+  // store call it.
+  const store = () => (opened ||= openStore(home, env, { nodeVersion }).catch(err => { opened = null; throw err }))
   return {
     enabled() {
       if (enabled === undefined) enabled = knowledgeFlag(home)
@@ -181,13 +299,31 @@ export function orcaGoalsHost({ bot, home, env = process.env, session = {}, orca
     storePath: () => STORE_REL,
     storeExists: () => existsSync(storePath(home)),
     clock,
+    store,
+    dbExists: () => dbExists(home),
+    // Whether the SQLite adapter can load here, without creating anything.
+    storageReady: () => loadSqlite(nodeVersion),
+    linkStatus: linkStatusFor(home, env, clock),
+    secretCheck: looksSecret,
+    // The existing owner item-ask approval, bound to this chat session.
+    approve: ({ item, verb, target, params, describe }) => gate({ home, env, clock, orca: getOrca(), item, verb, target, params, describe }),
+    async findRun(runId) {
+      const launch = launchFacts(bot, home)
+      return runById(runId, launch.botId, getOrca(), { deadlineMs })
+    },
     // Local facts (bot.json identity and provider) are re-read on every call.
     // Only verified Orca results are kept for the process: a bound session,
     // and a bound or none run. Unknown and error results are retried.
     async facts() {
       const launch = launchFacts(bot, home)
       const provider = providerOf(home)
-      const base = { launch, provider, audience: NO_AUDIENCE, receipts: [] }
+      // Receipts come from an existing store only; a missing store, an old
+      // Node or an unreadable database means no receipts (fail closed).
+      let receipts = []
+      if (launch.botId && dbExists(home)) {
+        try { receipts = storedReceipts(await store(), clock()) } catch {}
+      }
+      const base = { launch, provider, audience: NO_AUDIENCE, receipts }
       if (!launch.botId) return { ...base, session: { id: null, source: null, chat: false, background: false, reason: 'launch bot identity unavailable' }, run: unknownRun('launch bot identity unavailable') }
       const cache = (session.knowledgeVerified ||= {})
       const key = `${launch.botId}:${provider}`

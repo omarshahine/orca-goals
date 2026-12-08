@@ -13,6 +13,14 @@ export const LIMITS = Object.freeze({
   readWindowChars: 12000,
   recordsPerWrite: 25,
   evidencePerRecord: 20,
+  passageChars: 4000,
+  titleChars: 200,
+  aliasesPerRecord: 20,
+  linksPerRecord: 20,
+  listPage: 50,
+  receiptDays: 7,
+  retryEntries: 5000,
+  retryDays: 30,
 })
 
 // Operations the authority policy knows. Only status returns no corpus content.
@@ -25,7 +33,16 @@ export const OPERATIONS = Object.freeze({
 export const EXPOSURES = ['local_only', 'agent_readable']
 export const GRANT_KINDS = ['root', 'chat', 'url', 'email']
 export const RECEIPT_KINDS = ['session', 'run']
+export const RECORD_KINDS = ['page', 'claim']
+export const CLAIM_KINDS = ['fact', 'preference', 'decision', 'commitment', 'belief']
+export const ORIGINS = ['source', 'inference']
+export const CONTROL_OPERATIONS = ['receipt', 'correct', 'exclude']
 export const PROVIDER = /^[a-z][a-z0-9-]{0,31}$/
+export const REQUEST_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/
+export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+export const HASH = /^[0-9a-f]{64}$/
+export const LINK_ID = /^[A-Za-z0-9_-]{1,64}$/
+const DAY = /^\d{4}-\d{2}-\d{2}$/
 export const SESSION = /^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/
 
@@ -50,6 +67,7 @@ function field(value, rule, where) {
   switch (rule.type) {
     case 'string':
       if (typeof value !== 'string' || !value.trim()) throw new PolicyError(`${where} must be a non-empty string`)
+      if (rule.line && /[\r\n\x00-\x1f]/.test(value)) throw new PolicyError(`${where} must be one line`)
       if (rule.max && value.length > rule.max) throw new PolicyError(`${where} is longer than ${rule.max} characters`)
       if (rule.pattern && !rule.pattern.test(value)) throw new PolicyError(`${where} has an invalid format`)
       return
@@ -58,9 +76,31 @@ function field(value, rule, where) {
       return
     case 'integer':
       if (!Number.isInteger(value) || value < (rule.min ?? 1)) throw new PolicyError(`${where} must be an integer of at least ${rule.min ?? 1}`)
+      if (rule.maxValue !== undefined && value > rule.maxValue) throw new PolicyError(`${where} must be at most ${rule.maxValue}`)
       return
     case 'iso':
       if (!iso(value)) throw new PolicyError(`${where} must be an ISO date-time in UTC`)
+      return
+    case 'object':
+      if (!value || typeof value !== 'object' || Array.isArray(value)) throw new PolicyError(`${where} must be an object`)
+      return
+    case 'array':
+      if (!Array.isArray(value)) throw new PolicyError(`${where} must be a list`)
+      return
+    case 'day':
+      if (typeof value !== 'string' || !DAY.test(value) || Number.isNaN(Date.parse(value)) || new Date(value).toISOString().slice(0, 10) !== value) throw new PolicyError(`${where} must be a YYYY-MM-DD date`)
+      return
+    case 'boolean':
+      if (typeof value !== 'boolean') throw new PolicyError(`${where} must be true or false`)
+      return
+    case 'text':
+      // Body text may be long and multi-line; it must not be empty or hold NUL.
+      if (typeof value !== 'string' || !value.trim() || value.includes('\0')) throw new PolicyError(`${where} must be non-empty text`)
+      if (rule.max && value.length > rule.max) throw new PolicyError(`${where} is longer than ${rule.max} characters; split it, nothing is truncated`)
+      return
+    case 'strings':
+      if (!Array.isArray(value) || value.length > rule.max || new Set(value).size !== value.length) throw new PolicyError(`${where} must be a list of at most ${rule.max} distinct values`)
+      value.forEach((v, i) => field(v, rule.item, `${where}[${i}]`))
       return
     case 'operations':
       if (!Array.isArray(value) || !value.length || value.length > Object.keys(OPERATIONS).length || new Set(value).size !== value.length || value.some(op => !OPERATIONS[op]?.content)) throw new PolicyError(`${where} must list distinct content operations`)
@@ -114,4 +154,118 @@ export function validateReceipt(receipt) {
   if (receipt.kind === 'session' && receipt.run_id) throw new PolicyError('receipt.run_id applies only to a run receipt')
   if (Date.parse(receipt.expires_at) <= Date.parse(receipt.approved_at)) throw new PolicyError('receipt.expires_at must follow approved_at')
   return receipt
+}
+
+// --- PR-B tool inputs (docs/design/knowledge.md, MCP contract) -------------
+
+const title = { type: 'string', max: LIMITS.titleChars, line: true }
+
+// knowledge_ingest: { request_id, source }. PR-B accepts explicit text
+// captures only; files, chat batches and URLs need source grants (PR-D).
+export function validateIngest(args) {
+  strictObject(args, { request_id: { type: 'string', pattern: REQUEST_ID, required: true }, source: { type: 'object', required: true } }, 'input')
+  strictObject(args.source, { kind: { type: 'enum', values: ['text'], required: true }, text: { type: 'text', required: true }, title: { ...title, required: true } }, 'source')
+  if (Buffer.byteLength(args.source.text) > LIMITS.sourceBytes) throw new PolicyError(`source.text is over ${LIMITS.sourceBytes} bytes; split it, nothing is truncated`)
+  return args
+}
+
+export function validateEvidence(list, where) {
+  if (!Array.isArray(list) || !list.length || list.length > LIMITS.evidencePerRecord) throw new PolicyError(`${where} must list 1 to ${LIMITS.evidencePerRecord} citations`)
+  list.forEach((e, i) => {
+    strictObject(e, { source_id: { type: 'string', pattern: UUID, required: true }, start_line: { type: 'integer', required: true }, end_line: { type: 'integer', required: true } }, `${where}[${i}]`)
+    if (e.end_line < e.start_line) throw new PolicyError(`${where}[${i}].end_line must not precede start_line`)
+  })
+  return list
+}
+
+// One RecordDelta. A new record has no id; an edit names id,
+// expected_revision and expected_hash together.
+export function validateDelta(d, where = 'record') {
+  strictObject(d, {
+    id: { type: 'string', pattern: UUID },
+    expected_revision: { type: 'integer' },
+    expected_hash: { type: 'string', pattern: HASH },
+    kind: { type: 'enum', values: RECORD_KINDS, required: true },
+    title: { ...title, required: true },
+    body: { type: 'text', max: LIMITS.recordBodyChars, required: true },
+    evidence: { type: 'array', required: true },
+    aliases: { type: 'strings', max: LIMITS.aliasesPerRecord, item: title },
+    entity_ids: { type: 'strings', max: LIMITS.linksPerRecord, item: { type: 'string', pattern: LINK_ID } },
+    memory_ids: { type: 'strings', max: LIMITS.linksPerRecord, item: { type: 'string', pattern: LINK_ID } },
+    claim_kind: { type: 'enum', values: CLAIM_KINDS },
+    origin: { type: 'enum', values: ORIGINS },
+    event_date: { type: 'day' },
+    valid_until: { type: 'day' },
+  }, where)
+  const edit = ['id', 'expected_revision', 'expected_hash'].filter(k => d[k] !== undefined)
+  if (edit.length && edit.length !== 3) throw new PolicyError(`${where}: an edit needs all of id, expected_revision and expected_hash`)
+  if (d.kind === 'claim' && (!d.claim_kind || !d.origin)) throw new PolicyError(`${where}: a claim needs claim_kind and origin`)
+  if (d.kind === 'page' && (d.claim_kind || d.origin)) throw new PolicyError(`${where}: claim_kind and origin apply only to claims`)
+  if (d.event_date && d.valid_until && d.valid_until < d.event_date) throw new PolicyError(`${where}.valid_until must not precede event_date`)
+  validateEvidence(d.evidence, `${where}.evidence`)
+  return d
+}
+
+export function validateWrite(args) {
+  strictObject(args, { request_id: { type: 'string', pattern: REQUEST_ID, required: true }, records: { type: 'array', required: true } }, 'input')
+  if (!Array.isArray(args.records) || !args.records.length || args.records.length > LIMITS.recordsPerWrite) throw new PolicyError(`input.records must hold 1 to ${LIMITS.recordsPerWrite} records`)
+  args.records.forEach((d, i) => validateDelta(d, `records[${i}]`))
+  const ids = args.records.map(d => d.id).filter(Boolean)
+  if (new Set(ids).size !== ids.length) throw new PolicyError('input.records edits the same record twice')
+  return args
+}
+
+export function validateRead(args) {
+  strictObject(args, {
+    id: { type: 'string', pattern: UUID, required: true },
+    revision: { type: 'integer' },
+    section: { type: 'enum', values: ['record', 'evidence', 'history'] },
+    offset: { type: 'integer', min: 0 },
+    limit: { type: 'integer', maxValue: LIMITS.readWindowChars },
+  }, 'input')
+  return args
+}
+
+export function validateList(args) {
+  strictObject(args ?? {}, {
+    kind: { type: 'enum', values: RECORD_KINDS },
+    entity_id: { type: 'string', pattern: LINK_ID },
+    memory_id: { type: 'string', pattern: LINK_ID },
+    offset: { type: 'integer', min: 0 },
+    limit: { type: 'integer', maxValue: LIMITS.listPage },
+  }, 'input')
+  return args ?? {}
+}
+
+// knowledge_control. receipt asks the owner to open content access for this
+// chat session (or one exact automation run); correct and exclude act on one
+// record and bind its current hash.
+export function validateControl(args) {
+  strictObject(args, {
+    item: { type: 'integer', required: true },
+    operation: { type: 'enum', values: CONTROL_OPERATIONS, required: true },
+    target: { type: 'string', pattern: UUID },
+    expected_hash: { type: 'string', pattern: HASH },
+    change: { type: 'object' },
+  }, 'input')
+  if (args.operation === 'receipt') {
+    if (args.target !== undefined || args.expected_hash !== undefined) throw new PolicyError('a receipt takes no target or expected_hash')
+    strictObject(args.change, {
+      kind: { type: 'enum', values: RECEIPT_KINDS, required: true },
+      run_id: { type: 'string', max: 128, line: true },
+      operations: { type: 'operations', required: true },
+      expires_at: { type: 'iso', required: true },
+    }, 'change')
+    if (args.change.kind === 'run' && !args.change.run_id) throw new PolicyError('change.run_id is required for a run receipt')
+    if (args.change.kind === 'session' && args.change.run_id) throw new PolicyError('change.run_id applies only to a run receipt')
+    return args
+  }
+  if (!args.target || !args.expected_hash) throw new PolicyError(`${args.operation} needs target and expected_hash`)
+  if (args.operation === 'exclude' && args.change !== undefined) throw new PolicyError('exclude takes no change')
+  if (args.operation === 'correct') {
+    if (!args.change) throw new PolicyError('correct needs a complete record in change')
+    validateDelta(args.change, 'change')
+    if (args.change.id !== undefined) throw new PolicyError('change must not carry id or expected values; target and expected_hash bind the record')
+  }
+  return args
 }

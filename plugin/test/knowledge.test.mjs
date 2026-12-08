@@ -275,7 +275,7 @@ test('none needs complete, valid history for every automation; bound needs a val
   // Paging: a match on the second page binds, and a complete unmatched history is none.
   const long = rows(150)
   long[120] = row('run-old', SID, { trigger: 'event', status: 'dispatched' })
-  assert.deepEqual(await scan(runWorld({ 'auto-a': long })), { state: 'bound', id: 'run-old', automationId: 'auto-a', trigger: 'event', live: true })
+  assert.deepEqual(await scan(runWorld({ 'auto-a': long })), { state: 'bound', id: 'run-old', automationId: 'auto-a', trigger: 'event', live: true, chatSessionId: SID })
   assert.deepEqual(await scan(runWorld({ 'auto-a': rows(150) })), { state: 'none' })
   assert.deepEqual(await scan(runWorld({ 'auto-a': [row('r-skip', null, { status: 'skipped_precheck' })] })), { state: 'none' })
   assert.deepEqual(await scan(runWorld({})), { state: 'none' })
@@ -433,12 +433,13 @@ test('a malformed settings reply keeps Knowledge enrollment; a valid empty one a
 
 // --- Module boundary --------------------------------------------------------
 
-test('the knowledge module keeps a clean boundary and loads no SQLite', () => {
+test('the knowledge module keeps a clean boundary and never imports SQLite statically', () => {
   const dir = fileURLToPath(new URL('../lib/knowledge/', import.meta.url))
   for (const file of readdirSync(dir)) {
     const source = readFileSync(join(dir, file), 'utf8')
     const imports = [...source.matchAll(/^import[^'"]*['"]([^'"]+)['"]/gm)].map(m => m[1])
-    assert.equal(imports.some(spec => /sqlite/i.test(spec)), false, `${file} imports SQLite`)
+    // node:sqlite is loaded only by the adapter's dynamic import, never statically.
+    assert.equal(imports.includes('node:sqlite'), false, `${file} imports node:sqlite statically`)
     if (file === 'host.mjs') continue
     for (const spec of imports) assert.ok(spec.startsWith('./') || spec.startsWith('node:'), `${file} imports ${spec} outside the module`)
   }

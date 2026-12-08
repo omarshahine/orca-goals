@@ -9,6 +9,8 @@ import { createServer } from '../lib/mcp-protocol.mjs'
 import { botHome } from '../lib/paths.mjs'
 import { allTools } from '../lib/tools/index.mjs'
 import { readText } from '../lib/files.mjs'
+import { knowledgeFlag } from '../lib/knowledge/host.mjs'
+import { KNOWLEDGE_GUIDANCE } from '../lib/knowledge/index.mjs'
 
 const { values } = parseArgs({ options: { bot: { type: 'string' } } })
 if (!values.bot) {
@@ -21,4 +23,6 @@ if (!existsSync(join(home, 'bot.json')) || !existsSync(join(home, 'mind'))) {
   process.exit(2)
 }
 const version = (readText(join(home, 'mind', 'VERSION'), '0.0.0') || '0.0.0').trim()
-createServer({ name: 'orca-goals', version, instructions: readText(join(home, 'mind/GOAL-CAPTURE.md'), CAPTURE_INSTRUCTIONS), tools: allTools({ bot: values.bot, home, env: process.env }) }).listen()
+// Knowledge guidance is added only for a bot with the Knowledge flag on.
+const instructions = readText(join(home, 'mind/GOAL-CAPTURE.md'), CAPTURE_INSTRUCTIONS) + (knowledgeFlag(home) ? `\n\n${KNOWLEDGE_GUIDANCE}\n` : '')
+createServer({ name: 'orca-goals', version, instructions, tools: allTools({ bot: values.bot, home, env: process.env }) }).listen()
