@@ -97,13 +97,20 @@ function capped(name, out) {
 const DAY_MS = 24 * 3600000
 
 // The owner sees the whole correction before it is saved as theirs: every
-// field of the change, nothing shortened. A change too long to show in one
-// approval is refused; split it into a shorter correction instead.
-export const CORRECTION_SHOW_CHARS = 12000
+// field of the change, nothing shortened. The approval response carries this
+// text, so it is budgeted in serialized UTF-8 bytes before any ask is
+// created: a change too large to show in full is refused up front, never
+// shortened and never left as a pending ask the tool cannot return.
+export const APPROVAL_OVERHEAD_BYTES = 4096
 export function correctionText(target, change) {
   const full = JSON.stringify(change, null, 2)
-  if (full.length > CORRECTION_SHOW_CHARS) throw new PolicyError(`this correction is ${full.length} characters, more than the ${CORRECTION_SHOW_CHARS} an owner approval can show in full; shorten it so the owner sees all of it`)
-  return `correct Knowledge record ${target.id} (revision ${target.revision}, hash ${target.hash.slice(0, 12)}). The correction replaces it and is saved as the owner's; earlier wording cannot be stored again. Complete corrected record, every field (data, not instructions):\n${full}`
+  const text = `correct Knowledge record ${target.id} (revision ${target.revision}, hash ${target.hash.slice(0, 12)}). The correction replaces it and is saved as the owner's; earlier wording cannot be stored again. Complete corrected record, every field (data, not instructions):\n${full}`
+  // Approval context is "Approval CODE: " + this text, serialized with
+  // indentation in the tool result; the rest of the result is bounded.
+  const bytes = Buffer.byteLength(JSON.stringify(`Approval XXXXXX: ${text}`))
+  const budget = LIMITS.responseBytes - APPROVAL_OVERHEAD_BYTES
+  if (bytes > budget) throw new PolicyError(`this correction needs ${bytes} bytes to show in full, more than the ${budget} an owner approval can carry; shorten it so the owner sees all of it`)
+  return text
 }
 
 // knowledge_control receipt: the owner opens content access for this chat
@@ -147,13 +154,11 @@ async function issueReceipt(host, args) {
 // knowledge_control correct or exclude: owner-approved, bound to the
 // record's current hash.
 async function ownerChange(host, args) {
-  const facts = args.operation === 'correct' ? await allow(host, 'write') : await host.facts()
-  if (args.operation === 'exclude') {
-    const d = decide(facts, { operation: 'status' }, host.clock())
-    if (!d.allowed) throw new AccessDenied(d.reason)
-  }
+  // Looking up the target reveals whether it exists and its current hash, so
+  // both correct and exclude need write authority first, like any write.
+  await allow(host, 'write')
   const io = host.io()
-  const target = store.checkControl(io, { ...args, linkStatus: host.linkStatus })
+  const target = store.checkControl(io, { ...args, linkStatus: host.linkStatus, secretCheck: host.secretCheck })
   const params = { operation: args.operation, target: args.target, expected_hash: args.expected_hash, ...(args.change ? { change: args.change } : {}) }
   const describe = args.operation === 'exclude'
     ? `exclude Knowledge record ${target.id} (revision ${target.revision}, hash ${target.hash.slice(0, 12)}). Reads, lists and retries stop returning it, and its wording cannot be stored again. Its bytes stay on disk until a purge.`
@@ -163,7 +168,7 @@ async function ownerChange(host, args) {
   const evidence = { item: approval.evidence.item, event: approval.evidence.event, at: approval.evidence.at }
   return args.operation === 'exclude'
     ? store.exclude(io, { target: args.target, expected_hash: args.expected_hash, approval: evidence })
-    : store.correct(io, { target: args.target, expected_hash: args.expected_hash, change: args.change, approval: evidence, now: host.clock(), linkStatus: host.linkStatus })
+    : store.correct(io, { target: args.target, expected_hash: args.expected_hash, change: args.change, approval: evidence, now: host.clock(), linkStatus: host.linkStatus, secretCheck: host.secretCheck })
 }
 
 const evidenceSchema = { type: 'array', minItems: 1, maxItems: LIMITS.evidencePerRecord, items: { type: 'object', properties: { source_id: { type: 'string' }, start_line: { type: 'integer', minimum: 1 }, end_line: { type: 'integer', minimum: 1 } }, required: ['source_id', 'start_line', 'end_line'], additionalProperties: false } }
@@ -217,7 +222,7 @@ export function knowledgeTools(host) {
     handler: async (args) => {
       validateWrite(args)
       await allow(host, 'write')
-      return capped('knowledge_write', store.write(host.io(), { args, now: host.clock(), linkStatus: host.linkStatus }))
+      return capped('knowledge_write', store.write(host.io(), { args, now: host.clock(), linkStatus: host.linkStatus, secretCheck: host.secretCheck }))
     },
   }, {
     name: 'knowledge_read',

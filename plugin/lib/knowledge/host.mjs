@@ -18,10 +18,12 @@
 //   never verified here.
 // - receipts: owner receipts that knowledge_control issued through the
 //   existing item-ask approval (lib/approval.mjs gate), read from the store.
-import { existsSync, readFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { existsSync, lstatSync, readFileSync, renameSync } from 'node:fs'
+import { dirname } from 'node:path'
 import { join } from 'node:path'
 import { claudeSessionContext, defaultOrca, gate } from '../approval.mjs'
-import { botAgentOf, createExclusiveInHome, readJson, removeInHome, writeInHome } from '../files.mjs'
+import { atomicWriteAbs, botAgentOf, createExclusiveInHome, ensureDirIn, parentIdentity, readJson, recheckParent, removeInHome } from '../files.mjs'
 import { resolveWritable } from '../guard.mjs'
 import { explainMemory } from '../memory.mjs'
 import { JOB_PREFIX } from '../paths.mjs'
@@ -194,10 +196,38 @@ export function storeIo(home, env = process.env) {
       try { path = resolveWritable(home, rel(name), env) } catch (err) { if (err && err.code === 'ENOENT') return null; throw err }
       try { return readFileSync(path, 'utf8') } catch (err) { if (err.code === 'ENOENT') return null; throw err }
     },
-    write: (name, text) => { writeInHome(home, rel(name), text, env) },
+    // Atomic replace: a new temp file renamed over the target. beforeRename
+    // runs right before the rename and may throw to abort it.
+    write(name, text, beforeRename = null) {
+      const r = rel(name)
+      ensureDirIn(home, dirname(r), env)
+      const path = resolveWritable(home, r, env)
+      const identity = parentIdentity(home, r, env)
+      const recheck = recheckParent(home, r, env, identity)
+      atomicWriteAbs(path, text, () => { recheck(); if (beforeRename) beforeRename() })
+    },
+    // O_CREAT|O_EXCL: true only for the one caller that made the file.
     createExclusive: (name, text) => createExclusiveInHome(home, rel(name), text, env),
     remove: name => { removeInHome(home, rel(name), env) },
+    // Atomic rename; throws ENOENT when from is already gone, so of several
+    // claimants only one moves a given file.
+    rename(from, to) { renameSync(resolveWritable(home, rel(from), env), resolveWritable(home, rel(to), env)) },
+    stat(name) {
+      try { const st = lstatSync(resolveWritable(home, rel(name), env)); return st.isFile() ? { size: st.size, mtimeMs: st.mtimeMs, ino: st.ino } : null } catch { return null }
+    },
+    processStart,
   }
+}
+
+// A process's start time as the OS reports it, or null when it cannot be
+// read (no ps, as on Windows). Used with the pid to tell a live lock owner
+// from a reused pid.
+export function processStart(pid) {
+  if (!Number.isInteger(pid) || pid < 1 || process.platform === 'win32') return null
+  try {
+    const out = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+    return out || null
+  } catch { return null }
 }
 
 // Status of linked memory-bank claims and relationship IDs, from the bot's

@@ -48,9 +48,9 @@ export const sha256 = text => createHash('sha256').update(text).digest('hex')
 const canonical = v => Array.isArray(v) ? v.map(canonical) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map(k => [k, canonical(v[k])])) : v
 export const digestOf = value => sha256(JSON.stringify(canonical(value)))
 const norm = text => text.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase()
-// The fence key for a record's wording: an excluded or corrected text stays
-// fenced however it is re-sent.
-export const textKey = (title, body) => sha256(JSON.stringify([norm(title), norm(body)]))
+// The fence key for a record's answer: a hash of its normalized body alone,
+// so an excluded or corrected answer stays fenced under any title.
+export const textKey = body => sha256(`body\u0000${norm(body)}`)
 const own = (obj, key) => obj && Object.hasOwn(obj, key) ? obj[key] : undefined
 
 function emptyState() {
@@ -83,7 +83,8 @@ function manifestProblem(state) {
   }
   for (const [id, rec] of Object.entries(state.records)) {
     if (!plainObj(rec) || rec.id !== id || !['active', 'excluded'].includes(rec.status) || !count(rec.revision) || rec.revision < 1 || !hex64(rec.hash) || !count(rec.bytes) || !Array.isArray(rec.history) || !rec.history.length) return `record ${id}`
-    if (rec.history.some(h => !plainObj(h) || !count(h.revision) || !hex64(h.hash) || !hex64(h.text_key))) return `record ${id} history`
+    if (rec.history.some((h, i) => !plainObj(h) || h.revision !== i + 1 || !hex64(h.hash) || !hex64(h.text_key))) return `record ${id} history`
+    if (rec.history.length !== rec.revision || rec.history.at(-1).hash !== rec.hash) return `record ${id} history`
     if (rec.status === 'active' && (typeof rec.title !== 'string' || !Array.isArray(rec.evidence))) return `record ${id}`
   }
   for (const [id, r] of Object.entries(state.requests)) if (!plainObj(r) || !hex64(r.digest) || !plainObj(r.result)) return `request ${id}`
@@ -124,27 +125,52 @@ function lockOwner(text) {
   } catch { return null }
 }
 
-// A lock is reclaimed only when it is provably dead: written by a process on
-// this host that no longer exists. Age alone never frees a lock, so a writer
-// paused for any length of time keeps it. A lock from another host, or one
-// that cannot be read (a writer between create and write, or damage), is left
-// alone and the caller gets "busy".
+// This process's start time (io.processStart), read once.
+let ownStart
+const myStart = io => (ownStart === undefined ? (ownStart = io.processStart ? io.processStart(process.pid) : null) : ownStart)
+
+// A lock owner is dead only when it is provably gone: a process on this host
+// whose pid no longer exists, or whose pid now belongs to a process with a
+// different start time (pid reuse). Age never counts. Another host's lock, or
+// a lock that cannot be read, is never treated as dead.
+function deadOwner(io, owner) {
+  if (!owner || owner.host !== HOST_NAME) return false
+  if (!alive(owner.pid)) return true
+  if (typeof owner.started !== 'string' || !io.processStart) return false
+  const now = io.processStart(owner.pid)
+  return now !== null && now !== owner.started
+}
+
+const STALE_PREFIX = 'state.lock.stale-'
+
+// Reclaim a dead lock by renaming that file aside. A rename moves a given
+// file once, so of several claimants only one takes it. If the file moved
+// was not the dead lock inspected (a newer writer created one in between),
+// it is put back with an exclusive create; and whatever happens, every writer
+// re-checks its own token right before it publishes, so a writer whose lock
+// was moved publishes nothing.
 function reclaimDead(io) {
   let text
   try { text = io.read(LOCK_FILE) } catch { return false }
   if (text === null) return true
   const owner = lockOwner(text)
-  if (!owner || owner.host !== HOST_NAME || alive(owner.pid)) return false
-  // Remove only the exact dead lock we inspected.
-  if (io.read(LOCK_FILE) !== text) return false
-  io.remove(LOCK_FILE)
+  if (!deadOwner(io, owner)) return false
+  const aside = `${STALE_PREFIX}${randomUUID()}`
+  try { io.rename(LOCK_FILE, aside) } catch { return true }
+  let moved = null
+  try { moved = io.read(aside) } catch {}
+  // Put a live lock taken by mistake back, exclusively: it carries its
+  // owner's token, so that owner's pre-publish check still passes.
+  if (moved !== null && moved !== text) { try { io.createExclusive(LOCK_FILE, moved) } catch {} }
+  try { io.remove(aside) } catch {}
   return true
 }
 
-// Run fn(token) with the store lock held.
+// Run fn(token) with the store lock held. The lock file is created with
+// O_CREAT|O_EXCL and names its token, host, pid and process start time.
 export function withLock(io, fn, { waitMs = LOCK_WAIT_MS } = {}) {
   const token = randomUUID()
-  const body = JSON.stringify({ token, host: HOST_NAME, pid: process.pid, started: new Date().toISOString() })
+  const body = JSON.stringify({ token, host: HOST_NAME, pid: process.pid, started: myStart(io) })
   const deadline = Date.now() + waitMs
   for (;;) {
     if (io.createExclusive(LOCK_FILE, body)) break
@@ -157,10 +183,11 @@ export function withLock(io, fn, { waitMs = LOCK_WAIT_MS } = {}) {
   }
 }
 
-// Publish immutable files, then the manifest. io.write is atomic per file.
-// The manifest is replaced only if it is still exactly the one this writer
-// read (base) and the lock is still this writer's: otherwise nothing is
-// published and the caller retries from the current state.
+// Publish immutable files, then the manifest. The new manifest goes to a temp
+// file and is renamed over state.json only after a last check, run right
+// before the rename, that the lock still holds this writer's token and that
+// state.json is still exactly the manifest this writer read. Otherwise
+// nothing is published and the caller retries from the current state.
 function commit(io, base, state, files, token) {
   const check = () => {
     if (lockOwner(io.read(LOCK_FILE))?.token !== token) throw new StoreError('lost the Knowledge store lock before publishing; nothing was changed, try again', 'conflict')
@@ -170,9 +197,8 @@ function commit(io, base, state, files, token) {
   for (const [rel, text] of files) {
     if (io.read(rel) !== text) io.write(rel, text)
   }
-  check()
   state.generation += 1
-  io.write(STATE_FILE, JSON.stringify(state))
+  io.write(STATE_FILE, JSON.stringify(state), check)
 }
 
 // The stored result of an earlier call with this request_id, or null. The
@@ -188,15 +214,10 @@ const lineCount = text => (text.endsWith('\n') ? text.slice(0, -1) : text).split
 const sourcePath = hash => `sources/${hash}.txt`
 const recordPath = (id, revision) => `records/${id}/${revision}.md`
 
-// The verified text of a source, or a reason it cannot be used.
+// The verified text of a source (always reread and rehashed), or a reason it
+// cannot be used.
 function sourceText(io, state, sourceId) {
-  const src = own(state.sources, sourceId)
-  if (!src) return { ok: false, reason: `source ${sourceId} is not in this bot's Knowledge` }
-  let text
-  try { text = io.read(sourcePath(src.hash)) } catch { text = null }
-  if (text === null) return { ok: false, reason: `source ${sourceId} is missing from the vault` }
-  if (sha256(text) !== src.hash) return { ok: false, reason: `source ${sourceId} is damaged (hash mismatch)` }
-  return { ok: true, src, text }
+  return checkSource(io, state, sourceId, { fresh: true })
 }
 
 function passage(text, start, end) {
@@ -211,11 +232,14 @@ function passage(text, start, end) {
 // source entry: reuse happens only within the same provider.
 const bindingKey = (provider, hash) => `${provider}:${hash}`
 export function ingest(io, { args, facts, now, secretCheck, waitMs }) {
-  const digest = digestOf({ tool: 'ingest', args })
+  // Retries are per provider binding: the same request from another provider
+  // is a new capture for that provider, never the first provider's source.
+  const digest = digestOf({ tool: 'ingest', provider: facts.provider, args })
+  const requestKey = `ingest:${facts.provider}:${args.request_id}`
   return withLock(io, token => {
     const base = loadRaw(io)
     const state = structuredClone(base.state)
-    const seen = replay(state, args.request_id, digest)
+    const seen = replay(state, requestKey, digest)
     if (seen) return seen
     const { text, title } = args.source
     if (secretCheck(text) || secretCheck(title)) throw new PolicyError('the source looks like it holds a credential or secret; Knowledge never retains those. Remove it and capture again')
@@ -238,7 +262,7 @@ export function ingest(io, { args, facts, now, secretCheck, waitMs }) {
     }
     const src = state.sources[id]
     const result = { source_id: id, hash, bytes: src.bytes, lines: src.lines, complete: true, reused, exposure: src.exposure }
-    state.requests[args.request_id] = { digest, at: now.toISOString(), result }
+    state.requests[requestKey] = { digest, at: now.toISOString(), result }
     commit(io, base, state, files, token)
     return result
   }, { waitMs })
@@ -246,7 +270,11 @@ export function ingest(io, { args, facts, now, secretCheck, waitMs }) {
 
 // Check a delta's links and evidence against current state. Throws on the
 // first problem; returns the evidence locators with source hashes.
-function checkDelta(io, state, d, where, linkStatus) {
+function checkDelta(io, state, d, where, linkStatus, secretCheck) {
+  if (typeof secretCheck !== 'function') throw new StoreError('no credential check available; nothing was stored', 'store_error')
+  for (const [field, value] of [['title', d.title], ['body', d.body], ...(d.aliases || []).map((a, i) => [`aliases[${i}]`, a])]) {
+    if (secretCheck(value)) throw new PolicyError(`${where}.${field} looks like it holds a credential or secret; Knowledge never stores those. Remove it and try again`)
+  }
   const status = linkStatus({ memory_ids: d.memory_ids || [], entity_ids: d.entity_ids || [] })
   for (const [field, map] of [['memory_ids', status.memory], ['entity_ids', status.entity]]) {
     for (const id of d[field] || []) {
@@ -266,7 +294,7 @@ function checkDelta(io, state, d, where, linkStatus) {
     locators.push({ source_id: e.source_id, source_hash: got.src.hash, start_line: e.start_line, end_line: e.end_line })
   }
   if (chars > LIMITS.readWindowChars) throw new PolicyError(`${where} cites ${chars} characters in total; cite at most ${LIMITS.readWindowChars}`)
-  const key = textKey(d.title, d.body)
+  const key = textKey(d.body)
   if (own(state.excludedTexts, key)) throw new PolicyError(`${where} repeats wording the owner excluded; it is not stored again`)
   if (own(state.correctedTexts, key)) throw new PolicyError(`${where} repeats wording the owner corrected; read the corrected record instead`)
   return { locators, key }
@@ -292,7 +320,7 @@ function buildRevision(state, d, { id, revision, prior, locators, key, now, auth
 
 // knowledge_write: 1-25 new records or edits. Edits bind the current revision
 // and hash. A record the owner corrected or excluded is not editable here.
-export function write(io, { args, now, linkStatus, waitMs }) {
+export function write(io, { args, now, linkStatus, secretCheck, waitMs }) {
   const digest = digestOf({ tool: 'write', args })
   return withLock(io, token => {
     const base = loadRaw(io)
@@ -313,7 +341,7 @@ export function write(io, { args, now, linkStatus, waitMs }) {
         if (prior.revision !== d.expected_revision || prior.hash !== d.expected_hash) throw new StoreError(`${where}: record ${d.id} changed; it is at revision ${prior.revision} with hash ${prior.hash}. Read it again and resend`, 'conflict', { current: { id: d.id, revision: prior.revision, hash: prior.hash } })
         if (prior.kind !== d.kind) throw new PolicyError(`${where}: a record keeps its kind (${prior.kind})`)
       }
-      const { locators, key } = checkDelta(io, state, d, where, linkStatus)
+      const { locators, key } = checkDelta(io, state, d, where, linkStatus, secretCheck)
       const id = d.id || randomUUID()
       const revision = prior ? prior.revision + 1 : 1
       const built = buildRevision(state, d, { id, revision, prior, locators, key, now, author: 'bot' })
@@ -342,25 +370,25 @@ function ownerTarget(state, target, expectedHash) {
 }
 
 // Dry run before asking the owner, so a doomed change is refused up front.
-export function checkControl(io, { operation, target, expected_hash, change, linkStatus }) {
+export function checkControl(io, { operation, target, expected_hash, change, linkStatus, secretCheck }) {
   const state = loadState(io)
   const rec = ownerTarget(state, target, expected_hash)
   if (operation === 'correct') {
     if (change.kind !== rec.kind) throw new PolicyError(`a correction keeps the record's kind (${rec.kind})`)
-    checkDelta(io, state, change, 'change', linkStatus)
+    checkDelta(io, state, change, 'change', linkStatus, secretCheck)
   }
   return { id: rec.id, revision: rec.revision, hash: rec.hash, kind: rec.kind }
 }
 
 // An owner correction: a new revision that replaces the answer. Earlier
 // wording is fenced so it cannot come back as a new record.
-export function correct(io, { target, expected_hash, change, approval, now, linkStatus }) {
+export function correct(io, { target, expected_hash, change, approval, now, linkStatus, secretCheck }) {
   return withLock(io, token => {
     const base = loadRaw(io)
     const state = structuredClone(base.state)
     const prior = ownerTarget(state, target, expected_hash)
     if (change.kind !== prior.kind) throw new PolicyError(`a correction keeps the record's kind (${prior.kind})`)
-    const { locators, key } = checkDelta(io, state, change, 'change', linkStatus)
+    const { locators, key } = checkDelta(io, state, change, 'change', linkStatus, secretCheck)
     const correction = { item: approval.item, event: approval.event, at: approval.at }
     const revision = prior.revision + 1
     const built = buildRevision(state, change, { id: target, revision, prior, locators, key, now, author: 'owner', correction })
@@ -417,9 +445,59 @@ export function receipts(io, now) {
 
 const today = now => now.toISOString().slice(0, 10)
 
-// Whether a record may be shown at all: its file and evidence verify and its
-// links are not excluded. Returns { ok, text?, reason?, warnings }.
-function verified(io, state, rec, linkStatus) {
+// Verified facts about one vault file. Reads (fresh) always rehash; lists
+// reuse an earlier verification while the file's size, mtime and inode are
+// unchanged, so a listing does not reread every cited source each call.
+const fileCache = new Map()
+const FILE_CACHE_MAX = 10000
+
+function frontmatter(text) {
+  if (!text.startsWith('---\n')) return null
+  const end = text.indexOf('\n---\n')
+  if (end < 0) return null
+  try { return JSON.parse(text.slice(4, end)) } catch { return null }
+}
+
+function inspect(io, rel, { fresh }) {
+  const st = io.stat ? io.stat(rel) : null
+  const hit = fileCache.get(rel)
+  if (!fresh && st && hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs && hit.ino === st.ino) return { ok: true, ...hit }
+  let text
+  try { text = io.read(rel) } catch { text = null }
+  if (text === null) { fileCache.delete(rel); return { ok: false } }
+  const entry = { size: st?.size, mtimeMs: st?.mtimeMs, ino: st?.ino, hash: sha256(text), bytes: Buffer.byteLength(text), lines: lineCount(text), meta: rel.startsWith('records/') ? frontmatter(text) : null }
+  if (st && st.size === entry.bytes) {
+    if (fileCache.size >= FILE_CACHE_MAX) fileCache.clear()
+    fileCache.set(rel, entry)
+  }
+  return { ok: true, ...entry, text }
+}
+
+// The record as its file says it is, and as the manifest says it is. Any
+// difference means the manifest cannot be trusted for this record.
+const metaView = m => m && { id: m.id, revision: m.revision, kind: m.kind, title: m.title, ...Object.fromEntries(META_FIELDS.filter(f => m[f] !== undefined).map(f => [f, m[f]])), evidence: m.evidence, author: m.author, correction: m.correction || null }
+const recordView = r => ({ id: r.id, revision: r.revision, kind: r.kind, title: r.title, ...Object.fromEntries(META_FIELDS.filter(f => r[f] !== undefined).map(f => [f, r[f]])), evidence: r.evidence, author: r.author, correction: r.author === 'owner' ? r.corrected || null : null })
+
+// One source checked against its manifest entry: hash, byte size and lines.
+function checkSource(io, state, sourceId, { fresh }) {
+  const src = own(state.sources, sourceId)
+  if (!src) return { ok: false, reason: `source ${sourceId} is not in this bot's Knowledge` }
+  const f = inspect(io, sourcePath(src.hash), { fresh })
+  if (!f.ok) return { ok: false, reason: `source ${sourceId} is missing from the vault` }
+  if (f.hash !== src.hash) return { ok: false, reason: `source ${sourceId} is damaged (hash mismatch)` }
+  if (f.bytes !== src.bytes || f.lines !== src.lines) return { ok: false, reason: `source ${sourceId} does not match the manifest` }
+  return { ok: true, src, text: f.text }
+}
+
+// Whether a record may be shown at all: its file verifies, the manifest
+// agrees with the file's own frontmatter (links and evidence included), its
+// evidence verifies and its links are not excluded. Returns
+// { ok, text?, reason?, warnings }; text is present when fresh.
+function verified(io, state, rec, linkStatus, { fresh = true } = {}) {
+  const f = inspect(io, recordPath(rec.id, rec.revision), { fresh })
+  if (!f.ok) return { ok: false, reason: 'record file is missing; the record is withheld' }
+  if (f.hash !== rec.hash) return { ok: false, reason: 'record file is damaged (hash mismatch); the record is withheld' }
+  if (f.bytes !== rec.bytes || digestOf(metaView(f.meta)) !== digestOf(recordView(rec))) return { ok: false, reason: 'the manifest does not match the record file; the record is withheld' }
   const warnings = []
   const status = linkStatus({ memory_ids: rec.memory_ids || [], entity_ids: rec.entity_ids || [] })
   for (const [field, map] of [['memory_ids', status.memory], ['entity_ids', status.entity]]) {
@@ -430,16 +508,14 @@ function verified(io, state, rec, linkStatus) {
       return { ok: false, reason: `linked ${field === 'memory_ids' ? 'memory claim' : 'relationship'} ${id} is ${s || 'unknown'}; the record is withheld` }
     }
   }
-  let text
-  try { text = io.read(recordPath(rec.id, rec.revision)) } catch { text = null }
-  if (text === null) return { ok: false, reason: 'record file is missing; the record is withheld' }
-  if (sha256(text) !== rec.hash) return { ok: false, reason: 'record file is damaged (hash mismatch); the record is withheld' }
+  const seen = new Map()
   for (const e of rec.evidence || []) {
-    const got = sourceText(io, state, e.source_id)
+    if (!seen.has(e.source_id)) seen.set(e.source_id, checkSource(io, state, e.source_id, { fresh }))
+    const got = seen.get(e.source_id)
     if (!got.ok) return { ok: false, reason: `evidence unavailable: ${got.reason}; the record is withheld` }
     if (got.src.hash !== e.source_hash) return { ok: false, reason: 'evidence changed since the record cited it; the record is withheld' }
   }
-  return { ok: true, text, warnings }
+  return { ok: true, text: f.text, warnings }
 }
 
 export const HISTORY_PAGE = 100
@@ -459,6 +535,9 @@ export function read(io, { args, facts, now, linkStatus }) {
   if (args.revision !== undefined && args.revision !== rec.revision) throw new StoreError(`record ${rec.id} is at revision ${rec.revision}, not ${args.revision}`, 'conflict', { current: { id: rec.id, revision: rec.revision, hash: rec.hash } })
   const section = args.section || 'record'
   const head = { id: rec.id, revision: rec.revision, hash: rec.hash, generation: state.generation }
+  // Every section, history included, passes the same withholding check.
+  const check = verified(io, state, rec, linkStatus)
+  if (!check.ok) return { ...head, withheld: true, reason: check.reason }
   if (section === 'history') {
     // Revision metadata only, in pages sized by the whole response.
     const offset = args.offset || 0
@@ -467,13 +546,13 @@ export function read(io, { args, facts, now, linkStatus }) {
     for (let i = offset; i < rec.history.length; i++) {
       const h = rec.history[i]
       if (out.history.length >= limit) { out.next_offset = i; break }
-      out.history.push({ revision: h.revision, hash: h.hash, at: h.at, author: h.author })
+      // An earlier revision is listed only when its file still verifies.
+      const file = inspect(io, recordPath(rec.id, h.revision), { fresh: false })
+      out.history.push(file.ok && file.hash === h.hash ? { revision: h.revision, hash: h.hash, at: h.at, author: h.author } : { revision: h.revision, withheld: true, reason: 'revision file is missing or damaged' })
       if (!fit(out)) { out.history.pop(); out.next_offset = i; break }
     }
     return out
   }
-  const check = verified(io, state, rec, linkStatus)
-  if (!check.ok) return { ...head, withheld: true, reason: check.reason }
   const offset = args.offset || 0
   let limit = args.limit || LIMITS.readWindowChars
   if (section === 'record') {
@@ -535,7 +614,7 @@ export function list(io, { args, now, linkStatus }) {
     if (args.kind && rec.kind !== args.kind) continue
     if (args.entity_id && !(rec.entity_ids || []).includes(args.entity_id)) continue
     if (args.memory_id && !(rec.memory_ids || []).includes(args.memory_id)) continue
-    if (!verified(io, state, rec, linkStatus).ok) { withheld++; continue }
+    if (!verified(io, state, rec, linkStatus, { fresh: false }).ok) { withheld++; continue }
     rows.push({ id: rec.id, kind: rec.kind, title: rec.title, ...(rec.claim_kind ? { claim_kind: rec.claim_kind } : {}), revision: rec.revision, hash: rec.hash, updated_at: rec.updated_at, ...(rec.event_date ? { event_date: rec.event_date } : {}), ...(rec.valid_until ? { valid_until: rec.valid_until } : {}), ...(rec.valid_until && rec.valid_until < today(now) ? { expired: true } : {}), ...(rec.corrected ? { corrected: true } : {}) })
   }
   // Pages stop at the record count or the response byte limit, whichever
