@@ -15,7 +15,7 @@ import { runPrecheck } from './precheck.mjs'
 import { modelHoldError, rejectedAgentModel, seedLaunchSince } from './model-health.mjs'
 import { isLiveRun } from './run-status.mjs'
 import { flagFromSetting } from './knowledge/index.mjs'
-import { FLAG_FILE, knowledgeFlag } from './knowledge/host.mjs'
+import { FLAG_FILE, knowledgeFlagState } from './knowledge/host.mjs'
 import { goalItems, listGoals } from './tools/goals.mjs'
 
 export { DEFAULTS, WEEKDAYS, createArgs, launchFor, launchOf, launchSettingsKey, parseAgentModels, rrule, stableNode }
@@ -194,7 +194,9 @@ export async function plan({ bot, orca, pluginRoot, nodePath = null, settings = 
   // server reads the recorded flag at launch (lib/knowledge/host.mjs). An
   // absent setting (unread or not supplied) keeps the recorded flag.
   const knowledge = flagFromSetting(bot, settings.knowledgeBots)
-  if (knowledge !== undefined && knowledge !== knowledgeFlag(home)) steps.push({ kind: 'record-knowledge', enabled: knowledge })
+  // An unreadable or malformed flag is rewritten, so an opt-out is never lost.
+  const recorded = knowledgeFlagState(home)
+  if (knowledge !== undefined && (recorded === 'unknown' || knowledge !== (recorded === 'on'))) steps.push({ kind: 'record-knowledge', enabled: knowledge })
   const upkeepSettings = Object.fromEntries(LAUNCH_SETTING_KEYS.map(key => [key, settings[key] ?? DEFAULTS[key]]))
   if (JSON.stringify(state.upkeepSettings) !== JSON.stringify(upkeepSettings)) steps.push({ kind: 'record-upkeep-settings', settings: upkeepSettings })
   const upkeepJobs = [['memory-upkeep', 'memoryUpkeep', 'memory'], ['relationships', 'relationshipUpkeep', 'relationships'], ['ideas', 'ideasUpkeep', 'ideas']]

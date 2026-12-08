@@ -55,6 +55,7 @@ export function decide(facts, request, now = new Date()) {
   if (facts.audience?.kind === 'group') return deny('group or shared audience; Knowledge content stays out of shared conversations')
   if (facts.audience?.verified && facts.audience.kind !== 'owner-private') return deny('audience is not the owner alone')
 
+  if (!facts.provider) return deny('provider unknown: bot.json names no agent, so no approval can be pinned to it')
   let providerChanged = false
   const misses = []
   for (const receipt of facts.receipts || []) {

@@ -66,7 +66,10 @@ export function createOrca(runner = execRunner()) {
     try {
       const r = await call(['automations', 'runs', '--id', id, '--limit', String(HISTORY_LIMIT)])
       historySupported = true
-      return Array.isArray(r) ? r : r.runs || []
+      // A response without a runs array is not an empty history.
+      const runs = Array.isArray(r) ? r : r?.runs
+      if (!Array.isArray(runs) || runs.some(row => !row || typeof row !== 'object')) throw new OrcaError('bad_response', 'automation run history has no readable runs list')
+      return runs
     } catch (err) {
       if (/unknown_command|unknown_option|unsupported/.test(err.code || '')) {
         historySupported = false

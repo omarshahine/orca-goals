@@ -8,7 +8,8 @@ import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import { apply, plan } from '../lib/enroll.mjs'
 import { authoritySummary, decide } from '../lib/knowledge/authority.mjs'
-import { knowledgeFlag, launchFacts, orcaGoalsHost, runFacts, sessionFacts } from '../lib/knowledge/host.mjs'
+import { knowledgeFlag, knowledgeFlagState, launchFacts, orcaGoalsHost, providerOf, runFacts, sessionFacts } from '../lib/knowledge/host.mjs'
+import { createOrca } from '../lib/orca.mjs'
 import { flagFromSetting, knowledgeStatus, knowledgeTools } from '../lib/knowledge/index.mjs'
 import { LIMITS, PolicyError, validateGrantChange, validateReceipt } from '../lib/knowledge/policy.mjs'
 import { readState, updateState } from '../lib/state.mjs'
@@ -240,23 +241,33 @@ test('launch identity comes from --bot and must match bot.json', () => {
   assert.equal(launchFacts(w.bot, w.home).botId, null)
 })
 
-test('a Claude session binds only to this bot\'s own transcripts', async () => {
+test('a Claude session binds only to this bot\'s own transcripts in an open chat', async () => {
   const w = fakeWorld()
+  const orca = fakeOrca({ chats: [{ id: 'chat-open-0001', title: 'Home' }, { id: 'chat-closed-01', title: 'Old', closed: true }] })
   const s = fakeSession(w, { id: 'sess-owner-chat' })
-  const chat = await sessionFacts(w.home, s.env, { bot: w.bot })
+  const open = { ...s.env, ORCA_AGENT_SESSION_ID: 'chat-open-0001' }
+  const chat = await sessionFacts(w.home, open, { orca, bot: w.bot })
   assert.deepEqual(chat, { id: 'sess-owner-chat', source: 'claude-transcript', chat: true, background: false })
   const job = fakeSession(w, { id: 'sess-dream-run', title: 'orca-goals: dream' })
-  const background = await sessionFacts(w.home, job.env, { bot: w.bot })
+  const background = await sessionFacts(w.home, { ...job.env, ORCA_AGENT_SESSION_ID: '' }, { orca, bot: w.bot })
   assert.equal(background.background, true)
   assert.equal(background.chat, false)
+  assert.equal(background.id, 'sess-dream-run')
   // A transcript under another bot's home does not bind here.
   const other = fakeWorld({ bot: 'Otherbot' })
   const foreign = fakeSession(other, { id: 'sess-other-bot' })
-  const cross = await sessionFacts(w.home, { ...w.env, CLAUDE_CODE_SESSION_ID: foreign.id }, { bot: w.bot })
+  const cross = await sessionFacts(w.home, { ...open, CLAUDE_CODE_SESSION_ID: foreign.id }, { orca, bot: w.bot })
   assert.equal(cross.chat, false)
   assert.match(cross.reason, /not one of the bot's chats/)
-  const none = await sessionFacts(w.home, { ...w.env, CLAUDE_CODE_SESSION_ID: '' }, { bot: w.bot })
+  const none = await sessionFacts(w.home, { ...open, CLAUDE_CODE_SESSION_ID: '' }, { orca, bot: w.bot })
   assert.deepEqual([none.id, none.chat], [null, false])
+  // A retained transcript from a closed, unknown or unconfirmable chat is not bound.
+  for (const [sid, error] of [['chat-closed-01', null], ['chat-unknown-1', null], ['', null], ['chat-open-0001', 'cli down']]) {
+    orca.state.chatsError = error
+    const facts = await sessionFacts(w.home, { ...s.env, ORCA_AGENT_SESSION_ID: sid }, { orca, bot: w.bot })
+    assert.deepEqual([facts.id, facts.chat], [null, false], sid)
+    assert.match(facts.reason, /cannot confirm an open Orca chat/)
+  }
 })
 
 test('a Codex or Copilot session binds only to this bot\'s open Orca chats', async () => {
@@ -420,4 +431,84 @@ test('the launch flag read never touches versioned bot state', () => {
   assert.equal(knowledgeFlag(w.home), false)
   writeFileSync(join(w.home, 'mind/knowledge.json'), '{broken')
   assert.equal(knowledgeFlag(w.home), false)
+})
+
+// --- Review round 2: unreadable or malformed means unknown ------------------
+
+test('reconcile rewrites an unreadable flag so an opt-out is never skipped', async () => {
+  const w = fakeWorld()
+  const orca = fakeOrca()
+  const run = async settings => {
+    const p = await plan({ bot: w.bot, orca, pluginRoot, nodePath: '/usr/local/bin/node', settings })
+    await apply(p, { orca, pluginRoot, now: new Date('2026-12-08T09:00:00') })
+    return p.steps.filter(s => s.kind === 'record-knowledge').map(({ kind, enabled }) => ({ kind, enabled }))
+  }
+  await run({ knowledgeBots: w.bot })
+  assert.equal(knowledgeFlagState(w.home), 'on')
+  for (const broken of ['{"enabled": tr', '{}', '{"enabled":"yes"}', '[]']) {
+    writeFileSync(join(w.home, 'mind/knowledge.json'), broken)
+    assert.equal(knowledgeFlagState(w.home), 'unknown', broken)
+    assert.equal(knowledgeFlag(w.home), false)
+    assert.deepEqual(await run({ knowledgeBots: '' }), [{ kind: 'record-knowledge', enabled: false }])
+    assert.equal(knowledgeFlagState(w.home), 'off')
+  }
+  // A folder in place of the file is unreadable, not missing.
+  const other = fakeWorld({ bot: 'Otherbot' })
+  mkdirSync(join(other.home, 'mind/knowledge.json'), { recursive: true })
+  assert.equal(knowledgeFlagState(other.home), 'unknown')
+  assert.equal(knowledgeFlagState(fakeWorld({ bot: 'Thirdbot' }).home), 'missing')
+})
+
+test('run binding checks every automation before settling on unknown', async () => {
+  const automations = [{ id: 'auto-a', bot: { botId: BOT_ID } }, { id: 'auto-b', bot: { botId: BOT_ID } }]
+  const full = Array.from({ length: 20 }, (_, i) => ({ id: `run-a${i}`, chatSessionId: `chat-other-${String(i).padStart(4, '0')}`, status: 'completed' }))
+  const orca = fakeOrca({ automations })
+  const env = { ORCA_AGENT_SESSION_ID: 'chat-run-0001' }
+  const histories = { 'auto-a': full, 'auto-b': [{ id: 'run-b1', chatSessionId: 'chat-run-0001', trigger: 'scheduled', status: 'dispatched' }] }
+  orca.automationRuns = async id => histories[id]
+  assert.equal((await runFacts(env, BOT_ID, orca)).automationId, 'auto-b')
+  // Errors and unsupported history on the first automation do not hide a later match.
+  orca.automationRuns = async id => { if (id === 'auto-a') throw new Error('boom'); return histories[id] }
+  assert.equal((await runFacts(env, BOT_ID, orca)).state, 'bound')
+  orca.automationRuns = async id => id === 'auto-a' ? null : histories[id]
+  assert.equal((await runFacts(env, BOT_ID, orca)).state, 'bound')
+  // Without a match anywhere, an inconclusive history makes the answer unknown.
+  orca.automationRuns = async id => id === 'auto-a' ? full : []
+  assert.equal((await runFacts(env, BOT_ID, orca)).state, 'unknown')
+  orca.automationRuns = async id => id === 'auto-a' ? [] : full
+  assert.equal((await runFacts(env, BOT_ID, orca)).state, 'unknown')
+})
+
+test('malformed automation history is unknown, never none', async () => {
+  const orca = fakeOrca({ automations: [{ id: 'auto-a', bot: { botId: BOT_ID } }] })
+  const env = { ORCA_AGENT_SESSION_ID: 'chat-run-0001' }
+  for (const bad of [{ runs: 'x' }, {}, 'x', [null], [1, { id: 'r' }]]) {
+    orca.automationRuns = async () => bad
+    const facts = await runFacts(env, BOT_ID, orca)
+    assert.equal(facts.state, 'unknown', JSON.stringify(bad))
+  }
+  // The CLI adapter refuses a response with no runs list instead of returning [].
+  const responses = [{ runs: [] }, {}, { runs: 'x' }, [{ id: 'r' }], [null]]
+  const cli = createOrca(async () => ({ stdout: JSON.stringify({ ok: true, result: responses.shift() }), stderr: '' }))
+  assert.deepEqual(await cli.automationRuns('auto-a'), [])
+  await assert.rejects(() => cli.automationRuns('auto-a'), /bad_response/)
+  await assert.rejects(() => cli.automationRuns('auto-a'), /bad_response/)
+  assert.deepEqual(await cli.automationRuns('auto-a'), [{ id: 'r' }])
+  await assert.rejects(() => cli.automationRuns('auto-a'), /bad_response/)
+})
+
+test('a missing or malformed bot.json agent leaves the provider unknown', async () => {
+  for (const agent of [undefined, '', 'Not An Agent', 7]) {
+    const w = fakeWorld()
+    writeFileSync(join(w.home, 'bot.json'), JSON.stringify({ id: BOT_ID, name: w.bot, ...(agent === undefined ? {} : { agent }) }))
+    assert.equal(providerOf(w.home), null)
+    enable(w)
+    const host = orcaGoalsHost({ bot: w.bot, home: w.home, env: { ...w.env, CLAUDE_CODE_SESSION_ID: '', ORCA_AGENT_SESSION_ID: '' }, orca: fakeOrca(), session: {}, clock: () => NOW })
+    const out = await knowledgeStatus(host)
+    assert.equal(out.authority.provider.pinned, null)
+  }
+  // A Claude receipt never matches an unknown provider.
+  const d = decide(chatFacts({ provider: null, receipts: [receipt()] }), { operation: 'read' }, NOW)
+  assert.equal(d.allowed, false)
+  assert.match(d.reason, /provider unknown/)
 })
