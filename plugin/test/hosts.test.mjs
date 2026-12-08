@@ -87,6 +87,7 @@ test('worker: mind.hosts lists hosts; mind.remote refuses anything but a reachab
       if (args[0] === 'host') return { machineName: 'Example Laptop', platform: 'darwin' }
       if (args.includes('--environment')) return remote.call(args)
       if (args[0] === 'bot' && args[1] === 'list') return structuredClone(botList)
+      if (args[0] === 'environment') return { environments: [] }
       throw new Error(`unexpected ${args.join(' ')}`)
     },
     listAutomations: async () => [],
@@ -287,4 +288,73 @@ test('worker: host discovery reads this computer once per overlap and goes throu
     assert.ok(answers[0].paired.some(p => p.environment === 'id-empty' && p.bots.length === 0))
     assert.deepEqual(answers[2].bots, [])
   } finally { deactivate() }
+})
+
+test('hosts: an outage or bot row named only by a shared display name is not pinned on either pairing', () => {
+  const environments = { environments: [{ id: 'id-a', name: 'Twin' }, { id: 'id-b', name: 'Twin' }, { id: 'id-c', name: 'Solo' }] }
+  const list = {
+    bots: [{ name: 'Ambiguousbot', server: { name: 'Twin', on: 'Twin' } }, { name: 'Bbot', server: { name: 'Twin', on: 'id-b' } }, { name: 'Solobot', server: { name: 'Solo', on: 'Solo' } }],
+    unreachable: [{ name: 'Twin', on: 'Twin', error: 'down' }, { name: 'Solo', error: 'down too' }],
+  }
+  const h = hostsFrom(list, 'Laptop', environments)
+  const by = id => h.paired.find(p => p.environment === id)
+  assert.equal(h.paired.length, 3)
+  assert.deepEqual([by('id-a').reachable, by('id-a').bots], [true, []])
+  assert.deepEqual([by('id-b').reachable, by('id-b').bots], [true, ['Bbot']])
+  assert.deepEqual([by('id-c').reachable, by('id-c').bots, by('id-c').error], [false, ['Solobot'], 'down too'])
+  // An outage named by stable id applies to that pairing only.
+  const byId = hostsFrom({ bots: [], unreachable: [{ name: 'Twin', on: 'id-b', error: 'down' }] }, 'Laptop', environments)
+  assert.deepEqual(byId.paired.filter(p => p.reachable === false).map(p => p.environment), ['id-b'])
+})
+
+function discoveryWorld({ environmentList = () => ({ environments: [{ id: 'id-example', name: 'Example Server' }] }), localDelay = () => 0 } = {}) {
+  const w = fakeWorld()
+  const { host, requests } = fakeHost({ bots: '' })
+  const remote = remoteCall()
+  const cli = {
+    call: async args => {
+      if (args.includes('--environment')) return remote.call(args)
+      await new Promise(resolve => setTimeout(resolve, localDelay(args)))
+      if (args[0] === 'host') return { machineName: 'Example Laptop' }
+      if (args[0] === 'environment') return environmentList()
+      return { bots: [{ id: 'b1', name: 'Localbot' }] }
+    },
+    listAutomations: async () => [],
+  }
+  return { w, host, requests, cli }
+}
+
+test('worker: a failed pairing list fails discovery instead of silently dropping servers with no bots', async () => {
+  let fail = false
+  const { w, host, requests, cli } = discoveryWorld({ environmentList: () => { if (fail) throw new Error('unavailable: settings locked'); return { environments: [{ id: 'id-example', name: 'Example Server' }] } } })
+  activate(host, { cli, env: w.env })
+  try {
+    const first = await requests['mind.hosts']()
+    assert.deepEqual(first.paired.map(p => [p.environment, p.bots]), [['id-example', []]])
+    fail = true
+    await assert.rejects(requests['mind.hosts'](), e => /paired servers: unavailable: settings locked/.test(e.message))
+    // A host from the last discovery is still read by its id.
+    const r = await requests['mind.remote']({ environment: 'id-example' })
+    assert.equal(r.environment, 'id-example')
+  } finally { deactivate() }
+})
+
+test('worker: the read budget starts when a refresh arrives and covers a slow discovery', async () => {
+  let slow = false
+  const { w, host, requests, cli } = discoveryWorld({ localDelay: () => (slow ? 400 : 0) })
+  activate(host, { cli, env: w.env, remoteBudgetMs: 120, discoveryBudgetMs: 5000 })
+  try {
+    slow = true
+    let started = Date.now()
+    await assert.rejects(requests['mind.remote']({ environment: 'id-example' }), e => e.code === 'timeout')
+    assert.ok(Date.now() - started < 350, `no host known: answered in ${Date.now() - started} ms`)
+    slow = false
+    await requests['mind.hosts']()
+    slow = true
+    started = Date.now()
+    const r = await requests['mind.remote']({ environment: 'id-example' })
+    assert.ok(Date.now() - started < 350, `known host: answered in ${Date.now() - started} ms`)
+    assert.equal(r.environment, 'id-example')
+    assert.deepEqual(r.bots.map(b => b.bot), ['Plainbot', 'Remotebot'])
+  } finally { deactivate(); await new Promise(resolve => setTimeout(resolve, 450)) }
 })

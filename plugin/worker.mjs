@@ -19,7 +19,7 @@ import { botIdOf } from './lib/precheck.mjs'
 import { updateState } from './lib/state.mjs'
 import { repairProposals } from './lib/tools/proposals.mjs'
 import { jobHealth } from './lib/health.mjs'
-import { hostsFrom, limitCalls, readRemoteHost } from './lib/hosts.mjs'
+import { REMOTE_BUDGET_MS, hostsFrom, limitCalls, readRemoteHost } from './lib/hosts.mjs'
 
 const pluginRoot = dirname(fileURLToPath(import.meta.url))
 export const RUN_JOBS = ['dream', 'study', 'skill-review']
@@ -309,16 +309,24 @@ export default function activate(orca, deps = {}) {
   // Discovery reads this computer (`cli` pins --environment local), and one
   // discovery runs at a time: overlapping requests share it.
   const remoteCall = deps.remoteCall || limitCalls(args => cli.call(args))
+  const remoteBudgetMs = deps.remoteBudgetMs || REMOTE_BUDGET_MS
+  // Discovery answers the panel's 30 s mind.hosts request.
+  const discoveryBudgetMs = deps.discoveryBudgetMs || 25000
   let discovery = null
+  let lastHosts = null
   function hosts() {
     if (discovery) return discovery
+    const deadline = Date.now() + discoveryBudgetMs
     discovery = (async () => {
+      // Each part must succeed: a failed pairing list would silently drop
+      // servers with no bots, so the panel keeps its last list and says so.
       const [list, name, environments] = await Promise.all([
-        remoteCall(['bot', 'list']),
-        remoteCall(['host', 'name']).then(r => r?.machineName, () => null),
-        remoteCall(['environment', 'list']).catch(() => null),
+        remoteCall(['bot', 'list'], { deadline }),
+        remoteCall(['host', 'name'], { deadline }).then(r => r?.machineName, () => null),
+        remoteCall(['environment', 'list'], { deadline }).catch(err => { throw Object.assign(new Error(`could not read this computer's paired servers: ${err?.message || err}`), { code: err?.code || 'unavailable' }) }),
       ])
-      return hostsFrom(list, name, environments)
+      lastHosts = hostsFrom(list, name, environments)
+      return lastHosts
     })()
     discovery.then(() => { discovery = null }, () => { discovery = null })
     return discovery
@@ -328,18 +336,37 @@ export default function activate(orca, deps = {}) {
   // One paired server's orca-goals jobs, newest runs and items needing the
   // owner, read through Orca's CLI with --environment; never its files. At
   // most one read per host: a refresh while one runs, discovery included,
-  // shares its answer.
+  // shares its answer. The read budget starts when the request arrives and
+  // covers discovery too, so a busy pool cannot push it past the panel's
+  // 120 s deadline.
   const remoteReads = new Map()
   orca.panels.handle('mind.remote', async input => {
     const environment = input?.environment
     if (typeof environment !== 'string' || !environment) throw Object.assign(new Error(`not a paired Orca server: ${environment}`), { code: 'bad_host' })
     const running = remoteReads.get(environment)
     if (running) return running
+    const deadline = Date.now() + remoteBudgetMs
     const read = (async () => {
-      const host = (await hosts()).paired.find(h => h.environment === environment)
+      const find = list => list?.paired.find(h => h.environment === environment) ?? null
+      // A host the last discovery listed as reachable is read by its id
+      // straight away; the read itself shows whether it still answers.
+      let found = find(lastHosts)
+      if (!found || found.reachable === false) {
+        let timer
+        const late = Symbol('late')
+        try {
+          const answer = await Promise.race([hosts(), new Promise(resolve => { timer = setTimeout(() => resolve(late), Math.max(0, deadline - Date.now())) })])
+          if (answer === late) {
+            if (!found) throw Object.assign(new Error('timeout: paired hosts were not listed within the refresh budget'), { code: 'timeout' })
+          } else found = find(answer)
+        } catch (err) {
+          if (!found) throw err
+        } finally { clearTimeout(timer) }
+      }
+      const host = found
       if (!host) throw Object.assign(new Error(`not a paired Orca server: ${environment}`), { code: 'bad_host' })
       if (host.reachable === false) throw Object.assign(new Error(`${host.name} is not reachable${host.error ? `: ${host.error}` : ''}`), { code: 'unavailable' })
-      return readRemoteHost(remoteCall, host, deps.remoteBudgetMs ? { budgetMs: deps.remoteBudgetMs } : undefined)
+      return readRemoteHost(remoteCall, host, { budgetMs: Math.max(0, deadline - Date.now()) })
     })()
     remoteReads.set(environment, read)
     try { return await read } finally { if (remoteReads.get(environment) === read) remoteReads.delete(environment) }

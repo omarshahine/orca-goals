@@ -66,7 +66,12 @@ const text = (value, limit) => {
 export function hostsFrom(botList, localName, environments = null) {
   const bots = Array.isArray(botList?.bots) ? botList.bots : []
   const paired = new Map()
-  const aliases = new Map()
+  // Ids are unique; a display name can belong to more than one pairing.
+  // A row that names an ambiguous name is not given to any of them: the
+  // read by stable id then shows that server's own bots and reachability.
+  const ids = new Map()
+  const names = new Map()
+  const AMBIGUOUS = Symbol('ambiguous')
   const saved = Array.isArray(environments?.environments) ? environments.environments : Array.isArray(environments) ? environments : []
   for (const e of saved) {
     const id = typeof e?.id === 'string' && e.id ? e.id : null
@@ -74,14 +79,20 @@ export function hostsFrom(botList, localName, environments = null) {
     if (!id && !name) continue
     const host = { environment: id || name, name, bots: [], reachable: true }
     paired.set(host.environment, host)
-    for (const key of [id, name]) if (key && !aliases.has(key)) aliases.set(key, host)
+    if (id) ids.set(id, host)
+    if (name) names.set(name, names.has(name) ? AMBIGUOUS : host)
   }
   const hostFor = (on, name) => {
-    const known = aliases.get(on) || (name ? aliases.get(name) : undefined)
-    if (known) return known
+    if (ids.has(on)) return ids.get(on)
+    for (const key of [on, name]) {
+      if (!key || !names.has(key)) continue
+      const match = names.get(key)
+      return match === AMBIGUOUS ? null : match
+    }
+    // A server Orca names that is not a saved pairing here.
     const host = { environment: on, name: name || on, bots: [], reachable: true }
     paired.set(on, host)
-    aliases.set(on, host)
+    ids.set(on, host)
     return host
   }
   const local = []
@@ -92,13 +103,14 @@ export function hostsFrom(botList, localName, environments = null) {
     const serverName = typeof server.name === 'string' && server.name ? server.name : null
     const on = typeof server.on === 'string' && server.on ? server.on : serverName
     if (!on) continue
-    hostFor(on, serverName).bots.push(b.name)
+    hostFor(on, serverName)?.bots.push(b.name)
   }
   for (const u of Array.isArray(botList?.unreachable) ? botList.unreachable : []) {
     const name = typeof u?.name === 'string' && u.name ? u.name : null
     const on = typeof u === 'string' ? u : (typeof u?.on === 'string' && u.on) || name
     if (typeof on !== 'string' || !on) continue
     const host = hostFor(on, name)
+    if (!host) continue
     host.reachable = false
     if (typeof u?.error === 'string') host.error = text(u.error, 200)
   }
