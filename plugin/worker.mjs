@@ -51,13 +51,18 @@ export function enrolledBots(env = process.env) {
 
 async function readSettings(orca, env, strict = false) {
   let s = {}
+  let failed = false
   try {
     s = (await orca.host.call('settings.get')).settings || {}
   } catch (err) {
+    failed = true
     orca.log(`settings.get failed: ${err && err.message}`)
     if (strict) throw err
   }
   const settings = { bots: '@enrolled', ...DEFAULTS, ...s }
+  // An unread settings file is not an owner choice: leave knowledgeBots absent
+  // so reconcile keeps each bot's recorded Knowledge flag.
+  if (failed) delete settings.knowledgeBots
   if (settings.bots === '@enrolled') settings.bots = enrolledBots(env).join(',')
   return settings
 }

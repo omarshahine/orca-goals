@@ -11,7 +11,7 @@
 //   storeExists()        -> boolean, read-only check
 //   facts()              -> Promise<facts> for authority.mjs (cached per process)
 //   clock()              -> Date
-import { authoritySummary } from './authority.mjs'
+import { authoritySummary, decide } from './authority.mjs'
 import { KNOWLEDGE_SCHEMA, LIMITS, PolicyError } from './policy.mjs'
 
 export const MILESTONE = 'M0'
@@ -36,6 +36,10 @@ function noArgs(args) {
 
 export async function knowledgeStatus(host) {
   const facts = await host.facts()
+  // The status decision comes first. A denied caller learns only that it was
+  // refused: no store path, limits, session or run metadata.
+  const gate = decide(facts, { operation: 'status' }, host.clock())
+  if (!gate.allowed) return { schema: KNOWLEDGE_SCHEMA, enabled: true, denied: true, reason: gate.reason }
   const authority = authoritySummary(facts, host.clock())
   const warnings = []
   if (!authority.audience.verified) warnings.push('Orca does not report a trusted conversation audience; content tools stay closed without an owner-approved session or run receipt.')

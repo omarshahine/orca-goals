@@ -19,6 +19,9 @@ export function findOrca(env = process.env, { platform = HOST.platform, exists =
   return 'orca'
 }
 
+// automationRuns returns at most this many newest runs and has no cursor.
+export const HISTORY_LIMIT = 20
+
 export class OrcaError extends Error {
   constructor(code, message, data) {
     super(`${code}: ${message}`)
@@ -61,7 +64,7 @@ export function createOrca(runner = execRunner()) {
 
   async function readHistory(id) {
     try {
-      const r = await call(['automations', 'runs', '--id', id, '--limit', '20'])
+      const r = await call(['automations', 'runs', '--id', id, '--limit', String(HISTORY_LIMIT)])
       historySupported = true
       return Array.isArray(r) ? r : r.runs || []
     } catch (err) {

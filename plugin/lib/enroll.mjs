@@ -15,6 +15,7 @@ import { runPrecheck } from './precheck.mjs'
 import { modelHoldError, rejectedAgentModel, seedLaunchSince } from './model-health.mjs'
 import { isLiveRun } from './run-status.mjs'
 import { flagFromSetting } from './knowledge/index.mjs'
+import { FLAG_FILE, knowledgeFlag } from './knowledge/host.mjs'
 import { goalItems, listGoals } from './tools/goals.mjs'
 
 export { DEFAULTS, WEEKDAYS, createArgs, launchFor, launchOf, launchSettingsKey, parseAgentModels, rrule, stableNode }
@@ -190,9 +191,10 @@ export async function plan({ bot, orca, pluginRoot, nodePath = null, settings = 
   // schedules from chat (goal_checkin_schedule) uses the same one.
   if (state.nodePath !== node) steps.push({ kind: 'record-node', nodePath: node })
   // Knowledge is off unless the owner lists this bot in knowledgeBots. The MCP
-  // server reads the recorded flag at launch (lib/knowledge/host.mjs).
+  // server reads the recorded flag at launch (lib/knowledge/host.mjs). An
+  // absent setting (unread or not supplied) keeps the recorded flag.
   const knowledge = flagFromSetting(bot, settings.knowledgeBots)
-  if (knowledge !== undefined && knowledge !== (state.knowledge?.enabled === true)) steps.push({ kind: 'record-knowledge', enabled: knowledge })
+  if (knowledge !== undefined && knowledge !== knowledgeFlag(home)) steps.push({ kind: 'record-knowledge', enabled: knowledge })
   const upkeepSettings = Object.fromEntries(LAUNCH_SETTING_KEYS.map(key => [key, settings[key] ?? DEFAULTS[key]]))
   if (JSON.stringify(state.upkeepSettings) !== JSON.stringify(upkeepSettings)) steps.push({ kind: 'record-upkeep-settings', settings: upkeepSettings })
   const upkeepJobs = [['memory-upkeep', 'memoryUpkeep', 'memory'], ['relationships', 'relationshipUpkeep', 'relationships'], ['ideas', 'ideasUpkeep', 'ideas']]
@@ -363,7 +365,7 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
         updateState(home, st => ({ ...st, upkeepSettings: s.settings }), env)
         break
       case 'record-knowledge':
-        updateState(home, (st) => ({ ...st, knowledge: { ...st.knowledge, enabled: s.enabled === true, changedAt: new Date().toISOString() } }), env)
+        writeInHome(home, FLAG_FILE, JSON.stringify({ enabled: s.enabled === true, changedAt: now.toISOString() }, null, 2) + '\n', env)
         break
       case 'record-node':
         updateState(home, (st) => ({ ...st, nodePath: s.nodePath }), env)

@@ -21,15 +21,20 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { defaultOrca, sessionContext } from '../approval.mjs'
 import { botAgentOf, readJson } from '../files.mjs'
+import { HISTORY_LIMIT } from '../orca.mjs'
 import { JOB_PREFIX } from '../paths.mjs'
 import { isLiveRun } from '../run-status.mjs'
-import { readState } from '../state.mjs'
 import { SESSION } from './policy.mjs'
 
 const MAX_AUTOMATIONS = 64
 
-export function knowledgeFlag(home, env = process.env) {
-  try { return readState(home, env).knowledge?.enabled === true } catch { return false }
+// The per-bot flag lives in its own small file that enrollment writes, so a
+// launch reads one JSON file instead of the versioned bot state (and its
+// coverage parts). Missing or unreadable means off.
+export const FLAG_FILE = 'mind/knowledge.json'
+
+export function knowledgeFlag(home) {
+  return readJson(join(home, FLAG_FILE), null)?.enabled === true
 }
 
 export function storePath(home) {
@@ -48,7 +53,11 @@ export async function sessionFacts(home, env, { orca, bot }) {
   let ctx
   try { ctx = await sessionContext(home, env, { orca, bot }) } catch (err) { return { id: null, source, chat: false, background: false, reason: `session check failed: ${err && err.message}` } }
   const background = Boolean(ctx.title && ctx.title.startsWith(JOB_PREFIX))
-  return { id: ctx.sessionId || null, source, chat: ctx.chat === true, background, ...(ctx.reason ? { reason: ctx.reason } : {}) }
+  // An ID counts as bound only once it is verified: an open chat of this bot,
+  // or a positively identified orca-goals run. A launch-supplied ID whose
+  // transcript or chat is missing, closed or unreadable stays unbound.
+  const verified = ctx.chat === true || background
+  return { id: verified && ctx.sessionId ? ctx.sessionId : null, source, chat: ctx.chat === true, background, ...(ctx.reason ? { reason: ctx.reason } : {}) }
 }
 
 export async function runFacts(env, botId, orca) {
@@ -64,6 +73,9 @@ export async function runFacts(env, botId, orca) {
     if (runs === null) return { state: 'unknown', reason: 'this Orca does not report automation history' }
     const run = (Array.isArray(runs) ? runs : []).find(r => r && r.chatSessionId === sid)
     if (run) return { state: 'bound', id: typeof run.id === 'string' ? run.id : null, automationId: a.id, trigger: typeof run.trigger === 'string' ? run.trigger : null, live: isLiveRun(run) }
+    // Orca returns only the newest runs, with no cursor. A full page without a
+    // match cannot rule out an older run of this automation.
+    if (Array.isArray(runs) && runs.length >= HISTORY_LIMIT) return { state: 'unknown', reason: `automation history is limited to the newest ${HISTORY_LIMIT} runs and may omit this session` }
   }
   return { state: 'none' }
 }
@@ -76,7 +88,7 @@ export function orcaGoalsHost({ bot, home, env = process.env, session = {}, orca
   let enabled
   return {
     enabled() {
-      if (enabled === undefined) enabled = knowledgeFlag(home, env)
+      if (enabled === undefined) enabled = knowledgeFlag(home)
       return enabled
     },
     storePath: () => storePath(home),

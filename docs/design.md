@@ -263,6 +263,23 @@ Source collection prepares detached coverage and selects it only in the collecti
 
 Check-in receipt identities migrate from versioned state into immutable plugin index files under `mind/checkin-index/`. State retains the index reference and rotating cursor; after the new reference commits, recovery removes an unchanged superseded index file. Missing or unreadable indexes rebuild from journal receipts, and edited indexes remain untouched. Replacement receipt indexes remain content-addressed even when an edited index blocks the usual name, so later cleanup can remove the replacement while preserving the edited evidence. Concurrent index or correlation-receipt removal is tolerated. Health reasons show at most 2,000 characters while the complete warning recheck set remains in state. Exact historical retries continue to use the original journal receipts. Every known damaged receipt stays in the recovery recheck set until repaired or moved aside. Goal-close automation cleanup runs before Idea archival, and an interrupted answer scan's claim expires with its bounded read deadline. Failed retirement fallback state writes surface to the caller.
 
+## Knowledge module (preview)
+
+Knowledge is an optional per-bot evidence vault. The [campaign design](design/knowledge.md) has the full plan and the M0 authority results. Version 1.2.8 ships only the module boundary, the switch and `knowledge_status`. It has no store, capture, search or SQLite.
+
+`plugin/lib/knowledge/` is self-contained. `policy.mjs` holds limits and strict schemas that refuse extra properties. `authority.mjs` decides access from facts the host gathered, never from tool arguments. `index.mjs` registers tools. `host.mjs` is the only file that imports the rest of the plugin, and `lib/tools/knowledge.mjs` joins the module to `allTools`. A later standalone plugin would replace only the host adapter.
+
+The owner lists bots in the `knowledgeBots` setting. Reconcile writes `mind/knowledge.json` for each bot whose setting changed. A failed settings read leaves the setting absent, so every bot keeps its recorded switch. The MCP server reads that one file at launch, without loading versioned state. When the switch is off, the server registers no Knowledge tools, makes no Orca calls and writes no files.
+
+`knowledge_status` first checks that the launch `--bot` matches that home's `bot.json` name and ID. A failed check returns only the refusal. Otherwise status reports the store path (not created), limits and the authority facts:
+
+- **Session:** the launch session ID is bound only after verification. That means an open chat of this bot (the Claude transcript or Orca's chat list) or a recognized orca-goals run.
+- **Run:** found by matching the Orca session ID in this bot's automation history. Missing, failed or full (20-run, uncursored) history is unknown.
+- **Provider:** the `bot.json` agent.
+- **Audience:** never verified, because Orca reports no participants or privacy for a chat.
+
+Content operations fail closed. They require a verified private audience or an unexpired owner receipt bound to the bot, session or run, provider and operation. Unknown, cross-bot and group callers are refused. Automation runs without a run receipt and unknown run state are refused too. No receipt is issued until PR-B. These checks gate the MCP tools only. A bot with unrestricted file access can still read or edit its own home.
+
 ## Digest privacy and bounded state snapshots
 
 Archive text and titles use the same current scrub rules inside the retrying state update; blobs left by a lost retry are collected after publication. New or changed content uses collection-owned immutable archive names, with a separate content hash for verification, so failed-call cleanup cannot delete another collection's pending blob even when their text is identical. Existing archives are reused only after verifying their content hash and matching their text against the current scrubbed input; reused files are not added to that call's newly published cleanup set. Current source archives are not reread on every maintenance poll, while generated digests still receive routine checks. A hash-only journal under `mind/privacy/digest-scrubs/` repairs a digest publication hash if the file scrub succeeds before its state commit fails. Preview fingerprints cover matching changes and rules rather than unrelated job progress, and omit plaintext title hashes.

@@ -12,8 +12,9 @@ import { knowledgeFlag, launchFacts, orcaGoalsHost, runFacts, sessionFacts } fro
 import { flagFromSetting, knowledgeStatus, knowledgeTools } from '../lib/knowledge/index.mjs'
 import { LIMITS, PolicyError, validateGrantChange, validateReceipt } from '../lib/knowledge/policy.mjs'
 import { readState, updateState } from '../lib/state.mjs'
+import activate, { deactivate } from '../worker.mjs'
 import { allTools } from '../lib/tools/index.mjs'
-import { BOT_ID, OTHER_ID, fakeOrca, fakeSession, fakeWorld } from './helpers.mjs'
+import { BOT_ID, OTHER_ID, fakeHost, fakeOrca, fakeSession, fakeWorld } from './helpers.mjs'
 
 const pluginRoot = fileURLToPath(new URL('..', import.meta.url))
 const NOW = new Date('2026-12-08T12:00:00Z')
@@ -21,7 +22,7 @@ const SESSION_ID = 'chat-0000aaaa'
 
 function enable(w, on = true) {
   mkdirSync(join(w.home, 'mind'), { recursive: true })
-  updateState(w.home, s => ({ ...s, knowledge: { enabled: on } }), w.env)
+  writeFileSync(join(w.home, 'mind/knowledge.json'), JSON.stringify({ enabled: on }))
 }
 
 // A caller in a plain owner chat with no host audience and no receipts.
@@ -69,7 +70,7 @@ test('flag off: no knowledge tools, no knowledge files, no orca calls', () => {
   const before = readdirSync(w.home).sort()
   const names = allTools({ bot: w.bot, home: w.home, env: w.env, orca }).map(t => t.name)
   assert.equal(names.some(n => n.startsWith('knowledge_')), false)
-  assert.equal(knowledgeFlag(w.home, w.env), false)
+  assert.equal(knowledgeFlag(w.home), false)
   assert.deepEqual(readdirSync(w.home).sort(), before)
   assert.equal(orca.calls.length, 0)
   // Explicitly off is also off.
@@ -146,15 +147,16 @@ test('knowledgeBots setting records the flag through enrollment', async () => {
     return p.steps.filter(s => s.kind === 'record-knowledge').map(({ kind, enabled }) => ({ kind, enabled }))
   }
   assert.deepEqual(await run({}), [])
-  assert.equal(knowledgeFlag(w.home, w.env), false)
+  assert.equal(knowledgeFlag(w.home), false)
   assert.deepEqual(await run({ knowledgeBots: 'Testbot' }), [{ kind: 'record-knowledge', enabled: true }])
-  assert.equal(readState(w.home, w.env).knowledge.enabled, true)
+  assert.equal(JSON.parse(readFileSync(join(w.home, 'mind/knowledge.json'), 'utf8')).enabled, true)
+  assert.equal(readState(w.home, w.env).knowledge, undefined)
   assert.deepEqual(await run({ knowledgeBots: 'Testbot' }), [])
   // A plan without the setting keeps what was recorded.
   assert.deepEqual(await run({}), [])
-  assert.equal(knowledgeFlag(w.home, w.env), true)
+  assert.equal(knowledgeFlag(w.home), true)
   assert.deepEqual(await run({ knowledgeBots: '' }), [{ kind: 'record-knowledge', enabled: false }])
-  assert.equal(knowledgeFlag(w.home, w.env), false)
+  assert.equal(knowledgeFlag(w.home), false)
   assert.equal(existsSync(join(w.home, 'mind/knowledge')), false)
 })
 
@@ -326,4 +328,96 @@ test('the knowledge module keeps a clean boundary and loads no SQLite', () => {
     if (file === 'host.mjs') continue
     for (const spec of imports) assert.ok(spec.startsWith('./') || spec.startsWith('node:'), `${file} imports ${spec} outside the module`)
   }
+})
+
+// --- Review round 1 --------------------------------------------------------
+
+test('a denied status check returns no store, session or run metadata', async () => {
+  const w = fakeWorld()
+  enable(w)
+  writeFileSync(join(w.home, 'bot.json'), JSON.stringify({ id: BOT_ID, name: 'Otherbot', agent: 'claude' }))
+  const s = fakeSession(w, { id: 'sess-owner-chat' })
+  const [tool] = allTools({ bot: w.bot, home: w.home, env: s.env, orca: fakeOrca() }).filter(t => t.name === 'knowledge_status')
+  const out = await tool.handler({})
+  assert.deepEqual(Object.keys(out).sort(), ['denied', 'enabled', 'reason', 'schema'])
+  assert.equal(out.denied, true)
+  assert.match(out.reason, /launch bot identity unavailable/)
+  const text = JSON.stringify(out)
+  assert.equal(text.includes(w.home), false)
+  assert.equal(text.includes('sess-owner-chat'), false)
+  writeFileSync(join(w.home, 'bot.json'), '{"name":"Testbot"}')
+  assert.equal((await knowledgeTools(orcaGoalsHost({ bot: w.bot, home: w.home, env: s.env, orca: fakeOrca() }))[0].handler({})).denied, true)
+})
+
+test('a full page of unmatched automation history is inconclusive', async () => {
+  const orca = fakeOrca({ automations: [{ id: 'auto-mine', bot: { botId: BOT_ID } }] })
+  const page = n => Array.from({ length: n }, (_, i) => ({ id: `run-${i}`, chatSessionId: `chat-other-${String(i).padStart(4, '0')}`, trigger: 'scheduled', status: 'completed' }))
+  const env = { ORCA_AGENT_SESSION_ID: 'chat-plain-001' }
+  orca.automationRuns = async () => page(20)
+  const full = await runFacts(env, BOT_ID, orca)
+  assert.equal(full.state, 'unknown')
+  assert.match(full.reason, /newest 20 runs/)
+  // With unknown run state a session receipt is not enough.
+  assert.equal(decide(chatFacts({ run: full, receipts: [receipt()] }), { operation: 'read' }, NOW).allowed, false)
+  orca.automationRuns = async () => page(19)
+  assert.deepEqual(await runFacts(env, BOT_ID, orca), { state: 'none' })
+})
+
+test('an unverified session ID is not bound, even with a matching run and run receipt', async () => {
+  const w = fakeWorld()
+  writeFileSync(join(w.home, 'bot.json'), JSON.stringify({ id: BOT_ID, name: w.bot, agent: 'codex' }))
+  const orca = fakeOrca({ automations: [{ id: 'auto-mine', bot: { botId: BOT_ID } }], chats: [{ id: 'chat-open-0001', title: 'Home' }] })
+  orca.automationRuns = async () => [{ id: 'run-1', chatSessionId: 'chat-run-0001', trigger: 'event', status: 'dispatched' }]
+  orca.state.chatsError = 'cli down'
+  const env = { ...w.env, ORCA_AGENT_SESSION_ID: 'chat-run-0001' }
+  const host = orcaGoalsHost({ bot: w.bot, home: w.home, env, orca, session: {}, clock: () => NOW })
+  const facts = await host.facts()
+  assert.equal(facts.session.id, null)
+  assert.equal(facts.run.state, 'bound')
+  const d = decide({ ...facts, receipts: [receipt({ kind: 'run', run_id: 'run-1', session_id: 'chat-run-0001', provider: 'codex' })] }, { operation: 'read' }, NOW)
+  assert.equal(d.allowed, false)
+  assert.match(d.reason, /unknown caller/)
+  // A closed chat and an unknown ID are unbound too; an orca-goals run keeps its ID.
+  orca.state.chatsError = null
+  orca.state.chats.push({ id: 'chat-closed-01', title: 'Old', closed: true }, { id: 'chat-job-00001', title: 'orca-goals: study' })
+  const at = id => sessionFacts(w.home, { ...w.env, ORCA_AGENT_SESSION_ID: id }, { orca, bot: w.bot })
+  assert.equal((await at('chat-closed-01')).id, null)
+  assert.equal((await at('chat-unknown-1')).id, null)
+  assert.equal((await at('chat-job-00001')).id, 'chat-job-00001')
+})
+
+test('reconcile keeps Knowledge enrollment when settings cannot be read', async () => {
+  const w = fakeWorld()
+  const cli = fakeOrca()
+  const on = fakeHost({ bots: w.bot, knowledgeBots: w.bot })
+  activate(on.host, { cli, env: w.env })
+  deactivate()
+  await on.handlers.reconcile()
+  assert.equal(knowledgeFlag(w.home), true)
+  const broken = fakeHost({})
+  broken.host.host.call = async method => { if (method === 'settings.get') throw new Error('settings unavailable'); return null }
+  activate(broken.host, { cli, env: w.env })
+  deactivate()
+  assert.match(await broken.handlers.reconcile(), /Testbot: \d+ steps/)
+  assert.equal(knowledgeFlag(w.home), true)
+  // A successfully read empty setting is an owner choice and turns it off.
+  const off = fakeHost({ bots: w.bot, knowledgeBots: '' })
+  activate(off.host, { cli, env: w.env })
+  deactivate()
+  await off.handlers.reconcile()
+  assert.equal(knowledgeFlag(w.home), false)
+})
+
+test('the launch flag read never touches versioned bot state', () => {
+  const w = fakeWorld()
+  enable(w)
+  // Unreadable state: any readState call would throw.
+  writeFileSync(join(w.home, 'mind/state'), 'not a folder')
+  assert.throws(() => readState(w.home, w.env))
+  assert.equal(knowledgeFlag(w.home), true)
+  assert.equal(orcaGoalsHost({ bot: w.bot, home: w.home, env: w.env, orca: fakeOrca() }).enabled(), true)
+  enable(w, false)
+  assert.equal(knowledgeFlag(w.home), false)
+  writeFileSync(join(w.home, 'mind/knowledge.json'), '{broken')
+  assert.equal(knowledgeFlag(w.home), false)
 })

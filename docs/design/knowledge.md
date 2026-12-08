@@ -100,7 +100,7 @@ Total: **17-24 engineer-days**, with M0 as a stop/go decision.
 
 ### M0 result (PR-A, 2026-12-08)
 
-PR-A adds `plugin/lib/knowledge/`, the per-bot `knowledgeBots` setting, and only `knowledge_status`. Reconcile records the flag in bot state. The MCP server reads it once at launch. Off means no Knowledge tools, files, SQLite, or jobs. `host.mjs` is the only module file that imports orca-goals code; `policy.mjs`, `authority.mjs`, and `index.mjs` take an injected host adapter. Tests: [`plugin/test/knowledge.test.mjs`](../../plugin/test/knowledge.test.mjs).
+PR-A adds `plugin/lib/knowledge/`, the per-bot `knowledgeBots` setting, and only `knowledge_status`. Reconcile records the flag in `mind/knowledge.json`, a small file read once at launch without loading the versioned bot state. An unread settings file keeps the recorded flag. Off means no Knowledge tools, files, SQLite, or jobs. `host.mjs` is the only module file that imports orca-goals code; `policy.mjs`, `authority.mjs`, and `index.mjs` take an injected host adapter. Tests: [`plugin/test/knowledge.test.mjs`](../../plugin/test/knowledge.test.mjs).
 
 What the MCP server can prove at launch, with tests:
 
@@ -108,8 +108,8 @@ What the MCP server can prove at launch, with tests:
 | --- | --- | --- |
 | Bot | `--bot` launch argument, confirmed against that home's `bot.json` name and ID | Proven. Tools accept no bot, store, or path. A cross-bot request or a mismatched `bot.json` is refused. |
 | Provider | `bot.json` agent | Proven as an agent family (claude, codex, copilot). Not the model: Orca does not expose a session's model to the MCP server. A receipt for another provider is refused. |
-| Session | `CLAUDE_CODE_SESSION_ID` against this bot's own Claude transcripts, or `ORCA_AGENT_SESSION_ID` against this bot's open Orca chats | Proven. Another bot's session, a closed chat, a missing ID, or a CLI error fails closed. |
-| Run | `ORCA_AGENT_SESSION_ID` matched against the run history of every automation this bot owns | Proven when Orca reports history. This catches runs that are not orca-goals jobs, including event-woken runs. Missing history, an error, or more than 64 automations is `unknown`, and `unknown` refuses content. |
+| Session | `CLAUDE_CODE_SESSION_ID` against this bot's own Claude transcripts, or `ORCA_AGENT_SESSION_ID` against this bot's open Orca chats | Proven. An ID is bound only once verified as an open chat of this bot or a recognized orca-goals run. Another bot's session, a closed chat, a missing ID, or a CLI error leaves it unbound, so content is refused even with a matching run receipt. |
+| Run | `ORCA_AGENT_SESSION_ID` matched against the run history of every automation this bot owns | Proven when Orca reports history. This catches runs that are not orca-goals jobs, including event-woken runs. Orca returns only the newest 20 runs per automation, with no cursor, so a full page without a match is `unknown`. Missing history, an error, or more than 64 automations is also `unknown`, and `unknown` refuses content. |
 | Owner approval | Owner-authored Orca item answers bound to a bot-authored ask (`lib/approval.mjs` `gate`) | Already proven for goals and memory. M0 adds the receipt shape it will issue: bot ID, session or run ID, provider, operations, item, event, and expiry. Each field is checked and extra fields are refused. |
 
 What Orca does not provide yet:
@@ -117,9 +117,9 @@ What Orca does not provide yet:
 - **Trusted audience.** `orca bot chats --json` gives each chat's ID, title, home flag, closed flag, and activity. It gives no participants, channel, or private/group marker. The server therefore cannot tell a private owner chat from a shared conversation. `audience.verified` is always false, and status says so.
 - **Run origin in the session list.** A chat is identified as a run only by matching run history (above) or by the `orca-goals:` title prefix. A run that has dropped out of Orca's retained history would look like a chat.
 - **Session model.** Provider pinning is per agent family until Orca reports the model.
-- **Filesystem isolation.** A bot with unrestricted file access can read or edit its own home, including the flag in `mind/state`. These checks gate the MCP tools, not the disk.
+- **Filesystem isolation.** A bot with unrestricted file access can read or edit its own home, including the flag in `mind/knowledge.json`. These checks gate the MCP tools, not the disk.
 
-Policy in `authority.mjs`, fail closed: status (metadata only) needs a bound launch bot. Content operations also need a known session. Group audiences are refused even with a receipt, and so are automation runs without a run receipt and unknown run state. A plain owner chat needs either a host-verified private audience (not available) or an unexpired owner receipt. That receipt must match this bot, session (or run), provider, and operation.
+Policy in `authority.mjs`, fail closed: status (metadata only) needs a bound launch bot, and a denied status call returns only the refusal, with no store, session or run metadata. Content operations also need a known session. Group audiences are refused even with a receipt, and so are automation runs without a run receipt and unknown run state. A plain owner chat needs either a host-verified private audience (not available) or an unexpired owner receipt. That receipt must match this bot, session (or run), provider, and operation.
 
 **Recommendation: go for PR-B, with conditions.** Node support is unchanged: the module uses only Node built-ins and loads no SQLite. The authority model holds without a trusted audience if PR-B:
 
