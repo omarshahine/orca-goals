@@ -40,7 +40,7 @@ export type BotView = {
 }
 export type TaskDetail = { job: Job; health: Job['health']; historyAvailable: boolean; historyLabel: string; historyError: string | null; history: { id: string | null; status: string | null; at: string | number | null; finishedAt: string | number | null; error: string | null }[]; decisions: { id: string; kind: string; status: string; item: number | null }[]; grants: { id: string; kind: string; repository: string; issues: number[]; account: string; expires_at: string; used: number; max_actions: number; revoked: string | null; item: number }[]; scope: string }
 export type Overview = { bots: BotView[]; awaiting: number; at: number }
-export type PairedHost = { environment: string; name: string; bots: string[]; reachable?: boolean; error?: string }
+export type PairedHost = { environment: string; name: string; bots: string[]; botsUnknown?: boolean; reachable?: boolean; error?: string }
 export type Hosts = { local: { name: string; bots: string[] }; paired: PairedHost[] }
 export type RemoteJob = { id: string; name: string; enabled: boolean; nextRun: number | null; lastRun: { status: string; at: number | null; summary: string | null; error: string | null } | null; historyError?: string }
 export type RemoteBot = { bot: string; agent: string | null; paused: boolean; enrolled: boolean; jobs: RemoteJob[]; jobsError?: string; needsYou: { number: number; title: string }[]; needsYouTotal?: number; needsYouMore?: boolean; itemsError?: string }

@@ -418,14 +418,14 @@ function RemotePanel({ environment, name }: { environment: string; name: string 
 
 function HostPicker({ hosts, choice }: { hosts: Hosts | null; choice: string }) {
   if (!hosts || !hosts.paired.length) return null
-  const label = (name: string, bots: string[], suffix = '') => `${name}${suffix}: ${bots.length ? bots.join(', ') : 'no bots'}`
+  const label = (name: string, bots: string[], suffix = '', unknown = false) => `${name}${suffix}: ${bots.length ? `${bots.join(', ')}${unknown ? ', maybe more' : ''}` : unknown ? 'bots not listed' : 'no bots'}`
   return (
     <Select
       label="Host"
       value={choice}
       options={[
         { value: LOCAL, label: label(hosts.local.name, hosts.local.bots, ' (this computer)') },
-        ...hosts.paired.map(h => ({ value: h.environment, label: label(h.name, h.bots, h.reachable === false ? ' (not reachable)' : '') }))
+        ...hosts.paired.map(h => ({ value: h.environment, label: label(h.name, h.bots, h.reachable === false ? ' (not reachable)' : '', h.botsUnknown === true) }))
       ]}
       onChange={chooseHost}
     />

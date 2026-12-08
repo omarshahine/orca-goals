@@ -358,3 +358,29 @@ test('worker: the read budget starts when a refresh arrives and covers a slow di
     assert.deepEqual(r.bots.map(b => b.bot), ['Plainbot', 'Remotebot'])
   } finally { deactivate(); await new Promise(resolve => setTimeout(resolve, 450)) }
 })
+
+test('hosts: two pairings with one display name get distinct names and no false "no bots"', () => {
+  const environments = { environments: [{ id: 'aaaaaaaa-1111', name: 'Twin' }, { id: 'bbbbbbbb-2222', name: 'Twin' }, { id: 'cccccccc-3333', name: 'Solo' }] }
+  const h = hostsFrom({ bots: [{ name: 'Ambiguousbot', server: { name: 'Twin', on: 'Twin' } }, { name: 'Solobot', server: { name: 'Solo', on: 'Solo' } }] }, 'Laptop', environments)
+  const by = id => h.paired.find(p => p.environment === id)
+  assert.equal(by('aaaaaaaa-1111').name, 'Twin (aaaaaaaa)')
+  assert.equal(by('bbbbbbbb-2222').name, 'Twin (bbbbbbbb)')
+  assert.equal(by('cccccccc-3333').name, 'Solo')
+  assert.equal(by('aaaaaaaa-1111').botsUnknown, true)
+  assert.equal(by('bbbbbbbb-2222').botsUnknown, true)
+  assert.equal(by('cccccccc-3333').botsUnknown, undefined)
+  // Without an ambiguous row the twins' empty lists stand.
+  const quiet = hostsFrom({ bots: [] }, 'Laptop', environments)
+  assert.ok(quiet.paired.every(p => p.botsUnknown === undefined))
+  assert.equal(new Set(quiet.paired.map(p => p.name)).size, 3)
+})
+
+test('a successful item answer without an items list reads as unavailable, not an empty inbox', async () => {
+  for (const answer of [{}, { counts: { needs_you: 0 } }, { items: null }]) {
+    const { call } = remoteCall({ 'bot item': () => structuredClone(answer) })
+    const r = await readRemoteHost(call, { environment: 'example-server', name: 'Example Server' })
+    const bot = r.bots.find(b => b.bot === 'Remotebot')
+    assert.match(bot.itemsError, /no items/, JSON.stringify(answer))
+    assert.deepEqual(bot.needsYou, [])
+  }
+})

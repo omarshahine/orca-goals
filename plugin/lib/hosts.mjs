@@ -72,6 +72,7 @@ export function hostsFrom(botList, localName, environments = null) {
   const ids = new Map()
   const names = new Map()
   const AMBIGUOUS = Symbol('ambiguous')
+  const ambiguousNames = new Set()
   const saved = Array.isArray(environments?.environments) ? environments.environments : Array.isArray(environments) ? environments : []
   for (const e of saved) {
     const id = typeof e?.id === 'string' && e.id ? e.id : null
@@ -87,7 +88,8 @@ export function hostsFrom(botList, localName, environments = null) {
     for (const key of [on, name]) {
       if (!key || !names.has(key)) continue
       const match = names.get(key)
-      return match === AMBIGUOUS ? null : match
+      if (match === AMBIGUOUS) { ambiguousNames.add(key); return null }
+      return match
     }
     // A server Orca names that is not a saved pairing here.
     const host = { environment: on, name: name || on, bots: [], reachable: true }
@@ -116,7 +118,16 @@ export function hostsFrom(botList, localName, environments = null) {
   }
   return {
     local: { name: typeof localName === 'string' && localName.trim() ? localName.trim() : 'this computer', bots: local.sort() },
-    paired: [...paired.values()].map(h => ({ ...h, bots: [...h.bots].sort() })).sort((a, b) => a.name.localeCompare(b.name)),
+    paired: [...paired.values()].map(h => {
+      const shared = names.get(h.name) === AMBIGUOUS
+      const out = { ...h, bots: [...h.bots].sort() }
+      // Two pairings with one display name get a short id suffix, and when
+      // Orca named bots or an outage only by that shared name, the list for
+      // each is unknown rather than empty.
+      if (shared) out.name = `${h.name} (${h.environment.slice(0, 8)})`
+      if (shared && ambiguousNames.has(h.name)) out.botsUnknown = true
+      return out
+    }).sort((a, b) => a.name.localeCompare(b.name)),
   }
 }
 
@@ -151,7 +162,9 @@ export async function readRemoteHost(call, host, { budgetMs = REMOTE_BUDGET_MS }
       try {
         // One extra row shows whether the list goes past what the panel shows.
         const r = await run(['bot', 'item', 'list', '--bot', view.bot, '--status', 'needs-you', '--limit', String(ITEM_LIMIT + 1), ...env])
-        const rows = (r.items || []).filter(i => typeof i?.number === 'number').map(i => ({ number: i.number, title: text(i.title, 200) }))
+        // A success without an item list is an unreadable inbox, not an empty one.
+        if (!Array.isArray(r?.items)) throw new Error('unexpected answer from orca bot item list: no items')
+        const rows = r.items.filter(i => typeof i?.number === 'number').map(i => ({ number: i.number, title: text(i.title, 200) }))
         view.needsYou = rows.slice(0, ITEM_LIMIT)
         // Orca's per-status counts give the exact total when it sends them;
         // otherwise the panel can only say "20+".

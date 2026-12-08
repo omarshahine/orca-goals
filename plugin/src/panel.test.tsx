@@ -395,3 +395,17 @@ test('a failed host discovery says so, keeps the last picker and can be retried'
   assert.ok(panel.find({ type: 'Select', label: 'Host' }), 'a failed refresh keeps the last picker')
   assert.ok(panel.find({ text: /The picker shows the last list read/ }))
 })
+
+test('twin paired servers have distinct picker labels and never claim no bots when unknown', async () => {
+  const hosts = structuredClone(pairedHosts)
+  hosts.paired = [
+    { environment: 'aaaaaaaa-1111', name: 'Twin (aaaaaaaa)', bots: [], botsUnknown: true, reachable: true },
+    { environment: 'bbbbbbbb-2222', name: 'Twin (bbbbbbbb)', bots: [], botsUnknown: true, reachable: true }
+  ]
+  const host = mockHost({ requests: { 'mind.overview': () => pendingBot, 'mind.hosts': () => hosts } })
+  panel = await mount(panelModule, { host })
+  const tree = JSON.stringify(panel.tree())
+  assert.ok(tree.includes('Twin (aaaaaaaa): bots not listed'))
+  assert.ok(tree.includes('Twin (bbbbbbbb): bots not listed'))
+  assert.ok(!tree.includes('Twin (aaaaaaaa): no bots'))
+})
