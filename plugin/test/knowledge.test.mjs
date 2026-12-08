@@ -275,7 +275,7 @@ test('none needs complete, valid history for every automation; bound needs a val
   // Paging: a match on the second page binds, and a complete unmatched history is none.
   const long = rows(150)
   long[120] = row('run-old', SID, { trigger: 'event', status: 'dispatched' })
-  assert.deepEqual(await scan(runWorld({ 'auto-a': long })), { state: 'bound', id: 'run-old', automationId: 'auto-a', trigger: 'event', live: true })
+  assert.deepEqual(await scan(runWorld({ 'auto-a': long })), { state: 'bound', id: 'run-old', automationId: 'auto-a', trigger: 'event', live: true, chatSessionId: SID })
   assert.deepEqual(await scan(runWorld({ 'auto-a': rows(150) })), { state: 'none' })
   assert.deepEqual(await scan(runWorld({ 'auto-a': [row('r-skip', null, { status: 'skipped_precheck' })] })), { state: 'none' })
   assert.deepEqual(await scan(runWorld({})), { state: 'none' })

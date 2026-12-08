@@ -16,15 +16,20 @@
 //   event-woken automation), under one overall deadline.
 // - audience: Orca reports no participants or privacy for a chat, so this is
 //   never verified here.
-// - receipts: none yet. Owner-approved receipts are issued by knowledge_control
-//   in PR-B through the existing item-ask approval (lib/approval.mjs gate).
-import { existsSync, readFileSync } from 'node:fs'
+// - receipts: owner receipts that knowledge_control issued through the
+//   existing item-ask approval (lib/approval.mjs gate), read from the store.
+import { existsSync, lstatSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { claudeSessionContext, defaultOrca } from '../approval.mjs'
-import { botAgentOf, readJson } from '../files.mjs'
+import { claudeSessionContext, defaultOrca, gate } from '../approval.mjs'
+import { botAgentOf, createExclusiveInHome, readJson, removeInHome, writeInHome } from '../files.mjs'
+import { resolveWritable } from '../guard.mjs'
+import { explainMemory } from '../memory.mjs'
 import { JOB_PREFIX } from '../paths.mjs'
+import { redact } from '../privacy.mjs'
+import { readState } from '../state.mjs'
 import { isLiveRun } from '../run-status.mjs'
 import { SESSION } from './policy.mjs'
+import { receipts as storedReceipts } from './store.mjs'
 import { validAutomations, validChats, validRunsPage } from './validate.mjs'
 
 const MAX_AUTOMATIONS = 64
@@ -132,6 +137,17 @@ const RUN_PAGE = 100
 export async function runFacts(env, botId, orca, { deadlineMs = SCAN_DEADLINE_MS, deadline = deadlineFor(deadlineMs) } = {}) {
   const sid = env.ORCA_AGENT_SESSION_ID
   if (typeof sid !== 'string' || !SESSION.test(sid)) return unknownRun('no Orca session id from the launch')
+  return scanRuns(botId, orca, deadline, r => r.chatSessionId === sid)
+}
+
+// One exact automation run of this bot, for a run receipt: bound with its
+// chat session, none, or unknown. Same complete, paged scan as runFacts.
+export async function runById(runId, botId, orca, { deadlineMs = SCAN_DEADLINE_MS, deadline = deadlineFor(deadlineMs) } = {}) {
+  if (typeof runId !== 'string' || !runId) return unknownRun('no run id')
+  return scanRuns(botId, orca, deadline, r => r.id === runId)
+}
+
+async function scanRuns(botId, orca, deadline, match) {
   if (!botId) return unknownRun('launch bot identity unavailable')
   const { timed, late } = deadline
   let raw
@@ -153,8 +169,8 @@ export async function runFacts(env, botId, orca, { deadlineMs = SCAN_DEADLINE_MS
       }
       const valid = validRunsPage(page, automation.id)
       if (!valid.ok) { inconclusive ||= `automation history unreadable: ${valid.reason}`; break }
-      const run = valid.value.runs.find(r => r.chatSessionId === sid)
-      if (run) return { state: 'bound', id: run.id, automationId: automation.id, trigger: run.trigger, live: isLiveRun(run) }
+      const run = valid.value.runs.find(match)
+      if (run) return { state: 'bound', id: run.id, automationId: automation.id, trigger: run.trigger, live: isLiveRun(run), chatSessionId: run.chatSessionId }
       if (valid.value.nextCursor === null) break
       if (cursors.has(valid.value.nextCursor)) { inconclusive ||= 'automation history pagination repeated'; break }
       cursors.add(valid.value.nextCursor)
@@ -167,6 +183,51 @@ export async function runFacts(env, botId, orca, { deadlineMs = SCAN_DEADLINE_MS
 export const NO_AUDIENCE = Object.freeze({ verified: false, kind: null, reason: 'Orca reports no participants or privacy for a chat; a private owner conversation cannot be verified.' })
 
 export const STORE_REL = 'mind/knowledge'
+
+// File operations rooted at the store folder, through the guarded bot-home IO
+// (no symlinks, no hard-linked files, nothing outside the home).
+export function storeIo(home, env = process.env) {
+  const rel = name => `${STORE_REL}/${name}`
+  return {
+    read(name) {
+      let path
+      try { path = resolveWritable(home, rel(name), env) } catch (err) { if (err && err.code === 'ENOENT') return null; throw err }
+      try { return readFileSync(path, 'utf8') } catch (err) { if (err.code === 'ENOENT') return null; throw err }
+    },
+    write: (name, text) => { writeInHome(home, rel(name), text, env) },
+    createExclusive: (name, text) => createExclusiveInHome(home, rel(name), text, env),
+    remove: name => { removeInHome(home, rel(name), env) },
+    age(name) {
+      try { return Date.now() - lstatSync(resolveWritable(home, rel(name), env)).mtimeMs } catch { return null }
+    },
+  }
+}
+
+// Status of linked memory-bank claims and relationship IDs, from the bot's
+// own state. active, superseded, merged, excluded, missing or unknown.
+export function linkStatusFor(home, env = process.env, clock = () => new Date()) {
+  return ({ memory_ids = [], entity_ids = [] }) => {
+    const out = { memory: {}, entity: {} }
+    if (!memory_ids.length && !entity_ids.length) return out
+    let state = null
+    try { state = readState(home, env) } catch {}
+    for (const id of memory_ids) {
+      try {
+        const m = explainMemory(home, id, env, clock())
+        out.memory[id] = m.excluded ? 'excluded' : !m.claim ? 'missing' : m.active ? 'active' : 'superseded'
+      } catch { out.memory[id] = 'unknown' }
+    }
+    const entities = state?.relationships?.entities
+    for (const id of entity_ids) {
+      const e = entities && Object.hasOwn(entities, id) ? entities[id] : null
+      out.entity[id] = !state ? 'unknown' : !e || e.deleted ? 'missing' : e.excluded ? 'excluded' : e.mergedInto ? 'merged' : 'active'
+    }
+    return out
+  }
+}
+
+// True when the local credential filter would change the text.
+export const looksSecret = text => redact(text) !== text
 
 export function orcaGoalsHost({ bot, home, env = process.env, session = {}, orca = null, clock = () => new Date(), deadlineMs = SCAN_DEADLINE_MS }) {
   let cli = orca
@@ -181,13 +242,22 @@ export function orcaGoalsHost({ bot, home, env = process.env, session = {}, orca
     storePath: () => STORE_REL,
     storeExists: () => existsSync(storePath(home)),
     clock,
+    io: () => storeIo(home, env),
+    linkStatus: linkStatusFor(home, env, clock),
+    secretCheck: looksSecret,
+    // The existing owner item-ask approval, bound to this chat session.
+    approve: ({ item, verb, target, params, describe }) => gate({ home, env, clock, orca: getOrca(), item, verb, target, params, describe }),
+    async findRun(runId) {
+      const launch = launchFacts(bot, home)
+      return runById(runId, launch.botId, getOrca(), { deadlineMs })
+    },
     // Local facts (bot.json identity and provider) are re-read on every call.
     // Only verified Orca results are kept for the process: a bound session,
     // and a bound or none run. Unknown and error results are retried.
     async facts() {
       const launch = launchFacts(bot, home)
       const provider = providerOf(home)
-      const base = { launch, provider, audience: NO_AUDIENCE, receipts: [] }
+      const base = { launch, provider, audience: NO_AUDIENCE, receipts: launch.botId ? storedReceipts(storeIo(home, env), clock()) : [] }
       if (!launch.botId) return { ...base, session: { id: null, source: null, chat: false, background: false, reason: 'launch bot identity unavailable' }, run: unknownRun('launch bot identity unavailable') }
       const cache = (session.knowledgeVerified ||= {})
       const key = `${launch.botId}:${provider}`

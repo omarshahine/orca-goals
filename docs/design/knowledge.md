@@ -128,6 +128,20 @@ Host responses pass through `validate.mjs`: one validator each for run pages, au
 3. Asks Orca for a trusted conversation audience (participants or a private flag on chats and runs) and the session model. Until then, receipts are the only content path. Automatic recall stays out of scope.
 
 
+### M1 result (PR-B, 2026-12-08)
+
+PR-B adds `store.mjs` and five tools: `knowledge_ingest`, `knowledge_write`, `knowledge_read`, `knowledge_list` and `knowledge_control` (`receipt`, `correct`, `exclude`). It meets the first user test with synthetic data: remember a decision, read it back after a restart citing the original passage, corrections replace, exclusions suppress, retries do not duplicate. Tests: [`plugin/test/knowledge-vault.test.mjs`](../../plugin/test/knowledge-vault.test.mjs). The [architecture section](../design.md) describes the layout and rules.
+
+Differences from section 3, chosen for this milestone:
+
+- **Manifest in JSON, not `state.sqlite`.** No SQLite loads before PR-C qualifies the pinned adapter. `state.json` holds the same non-rebuildable state (revisions, retry receipts, owner receipts, exclusion and correction fences) and is published last, atomically, under a writer lock. PR-C moves it into `state.sqlite` with a one-time import and keeps the vault files.
+- **Text capture only.** File roots, chat digests and URLs need `source_grant`, which arrives with PR-D. A captured text is readable back only to the provider that captured it, because it came from that provider's context. `local_only` sources return locators without text.
+- **`knowledge_list` instead of search.** A bounded metadata listing lets a bot find a record before PR-C adds `knowledge_search`.
+- **Deferred controls.** `enable` and `disable` stay with the owner's **Knowledge bots** setting. `source_grant` and `purge` arrive with the sources and the review surface.
+- **Receipts are the only content path.** M0's condition 1 holds: a receipt is issued through the item-ask gate in an owner chat that is verifiably not a run, stored with the Knowledge state, and never read from tool arguments. A run receipt binds one run found by a complete scan of this bot's automation histories.
+
+Still open for Orca: a trusted conversation audience and the session model (M0, condition 3).
+
 ### Campaign
 
 Copilot CLI workers implement these PRs in order. Each PR covers one review session and preserves prior interfaces. Exit tests use synthetic sources, then one enabled pilot bot. The campaign retains M0-M3.

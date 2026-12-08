@@ -202,9 +202,21 @@ Nightly quiet probes check for changes with at most 20 reads in 15 seconds. Unfi
 
 ## Knowledge (preview)
 
-Knowledge will be a local evidence vault for each bot: sources you choose, cited records, and explicit search, kept beside native memory rather than replacing it. The [design](docs/design/knowledge.md) covers the full plan.
+Knowledge is a local evidence vault for each bot: passages you choose to keep, cited records, revisions and owner corrections, kept beside native memory rather than replacing it. The [design](docs/design/knowledge.md) covers the full plan.
 
-This version ships only the switch and a status tool. Knowledge is off for every bot. To turn it on for one bot, add its name to **Knowledge bots**, then run **Goals for Orca: Enroll or reconcile bots**. New chats with that bot get `knowledge_status`, which reports the store path, limits, and who may read or write content. Nothing is stored yet. The only file is the switch itself, `mind/knowledge.json`, and no jobs or databases are created. If Orca cannot read the plugin settings, reconcile and the other commands change nothing and say so. Bots that are not listed see no change.
+Knowledge is off for every bot. To turn it on for one bot, add its name to **Knowledge bots**, then run **Goals for Orca: Enroll or reconcile bots**. If Orca cannot read the plugin settings, reconcile and the other commands change nothing and say so. Bots that are not listed see no change.
+
+An enabled bot gets these tools in new chats:
+
+| Tool | What it does |
+| --- | --- |
+| `knowledge_status` | Whether Knowledge is on, store counts, limits, and who may read or write. No content. |
+| `knowledge_control` | Asks you with item buttons to open Knowledge for this chat (or one exact automation run) for up to 7 days, or to correct or exclude a record. |
+| `knowledge_ingest` | Keeps an exact text passage, such as a decision you stated. Text that looks like a credential is refused. |
+| `knowledge_write` | Writes cited records (pages or claims) that point at line ranges of kept passages, linked to memory-bank claims and people where they apply. |
+| `knowledge_list`, `knowledge_read` | List records and read one, with the original cited passage and its revision history. |
+
+Content tools stay closed until you approve the bot's receipt question for that chat. Orca does not tell a plugin whether a chat is private, so the receipt is the only way in. A receipt is tied to the chat (or run), the bot's agent and the operations you approved; a new chat or a different agent needs a new one. A correction replaces a record's answer. An exclusion hides the record from reads and lists, and its wording cannot be stored again. Both need your approval. Everything stays under `mind/knowledge/` in the bot home. There is no search, database or background job yet.
 
 ## Install
 
@@ -293,6 +305,10 @@ What changes on the first update after upgrading to 1.2.6:
 What changes on the first update after upgrading to 1.2.10:
 
 - Nothing for existing bots. The new **Knowledge bots** setting is empty, so no bot gets Knowledge tools until you list it.
+
+What changes on the first update after upgrading to 1.2.13:
+
+- Nothing for bots that are not in **Knowledge bots**. Listed bots get the Knowledge capture, read and control tools (see [Knowledge (preview)](#knowledge-preview)), and nothing is stored until you approve a receipt and the bot captures something.
 
 ### Moving from a development folder
 

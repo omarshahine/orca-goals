@@ -14,7 +14,7 @@ From the repository root, run `node --test plugin/test/`, `orca plugin test plug
 
 ## Knowledge module
 
-`lib/knowledge/` is self-contained so it can become its own plugin later. `policy.mjs` holds limits and strict schemas. `authority.mjs` decides who may read or write content. `index.mjs` registers tools only for bots with the Knowledge flag. `host.mjs` is the only file that imports the rest of the plugin, and `lib/tools/knowledge.mjs` joins it to `allTools`. See the [Knowledge design](../docs/design/knowledge.md#m0-result-pr-a-2026-12-08).
+`lib/knowledge/` is self-contained so it can become its own plugin later. `policy.mjs` holds limits and strict schemas. `authority.mjs` decides who may read or write content. `store.mjs` is the local vault (sources, immutable record revisions, retry and owner receipts, correction and exclusion fences). `index.mjs` registers tools only for bots with the Knowledge flag. `host.mjs` is the only file that imports the rest of the plugin, and `lib/tools/knowledge.mjs` joins it to `allTools`. See the [Knowledge design](../docs/design/knowledge.md#m0-result-pr-a-2026-12-08).
 
 ## Digest privacy and storage
 
