@@ -290,7 +290,7 @@ What changes on the first update after upgrading to 1.2.6:
 - Digests no longer show empty headings or counts for turns without text.
 - On Windows, a memory-removal command that can only find a `.cmd` or `.bat` Orca CLI stops with a message to point `ORCA_GOALS_ORCA_BIN` at `orca.exe`, instead of a generic failure.
 
-What changes on the first update after upgrading to 1.2.8:
+What changes on the first update after upgrading to 1.2.10:
 
 - Nothing for existing bots. The new **Knowledge bots** setting is empty, so no bot gets Knowledge tools until you list it.
 
