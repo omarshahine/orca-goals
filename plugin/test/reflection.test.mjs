@@ -491,6 +491,10 @@ test('queued suggestions reach a quiet Dream and acknowledge only its received s
   const dream = Object.fromEntries(allTools({ ...w, session, clock: () => new Date('2026-12-05T10:00:00') }).map(t => [t.name, t.handler]))
   const context = await dream.run_context({ job: 'dream' })
   assert.deepEqual(context.forget_suggestions, args.forget)
+  assert.equal(context.forget_unavailable, undefined)
+  assert.doesNotMatch(context.forget_note, /forget_unavailable|bounded command|dropping them/)
+  assert.match(context.forget_note, /Include only clearly stale exact facts in run_report forget/)
+  assert.match(context.forget_note, /successful Dream report acknowledges this snapshot/)
   source.run_report({ ...args, forget: ['Another synthetic stale fact.'] })
   dream.run_report({ job: 'dream', status: 'failed', summary: 'Synthetic interruption.' })
   assert.equal(readState(w.home, w.env).forgetSuggestions.length, 2)
@@ -717,6 +721,7 @@ test('Dream flags legacy uncommandable queue facts and explicitly acknowledges t
   assert.deepEqual(context.forget_unavailable.map(entry => entry.fact), [oversized, expanded])
   assert.match(context.forget_unavailable[0].reason, /4000 UTF-8 bytes/)
   assert.match(context.forget_unavailable[1].reason, /encoded Windows/)
+  assert.match(context.forget_note, /Facts listed in forget_unavailable/)
   assert.match(context.forget_note, /omit them from run_report forget/)
   tools.run_report({ job: 'dream', status: 'failed', summary: 'Interrupted.' })
   assert.equal(readState(w.home, w.env).forgetSuggestions.length, 3)
@@ -742,9 +747,35 @@ test('trim-equivalent arrivals during a held snapshot share its review and gener
 
 
 test('encoded fact validation accounts for configured executable and bot lengths', () => {
-  const fact = '\u0001'.repeat(3900), bot = 'fixture'
+  const fact = '\u0001'.repeat(3400), bot = 'fixture'
   assert.equal(forgetFactIssue(fact, bot, 'node.exe'), null)
   const longNode = 'C:\\synthetic\\' + 'x'.repeat(1000) + '\\node.exe'
   assert.match(forgetFactIssue(fact, bot, longNode), /encoded Windows/)
   assert.match(forgetFactIssue(fact, 'x'.repeat(1000), 'node.exe'), /encoded Windows/)
+})
+
+test('encoded command validation reserves exactly 4096 characters below the Windows limit', () => {
+  const fact = '\u0001'.repeat(3300), bot = 'fixture'
+  const args = ['bot', 'memory', 'forget', '--fact', fact, '--bot', bot]
+  const initial = exactBotCommandLine(args, 'node.exe', 'powershell')
+  const node = 'node.exe' + 'x'.repeat(32767 - 4096 - 1 - initial.length)
+  const command = exactBotCommandLine(args, node, 'powershell')
+  assert.equal(command.length, 32767 - 4096 - 1)
+  assert.equal(forgetFactIssue(fact, bot, node), null)
+  assert.match(forgetFactIssue(fact, bot, node + 'x'), /4096 characters reserved for install-path headroom/)
+})
+
+test('accepted encoded facts retain headroom for a longer Windows resolver URL', () => {
+  const fact = '\u0001'.repeat(3400), bot = 'fixture'
+  const command = exactBotCommandLine(['bot', 'memory', 'forget', '--fact', fact, '--bot', bot], 'node.exe', 'powershell')
+  assert.equal(forgetFactIssue(fact, bot, 'node.exe'), null)
+  const tokens = command.match(/'(?:[^']|'')*'|[^\s]+/g).map(token => token.startsWith("'") ? token.slice(1, -1).replace(/''/g, "'") : token)
+  const payload = tokens[4]
+  const program = Buffer.from(payload, 'base64').toString('utf8')
+  const resolver = JSON.stringify(new URL('../lib/orca.mjs', import.meta.url).href)
+  assert.ok(program.includes(resolver))
+  const relocated = program.replace(resolver, JSON.stringify('file:///C:/Synthetic/Programs/' + 'long-install-directory/'.repeat(64) + 'plugin/lib/orca.mjs'))
+  const relocatedPayload = Buffer.from(relocated, 'utf8').toString('base64')
+  assert.ok(relocatedPayload.length > payload.length)
+  assert.ok(command.length + relocatedPayload.length - payload.length < 32767)
 })
