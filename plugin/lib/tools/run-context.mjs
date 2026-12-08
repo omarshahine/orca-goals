@@ -29,7 +29,8 @@ export function runContextTools({ bot, home, env = process.env, session = {}, or
       if (job === 'dream') { session.forgetSuggestions = suggestions; session.forgetSuggestionTokens = { ...suggestionState.forgetSuggestionTokens } }
       const unavailable = suggestions.map(fact => ({ fact, reason: forgetFactIssue(fact, bot, suggestionState.nodePath || process.execPath) })).filter(entry => entry.reason)
       const usable = suggestions.filter(fact => !unavailable.some(entry => entry.fact === fact))
-      const handoff = suggestions.length ? { forget_suggestions: usable, ...(unavailable.length ? { forget_unavailable: unavailable } : {}), forget_note: 'Review these queued suggestions against MEMORY.md and evidence. Facts listed in forget_unavailable cannot produce a bounded command: review them separately, omit them from run_report forget, and acknowledge dropping them with the successful snapshot review. Include only clearly stale exact facts in run_report forget; omit the rest. A successful Dream report acknowledges this snapshot. Never ask the owner.' } : {}
+      const unavailableNote = unavailable.length ? 'Facts listed in forget_unavailable cannot produce a bounded command: review them separately, omit them from run_report forget, and acknowledge dropping them with the successful snapshot review. ' : ''
+      const handoff = suggestions.length ? { forget_suggestions: usable, ...(unavailable.length ? { forget_unavailable: unavailable } : {}), forget_note: `Review these queued suggestions against MEMORY.md and evidence. ${unavailableNote}Include only clearly stale exact facts in run_report forget; omit the rest. A successful Dream report acknowledges this snapshot. Never ask the owner.` } : {}
 
       const warning = detail => {
         const current = readState(home, env).health?.[key]
