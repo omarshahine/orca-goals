@@ -1,7 +1,7 @@
 // orca-goals plugin worker. It never thinks: it runs enrollment, reconcile,
 // pause, resume, run-now and unenroll through the orca CLI (KD7, KTD1), answers the
 // panel through orca.panels.handle and keeps the status bar count (R27, R28).
-import { validSettings } from './lib/knowledge/validate.mjs'
+import { validSettings } from './lib/settings-reply.mjs'
 import { taskDetails } from './lib/task-details.mjs'
 import { LAUNCH_SETTING_KEYS } from './lib/jobs.mjs'
 import { existsSync, readdirSync } from 'node:fs'
@@ -92,8 +92,10 @@ async function eachBot(orca, fn, env) {
 }
 
 // A panel request names one bot; it must be one in the Bots setting.
-async function settingsBot(orca, bot, env) {
-  const bots = parseBots((await readSettings(orca, env, true)).bots)
+// Actions read settings strictly; read-only requests (task details, feed)
+// keep the enrolled-bot fallback when settings are briefly unavailable.
+async function settingsBot(orca, bot, env, strict = true) {
+  const bots = parseBots((await readSettings(orca, env, strict)).bots)
   if (typeof bot !== 'string' || !bots.includes(bot)) {
     const err = new Error(`not a bot in the orca-goals Bots setting: ${bot}`)
     err.code = 'bad_bot'
@@ -301,12 +303,12 @@ export default function activate(orca, deps = {}) {
 
   orca.panels.handle('mind.task.details', async input => {
     await runtimeReady
-    const bot = await settingsBot(orca, input?.bot, env)
+    const bot = await settingsBot(orca, input?.bot, env, false)
     requireRuntime(bot)
     return taskDetails(botHome(bot, env), input?.id, { env, history: cli.automationRuns ? readHistory : null })
   })
 
-  orca.panels.handle('mind.feed.read', async input => { await runtimeReady; const bot = await settingsBot(orca, input?.bot, env); requireRuntime(bot); return feedPage(botHome(bot, env), input, env) })
+  orca.panels.handle('mind.feed.read', async input => { await runtimeReady; const bot = await settingsBot(orca, input?.bot, env, false); requireRuntime(bot); return feedPage(botHome(bot, env), input, env) })
   orca.panels.handle('mind.feed.interact', async input => {
     await runtimeReady
     const bot = await settingsBot(orca, input?.bot, env)

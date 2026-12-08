@@ -7,7 +7,7 @@
 //
 // Host adapter contract:
 //   enabled()            -> boolean, the per-bot flag; read once per launch
-//   storePath()          -> absolute path of this bot's Knowledge folder
+//   storePath()          -> this bot's Knowledge folder, relative to the bot home
 //   storeExists()        -> boolean, read-only check
 //   facts()              -> Promise<facts> for authority.mjs (cached per process)
 //   clock()              -> Date
@@ -49,7 +49,7 @@ export async function knowledgeStatus(host) {
     schema: KNOWLEDGE_SCHEMA,
     enabled: true,
     milestone: MILESTONE,
-    store: { path: host.storePath(), exists: host.storeExists(), note: 'Nothing is written in this milestone; the local evidence vault arrives in PR-B.' },
+    store: { path: host.storePath(), relative_to: 'bot home', exists: host.storeExists(), note: 'Nothing is written in this milestone; the local evidence vault arrives in PR-B.' },
     storage: { sqlite: 'not loaded', note: 'Ranked search and its SQLite adapter arrive in PR-C and load only when Knowledge is on.' },
     tools: TOOL_NAMES,
     limits: { ...LIMITS },

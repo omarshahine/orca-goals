@@ -24,20 +24,25 @@ const same = (a, b) => typeof a === 'string' && typeof b === 'string' && a.toLow
 // A receipt that binds exactly this caller, or why it does not.
 export function receiptMatch(receipt, facts, operation, now) {
   try { validateReceipt(receipt) } catch (err) { return { ok: false, reason: `malformed receipt: ${err.message}` } }
+  // Everything that decides whether this receipt is even for this caller comes
+  // first; only an otherwise matching, current receipt can report a provider
+  // change.
   if (receipt.bot_id !== facts.launch?.botId) return { ok: false, reason: 'receipt is for another bot' }
-  if (receipt.provider !== facts.provider) return { ok: false, reason: 'provider changed since the owner approved; renewed approval required', providerChanged: true }
-  if (!receipt.operations.includes(operation)) return { ok: false, reason: `receipt does not cover ${operation}` }
-  const t = now.getTime()
-  if (Date.parse(receipt.approved_at) > t) return { ok: false, reason: 'receipt is dated in the future' }
-  if (Date.parse(receipt.expires_at) <= t) return { ok: false, reason: 'receipt expired' }
   if (receipt.session_id !== facts.session?.id) return { ok: false, reason: 'receipt is for another session' }
+  if (!receipt.operations.includes(operation)) return { ok: false, reason: `receipt does not cover ${operation}` }
+  const t = now instanceof Date ? now.getTime() : NaN
+  if (!Number.isFinite(t)) return { ok: false, reason: 'current time unreadable' }
+  const approved = Date.parse(receipt.approved_at)
+  const expires = Date.parse(receipt.expires_at)
+  if (!Number.isFinite(approved) || !Number.isFinite(expires)) return { ok: false, reason: 'receipt time window unreadable' }
+  if (approved > t) return { ok: false, reason: 'receipt is dated in the future' }
+  if (expires <= t) return { ok: false, reason: 'receipt expired' }
   if (receipt.kind === 'session') {
     if (facts.run?.state === 'bound') return { ok: false, reason: 'a session receipt does not cover an automation run' }
     if (facts.run?.state !== 'none') return { ok: false, reason: 'cannot rule out an automation run' }
     if (!facts.session.chat) return { ok: false, reason: 'a session receipt covers only an owner chat' }
-    return { ok: true }
-  }
-  if (facts.run?.state !== 'bound' || facts.run.id !== receipt.run_id) return { ok: false, reason: 'receipt is for another automation run' }
+  } else if (facts.run?.state !== 'bound' || facts.run.id !== receipt.run_id) return { ok: false, reason: 'receipt is for another automation run' }
+  if (receipt.provider !== facts.provider) return { ok: false, reason: 'provider changed since the owner approved; renewed approval required', providerChanged: true }
   return { ok: true }
 }
 
@@ -71,7 +76,7 @@ export function decide(facts, request, now = new Date()) {
   if (facts.run?.state !== 'none') return deny(`cannot rule out an automation run: ${facts.run?.reason || 'run history unavailable'}`)
   if (!session.chat) return deny(session.reason || 'not one of this bot\'s chats')
   if (facts.audience?.verified && facts.audience.kind === 'owner-private') return { allowed: true, basis: 'audience', reason: 'host-verified private owner chat' }
-  return deny(`no trusted audience for this chat; an owner-approved session receipt is required${misses.length ? ` (${misses.join('; ')})` : ''}`)
+  return deny(`no trusted audience for this chat; an owner-approved session receipt is required${misses.length ? ` (${[...new Set(misses)].slice(0, 3).join('; ')}${new Set(misses).size > 3 ? `; ${new Set(misses).size - 3} more` : ''})` : ''}`)
 }
 
 // The authority summary knowledge_status reports: what is bound, what is not,

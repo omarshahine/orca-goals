@@ -1,4 +1,5 @@
-// Validators for host responses the authority code relies on. Each returns
+// Validators for host responses the authority code relies on (the worker's
+// settings.get check lives in lib/settings-reply.mjs, outside this module). Each returns
 // { ok: true, value } with a fully valid, typed value, or { ok: false, reason }.
 // Callers treat invalid as unknown. Nothing here fills in a default: a missing
 // field is invalid, never empty, false or "no match".
@@ -55,10 +56,4 @@ export function validChats(raw) {
     chats.push({ id: row.id, title: row.title, closed: row.closed })
   }
   return { ok: true, value: chats }
-}
-
-// The worker's settings.get response: { settings: {...} }.
-export function validSettings(raw) {
-  if (!plain(raw) || !plain(raw.settings)) return invalid('settings.get returned no settings object')
-  return { ok: true, value: raw.settings }
 }

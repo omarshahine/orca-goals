@@ -67,19 +67,41 @@ export function launchFacts(bot, home) {
 
 const unknownRun = reason => ({ state: 'unknown', reason })
 
+// Host error text in status is capped, so a verbose CLI error cannot flood the
+// response or echo long host details.
+export const ERROR_CHARS = 200
+export function brief(err) {
+  const text = String(err && err.message !== undefined ? err.message : err).replace(/\s+/g, ' ').trim()
+  return text.length > ERROR_CHARS ? `${text.slice(0, ERROR_CHARS)}...` : text
+}
+
+export const SCAN_DEADLINE_MS = 20000
+class DeadlineError extends Error {}
+
+// One overall deadline shared by every Orca call that gathers facts.
+export function deadlineFor(ms = SCAN_DEADLINE_MS) {
+  const at = Date.now() + ms
+  const timed = promise => {
+    let timer
+    const limit = new Promise((_, reject) => { timer = setTimeout(() => reject(new DeadlineError()), Math.max(0, at - Date.now())) })
+    return Promise.race([promise, limit]).finally(() => clearTimeout(timer))
+  }
+  return { at, ms, timed, expired: () => Date.now() >= at, late: `fact gathering exceeded ${ms / 1000} s` }
+}
+
 // The session is the Orca chat Orca launched the agent in (ORCA_AGENT_SESSION_ID).
 // It is bound only when a valid chat list shows it as an open chat of this
 // bot. The bound ID is always that Orca chat ID: a Claude transcript ID is a
 // separate fact that Orca does not map to a chat, so it only adds a check
 // (the transcript must exist and not be a background run), never the identity.
-export async function sessionFacts(home, env, { orca, bot }) {
+export async function sessionFacts(home, env, { orca, bot, deadline = deadlineFor() }) {
   const provider = providerOf(home)
   const source = provider === 'claude' ? 'orca-chat+claude-transcript' : 'orca-chat'
   const unbound = reason => ({ id: null, source, chat: false, background: false, reason })
   const sid = env.ORCA_AGENT_SESSION_ID
   if (typeof sid !== 'string' || !SESSION.test(sid)) return unbound('no Orca session id from the launch')
   let raw
-  try { raw = await orca.botChatsRaw(bot) } catch (err) { return unbound(`could not read the bot's chats: ${err && err.message}`) }
+  try { raw = await deadline.timed(orca.botChatsRaw(bot)) } catch (err) { return unbound(err instanceof DeadlineError ? deadline.late : `could not read the bot's chats: ${brief(err)}`) }
   const chats = validChats(raw)
   if (!chats.ok) return unbound(`chat list unreadable: ${chats.reason}`)
   const chat = chats.value.find(c => c.id === sid)
@@ -90,7 +112,9 @@ export async function sessionFacts(home, env, { orca, bot }) {
   // included, before the session is bound.
   if (provider === 'claude') {
     const transcript = claudeSessionContext(home, env)
-    if (!transcript.file || !existsSync(transcript.file)) return unbound(`Claude transcript check failed: ${transcript.reason || 'no transcript for this session'}`)
+    // claudeSessionContext sets title (string or null) only after it read the
+    // transcript; an unreadable path (a folder, no permission) has none.
+    if (!transcript.file || !existsSync(transcript.file) || !Object.hasOwn(transcript, 'title')) return unbound(`Claude transcript check failed: ${transcript.reason || 'no readable transcript for this session'}`)
     if (orcaRun || transcript.title?.startsWith(JOB_PREFIX)) return background('this is an orca-goals background run')
     if (!transcript.chat) return unbound(`Claude transcript check failed: ${transcript.reason}`)
     return { id: sid, source, chat: true, background: false }
@@ -99,27 +123,19 @@ export async function sessionFacts(home, env, { orca, bot }) {
   return { id: sid, source, chat: true, background: false }
 }
 
-export const SCAN_DEADLINE_MS = 20000
 const RUN_PAGE = 100
-class DeadlineError extends Error {}
 
 // Whether an automation run of this bot owns the session. bound needs a valid
 // run row with this session; none needs valid, complete histories (paged to
 // the end) for every automation of a valid list; everything else is unknown.
 // The whole scan shares one deadline.
-export async function runFacts(env, botId, orca, { deadlineMs = SCAN_DEADLINE_MS } = {}) {
+export async function runFacts(env, botId, orca, { deadlineMs = SCAN_DEADLINE_MS, deadline = deadlineFor(deadlineMs) } = {}) {
   const sid = env.ORCA_AGENT_SESSION_ID
   if (typeof sid !== 'string' || !SESSION.test(sid)) return unknownRun('no Orca session id from the launch')
   if (!botId) return unknownRun('launch bot identity unavailable')
-  const deadline = Date.now() + deadlineMs
-  const timed = promise => {
-    let timer
-    const limit = new Promise((_, reject) => { timer = setTimeout(() => reject(new DeadlineError()), Math.max(0, deadline - Date.now())) })
-    return Promise.race([promise, limit]).finally(() => clearTimeout(timer))
-  }
-  const late = `automation history scan exceeded ${deadlineMs / 1000} s`
+  const { timed, late } = deadline
   let raw
-  try { raw = await timed(orca.automationsRaw()) } catch (err) { return unknownRun(err instanceof DeadlineError ? late : `automation list unavailable: ${err && err.message}`) }
+  try { raw = await timed(orca.automationsRaw()) } catch (err) { return unknownRun(err instanceof DeadlineError ? late : `automation list unavailable: ${brief(err)}`) }
   const list = validAutomations(raw, botId)
   if (!list.ok) return unknownRun(`automation list unreadable: ${list.reason}`)
   if (list.value.length > MAX_AUTOMATIONS) return unknownRun(`more than ${MAX_AUTOMATIONS} automations to check`)
@@ -128,10 +144,11 @@ export async function runFacts(env, botId, orca, { deadlineMs = SCAN_DEADLINE_MS
     const cursors = new Set()
     let cursor = null
     for (;;) {
+      if (deadline.expired()) return unknownRun(late)
       let page
       try { page = await timed(orca.automationRunsPage(automation.id, cursor, RUN_PAGE)) } catch (err) {
         if (err instanceof DeadlineError) return unknownRun(late)
-        inconclusive ||= `automation history unavailable: ${err && err.message}`
+        inconclusive ||= `automation history unavailable: ${brief(err)}`
         break
       }
       const valid = validRunsPage(page, automation.id)
@@ -149,7 +166,9 @@ export async function runFacts(env, botId, orca, { deadlineMs = SCAN_DEADLINE_MS
 
 export const NO_AUDIENCE = Object.freeze({ verified: false, kind: null, reason: 'Orca reports no participants or privacy for a chat; a private owner conversation cannot be verified.' })
 
-export function orcaGoalsHost({ bot, home, env = process.env, session = {}, orca = null, clock = () => new Date() }) {
+export const STORE_REL = 'mind/knowledge'
+
+export function orcaGoalsHost({ bot, home, env = process.env, session = {}, orca = null, clock = () => new Date(), deadlineMs = SCAN_DEADLINE_MS }) {
   let cli = orca
   const getOrca = () => (cli ||= defaultOrca(env))
   let enabled
@@ -158,20 +177,30 @@ export function orcaGoalsHost({ bot, home, env = process.env, session = {}, orca
       if (enabled === undefined) enabled = knowledgeFlag(home)
       return enabled
     },
-    storePath: () => storePath(home),
+    // Relative to the bot home, so status never shows host paths.
+    storePath: () => STORE_REL,
     storeExists: () => existsSync(storePath(home)),
     clock,
+    // Local facts (bot.json identity and provider) are re-read on every call.
+    // Only verified Orca results are kept for the process: a bound session,
+    // and a bound or none run. Unknown and error results are retried.
     async facts() {
-      if (!session.knowledgeFacts) {
-        session.knowledgeFacts = (async () => {
-          const launch = launchFacts(bot, home)
-          const orcaApi = getOrca()
-          const [sessionInfo, run] = await Promise.all([sessionFacts(home, env, { orca: orcaApi, bot }), runFacts(env, launch.botId, orcaApi)])
-          return { launch, provider: providerOf(home), session: sessionInfo, run, audience: NO_AUDIENCE, receipts: [] }
-        })()
-        session.knowledgeFacts.catch(() => { session.knowledgeFacts = null })
-      }
-      return session.knowledgeFacts
+      const launch = launchFacts(bot, home)
+      const provider = providerOf(home)
+      const base = { launch, provider, audience: NO_AUDIENCE, receipts: [] }
+      if (!launch.botId) return { ...base, session: { id: null, source: null, chat: false, background: false, reason: 'launch bot identity unavailable' }, run: unknownRun('launch bot identity unavailable') }
+      const cache = (session.knowledgeVerified ||= {})
+      const key = `${launch.botId}:${provider}`
+      if (cache.key !== key) { cache.key = key; delete cache.session; delete cache.run }
+      const orcaApi = getOrca()
+      const deadline = deadlineFor(deadlineMs)
+      const [sessionInfo, run] = await Promise.all([
+        cache.session || sessionFacts(home, env, { orca: orcaApi, bot, deadline }),
+        cache.run || runFacts(env, launch.botId, orcaApi, { deadline }),
+      ])
+      if (sessionInfo.id) cache.session = sessionInfo
+      if (run.state === 'bound' || run.state === 'none') cache.run = run
+      return { ...base, session: sessionInfo, run }
     },
   }
 }

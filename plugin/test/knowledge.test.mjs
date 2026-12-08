@@ -2,15 +2,16 @@
 // spike (docs/design/knowledge.md). All data here is synthetic.
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import { apply, plan } from '../lib/enroll.mjs'
 import { authoritySummary, decide } from '../lib/knowledge/authority.mjs'
-import { knowledgeFlag, knowledgeFlagState, launchFacts, orcaGoalsHost, providerOf, runFacts, sessionFacts } from '../lib/knowledge/host.mjs'
+import { ERROR_CHARS, deadlineFor, knowledgeFlag, knowledgeFlagState, launchFacts, orcaGoalsHost, providerOf, runFacts, sessionFacts } from '../lib/knowledge/host.mjs'
 import { createOrca } from '../lib/orca.mjs'
-import { validAutomations, validChats, validRunsPage, validSettings } from '../lib/knowledge/validate.mjs'
+import { validAutomations, validChats, validRunsPage } from '../lib/knowledge/validate.mjs'
+import { validSettings } from '../lib/settings-reply.mjs'
 import { flagFromSetting, knowledgeStatus, knowledgeTools } from '../lib/knowledge/index.mjs'
 import { LIMITS, PolicyError, validateGrantChange, validateReceipt } from '../lib/knowledge/policy.mjs'
 import { readState, updateState } from '../lib/state.mjs'
@@ -91,7 +92,9 @@ test('flag on: knowledge_status registers and creates no files', async () => {
   assert.deepEqual(tool.inputSchema, { type: 'object', properties: {}, additionalProperties: false })
   const out = await tool.handler({})
   assert.equal(out.enabled, true)
-  assert.equal(out.store.path, join(w.home, 'mind', 'knowledge'))
+  assert.equal(out.store.path, 'mind/knowledge')
+  assert.equal(out.store.relative_to, 'bot home')
+  assert.equal(JSON.stringify(out).includes(w.home), false)
   assert.equal(out.store.exists, false)
   assert.equal(out.storage.sqlite, 'not loaded')
   assert.deepEqual(out.limits, { ...LIMITS })
@@ -628,4 +631,152 @@ process.stdout.write(JSON.stringify(out))`
   assert.equal(code, 0)
   assert.equal(JSON.parse(out).state, 'unknown')
   assert.match(JSON.parse(out).reason, /exceeded/)
+})
+
+// --- Final review (Codex round 5 and Neon) ----------------------------------
+
+test('(a) a transient settings failure keeps read-only task and feed reads working', async () => {
+  const w = fakeWorld()
+  mkdirSync(join(w.home, 'mind'), { recursive: true }); writeFileSync(join(w.home, 'mind/VERSION'), 'copied-runtime')
+  const cli = fakeOrca({ automations: [{ id: 'detail-job', name: 'orca-goals: dream', bot: { botId: BOT_ID }, enabled: true, rrule: 'FREQ=DAILY;BYHOUR=4;BYMINUTE=0' }] })
+  cli.automationRuns = async () => null
+  const ok = fakeHost({ bots: w.bot })
+  activate(ok.host, { cli, env: w.env }); deactivate()
+  await ok.requests['mind.overview']({ refreshMirrors: true })
+  for (const failure of [async () => { throw new Error('settings unavailable') }, async () => null]) {
+    const flaky = fakeHost({})
+    flaky.host.host.call = async method => method === 'settings.get' ? failure() : null
+    activate(flaky.host, { cli, env: w.env }); deactivate()
+    assert.equal((await flaky.requests['mind.task.details']({ bot: w.bot, id: 'detail-job' })).historyAvailable, false)
+    assert.ok(await flaky.requests['mind.feed.read']({ bot: w.bot }))
+    // Actions stay strict.
+    await assert.rejects(() => flaky.requests['mind.run']({ bot: w.bot, job: 'dream' }), /settings/)
+    await assert.rejects(() => flaky.requests['mind.pause']({ bot: w.bot, paused: true }), /settings/)
+  }
+})
+
+test('(b) an existing but unreadable Claude transcript never binds, background runs included', async () => {
+  const w = fakeWorld()
+  const orca = fakeOrca({ chats: [{ id: 'chat-job-00001', title: 'orca-goals: dream' }, { id: 'chat-open-0001', title: 'Home' }] })
+  const projects = join(w.env.ORCA_GOALS_CLAUDE_PROJECTS)
+  // A folder where the transcript should be.
+  const folder = fakeSession(w, { id: 'sess-folder-01' })
+  const { rmSync } = await import('node:fs')
+  rmSync(folder.file); mkdirSync(folder.file)
+  for (const sid of ['chat-job-00001', 'chat-open-0001']) {
+    const facts = await sessionFacts(w.home, { ...w.env, ORCA_AGENT_SESSION_ID: sid, CLAUDE_CODE_SESSION_ID: folder.id }, { orca, bot: w.bot })
+    assert.deepEqual([facts.id, facts.background, facts.chat], [null, false, false], sid)
+    assert.match(facts.reason, /Claude transcript check failed/)
+  }
+  // An unreadable file (skipped when running as root, which ignores permissions).
+  const locked = fakeSession(w, { id: 'sess-locked-01', title: 'orca-goals: dream' })
+  chmodSync(locked.file, 0)
+  try {
+    let readable = true
+    try { readFileSync(locked.file) } catch { readable = false }
+    if (!readable) {
+      const facts = await sessionFacts(w.home, { ...w.env, ORCA_AGENT_SESSION_ID: 'chat-job-00001', CLAUDE_CODE_SESSION_ID: locked.id }, { orca, bot: w.bot })
+      assert.deepEqual([facts.id, facts.background], [null, false])
+    }
+  } finally { chmodSync(locked.file, 0o644) }
+  assert.ok(projects)
+})
+
+test('(c) a stale or other-session receipt never reports a provider change', () => {
+  const stale = [
+    receipt({ provider: 'codex', session_id: 'chat-0000bbbb' }),
+    receipt({ provider: 'codex', expires_at: '2026-12-08T11:30:00Z' }),
+    receipt({ provider: 'codex', operations: ['write'] }),
+    receipt({ provider: 'codex', kind: 'run', run_id: 'run-9' }),
+  ]
+  const d = decide(chatFacts({ receipts: stale }), { operation: 'read' }, NOW)
+  assert.equal(d.allowed, false)
+  assert.doesNotMatch(d.reason, /provider changed/)
+  // A verified private audience is not blocked by them either.
+  assert.equal(decide(chatFacts({ receipts: stale, audience: { verified: true, kind: 'owner-private' } }), { operation: 'read' }, NOW).basis, 'audience')
+  // An otherwise matching current receipt still reports the change.
+  assert.match(decide(chatFacts({ receipts: [receipt({ provider: 'codex' })] }), { operation: 'read' }, NOW).reason, /provider changed/)
+})
+
+test('(d) chat reads share the fact deadline, and an unbound launch makes no Orca calls', async () => {
+  const w = fakeWorld()
+  writeFileSync(join(w.home, 'bot.json'), JSON.stringify({ id: BOT_ID, name: w.bot, agent: 'codex' }))
+  const orca = fakeOrca()
+  orca.botChatsRaw = () => new Promise(() => {})
+  const started = Date.now()
+  const facts = await sessionFacts(w.home, { ...w.env, ORCA_AGENT_SESSION_ID: 'chat-open-0001' }, { orca, bot: w.bot, deadline: deadlineFor(50) })
+  assert.match(facts.reason, /exceeded/)
+  assert.ok(Date.now() - started < 1000)
+  // A hung chat list through the host returns within its deadline.
+  const host = orcaGoalsHost({ bot: w.bot, home: w.home, env: { ...w.env, ORCA_AGENT_SESSION_ID: 'chat-open-0001' }, orca, session: {}, deadlineMs: 50 })
+  assert.equal((await host.facts()).session.id, null)
+  // No calls at all when bot.json does not match the launch bot.
+  const calls = []
+  const counting = new Proxy({}, { get: (_, name) => (...args) => { calls.push(name); return new Promise(() => {}) } })
+  writeFileSync(join(w.home, 'bot.json'), JSON.stringify({ id: BOT_ID, name: 'Otherbot', agent: 'codex' }))
+  const unbound = await orcaGoalsHost({ bot: w.bot, home: w.home, env: { ...w.env, ORCA_AGENT_SESSION_ID: 'chat-open-0001' }, orca: counting, session: {} }).facts()
+  assert.deepEqual([unbound.session.id, unbound.run.state, calls.length], [null, 'unknown', 0])
+  // No further history pages are requested after the deadline passes.
+  const slow = fakeOrca({ automations: [{ id: 'auto-a', bot: { botId: BOT_ID } }] })
+  let pages = 0
+  slow.automationRunsPage = async () => { pages++; const end = Date.now() + 40; while (Date.now() < end) {} return { runs: [], nextCursor: String(pages) } }
+  assert.equal((await runFacts({ ORCA_AGENT_SESSION_ID: 'chat-run-0001' }, BOT_ID, slow, { deadlineMs: 100 })).state, 'unknown')
+  assert.ok(pages <= 4, `pages ${pages}`)
+})
+
+test('(e) unknown and error results are retried; local facts are re-read per call', async () => {
+  const w = fakeWorld()
+  writeFileSync(join(w.home, 'bot.json'), JSON.stringify({ id: BOT_ID, name: w.bot, agent: 'codex' }))
+  const orca = fakeOrca({ automations: [{ id: 'auto-a', bot: { botId: BOT_ID } }], chats: [{ id: 'chat-open-0001', title: 'Home' }] })
+  orca.state.runs = {}
+  orca.state.chatsError = 'cli down'
+  let listFails = true
+  const list = orca.automationsRaw.bind(orca)
+  orca.automationsRaw = async () => { if (listFails) throw new Error('transient'); return list() }
+  const session = {}
+  const host = orcaGoalsHost({ bot: w.bot, home: w.home, env: { ...w.env, ORCA_AGENT_SESSION_ID: 'chat-open-0001' }, orca, session, clock: () => NOW })
+  const first = await host.facts()
+  assert.deepEqual([first.session.id, first.run.state], [null, 'unknown'])
+  orca.state.chatsError = null; listFails = false
+  const second = await host.facts()
+  assert.deepEqual([second.session.id, second.run.state], ['chat-open-0001', 'none'])
+  // Verified results are kept; local facts change immediately.
+  const calls = orca.calls.length
+  writeFileSync(join(w.home, 'bot.json'), JSON.stringify({ id: BOT_ID, name: w.bot, agent: 'copilot' }))
+  const third = await host.facts()
+  assert.equal(third.provider, 'copilot')
+  assert.ok(orca.calls.length > calls, 'a provider change drops the verified cache')
+  writeFileSync(join(w.home, 'bot.json'), JSON.stringify({ id: BOT_ID, name: 'Otherbot', agent: 'copilot' }))
+  assert.equal((await host.facts()).launch.botId, null)
+})
+
+test('(f) a non-finite clock never passes the receipt time window', () => {
+  for (const now of [new Date(NaN), null, 'today']) {
+    const d = decide(chatFacts({ receipts: [receipt()] }), { operation: 'read' }, now)
+    assert.equal(d.allowed, false)
+    assert.match(d.reason, /current time unreadable/)
+  }
+})
+
+test('(g) status shows a bot-relative store path and caps host error text', async () => {
+  const w = fakeWorld()
+  writeFileSync(join(w.home, 'bot.json'), JSON.stringify({ id: BOT_ID, name: w.bot, agent: 'codex' }))
+  enable(w)
+  const orca = fakeOrca()
+  const huge = `${w.home} ${'x'.repeat(20000)}`
+  orca.botChatsRaw = async () => { throw new Error(huge) }
+  orca.automationsRaw = async () => { throw new Error(huge) }
+  const out = await knowledgeStatus(orcaGoalsHost({ bot: w.bot, home: w.home, env: { ...w.env, ORCA_AGENT_SESSION_ID: 'chat-open-0001' }, orca, session: {}, clock: () => NOW }))
+  assert.equal(out.store.path, 'mind/knowledge')
+  assert.ok(out.authority.session.reason.length < ERROR_CHARS + 100)
+  assert.ok(out.authority.run.reason.length < ERROR_CHARS + 100)
+  assert.ok(Buffer.byteLength(JSON.stringify(out)) < 8192)
+  // Many receipt misses are summarized, not listed.
+  const many = Array.from({ length: 50 }, (_, i) => receipt({ session_id: `chat-other-${String(i).padStart(4, '0')}` }))
+  assert.ok(decide(chatFacts({ receipts: many }), { operation: 'read' }, NOW).reason.length < 400)
+})
+
+test('(h) the worker does not import the knowledge module', () => {
+  const source = readFileSync(fileURLToPath(new URL('../worker.mjs', import.meta.url)), 'utf8')
+  assert.equal(/lib\/knowledge\//.test(source), false)
 })
