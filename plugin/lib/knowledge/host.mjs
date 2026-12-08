@@ -18,7 +18,7 @@
 //   never verified here.
 // - receipts: owner receipts that knowledge_control issued through the
 //   existing item-ask approval (lib/approval.mjs gate), read from the store.
-import { existsSync, lstatSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { claudeSessionContext, defaultOrca, gate } from '../approval.mjs'
 import { botAgentOf, createExclusiveInHome, readJson, removeInHome, writeInHome } from '../files.mjs'
@@ -197,9 +197,6 @@ export function storeIo(home, env = process.env) {
     write: (name, text) => { writeInHome(home, rel(name), text, env) },
     createExclusive: (name, text) => createExclusiveInHome(home, rel(name), text, env),
     remove: name => { removeInHome(home, rel(name), env) },
-    age(name) {
-      try { return Date.now() - lstatSync(resolveWritable(home, rel(name), env)).mtimeMs } catch { return null }
-    },
   }
 }
 
@@ -218,12 +215,27 @@ export function linkStatusFor(home, env = process.env, clock = () => new Date())
       } catch { out.memory[id] = 'unknown' }
     }
     const entities = state?.relationships?.entities
-    for (const id of entity_ids) {
-      const e = entities && Object.hasOwn(entities, id) ? entities[id] : null
-      out.entity[id] = !state ? 'unknown' : !e || e.deleted ? 'missing' : e.excluded ? 'excluded' : e.mergedInto ? 'merged' : 'active'
-    }
+    for (const id of entity_ids) out.entity[id] = !state ? 'unknown' : entityStatus(entities, id)
     return out
   }
+}
+
+// A relationship ID's status after following its merge chain to the
+// surviving entity: the survivor's exclusion or deletion applies to every ID
+// merged into it. A merged ID whose survivor is current is 'merged'.
+export function entityStatus(entities, id) {
+  const get = key => entities && typeof key === 'string' && Object.hasOwn(entities, key) ? entities[key] : null
+  let e = get(id)
+  const seen = new Set()
+  while (e) {
+    if (e.excluded) return 'excluded'
+    if (e.deleted) return 'missing'
+    if (!e.mergedInto) return e === get(id) ? 'active' : 'merged'
+    if (seen.has(e.mergedInto) || seen.size > 64) return 'unknown'
+    seen.add(e.mergedInto)
+    e = get(e.mergedInto)
+  }
+  return 'missing'
 }
 
 // True when the local credential filter would change the text.

@@ -134,7 +134,7 @@ PR-B adds `store.mjs` and five tools: `knowledge_ingest`, `knowledge_write`, `kn
 
 Differences from section 3, chosen for this milestone:
 
-- **Manifest in JSON, not `state.sqlite`.** No SQLite loads before PR-C qualifies the pinned adapter. `state.json` holds the same non-rebuildable state (revisions, retry receipts, owner receipts, exclusion and correction fences) and is published last, atomically, under a writer lock. PR-C moves it into `state.sqlite` with a one-time import and keeps the vault files.
+- **Manifest in JSON, not `state.sqlite`.** No SQLite loads before PR-C qualifies the pinned adapter. `state.json` holds the same non-rebuildable state (revisions, retry receipts, owner receipts, exclusion and correction fences), is validated field by field on every load, and is published last as a compare-and-swap under an owner-checked writer lock. PR-C moves it into `state.sqlite` with a one-time import and keeps the vault files.
 - **Text capture only.** File roots, chat digests and URLs need `source_grant`, which arrives with PR-D. A captured text is readable back only to the provider that captured it, because it came from that provider's context. `local_only` sources return locators without text.
 - **`knowledge_list` instead of search.** A bounded metadata listing lets a bot find a record before PR-C adds `knowledge_search`.
 - **Deferred controls.** `enable` and `disable` stay with the owner's **Knowledge bots** setting. `source_grant` and `purge` arrive with the sources and the review surface.

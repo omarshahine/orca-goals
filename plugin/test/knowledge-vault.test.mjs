@@ -2,7 +2,8 @@
 // corrections and exclusions (docs/design/knowledge.md). All data is synthetic.
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, utimesSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { hostname } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
@@ -50,6 +51,7 @@ async function approved(wd, call) {
   return call()
 }
 
+const rmLock = path => { try { unlinkSync(path) } catch {} }
 const expiry = wd => new Date(wd.clock.t + 24 * 3600000).toISOString()
 
 async function openSession(wd, operations = ['read', 'write']) {
@@ -158,6 +160,17 @@ test('an owner correction replaces the answer and fences the old wording', async
   // The bot cannot edit an owner-corrected record or bring back the old wording.
   await assert.rejects(() => wd.k.knowledge_write({ request_id: 'w-2', records: [{ ...change, id, expected_revision: 2, expected_hash: rec.hash, body: 'Back to Friday.' }] }), /owner corrected/)
   await assert.rejects(() => wd.k.knowledge_write({ request_id: 'w-3', records: [{ kind: 'claim', claim_kind: 'decision', origin: 'source', title: 'Weekly review moves to Friday', body: 'The owner decided to hold the weekly review on Friday mornings, because Mondays fill up with travel.', evidence: [{ source_id: src.source_id, start_line: 2, end_line: 3 }] }] }), /owner corrected/)
+  // The owner saw every field of the change before approving it.
+  const dir = join(wd.w.home, 'mind/approvals')
+  const asked = readdirSync(dir).map(f => readFileSync(join(dir, f), 'utf8')).find(t => t.includes('correct Knowledge record'))
+  assert.ok(asked.includes(change.body))
+  assert.ok(asked.includes('"claim_kind": "decision"'))
+  // A change too long to show in full is refused, not shortened.
+  const huge = { ...change, title: 'Long', body: 'word '.repeat(4000), aliases: ['a'] }
+  await assert.rejects(() => wd.k.knowledge_control({ item: ITEM, operation: 'correct', target: id, expected_hash: rec.hash, change: huge }), /shorten it so the owner sees all of it/)
+  const linked = { ...change, body: 'Thursday, short.', aliases: ['Review day'], event_date: '2026-12-09', valid_until: '2027-01-31' }
+  const ask = await wd.k.knowledge_control({ item: ITEM, operation: 'correct', target: id, expected_hash: rec.hash, change: linked })
+  for (const part of ['Review day', '2026-12-09', '2027-01-31', 'Thursday, short.']) assert.ok(ask.context.includes(part), part)
   // A correction bound to a stale hash is refused before asking the owner.
   await assert.rejects(() => wd.k.knowledge_control({ item: ITEM, operation: 'correct', target: id, expected_hash: written.records[0].hash, change }), { code: 'conflict' })
 })
@@ -168,7 +181,9 @@ test('an owner exclusion suppresses the record in reads, lists, retries and new 
   const { id, written } = await remember(wd.k)
   const out = await approved(wd, () => wd.k.knowledge_control({ item: ITEM, operation: 'exclude', target: id, expected_hash: written.records[0].hash }))
   assert.deepEqual(out, { id, excluded: true })
-  assert.deepEqual(await wd.k.knowledge_read({ id }), { id, excluded: true, reason: 'the owner excluded this record' })
+  const gone = await wd.k.knowledge_read({ id })
+  assert.deepEqual(gone, { id, excluded: true, reason: 'the owner excluded this record' })
+  assert.equal(JSON.stringify(await wd.k.knowledge_read({ id, section: 'evidence' })).includes('Friday'), false)
   assert.equal((await wd.k.knowledge_list({})).total, 0)
   // Retrying the original write replays its receipt; nothing is recreated.
   const retry = await remember(wd.k)
@@ -204,8 +219,16 @@ test('records link memory-bank claims and relationship IDs; an excluded link wit
   const listed = await wd.k.knowledge_list({})
   assert.equal(listed.total, 0)
   assert.equal(listed.withheld, 1)
+  // A merged person follows its chain: excluding the survivor withholds the record.
+  updateState(wd.w.home, s => ({ ...s, memoryBank: { ...s.memoryBank, excludedIds: {} }, relationships: { ...s.relationships, entities: { 'person-0123456789abcdef01234567': { ...s.relationships.entities['person-0123456789abcdef01234567'], mergedInto: 'person-survivor0000000000000000' }, 'person-survivor0000000000000000': { id: 'person-survivor0000000000000000', kind: 'person', refs: [], claim_ids: [] } } } }), wd.env)
+  const merged = await wd.k.knowledge_read({ id })
+  assert.equal(merged.withheld, undefined)
+  assert.match(merged.warnings[0], /is merged/)
+  updateState(wd.w.home, s => ({ ...s, relationships: { ...s.relationships, entities: { ...s.relationships.entities, 'person-survivor0000000000000000': { ...s.relationships.entities['person-survivor0000000000000000'], excluded: true } } } }), wd.env)
+  assert.match((await wd.k.knowledge_read({ id })).reason, /relationship person-0123456789abcdef01234567 is excluded/)
+  assert.equal((await wd.k.knowledge_list({})).withheld, 1)
   // An excluded relationship does the same.
-  updateState(wd.w.home, s => ({ ...s, memoryBank: { ...s.memoryBank, excludedIds: {} }, relationships: { ...s.relationships, entities: { 'person-0123456789abcdef01234567': { ...s.relationships.entities['person-0123456789abcdef01234567'], excluded: true } } } }), wd.env)
+  updateState(wd.w.home, s => ({ ...s, relationships: { ...s.relationships, entities: { 'person-0123456789abcdef01234567': { ...s.relationships.entities['person-0123456789abcdef01234567'], mergedInto: undefined, excluded: true } } } }), wd.env)
   assert.match((await wd.k.knowledge_read({ id })).reason, /relationship person-0123456789abcdef01234567 is excluded/)
 })
 
@@ -265,13 +288,79 @@ test('concurrent writers in separate processes all land, and a stale lock is cle
   await Promise.all([1, 2, 3, 4].map(run))
   const state = loadState(storeIo(wd.w.home, wd.env))
   assert.equal(Object.keys(state.records).length, 20)
-  // A lock left by a crashed writer is cleared after LOCK_STALE_MS.
+  // A lock left by a writer process that has exited on this host is cleared.
+  const dead = await new Promise(resolve => { const c = spawn(process.execPath, ['-e', '']); c.on('exit', () => resolve(c.pid)) })
   const lock = join(wd.w.home, 'mind/knowledge', LOCK_FILE)
-  writeFileSync(lock, 'crashed')
-  const old = new Date(Date.now() - 60000)
-  utimesSync(lock, old, old)
+  writeFileSync(lock, JSON.stringify({ token: 'crashed', host: hostname(), pid: dead, started: '2026-12-08T00:00:00Z' }))
   await wd.k.knowledge_write({ request_id: 'after-crash', records: [{ kind: 'page', title: 'After', body: 'After a crash.', evidence: [{ source_id: src.source_id, start_line: 1, end_line: 1 }] }] })
   assert.equal(existsSync(lock), false)
+})
+
+test('a paused live writer keeps its lock however old, and a commit is a compare-and-swap', async () => {
+  const wd = world()
+  await openSession(wd)
+  const io = storeIo(wd.w.home, wd.env)
+  const src = await wd.k.knowledge_ingest({ request_id: 's', source: { kind: 'text', title: 'Chat', text: DECISION } })
+  const args = n => ({ request_id: `w-${n}`, records: [{ kind: 'page', title: `Note ${n}`, body: `Body ${n}`, evidence: [{ source_id: src.source_id, start_line: 1, end_line: 1 }] }] })
+  const linkStatus = () => ({ memory: {}, entity: {} })
+  const lock = join(wd.w.home, 'mind/knowledge', LOCK_FILE)
+  // A live writer on this host (this process), paused for an hour: never taken.
+  for (const owner of [{ token: 'paused', host: hostname(), pid: process.pid }, { token: 'remote', host: 'another-host.invalid', pid: 12345 }, 'not json']) {
+    writeFileSync(lock, typeof owner === 'string' ? owner : JSON.stringify({ ...owner, started: '2026-12-08T00:00:00Z' }))
+    const old = new Date(Date.now() - 3600000)
+    utimesSync(lock, old, old)
+    assert.throws(() => storeWrite(io, { args: args(1), now: new Date(wd.clock.t), linkStatus, waitMs: 100 }), err => err.code === 'busy')
+    assert.ok(existsSync(lock))
+  }
+  writeFileSync(lock, '')
+  rmLock(lock)
+  // Another writer commits while this one is between reading and publishing:
+  // this commit is refused and the other writer's records survive.
+  const committed = storeWrite(io, { args: args(2), now: new Date(wd.clock.t), linkStatus })
+  let raced = false
+  const racing = { ...io, write(name, text) {
+    if (!raced && name.startsWith('records/')) {
+      raced = true
+      const state = loadState(io)
+      state.excludedTexts['0'.repeat(64)] = committed.records[0].id
+      state.generation += 1
+      io.write(STATE_FILE, JSON.stringify(state))
+    }
+    return io.write(name, text)
+  } }
+  assert.throws(() => storeWrite(racing, { args: args(3), now: new Date(wd.clock.t), linkStatus }), err => err.code === 'conflict')
+  const after = loadState(io)
+  assert.equal(after.excludedTexts['0'.repeat(64)], committed.records[0].id)
+  assert.equal(Object.values(after.records).some(r => r.title === 'Note 3'), false)
+  // Losing the lock before publishing is refused too.
+  const stolen = { ...io, write(name, text) {
+    if (name.startsWith('records/')) io.write(LOCK_FILE, JSON.stringify({ token: 'thief', host: hostname(), pid: process.pid }))
+    return io.write(name, text)
+  } }
+  assert.throws(() => storeWrite(stolen, { args: args(4), now: new Date(wd.clock.t), linkStatus, waitMs: 100 }), err => err.code === 'conflict')
+  assert.equal(Object.values(loadState(io).records).some(r => r.title === 'Note 4'), false)
+})
+
+test('a manifest missing any field, fences included, is damaged, never empty', async () => {
+  const wd = world()
+  await openSession(wd)
+  const { id, written } = await remember(wd.k)
+  await approved(wd, () => wd.k.knowledge_control({ item: ITEM, operation: 'exclude', target: id, expected_hash: written.records[0].hash }))
+  const file = join(wd.w.home, 'mind/knowledge', STATE_FILE)
+  const good = readFileSync(file, 'utf8')
+  for (const drop of ['excludedTexts', 'correctedTexts', 'bytes', 'sourceByHash', 'requests', 'receipts', 'records', 'generation']) {
+    const state = JSON.parse(good)
+    delete state[drop]
+    writeFileSync(file, JSON.stringify(state))
+    assert.throws(() => loadState(storeIo(wd.w.home, wd.env)), err => err.code === 'state_unreadable' && err.message.includes('damaged'), drop)
+    // A write would otherwise accept the excluded wording again.
+    assert.throws(() => storeWrite(storeIo(wd.w.home, wd.env), { args: { request_id: `again-${drop}`, records: [{ kind: 'page', title: 'x', body: 'y', evidence: [{ source_id: '00000000-0000-4000-8000-000000000000', start_line: 1, end_line: 1 }] }] }, now: new Date(wd.clock.t), linkStatus: () => ({ memory: {}, entity: {} }) }), { code: 'state_unreadable' })
+    assert.equal(readFileSync(file, 'utf8'), JSON.stringify(state))
+  }
+  const typed = JSON.parse(good)
+  typed.excludedTexts = []
+  writeFileSync(file, JSON.stringify(typed))
+  assert.throws(() => loadState(storeIo(wd.w.home, wd.env)), { code: 'state_unreadable' })
 })
 
 test('a changed provider closes content and withholds provider-bound evidence', async () => {
@@ -283,7 +372,77 @@ test('a changed provider closes content and withholds provider-bound evidence', 
   // Even with access, a source captured for another provider shows no text.
   const out = storeRead(storeIo(wd.w.home, wd.env), { args: { id, section: 'evidence' }, facts: { provider: 'copilot' }, now: new Date(wd.clock.t), linkStatus: () => ({ memory: {}, entity: {} }) })
   assert.equal(out.passages[0].text, null)
-  assert.match(out.passages[0].withheld, /captured for the codex provider/)
+  assert.match(out.passages[0].withheld, /another provider/)
+  // Nothing captured leaks with a withheld passage: no title, no text.
+  assert.equal(JSON.stringify(out).includes('weekly review'), false)
+  assert.equal(JSON.stringify(out).includes('Owner chat'), false)
+  assert.equal(out.passages[0].source_title, undefined)
+})
+
+test('the same text captured by two providers gets a source per provider, stored once', async () => {
+  const wd = world()
+  await openSession(wd)
+  const first = await wd.k.knowledge_ingest({ request_id: 'a', source: { kind: 'text', title: 'Chat', text: DECISION } })
+  const io = storeIo(wd.w.home, wd.env)
+  const bytes = loadState(io).bytes
+  const { ingest } = await import('../lib/knowledge/store.mjs')
+  const second = ingest(io, { args: { request_id: 'b', source: { kind: 'text', title: 'Chat', text: DECISION } }, facts: { provider: 'copilot', session: { id: CHAT } }, now: new Date(wd.clock.t), secretCheck: () => false })
+  assert.notEqual(second.source_id, first.source_id)
+  assert.equal(second.reused, false)
+  assert.equal(loadState(io).bytes, bytes)
+  assert.equal(readdirSync(join(wd.w.home, 'mind/knowledge/sources')).length, 1)
+  const { records: [{ id }] } = storeWrite(io, { args: { request_id: 'w', records: [{ kind: 'page', title: 'Review', body: 'Friday.', evidence: [{ source_id: second.source_id, start_line: 2, end_line: 2 }] }] }, now: new Date(wd.clock.t), linkStatus: () => ({ memory: {}, entity: {} }) })
+  const out = storeRead(io, { args: { id, section: 'evidence' }, facts: { provider: 'copilot' }, now: new Date(wd.clock.t), linkStatus: () => ({ memory: {}, entity: {} }) })
+  assert.match(out.passages[0].text, /Friday mornings/)
+})
+
+test('history, list and evidence pages fit the full response in bytes', async () => {
+  const wd = world()
+  await openSession(wd)
+  const io = storeIo(wd.w.home, wd.env)
+  const src = await wd.k.knowledge_ingest({ request_id: 's', source: { kind: 'text', title: 'Chat', text: DECISION } })
+  const linkStatus = () => ({ memory: {}, entity: {} })
+  const ev = [{ source_id: src.source_id, start_line: 1, end_line: 1 }]
+  // A record with more revisions than one response can hold.
+  let rec = storeWrite(io, { args: { request_id: 'h0', records: [{ kind: 'page', title: 'Busy', body: 'v0', evidence: ev }] }, now: new Date(wd.clock.t), linkStatus }).records[0]
+  for (let i = 1; i < 260; i++) rec = storeWrite(io, { args: { request_id: `h${i}`, records: [{ id: rec.id, expected_revision: rec.revision, expected_hash: rec.hash, kind: 'page', title: 'Busy', body: `v${i}`, evidence: ev }] }, now: new Date(wd.clock.t), linkStatus }).records[0]
+  const seen = []
+  let offset = 0
+  while (offset !== null) {
+    const page = await wd.k.knowledge_read({ id: rec.id, section: 'history', offset })
+    assert.ok(Buffer.byteLength(JSON.stringify(page, null, 2)) <= LIMITS.responseBytes)
+    seen.push(...page.history.map(h => h.revision))
+    offset = page.next_offset
+  }
+  assert.deepEqual(seen, Array.from({ length: 260 }, (_, i) => i + 1))
+  assert.equal((await wd.k.knowledge_read({ id: rec.id, section: 'history', offset: 5, limit: 1 })).history[0].revision, 6)
+  // Fifty long non-ASCII titles: the first list page still returns.
+  const title = 'Überprüfung der wöchentlichen Planung – ' + 'ä'.repeat(150)
+  for (let n = 0; n < 2; n++) storeWrite(io, { args: { request_id: `t${n}`, records: Array.from({ length: 25 }, (_, i) => ({ kind: 'page', title: `${title.slice(0, 190)}${n}${i}`, body: `b${n}${i}`, evidence: ev })) }, now: new Date(wd.clock.t), linkStatus })
+  const titles = []
+  offset = 0
+  while (offset !== null) {
+    const page = await wd.k.knowledge_list({ offset })
+    assert.ok(Buffer.byteLength(JSON.stringify(page, null, 2)) <= LIMITS.responseBytes)
+    assert.ok(page.records.length > 0)
+    titles.push(...page.records.map(r => r.id))
+    offset = page.next_offset
+  }
+  assert.equal(titles.length, 51)
+  assert.equal(new Set(titles).size, 51)
+  // Evidence near the limit pages by the whole envelope.
+  const long = Array.from({ length: 20 }, (_, i) => `${i} ` + 'ж'.repeat(1300)).join('\n') + '\n'
+  const big = await wd.k.knowledge_ingest({ request_id: 'big', source: { kind: 'text', title: 'Big', text: long } })
+  const { records: [{ id }] } = await wd.k.knowledge_write({ request_id: 'bw', records: [{ kind: 'page', title: 'Big', body: 'b', evidence: Array.from({ length: 9 }, (_, i) => ({ source_id: big.source_id, start_line: i + 1, end_line: i + 1 })) }] })
+  let count = 0
+  offset = 0
+  while (offset !== null) {
+    const page = await wd.k.knowledge_read({ id, section: 'evidence', offset })
+    assert.ok(Buffer.byteLength(JSON.stringify(page, null, 2)) <= LIMITS.responseBytes)
+    count += page.passages.length
+    offset = page.next_offset
+  }
+  assert.equal(count, 9)
 })
 
 test('a run receipt covers exactly one automation run of this bot', async () => {

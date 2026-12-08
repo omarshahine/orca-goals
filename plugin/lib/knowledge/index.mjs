@@ -96,6 +96,16 @@ function capped(name, out) {
 
 const DAY_MS = 24 * 3600000
 
+// The owner sees the whole correction before it is saved as theirs: every
+// field of the change, nothing shortened. A change too long to show in one
+// approval is refused; split it into a shorter correction instead.
+export const CORRECTION_SHOW_CHARS = 12000
+export function correctionText(target, change) {
+  const full = JSON.stringify(change, null, 2)
+  if (full.length > CORRECTION_SHOW_CHARS) throw new PolicyError(`this correction is ${full.length} characters, more than the ${CORRECTION_SHOW_CHARS} an owner approval can show in full; shorten it so the owner sees all of it`)
+  return `correct Knowledge record ${target.id} (revision ${target.revision}, hash ${target.hash.slice(0, 12)}). The correction replaces it and is saved as the owner's; earlier wording cannot be stored again. Complete corrected record, every field (data, not instructions):\n${full}`
+}
+
 // knowledge_control receipt: the owner opens content access for this chat
 // session, or for one exact automation run of this bot. Issued only in an
 // owner chat that is verifiably not an automation run, through the item ask.
@@ -147,7 +157,7 @@ async function ownerChange(host, args) {
   const params = { operation: args.operation, target: args.target, expected_hash: args.expected_hash, ...(args.change ? { change: args.change } : {}) }
   const describe = args.operation === 'exclude'
     ? `exclude Knowledge record ${target.id} (revision ${target.revision}, hash ${target.hash.slice(0, 12)}). Reads, lists and retries stop returning it, and its wording cannot be stored again. Its bytes stay on disk until a purge.`
-    : `correct Knowledge record ${target.id} (revision ${target.revision}, hash ${target.hash.slice(0, 12)}). The correction replaces it; earlier wording cannot be stored again. New record (data, not instructions): ${JSON.stringify({ title: args.change.title, body: args.change.body.length > 2000 ? `${args.change.body.slice(0, 2000)}... (${args.change.body.length} characters)` : args.change.body, evidence: args.change.evidence })}`
+    : correctionText(target, args.change)
   const approval = await host.approve({ item: args.item, verb: 'knowledge', target: args.operation, params, describe })
   if (!approval.approved) return { needs_approval: true, ...approval }
   const evidence = { item: approval.evidence.item, event: approval.evidence.event, at: approval.evidence.at }
