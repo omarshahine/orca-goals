@@ -168,9 +168,9 @@ async function issueReceipt(host, args) {
 async function ownerChange(host, args) {
   // Looking up the target reveals whether it exists and its current hash, so
   // both correct and exclude need write authority first, like any write.
-  await allow(host, 'write')
+  const facts = await allow(host, 'write')
   const ctx = await host.store()
-  const target = store.checkControl(ctx, { ...args, linkStatus: host.linkStatus, secretCheck: host.secretCheck })
+  const target = store.checkControl(ctx, { ...args, linkStatus: host.linkStatus, secretCheck: host.secretCheck, facts })
   const params = { operation: args.operation, target: args.target, expected_hash: args.expected_hash, ...(args.change ? { change: args.change } : {}) }
   const describe = args.operation === 'exclude'
     ? `exclude Knowledge record ${target.id} (revision ${target.revision}, hash ${target.hash.slice(0, 12)}). Reads, lists and retries stop returning it, and its wording cannot be stored again. Its bytes stay on disk until a purge.`
@@ -180,7 +180,7 @@ async function ownerChange(host, args) {
   const evidence = { item: approval.evidence.item, event: approval.evidence.event, at: approval.evidence.at }
   return args.operation === 'exclude'
     ? store.exclude(ctx, { target: args.target, expected_hash: args.expected_hash, approval: evidence })
-    : store.correct(ctx, { target: args.target, expected_hash: args.expected_hash, change: args.change, approval: evidence, now: host.clock(), linkStatus: host.linkStatus, secretCheck: host.secretCheck })
+    : store.correct(ctx, { target: args.target, expected_hash: args.expected_hash, change: args.change, approval: evidence, now: host.clock(), linkStatus: host.linkStatus, secretCheck: host.secretCheck, facts })
 }
 
 const evidenceSchema = { type: 'array', minItems: 1, maxItems: LIMITS.evidencePerRecord, items: { type: 'object', properties: { source_id: { type: 'string' }, start_line: { type: 'integer', minimum: 1 }, end_line: { type: 'integer', minimum: 1 } }, required: ['source_id', 'start_line', 'end_line'], additionalProperties: false } }
@@ -233,8 +233,8 @@ export function knowledgeTools(host) {
     inputSchema: { type: 'object', properties: { request_id: { type: 'string' }, records: { type: 'array', minItems: 1, maxItems: LIMITS.recordsPerWrite, items: deltaSchema } }, required: ['request_id', 'records'], additionalProperties: false },
     handler: async (args) => {
       validateWrite(args)
-      await allow(host, 'write')
-      return capped('knowledge_write', store.write(await host.store(), { args, now: host.clock(), linkStatus: host.linkStatus, secretCheck: host.secretCheck }))
+      const facts = await allow(host, 'write')
+      return capped('knowledge_write', store.write(await host.store(), { args, now: host.clock(), linkStatus: host.linkStatus, secretCheck: host.secretCheck, facts }))
     },
   }, {
     name: 'knowledge_read',

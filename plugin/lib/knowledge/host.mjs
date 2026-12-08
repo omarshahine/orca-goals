@@ -30,7 +30,7 @@ import { readState } from '../state.mjs'
 import { isLiveRun } from '../run-status.mjs'
 import { SESSION } from './policy.mjs'
 import { loadSqlite, openDatabase } from './sqlite.mjs'
-import { DB_FILE, collectGarbage, prepare, receipts as storedReceipts } from './store.mjs'
+import { DB_FILE, StoreError, collectGarbage, prepare, receipts as storedReceipts, vaultHasFiles } from './store.mjs'
 import { validAutomations, validChats, validRunsPage } from './validate.mjs'
 
 const MAX_AUTOMATIONS = 64
@@ -214,10 +214,22 @@ export async function openStore(home, env = process.env, { busyMs, nodeVersion }
   // Check the adapter before touching the disk, so an unsupported Node never
   // creates the store folder or database.
   await loadSqlite(nodeVersion)
+  const io = storeIo(home, env)
+  // A missing or zero-byte database next to vault files is damage: refuse
+  // before SQLite creates an empty one, and never collect files then.
+  const file = join(storePath(home), DB_FILE)
+  let size = null
+  try { size = lstatSync(file).size } catch {}
+  if ((size === null || size === 0) && vaultHasFiles(io)) throw new StoreError('Knowledge state is missing or empty while the vault holds files; nothing was changed. Restore state.sqlite (with its -wal file) from a backup.', 'state_unreadable')
   const db = await openDatabase(dbPath(home, env), { ...(busyMs === undefined ? {} : { busyMs }), nodeVersion })
-  const ctx = { db, io: storeIo(home, env) }
-  prepare(db)
-  collectGarbage(ctx)
+  const ctx = { db, io }
+  try {
+    prepare(db, io)
+    collectGarbage(ctx)
+  } catch (err) {
+    try { db.close() } catch {}
+    throw err
+  }
   return ctx
 }
 

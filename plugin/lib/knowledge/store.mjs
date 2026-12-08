@@ -82,10 +82,18 @@ export const REQUIRED_TABLES = ['meta', 'sources', 'records', 'revisions', 'fenc
 // have every required table, its schema marker and a generation; anything
 // missing is damage and is refused, never recreated empty (a recreated
 // fences table would silently drop owner exclusions).
-export function prepare(db) {
+// True when records/ or sources/ hold any file: such a vault has a manifest
+// somewhere, so an empty or missing database is damage, not a new store.
+export function vaultHasFiles(io) {
+  if (!io || !io.list) return false
+  return ['records', 'sources'].some(dir => io.list(dir).length > 0)
+}
+
+export function prepare(db, io = null) {
   db.immediate(() => {
     const tables = new Set(db.all("SELECT name FROM sqlite_master WHERE type = 'table'").map(r => r.name))
     if (tables.size === 0) {
+      if (vaultHasFiles(io)) throw new StoreError('Knowledge state is missing or empty while the vault holds files; nothing was changed. Restore state.sqlite (with its -wal file) from a backup.', 'state_unreadable')
       db.exec(TABLES)
       db.run("INSERT INTO meta (key, value) VALUES ('schema', ?)", STATE_SCHEMA)
       db.run("INSERT INTO meta (key, value) VALUES ('generation', '0')")
@@ -194,13 +202,18 @@ function inspect(io, rel, { fresh }) {
   let text
   try { text = io.read(rel) } catch { text = null }
   if (text === null) { fileCache.delete(rel); return { ok: false } }
-  const entry = { size: st?.size, mtimeMs: st?.mtimeMs, ino: st?.ino, hash: sha256(text), bytes: Buffer.byteLength(text), lines: lineCount(text), meta: rel.startsWith('records/') ? frontmatter(text) : null }
+  const record = rel.startsWith('records/')
+  // Fence keys travel with the verification, so lists can check exclusions
+  // without rereading: a record's body keys, or a source's key per line.
+  const entry = { size: st?.size, mtimeMs: st?.mtimeMs, ino: st?.ino, hash: sha256(text), bytes: Buffer.byteLength(text), lines: lineCount(text), meta: record ? frontmatter(text) : null, ...(record ? { bodyKeys: [...captureKeys(bodyOf(text))] } : { lineKeys: lineKeysOf(text) }) }
   if (st && st.size === entry.bytes) {
     if (fileCache.size >= FILE_CACHE_MAX) fileCache.clear()
     fileCache.set(rel, entry)
   }
   return { ok: true, ...entry, text }
 }
+
+const lineKeysOf = text => (text.endsWith('\n') ? text.slice(0, -1) : text).split('\n').map(line => (line.trim() ? textKey(line) : null))
 
 // --- Rows --------------------------------------------------------------------
 
@@ -239,7 +252,7 @@ function checkSource(ctx, sourceId, { fresh }) {
   if (!f.ok) return { ok: false, reason: `source ${sourceId} is missing from the vault` }
   if (f.hash !== src.hash) return { ok: false, reason: `source ${sourceId} is damaged (hash mismatch)` }
   if (f.bytes !== src.bytes || f.lines !== src.lines) return { ok: false, reason: `source ${sourceId} does not match the manifest` }
-  return { ok: true, src, text: f.text }
+  return { ok: true, src, text: f.text, lineKeys: f.lineKeys }
 }
 
 // The current revision's file verifies and agrees with the rows.
@@ -265,13 +278,19 @@ function verified(ctx, rec, linkStatus, { fresh = true } = {}) {
       return { ok: false, reason: `linked ${field === 'memory_ids' ? 'memory claim' : 'relationship'} ${id} is ${s || 'unknown'}; the record is withheld` }
     }
   }
+  // Exclusions apply to what is already stored: wording the owner excluded,
+  // in this record's body, title or aliases or in a cited passage, withholds
+  // the record.
+  const keys = new Set([...(agree.file.bodyKeys || []), ...textKeys(rec.title), ...(rec.aliases || []).flatMap(a => [...textKeys(a)])])
   const seen = new Map()
   for (const e of rec.evidence || []) {
     if (!seen.has(e.source_id)) seen.set(e.source_id, checkSource(ctx, e.source_id, { fresh }))
     const got = seen.get(e.source_id)
     if (!got.ok) return { ok: false, reason: `evidence unavailable: ${got.reason}; the record is withheld` }
     if (got.src.hash !== e.source_hash) return { ok: false, reason: 'evidence changed since the record cited it; the record is withheld' }
+    for (const k of passageKeys(got, e)) keys.add(k)
   }
+  if (excludedHit(ctx.db, keys)) return { ok: false, reason: 'it repeats wording the owner excluded; the record is withheld' }
   return { ok: true, text: agree.file.text, warnings }
 }
 
@@ -286,6 +305,25 @@ function refuseFenced(db, key, where) {
   if (kind === 'excluded') throw new PolicyError(`${where} repeats wording the owner excluded; it is not stored again`)
   if (kind === 'corrected') throw new PolicyError(`${where} repeats wording the owner corrected; read the corrected record instead`)
 }
+
+// Whether any key matches an excluded fence.
+function excludedHit(db, keys) {
+  const list = [...keys].filter(Boolean)
+  for (let i = 0; i < list.length; i += 500) {
+    const part = list.slice(i, i + 500)
+    if (db.get(`SELECT 1 AS x FROM fences WHERE kind = 'excluded' AND text_key IN (${part.map(() => '?').join(', ')}) LIMIT 1`, ...part)) return true
+  }
+  return false
+}
+
+// A cited passage's keys: its whole text when available, and each line.
+function passageKeys(got, e) {
+  const keys = (got.lineKeys || []).slice(e.start_line - 1, e.end_line).filter(Boolean)
+  if (got.text) keys.push(...captureKeys(passage(got.text, e.start_line, e.end_line)))
+  return keys
+}
+
+const textKeys = text => (typeof text === 'string' && text.trim() ? captureKeys(text) : new Set())
 
 // Every fence key a capture could carry: the whole text, each paragraph and
 // each line, so fenced owner wording cannot come back as a source.
@@ -306,12 +344,13 @@ export function ingest(ctx, { args, facts, now, secretCheck }) {
   const { db, io } = ctx
   const ns = nsIngest(facts.provider)
   const digest = digestOf({ tool: 'ingest', provider: facts.provider, args })
-  return db.immediate(() => {
+  return mutate(ctx, () => {
     const seen = replay(db, ns, args.request_id, digest, now)
     if (seen) return seen
     const { text, title } = args.source
     if (secretCheck(text) || secretCheck(title)) throw new PolicyError('the source looks like it holds a credential or secret; Knowledge never retains those. Remove it and capture again')
     for (const key of captureKeys(text)) refuseFenced(db, key, 'source.text')
+    for (const key of captureKeys(title)) refuseFenced(db, key, 'source.title')
     const hash = sha256(text)
     const bytes = Buffer.byteLength(text)
     let src = db.get('SELECT * FROM sources WHERE provider = ? AND hash = ?', facts.provider, hash)
@@ -325,6 +364,9 @@ export function ingest(ctx, { args, facts, now, secretCheck }) {
     } else if (src.bytes !== bytes || src.lines !== lineCount(text)) throw new StoreError('the retained source row does not match this text; nothing was changed', 'damaged')
     // Publish, or restore, the content-addressed file and verify it before
     // reporting the capture as retained or reused.
+    // A failure from here on rolls back the row; mutate then removes the file
+    // right away if no row references it.
+    ctx.published = true
     publish(io, sourcePath(hash), text)
     const check = inspect(io, sourcePath(hash), { fresh: true })
     if (!check.ok || check.hash !== hash || check.bytes !== bytes) throw new StoreError('the source file could not be written intact; nothing was stored', 'store_error')
@@ -337,8 +379,12 @@ export function ingest(ctx, { args, facts, now, secretCheck }) {
 
 // Check a delta's text, links and evidence. Throws on the first problem;
 // returns the evidence locators with source hashes and the fence key.
-function checkDelta(ctx, d, where, linkStatus, secretCheck) {
+function checkDelta(ctx, d, where, linkStatus, secretCheck, facts) {
   if (typeof secretCheck !== 'function') throw new StoreError('no credential check available; nothing was stored')
+  if (!facts || !facts.provider) throw new StoreError('no provider binding for this write; nothing was stored')
+  // Titles and aliases are checked against the fences like bodies.
+  for (const k of captureKeys(d.title)) refuseFenced(ctx.db, k, `${where}.title`)
+  for (const [i, a] of (d.aliases || []).entries()) for (const k of captureKeys(a)) refuseFenced(ctx.db, k, `${where}.aliases[${i}]`)
   for (const [field, value] of [['title', d.title], ['body', d.body], ...(d.aliases || []).map((a, i) => [`aliases[${i}]`, a])]) {
     if (secretCheck(value)) throw new PolicyError(`${where}.${field} looks like it holds a credential or secret; Knowledge never stores those. Remove it and try again`)
   }
@@ -352,6 +398,10 @@ function checkDelta(ctx, d, where, linkStatus, secretCheck) {
   const locators = []
   let chars = 0
   for (const [i, e] of d.evidence.entries()) {
+    // Only sources this provider may read can be cited; anything else is
+    // refused before its size, lines or wording can be probed.
+    const src = getSource(ctx.db, e.source_id)
+    if (!src || src.exposure !== 'agent_readable' || src.provider !== facts.provider) throw new StoreError(`${where}.evidence[${i}]: source ${e.source_id} is not readable by this provider`, 'evidence_invalid')
     const got = checkSource(ctx, e.source_id, { fresh: true })
     if (!got.ok) throw new StoreError(`${where}.evidence[${i}]: ${got.reason}`, 'evidence_invalid')
     if (e.end_line > got.src.lines) throw new PolicyError(`${where}.evidence[${i}]: lines ${e.start_line}-${e.end_line} are outside the source (${got.src.lines} lines)`)
@@ -428,7 +478,7 @@ function publishStaged(ctx) {
 
 // knowledge_write: 1-25 new records or edits. Edits bind the current revision
 // and hash, checked inside the transaction.
-export function write(ctx, { args, now, linkStatus, secretCheck }) {
+export function write(ctx, { args, now, linkStatus, secretCheck, facts }) {
   const { db } = ctx
   const digest = digestOf({ tool: 'write', args })
   return mutate(ctx, () => {
@@ -446,7 +496,7 @@ export function write(ctx, { args, now, linkStatus, secretCheck }) {
         if (prior.revision !== d.expected_revision || prior.hash !== d.expected_hash) throw new StoreError(`${where}: record ${d.id} changed; it is at revision ${prior.revision} with hash ${prior.hash}. Read it again and resend`, 'conflict', { current: { id: d.id, revision: prior.revision, hash: prior.hash } })
         if (prior.kind !== d.kind) throw new PolicyError(`${where}: a record keeps its kind (${prior.kind})`)
       }
-      const { locators, key } = checkDelta(ctx, d, where, linkStatus, secretCheck)
+      const { locators, key } = checkDelta(ctx, d, where, linkStatus, secretCheck, facts)
       const id = d.id || randomUUID()
       const out = putRevision(ctx, d, { id, prior, locators, key, now, author: 'bot' })
       receipts.push({ id, revision: out.revision, hash: out.hash, created: !prior })
@@ -469,29 +519,42 @@ function ownerTarget(ctx, target, expectedHash) {
 }
 
 // Dry run before asking the owner, so a doomed change is refused up front.
-export function checkControl(ctx, { operation, target, expected_hash, change, linkStatus, secretCheck }) {
+export function checkControl(ctx, { operation, target, expected_hash, change, linkStatus, secretCheck, facts }) {
   const rec = ownerTarget(ctx, target, expected_hash)
   if (operation === 'correct') {
     if (change.kind !== rec.kind) throw new PolicyError(`a correction keeps the record's kind (${rec.kind})`)
-    checkDelta(ctx, change, 'change', linkStatus, secretCheck)
+    checkDelta(ctx, change, 'change', linkStatus, secretCheck, facts)
   }
   return { id: rec.id, revision: rec.revision, hash: rec.hash, kind: rec.kind }
 }
 
+// Fence keys for every revision of a record: each revision's whole body and
+// its non-empty paragraphs and lines (read from the revision files), plus the
+// whole-body keys kept in the rows in case a file is unreadable.
+function revisionKeys(ctx, rec) {
+  const keys = new Set(rec.history.map(h => h.text_key))
+  for (const h of rec.history) {
+    const f = inspect(ctx.io, recordPath(h.hash), { fresh: true })
+    if (f.ok && f.hash === h.hash) for (const k of captureKeys(bodyOf(f.text))) keys.add(k)
+  }
+  return keys
+}
+
 // An owner correction: a new revision that replaces the answer. Earlier
 // answers are fenced so they cannot come back as records or captures.
-export function correct(ctx, { target, expected_hash, change, approval, now, linkStatus, secretCheck }) {
+export function correct(ctx, { target, expected_hash, change, approval, now, linkStatus, secretCheck, facts }) {
   const { db } = ctx
   return mutate(ctx, () => {
     const prior = ownerTarget(ctx, target, expected_hash)
     if (change.kind !== prior.kind) throw new PolicyError(`a correction keeps the record's kind (${prior.kind})`)
-    const { locators, key } = checkDelta(ctx, change, 'change', linkStatus, secretCheck)
+    const { locators, key } = checkDelta(ctx, change, 'change', linkStatus, secretCheck, facts)
     const correction = { item: approval.item, event: approval.event, at: approval.at }
     const before = retainedBytes(db)
     const out = putRevision(ctx, change, { id: target, prior, locators, key, now, author: 'owner', correction })
     if (retainedBytes(db) > LIMITS.botRetainedBytes && retainedBytes(db) > before) throw new StoreError('this correction would exceed the Knowledge byte limit for this bot; nothing was stored', 'capacity')
     publishStaged(ctx)
-    for (const h of prior.history) if (h.text_key !== key) db.run("INSERT INTO fences (text_key, kind, record_id) VALUES (?, 'corrected', ?) ON CONFLICT (text_key) DO NOTHING", h.text_key, target)
+    const keep = captureKeys(change.body)
+    for (const k of revisionKeys(ctx, prior)) if (!keep.has(k)) db.run("INSERT INTO fences (text_key, kind, record_id) VALUES (?, 'corrected', ?) ON CONFLICT (text_key) DO NOTHING", k, target)
     bump(db)
     return { id: target, revision: out.revision, hash: out.hash, corrected: correction }
   })
@@ -504,7 +567,7 @@ export function exclude(ctx, { target, expected_hash, approval }) {
   const { db } = ctx
   return db.immediate(() => {
     const rec = ownerTarget(ctx, target, expected_hash)
-    for (const h of rec.history) db.run("INSERT INTO fences (text_key, kind, record_id) VALUES (?, 'excluded', ?) ON CONFLICT (text_key) DO UPDATE SET kind = 'excluded', record_id = excluded.record_id", h.text_key, target)
+    for (const k of [...revisionKeys(ctx, rec), ...textKeys(rec.title)]) db.run("INSERT INTO fences (text_key, kind, record_id) VALUES (?, 'excluded', ?) ON CONFLICT (text_key) DO UPDATE SET kind = 'excluded', record_id = excluded.record_id", k, target)
     db.run("UPDATE records SET status = 'excluded', excluded = ?, updated_at = ? WHERE id = ? AND revision = ?", JSON.stringify({ item: approval.item, event: approval.event, at: approval.at }), approval.at, target, rec.revision)
     bump(db)
     return { id: target, excluded: true }
@@ -610,6 +673,7 @@ function readSnapshot(ctx, { args, facts, now, linkStatus }) {
     if (!got.ok) item = { ...locator, text: null, withheld: 'source unavailable' }
     else if (src.exposure !== 'agent_readable') item = { ...locator, text: null, withheld: 'this source is local_only; its text never reaches a model' }
     else if (src.provider !== facts.provider) item = { ...locator, text: null, withheld: 'this source was captured for another provider; its text is withheld' }
+    else if (excludedHit(db, passageKeys(got, e))) item = { ...locator, text: null, withheld: 'this passage repeats wording the owner excluded' }
     else item = { ...locator, source_title: src.title, complete: Boolean(src.complete), captured_at: src.captured_at, text: passage(got.text, e.start_line, e.end_line) }
     const size = item.text ? item.text.length : 0
     if (out.passages.length && chars + size > limit) { out.next_offset = i; break }

@@ -54,9 +54,15 @@ export async function openDatabase(path, { busyMs = 10000, nodeVersion } = {}) {
   const db = new DatabaseSync(path)
   const busy = err => err && (err.errcode === SQLITE_BUSY || (err.errcode & 0xff) === SQLITE_BUSY)
   const guard = fn => { try { return fn() } catch (err) { throw busy(err) ? new StorageBusy() : err } }
-  guard(() => db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.floor(busyMs))}`))
-  guard(() => db.exec('PRAGMA journal_mode = WAL'))
-  db.exec('PRAGMA synchronous = FULL')
+  // Close the handle if any setup step fails, so nothing leaks.
+  try {
+    guard(() => db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.floor(busyMs))}`))
+    guard(() => db.exec('PRAGMA journal_mode = WAL'))
+    guard(() => db.exec('PRAGMA synchronous = FULL'))
+  } catch (err) {
+    try { db.close() } catch {}
+    throw err
+  }
   return {
     all: (sql, ...p) => guard(() => db.prepare(sql).all(...p)),
     get: (sql, ...p) => guard(() => db.prepare(sql).get(...p)),
