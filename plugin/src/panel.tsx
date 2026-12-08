@@ -26,7 +26,7 @@ import {
   Text,
   type PanelContext
 } from 'orca'
-import type { TaskDetail, FeedCard, BotView, Goal, Job, LastRunRef, Overview } from './protocol'
+import type { TaskDetail, FeedCard, BotView, Goal, Hosts, Job, LastRunRef, Overview, RemoteBot, RemoteHost } from './protocol'
 
 const view = atom<Overview | null>(null)
 const failure = atom<string | null>(null)
@@ -37,6 +37,22 @@ const feedViews = atom<Record<string, { cards: FeedCard[]; next_offset: number |
 const feedFilters = atom<Record<string, string>>({})
 const taskViews = atom<Record<string, TaskDetail>>({})
 const feedDetails = atom<Record<string, boolean>>({})
+// The host picker (issue 1): Orca does not tell plugins which chat is open,
+// so the owner picks the host whose bots to show. 'local' is this computer.
+const LOCAL = 'local'
+const hostList = atom<Hosts | null>(null)
+const hostsFailure = atom<string | null>(null)
+const hostChoice = atom<string>(LOCAL)
+const remoteViews = atom<Record<string, RemoteHost>>({})
+const remoteFailures = atom<Record<string, string>>({})
+const remoteLoading = atom<Record<string, boolean>>({})
+// The newest read per host: an older answer that arrives late is dropped.
+const remoteSeq = new Map<string, number>()
+// Environment names are data: `constructor` or `toString` must never read
+// an inherited property of a host-keyed record.
+function own<T>(record: Record<string, T>, key: string): T | undefined {
+  return Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined
+}
 
 function message(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
@@ -75,10 +91,44 @@ const pause = (bot: string, paused: boolean) =>
     return `${bot} ${r.paused ? 'paused' : 'resumed'}: ${r.automations} automations ${r.paused ? 'disabled' : 'enabled'}.`
   })
 
+async function loadHosts(): Promise<void> {
+  // A failed discovery keeps the last host list and says so; the local
+  // overview stays usable either way.
+  try {
+    set(hostList, await plugin.request('mind.hosts', undefined, { timeoutMs: 30000 }))
+    set(hostsFailure, null)
+  } catch (err) { set(hostsFailure, message(err)) }
+}
+
+async function loadRemote(environment: string): Promise<void> {
+  const seq = (remoteSeq.get(environment) ?? 0) + 1
+  remoteSeq.set(environment, seq)
+  const latest = () => remoteSeq.get(environment) === seq
+  set(remoteLoading, { ...read(remoteLoading), [environment]: true })
+  try {
+    const r = await plugin.request('mind.remote', { environment }, { timeoutMs: 120000 })
+    if (!latest()) return
+    set(remoteViews, { ...read(remoteViews), [environment]: r })
+    const failures = { ...read(remoteFailures) }
+    delete failures[environment]
+    set(remoteFailures, failures)
+  } catch (err) {
+    if (latest()) set(remoteFailures, { ...read(remoteFailures), [environment]: message(err) })
+  } finally {
+    if (latest()) set(remoteLoading, { ...read(remoteLoading), [environment]: false })
+  }
+}
+
+function chooseHost(value: string): void {
+  set(hostChoice, value)
+  if (value !== LOCAL && !own(read(remoteViews), value)) void loadRemote(value)
+}
+
 export function setup(ctx: PanelContext): void {
   visibility = ctx.visible
   ctx.subscriptions.push(plugin.on('mind.changed', () => void load(false)))
   void load(true)
+  void loadHosts()
 }
 
 async function interact(bot: string, id: string, event: 'impression' | 'click' | 'helpful' | 'unhelpful'): Promise<void> {
@@ -310,30 +360,117 @@ function BotSection({ b, open }: { b: BotView; open: boolean }) {
   )
 }
 
+const when = (ms: number | null) => (ms === null ? 'none' : new Date(ms).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }))
+
+function RemoteBotSection({ b, host, open }: { b: RemoteBot; host: string; open: boolean }) {
+  const total = b.needsYouTotal ?? b.needsYou.length
+  const count = `${total}${b.needsYouMore ? '+' : ''}`
+  const state = [b.itemsError ? 'items unavailable' : total ? `${count} need you` : 'nothing needs you', b.jobsError ? 'jobs unavailable' : null, b.paused ? 'paused' : null, b.enrolled || b.jobsError ? null : 'no orca-goals jobs'].filter(Boolean).join(', ')
+  return (
+    <Collapsible title={b.bot} description={state} defaultOpen={open || total > 0 || Boolean(b.itemsError || b.jobsError)}>
+      <Stack gap="sm">
+        {b.jobsError ? <Callout tone="warning" title="Jobs unavailable">{`Could not read ${b.bot}'s orca-goals jobs: ${b.jobsError}`}</Callout> : !b.enrolled ? <Text muted size="sm">{`No orca-goals jobs for ${b.bot} on ${host}.`}</Text> : (
+          <Table
+            label="Jobs"
+            columns={[
+              { key: 'name', label: 'Job' },
+              { key: 'state', label: 'State', width: 'xs' },
+              { key: 'next', label: 'Next run', width: 'sm' },
+              { key: 'last', label: 'Last run', width: 'sm' }
+            ]}
+            rows={b.jobs.map(j => ({
+              key: j.id,
+              cells: { name: j.name, state: j.enabled ? 'on' : 'off', next: j.enabled ? when(j.nextRun) : 'off', last: j.lastRun ? `${j.lastRun.status} ${when(j.lastRun.at)}${j.lastRun.error ? `: ${j.lastRun.error}` : ''}` : j.historyError ? `History unavailable: ${j.historyError}` : 'none yet' }
+            }))}
+          />
+        )}
+        {b.jobs.filter(j => j.lastRun?.summary).map(j => (
+          <Collapsible key={`summary:${j.id}`} title={`Last ${j.name} run`} description={when(j.lastRun!.at)} defaultOpen={false}>
+            <Text>{j.lastRun!.summary!}</Text>
+          </Collapsible>
+        ))}
+        {b.itemsError ? <Callout tone="warning" title="Items unavailable">{`Could not read the items that need you: ${b.itemsError}`}</Callout> : b.needsYou.length ? (
+          <List label={`Needs you (${count})`}>
+            {b.needsYou.map(i => <ListItem key={`item:${i.number}`} icon="flag" title={i.title} description={`Item #${i.number}. Answer it in ${b.bot}'s chat.`} />)}
+          </List>
+        ) : <Text muted size="sm">No items need you.</Text>}
+        {!b.itemsError && (b.needsYouMore || total > b.needsYou.length) ? <Text muted size="sm">{`Showing the newest ${b.needsYou.length} of ${count}. ${b.bot}'s chat has the rest.`}</Text> : null}
+      </Stack>
+    </Collapsible>
+  )
+}
+
+function RemotePanel({ environment, name }: { environment: string; name: string }) {
+  const r = own(read(remoteViews), environment)
+  const err = own(read(remoteFailures), environment)
+  const loading = own(read(remoteLoading), environment) === true
+  return (
+    <Stack gap="sm">
+      <Text muted size="sm">{`Read through Orca from ${name}: each bot's orca-goals jobs, their newest runs and the items that need you. Dreams, leads, goals and proposals stay in the bot's files on ${name}; Orca offers no supported way to read them from here. Run now and Pause work only on the host where the bot lives.`}</Text>
+      {err ? <Callout tone="danger" title={`Could not read ${name}`}>{err}</Callout> : null}
+      {loading && !r ? <Spinner label={`Reading ${name}`} /> : null}
+      {r && !r.bots.length ? <EmptyState icon="bot" title={`No bots on ${name}`} description="Orca lists no bots on this paired server." /> : null}
+      {r ? r.bots.map(b => <RemoteBotSection key={b.bot} b={b} host={name} open={r.bots.length === 1} />) : null}
+      {r ? <Text muted size="xs">Read <RelativeTime at={r.at} />.</Text> : null}
+    </Stack>
+  )
+}
+
+function HostPicker({ hosts, choice }: { hosts: Hosts | null; choice: string }) {
+  if (!hosts || !hosts.paired.length) return null
+  const label = (name: string, bots: string[], suffix = '', unknown = false) => `${name}${suffix}: ${bots.length ? `${bots.join(', ')}${unknown ? ', maybe more' : ''}` : unknown ? 'bots not listed' : 'no bots'}`
+  return (
+    <Select
+      label="Host"
+      value={choice}
+      options={[
+        { value: LOCAL, label: label(hosts.local.name, hosts.local.bots, ' (this computer)') },
+        ...hosts.paired.map(h => ({ value: h.environment, label: label(h.name, h.bots, h.reachable === false ? ' (not reachable)' : '', h.botsUnknown === true) }))
+      ]}
+      onChange={chooseHost}
+    />
+  )
+}
+
 export default function Panel() {
   const o = read(view)
   const err = read(failure)
   const note = read(notice)
+  const hosts = read(hostList)
+  const choice = read(hostChoice)
+  const remote = choice === LOCAL ? null : hosts?.paired.find(h => h.environment === choice) ?? null
+  const localName = hosts?.local.name ?? 'this host'
+  const hostName = remote ? remote.name : localName
   return (
     <Stack gap="md">
       <Row justify="between" align="center">
-        <Heading level={2}>Background mind on this host</Heading>
+        <Heading level={2}>{`Bots on ${hostName}`}</Heading>
         <Row gap="xs" align="center">
-          {o ? <Badge tone={o.awaiting ? 'accent' : 'neutral'}>{`${o.awaiting} awaiting on this host`}</Badge> : null}
-          <IconButton icon="refresh" label="Refresh" tooltip="Refresh files and cron.d mirrors" onPress={() => load(true)} />
+          {!remote && o ? <Badge tone={o.awaiting ? 'accent' : 'neutral'}>{`${o.awaiting} awaiting on ${localName}`}</Badge> : null}
+          <IconButton icon="refresh" label="Refresh" tooltip={remote ? `Read ${remote.name} again` : 'Refresh files and cron.d mirrors'} onPress={() => (remote ? loadRemote(remote.environment) : Promise.all([load(true), loadHosts()]).then(() => undefined))} />
         </Row>
       </Row>
-      <Text muted size="sm">Bots managed on this host. This list stays the same when you switch chats; paired hosts have their own bot data.</Text>
-      {err ? (
+      <HostPicker hosts={hosts} choice={remote ? choice : LOCAL} />
+      {read(hostsFailure) ? (
+        <Callout tone="warning" title="Could not list paired hosts">
+          <Stack gap="xs">
+            <Text size="sm">{`${hosts ? 'The picker shows the last list read.' : 'The picker appears once paired hosts can be read.'} ${read(hostsFailure)}`}</Text>
+            <Row><Button size="sm" icon="refresh" onPress={() => loadHosts()}>Retry</Button></Row>
+          </Stack>
+        </Callout>
+      ) : null}
+      <Text muted size="sm">{`The open chat may belong to a bot on another host. Orca does not tell plugins which chat is open, so this panel shows the host you pick${hosts?.paired.length ? ' above' : ''}, not the chat.`}</Text>
+      {remote ? <RemotePanel environment={remote.environment} name={remote.name} /> : null}
+      {!remote && err ? (
         <Callout tone="danger" title="Could not read the bots">
           {err}
         </Callout>
       ) : null}
-      {note ? <Callout tone={note.startsWith('Failed') ? 'danger' : 'success'}>{note}</Callout> : null}
-      {!o && !err ? <Spinner label="Reading bot homes" /> : null}
-      {o && !o.bots.some((b) => b.enrolled) ? <EmptyState icon="bot" title="No enrolled bots to show on this host" description="Choose local bot names in the orca-goals Bots setting, then run Enroll or reconcile bots." /> : null}
-      {o ? o.bots.map((b) => <BotSection key={b.bot} b={b} open={o.bots.length === 1} />) : null}
-      {o ? (
+      {!remote && note ? <Callout tone={note.startsWith('Failed') ? 'danger' : 'success'}>{note}</Callout> : null}
+      {!remote && !o && !err ? <Spinner label="Reading bot homes" /> : null}
+      {!remote && o && !o.bots.some((b) => b.enrolled) ? <EmptyState icon="bot" title={`No enrolled bots to show on ${localName}`} description="Choose local bot names in the orca-goals Bots setting, then run Enroll or reconcile bots." /> : null}
+      {!remote && o ? o.bots.map((b) => <BotSection key={b.bot} b={b} open={o.bots.length === 1} />) : null}
+      {!remote && o ? (
         <Text muted size="xs">
           Read <RelativeTime at={o.at} />. Approve leads and proposals in the bot's chat; Feed feedback is separate from approval.
         </Text>

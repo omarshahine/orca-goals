@@ -65,7 +65,7 @@ test('the worker registers its commands and panel requests and reconciles each b
   activate(host, { cli })
   deactivate()
   assert.deepEqual(Object.keys(handlers).sort(), ['dream-now', 'pause', 'reconcile', 'refresh-status', 'resume', 'skill-review-now', 'study-now', 'unenroll'])
-  assert.deepEqual(Object.keys(requests).sort(), ['mind.feed.interact', 'mind.feed.read', 'mind.overview', 'mind.pause', 'mind.run', 'mind.task.details'])
+  assert.deepEqual(Object.keys(requests).sort(), ['mind.feed.interact', 'mind.feed.read', 'mind.hosts', 'mind.overview', 'mind.pause', 'mind.remote', 'mind.run', 'mind.task.details'])
   const out = await handlers.reconcile()
   assert.match(out, /Testbot: \d+ steps/)
   assert.match(out, /Ghost: failed/)

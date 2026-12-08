@@ -1,0 +1,191 @@
+import assert from 'node:assert/strict'
+import { spawn, spawnSync } from 'node:child_process'
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { basename, join } from 'node:path'
+import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { setTimeout as delay } from 'node:timers/promises'
+import { testTempDir } from '../../plugin/test/temp.mjs'
+
+const runner = fileURLToPath(new URL('../run-tests.mjs', import.meta.url))
+const fixture = fileURLToPath(new URL('./fixtures/temp-run.mjs', import.meta.url))
+
+function setup(mode) {
+  const existing = testTempDir('orca-goals-existing-')
+  const sibling = join(existing, 'orca-goals-older')
+  mkdirSync(sibling)
+  writeFileSync(join(sibling, 'sentinel.txt'), 'Keep this older fixture.')
+  const env = { ...process.env, TMPDIR: existing, TMP: existing, TEMP: existing, TEST_TEMP_MODE: mode }
+  delete env.NODE_TEST_CONTEXT
+  return { existing, sibling, env }
+}
+
+function assertPreserved(existing, sibling) {
+  assert.ok(existsSync(existing), 'the runner must leave the temp parent alone')
+  assert.deepEqual(readdirSync(existing), ['orca-goals-older'], 'the runner removes only its own suite root')
+  assert.equal(readFileSync(join(sibling, 'sentinel.txt'), 'utf8'), 'Keep this older fixture.')
+}
+
+for (const mode of ['pass', 'fail', 'leak']) {
+  test(`suite temp guard handles a ${mode}ing test run`, () => {
+    const { existing, sibling, env } = setup(mode)
+    const result = spawnSync(process.execPath, [runner, fixture], {
+      env,
+      encoding: 'utf8',
+    })
+    assert.ifError(result.error)
+    assert.equal(result.status, mode === 'pass' ? 0 : 1, result.stdout + result.stderr)
+    assert.match(result.stdout + result.stderr, mode === 'leak' ? /guard failed: 1 orca-goals-\* entries/ : /guard passed/)
+    assertPreserved(existing, sibling)
+  })
+}
+
+async function interruptRun(t, env, signal, preload = null) {
+  const child = spawn(process.execPath, [...(preload ? ['--require', preload] : []), runner, fixture], { env })
+  t.after(() => {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM')
+  })
+  let output = '', ready = false
+  child.stdout.on('data', data => {
+    output += data
+    if (!ready && output.includes('TEMP_FIXTURE_READY')) {
+      ready = true
+      child.kill(signal)
+    }
+  })
+  child.stderr.on('data', data => { output += data })
+  const result = await new Promise((resolve, reject) => {
+    child.once('error', reject)
+    child.once('close', (code, signal) => resolve({ code, signal }))
+  })
+  return { result, output, ready }
+}
+
+for (const [signal, status] of [['SIGINT', 130], ['SIGTERM', 143]]) {
+  test(`suite temp guard cleans up after ${signal}`, { skip: process.platform === 'win32' ? 'requires POSIX signal delivery' : false, timeout: 10000 }, async t => {
+    const { existing, sibling, env } = setup('wait')
+    const { result, output, ready } = await interruptRun(t, env, signal)
+    assert.ok(ready, output)
+    assert.deepEqual(result, { code: status, signal: null }, output)
+    assertPreserved(existing, sibling)
+  })
+}
+
+for (const mode of ['delayed-exit', 'retained-exit']) {
+  test(`POSIX interruption ${mode === 'delayed-exit' ? 'waits for descendants before cleanup' : 'retains fixtures when descendants outlive the deadline'}`, { skip: process.platform === 'win32' ? 'requires POSIX process groups' : false, timeout: 30000 }, async t => {
+    const { existing, sibling, env } = setup(mode)
+    const record = join(sibling, 'descendant.json')
+    env.TEST_DESCENDANT_RECORD = record
+    t.after(() => {
+      if (existsSync(record + '.pid') && !existsSync(record)) {
+        try { process.kill(Number(readFileSync(record + '.pid', 'utf8')), 'SIGKILL') }
+        catch (error) { if (error.code !== 'ESRCH') throw error }
+      }
+    })
+    const { result, output, ready } = await interruptRun(t, env, 'SIGTERM')
+    const wrapperFinished = Date.now()
+    assert.ok(ready, output)
+    if (mode === 'delayed-exit') {
+      assert.deepEqual(result, { code: 143, signal: null }, output)
+      const descendant = JSON.parse(readFileSync(record, 'utf8'))
+      assert.equal(descendant.fixtureAvailable, true, 'fixtures remain available during descendant shutdown')
+      assert.ok(descendant.finished <= wrapperFinished, 'descendant finishes before wrapper cleanup')
+      assertPreserved(existing, sibling)
+    } else {
+      assert.equal(result.code, 1, output)
+      assert.match(output, /process group still exists after 5 seconds; temporary root retained/)
+      assert.equal(readdirSync(existing).filter(name => name.startsWith('orca-goals-suite-')).length, 1)
+      const deadline = performance.now() + 15000
+      while (!existsSync(record) && performance.now() < deadline) await delay(50)
+      assert.equal(JSON.parse(readFileSync(record, 'utf8')).fixtureAvailable, true)
+      assert.equal(readFileSync(join(sibling, 'sentinel.txt'), 'utf8'), 'Keep this older fixture.')
+    }
+  })
+}
+
+test('suite temp guard expands directory inputs into explicit test files', () => {
+  const { existing, sibling, env } = setup('pass')
+  writeFileSync(join(sibling, 'fixture.test.mjs'), "import { test } from 'node:test'; test('synthetic directory entry', () => {});\n")
+  const preload = join(sibling, 'explicit-files.cjs')
+  writeFileSync(preload, `const cp = require('node:child_process'), fs = require('node:fs'), original = cp.spawn;
+cp.spawn = (bin, args, options) => {
+  if (args.some(arg => fs.existsSync(arg) && fs.statSync(arg).isDirectory())) throw new Error('Test directory passed as a module');
+  return original(bin, args, options);
+};
+require('node:module').syncBuiltinESMExports();
+`)
+  const result = spawnSync(process.execPath, ['--require', preload, runner, sibling], { env, encoding: 'utf8' })
+  assert.ifError(result.error)
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.match(result.stdout, /synthetic directory entry/)
+  assertPreserved(existing, sibling)
+})
+
+test('bare node test discovery does not execute the suite wrapper', () => {
+  const root = testTempDir('orca-goals-discovery-')
+  mkdirSync(join(root, 'scripts'))
+  cpSync(runner, join(root, 'scripts', basename(runner)))
+  writeFileSync(join(root, 'fixture.test.mjs'), "import { test } from 'node:test'; test('synthetic bare discovery', () => {});\n")
+  const env = { ...process.env }
+  delete env.NODE_TEST_CONTEXT
+  const result = spawnSync(process.execPath, ['--test'], { cwd: root, env, encoding: 'utf8' })
+  assert.ifError(result.error)
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.match(result.stdout, /synthetic bare discovery/)
+  assert.match(result.stdout, /(?:tests 1|# tests 1)\b/)
+  assert.doesNotMatch(result.stdout + result.stderr, /Temp directory guard/)
+})
+
+for (const failure of [false, true]) {
+  test(`Windows interruption ${failure ? 'retains the root on tree-kill failure' : 'stops the whole test tree before cleanup'}`, { skip: process.platform === 'win32' ? 'requires POSIX signal simulation' : false, timeout: 10000 }, async t => {
+    const { existing, sibling, env } = setup('wait')
+    const preload = join(sibling, 'windows-tree.cjs'), record = join(sibling, 'taskkill.json')
+    writeFileSync(preload, `const cp = require('node:child_process'); require('node:os'); require('node:path');
+const spawn = cp.spawn, spawnSync = cp.spawnSync;
+cp.spawn = (bin, args, options) => spawn(bin, args, { ...options, detached: true });
+cp.spawnSync = (bin, args, options) => {
+  if (bin !== 'taskkill') return spawnSync(bin, args, options);
+  require('node:fs').writeFileSync(${JSON.stringify(record)}, JSON.stringify(args));
+  process.kill(-Number(args[1]), 'SIGTERM');
+  return { status: ${failure ? 1 : 0} };
+};
+Object.defineProperty(process, 'platform', { value: 'win32' });
+require('node:module').syncBuiltinESMExports();
+`)
+    const { result, output, ready } = await interruptRun(t, env, 'SIGTERM', preload)
+    assert.ok(ready, output)
+    const args = JSON.parse(readFileSync(record, 'utf8'))
+    assert.deepEqual([args[0], ...args.slice(2)], ['/PID', '/T', '/F'])
+    assert.ok(Number(args[1]) > 0)
+    if (failure) {
+      assert.equal(result.code, 1, output)
+      assert.match(output, /temporary root retained/)
+      assert.equal(readdirSync(existing).filter(name => name.startsWith('orca-goals-suite-')).length, 1)
+      assert.equal(readFileSync(join(sibling, 'sentinel.txt'), 'utf8'), 'Keep this older fixture.')
+    } else {
+      assert.deepEqual(result, { code: 143, signal: null }, output)
+      assertPreserved(existing, sibling)
+    }
+  })
+}
+
+test('suite temp guard runs when Node does not support test-timeout', () => {
+  const { existing, sibling, env } = setup('pass')
+  const preload = join(sibling, 'node-options.cjs')
+  writeFileSync(preload, `const cp = require('node:child_process');
+for (const name of ['spawn', 'spawnSync']) {
+  const original = cp[name];
+  cp[name] = (bin, args, options) => {
+    if (args.some(arg => arg.startsWith('--test-timeout'))) throw new Error('test-timeout unsupported');
+    if (name === 'spawnSync' && args[0] === '--help') return { status: 0, stdout: '--test\\n' };
+    return original(bin, args, options);
+  };
+}
+require('node:module').syncBuiltinESMExports();
+`)
+  const result = spawnSync(process.execPath, ['--require', preload, runner, fixture], { env, encoding: 'utf8' })
+  assert.ifError(result.error)
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.match(result.stdout, /synthetic temp directory lifecycle/)
+  assertPreserved(existing, sibling)
+})

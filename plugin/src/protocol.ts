@@ -40,12 +40,21 @@ export type BotView = {
 }
 export type TaskDetail = { job: Job; health: Job['health']; historyAvailable: boolean; historyLabel: string; historyError: string | null; history: { id: string | null; status: string | null; at: string | number | null; finishedAt: string | number | null; error: string | null }[]; decisions: { id: string; kind: string; status: string; item: number | null }[]; grants: { id: string; kind: string; repository: string; issues: number[]; account: string; expires_at: string; used: number; max_actions: number; revoked: string | null; item: number }[]; scope: string }
 export type Overview = { bots: BotView[]; awaiting: number; at: number }
+export type PairedHost = { environment: string; name: string; bots: string[]; botsUnknown?: boolean; reachable?: boolean; error?: string }
+export type Hosts = { local: { name: string; bots: string[] }; paired: PairedHost[] }
+export type RemoteJob = { id: string; name: string; enabled: boolean; nextRun: number | null; lastRun: { status: string; at: number | null; summary: string | null; error: string | null } | null; historyError?: string }
+export type RemoteBot = { bot: string; agent: string | null; paused: boolean; enrolled: boolean; jobs: RemoteJob[]; jobsError?: string; needsYou: { number: number; title: string }[]; needsYouTotal?: number; needsYouMore?: boolean; itemsError?: string }
+export type RemoteHost = { environment: string; name: string; bots: RemoteBot[]; at: number }
 
 declare module 'orca' {
   interface PluginRequests {
     /** Everything the panel shows, per bot in the Bots setting. Refreshes cron.d mirrors unless refreshMirrors is false. */
     'mind.task.details': { input: { bot: string; id: string }; output: TaskDetail }
     'mind.overview': { input: { refreshMirrors?: boolean }; output: Overview }
+    /** This computer's name and the paired Orca servers with their bots (orca bot list). */
+    'mind.hosts': { output: Hosts }
+    /** A paired server's orca-goals jobs, newest runs and items needing the owner, read-only through Orca's CLI. */
+    'mind.remote': { input: { environment: string }; output: RemoteHost }
     /** Runs one system job now for one bot (Run now bypasses the precheck; the worker writes the digest first). */
     'mind.feed.interact': { input: { bot: string; id?: string; ids?: string[]; event: 'impression' | 'click' | 'helpful' | 'unhelpful'; visible?: boolean }; output: { recorded: boolean } }
     'mind.feed.read': { input: { bot: string; kind?: string; offset?: number }; output: { cards: FeedCard[]; next_offset: number | null; retained: number } }

@@ -1,8 +1,7 @@
 import { reportConsumed, selectedChunks } from './coverage-helpers.mjs'
 // PR #5 review round 3 regressions. Each test fails on d6a259f.
 import assert from 'node:assert/strict'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
@@ -12,7 +11,7 @@ import { HOST, fsOps, resolveNode } from '../lib/platform.mjs'
 import { runPrecheck } from '../lib/precheck.mjs'
 import { readState } from '../lib/state.mjs'
 import { allTools } from '../lib/tools/index.mjs'
-import { BOT_ID, SYMLINK_SKIP, fakeOrca, fakeWorld, orcaSplit, withApproval } from './helpers.mjs'
+import { BOT_ID, SYMLINK_SKIP, fakeOrca, fakeWorld, orcaSplit, withApproval, testTempDir } from './helpers.mjs'
 
 const pluginRoot = fileURLToPath(new URL('..', import.meta.url))
 const T = new Date('2026-11-30T03:00:00').getTime()
@@ -32,7 +31,7 @@ const report = reportConsumed
 test('P1: a folder swapped during a Windows rename backoff fails the write', { skip: SYMLINK_SKIP }, () => {
   const w = fakeWorld()
   mkdirSync(path.join(w.home, 'goals'))
-  const outside = mkdtempSync(path.join(tmpdir(), 'orca-goals-test-outside-'))
+  const outside = testTempDir('orca-goals-test-outside-')
   const saved = { platform: HOST.platform, sleep: HOST.sleep, rename: fsOps.rename }
   let attempts = 0
   HOST.platform = 'win32'
@@ -119,7 +118,7 @@ test('P2: tied chats past the digest cap are all read, one run after another', a
 // P2: a Node path override must be an executable file. On d6a259f a folder
 // passed.
 test('P2: a Node path override that is a folder or not executable is refused', () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'orca-goals-test-node-'))
+  const dir = testTempDir('orca-goals-test-node-')
   const plain = path.join(dir, 'node')
   writeFileSync(plain, '#!/bin/sh\n')
   chmodSync(plain, 0o644)

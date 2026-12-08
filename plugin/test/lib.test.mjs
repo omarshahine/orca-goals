@@ -1,12 +1,11 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, readdirSync, readFileSync, symlinkSync, mkdtempSync, linkSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, readdirSync, readFileSync, symlinkSync, linkSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { writeInHome, moveExclusiveInHome, appendAtomicInHome } from '../lib/files.mjs'
 import { GuardError, resolveWritable } from '../lib/guard.mjs'
 import { claudeProjectDir } from '../lib/paths.mjs'
-import { fakeWorld, SYMLINK_SKIP } from './helpers.mjs'
+import { fakeWorld, SYMLINK_SKIP, testTempDir } from './helpers.mjs'
 
 test('guard refuses Orca and owner files (R2, R3)', () => {
   const { home } = fakeWorld()
@@ -24,7 +23,7 @@ test('guard refuses paths outside the bot home or the allowed roots', () => {
 
 test('guard refuses a symlink that escapes', { skip: SYMLINK_SKIP }, () => {
   const { home } = fakeWorld()
-  const outside = mkdtempSync(join(tmpdir(), 'orca-goals-outside-'))
+  const outside = testTempDir('orca-goals-outside-')
   symlinkSync(outside, join(home, 'dreams'))
   assert.throws(() => resolveWritable(home, 'dreams/alignment/latest.md'), /symlink/)
   mkdirSync(join(home, 'goals'))
