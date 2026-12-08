@@ -15,6 +15,7 @@
 //   clock()              -> Date
 //   store()              -> Promise<{ db, io }>, opened on first use (store.mjs)
 //   dbExists()           -> boolean, whether state.sqlite exists (read-only check)
+//   storageReady()       -> Promise, rejects when the SQLite adapter cannot load
 //   linkStatus(ids)      -> status of linked memory claims and relationship IDs
 //   secretCheck(text)    -> true when text looks like it holds a credential
 //   approve(request)     -> Promise, the owner item-ask approval (gate)
@@ -145,6 +146,10 @@ async function issueReceipt(host, args) {
     sessionId = run.chatSessionId
     runId = run.id
   }
+  // Storage must be usable before the owner is asked: an approval for a
+  // receipt that cannot be stored would be consumed for nothing. This loads
+  // the adapter only; it creates no folder or database.
+  await host.storageReady()
   const bound = { kind: change.kind, bot_id: facts.launch.botId, session_id: sessionId, ...(runId ? { run_id: runId } : {}), provider: facts.provider, operations: [...change.operations].sort(), expires_at: change.expires_at }
   const approval = await host.approve({
     item: args.item,

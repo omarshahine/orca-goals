@@ -5,6 +5,7 @@
 //   all(sql, ...params) -> rows      get(sql, ...params) -> row | undefined
 //   run(sql, ...params) -> info      exec(sql)
 //   immediate(fn) -> fn's result, inside one BEGIN IMMEDIATE transaction
+//   snapshot(fn)  -> fn's result, inside one read transaction (one snapshot)
 //   close()
 //
 // Pure domain code: no imports outside lib/knowledge and Node built-ins.
@@ -48,8 +49,8 @@ export async function loadSqlite(version = process.versions.node) {
 const SQLITE_BUSY = 5
 
 // Open (creating if needed) one database file in WAL mode.
-export async function openDatabase(path, { busyMs = 10000 } = {}) {
-  const { DatabaseSync } = await loadSqlite()
+export async function openDatabase(path, { busyMs = 10000, nodeVersion } = {}) {
+  const { DatabaseSync } = await loadSqlite(nodeVersion)
   const db = new DatabaseSync(path)
   const busy = err => err && (err.errcode === SQLITE_BUSY || (err.errcode & 0xff) === SQLITE_BUSY)
   const guard = fn => { try { return fn() } catch (err) { throw busy(err) ? new StorageBusy() : err } }
@@ -71,6 +72,13 @@ export async function openDatabase(path, { busyMs = 10000 } = {}) {
         try { db.exec('ROLLBACK') } catch {}
         throw err
       }
+    },
+    // WAL readers see one consistent snapshot from their first read until
+    // the transaction ends, so a concurrent commit cannot split a response.
+    snapshot(fn) {
+      if (db.isTransaction) return fn()
+      guard(() => db.exec('BEGIN DEFERRED'))
+      try { return fn() } finally { try { db.exec('COMMIT') } catch { try { db.exec('ROLLBACK') } catch {} } }
     },
     close: () => db.close(),
   }

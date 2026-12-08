@@ -214,9 +214,9 @@ test('records link memory-bank claims and relationship IDs; an excluded link wit
   const record = { kind: 'claim', claim_kind: 'decision', origin: 'source', title: 'Review day', body: 'Friday.', evidence: [{ source_id: src.source_id, start_line: 2, end_line: 2 }], memory_ids: [claim.id], entity_ids: ['person-0123456789abcdef01234567'] }
   await assert.rejects(() => wd.k.knowledge_write({ request_id: 'w0', records: [{ ...record, memory_ids: ['claim-missing'] }] }), /claim-missing is missing/)
   const { records: [{ id }] } = await wd.k.knowledge_write({ request_id: 'w1', records: [record] })
-  assert.equal((await wd.k.knowledge_list({ memory_id: claim.id })).total, 1)
-  assert.equal((await wd.k.knowledge_list({ entity_id: 'person-0123456789abcdef01234567' })).total, 1)
-  assert.equal((await wd.k.knowledge_list({ memory_id: 'claim-other' })).total, 0)
+  assert.equal((await wd.k.knowledge_list({ memory_id: claim.id })).records.length, 1)
+  assert.equal((await wd.k.knowledge_list({ entity_id: 'person-0123456789abcdef01234567' })).records.length, 1)
+  assert.equal((await wd.k.knowledge_list({ memory_id: 'claim-other' })).records.length, 0)
   // The owner excludes the memory claim: the linked record is withheld everywhere.
   updateState(wd.w.home, s => ({ ...s, memoryBank: { ...s.memoryBank, excludedIds: { [claim.id]: true } } }), wd.env)
   const rec = await wd.k.knowledge_read({ id })
@@ -224,7 +224,7 @@ test('records link memory-bank claims and relationship IDs; an excluded link wit
   assert.match(rec.reason, /memory claim claim-review-day is excluded/)
   assert.equal(JSON.stringify(rec).includes('Friday'), false)
   const listed = await wd.k.knowledge_list({})
-  assert.equal(listed.total, 0)
+  assert.equal(listed.records.length, 0)
   assert.equal(listed.withheld, 1)
   // A merged person follows its chain: excluding the survivor withholds the record.
   updateState(wd.w.home, s => ({ ...s, memoryBank: { ...s.memoryBank, excludedIds: {} }, relationships: { ...s.relationships, entities: { 'person-0123456789abcdef01234567': { ...s.relationships.entities['person-0123456789abcdef01234567'], mergedInto: 'person-survivor0000000000000000' }, 'person-survivor0000000000000000': { id: 'person-survivor0000000000000000', kind: 'person', refs: [], claim_ids: [] } } } }), wd.env)
@@ -695,4 +695,148 @@ test('the SQLite adapter: Node floor, lazy load, WAL and FTS5', async () => {
   await new Promise(resolve => child.on('exit', resolve))
   assert.equal(out, 'false')
   void openDatabase
+})
+
+test('a read is one snapshot: a concurrent exclusion cannot leak the record', async () => {
+  const wd = world()
+  await openSession(wd)
+  const { id, written } = await remember(wd.k)
+  const reader = await openStore(wd.w.home, wd.env)
+  const other = await openStore(wd.w.home, wd.env)
+  // The exclusion commits from another connection in the middle of the read.
+  let once = true
+  const racing = { ...reader, io: { ...reader.io, read(name) {
+    if (once && name.startsWith('records/')) {
+      once = false
+      other.db.exec('BEGIN IMMEDIATE')
+      other.db.run("UPDATE records SET status = 'excluded', excluded = '{}' WHERE id = ?", id)
+      other.db.exec('COMMIT')
+    }
+    return reader.io.read(name)
+  } } }
+  const out = storeRead(racing, { args: { id }, facts: { provider: 'codex' }, now: new Date(wd.clock.t), linkStatus: none })
+  // The read saw one snapshot: the record as it was, with its own header.
+  assert.equal(out.hash, written.records[0].hash)
+  assert.equal(out.revision, 1)
+  // The next read sees the exclusion and returns nothing.
+  assert.deepEqual(storeRead(reader, { args: { id }, facts: { provider: 'codex' }, now: new Date(wd.clock.t), linkStatus: none }), { id, excluded: true, reason: 'the owner excluded this record' })
+})
+
+test('rejected batches publish no files, and unreferenced files are collected', async () => {
+  const wd = world()
+  await openSession(wd)
+  const src = await wd.k.knowledge_ingest({ request_id: 's', source: { kind: 'text', title: 'Chat', text: DECISION } })
+  const dir = join(wd.w.home, 'mind/knowledge/records')
+  const files = () => (existsSync(dir) ? readdirSync(dir).length : 0)
+  const good = { kind: 'page', title: 'Good', body: 'Fine.', evidence: [{ source_id: src.source_id, start_line: 1, end_line: 1 }] }
+  // The second record fails after the first was staged: nothing is published.
+  for (let i = 0; i < 3; i++) {
+    await assert.rejects(() => wd.k.knowledge_write({ request_id: `bad-${i}`, records: [good, { ...good, evidence: [{ source_id: src.source_id, start_line: 1, end_line: 99 }] }] }), /outside the source/)
+  }
+  assert.equal(files(), 0)
+  // Over quota: rows roll back and no file is left.
+  const ctx = await openStore(wd.w.home, wd.env)
+  const { LIMITS: L } = await import('../lib/knowledge/policy.mjs')
+  ctx.db.run("INSERT INTO sources (id, provider, hash, bytes, lines, title, exposure, complete, captured_at) VALUES ('filler', 'none', ?, ?, 1, 'filler', 'local_only', 1, '2026-12-08T00:00:00Z')", 'f'.repeat(64), L.botRetainedBytes)
+  assert.throws(() => storeWrite(ctx, { args: { request_id: 'quota', records: [good] }, now: new Date(wd.clock.t), linkStatus: none, secretCheck: noSecret }), { code: 'capacity' })
+  assert.equal(files(), 0)
+  ctx.db.run("DELETE FROM sources WHERE id = 'filler'")
+  // A file left by a crash between publish and commit is collected on open.
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, `${'a'.repeat(64)}.md`), 'orphan')
+  writeFileSync(join(dir, 'owner-notes.md'), 'not ours')
+  await wd.k.knowledge_write({ request_id: 'ok', records: [good] })
+  await openStore(wd.w.home, wd.env)
+  assert.deepEqual(readdirSync(dir).sort(), [...readdirSync(dir).filter(f => f !== `${'a'.repeat(64)}.md`)].sort())
+  assert.equal(readdirSync(dir).includes(`${'a'.repeat(64)}.md`), false)
+  assert.equal(readdirSync(dir).includes('owner-notes.md'), true)
+  assert.equal(readdirSync(dir).filter(f => /^[0-9a-f]{64}\.md$/.test(f)).length, 1)
+})
+
+test('fences check every line and paragraph of a body and of a citation', async () => {
+  const wd = world()
+  await openSession(wd)
+  const src = await wd.k.knowledge_ingest({ request_id: 's', source: { kind: 'text', title: 'Chat', text: 'Line one is fine.\nThe review is on Friday.\nLine three is fine.\n' } })
+  const { records: [rec] } = await wd.k.knowledge_write({ request_id: 'w', records: [{ kind: 'page', title: 'Day', body: 'The review is on Friday.', evidence: [{ source_id: src.source_id, start_line: 2, end_line: 2 }] }] })
+  await approved(wd, () => wd.k.knowledge_control({ item: ITEM, operation: 'exclude', target: rec.id, expected_hash: rec.hash }))
+  const ev = [{ source_id: src.source_id, start_line: 1, end_line: 1 }]
+  await assert.rejects(() => wd.k.knowledge_write({ request_id: 'embed-line', records: [{ kind: 'page', title: 'x', body: 'Some context.\nThe review is on Friday.', evidence: ev }] }), /owner excluded/)
+  await assert.rejects(() => wd.k.knowledge_write({ request_id: 'embed-para', records: [{ kind: 'page', title: 'x', body: 'Intro.\n\nthe review is on  friday.\n\nOutro.', evidence: ev }] }), /owner excluded/)
+  await assert.rejects(() => wd.k.knowledge_write({ request_id: 'cite-two', records: [{ kind: 'page', title: 'x', body: 'Unrelated body.', evidence: [{ source_id: src.source_id, start_line: 1, end_line: 2 }] }] }), /owner excluded/)
+  // Clean text still works.
+  assert.equal((await wd.k.knowledge_write({ request_id: 'clean', records: [{ kind: 'page', title: 'x', body: 'Line one only.', evidence: ev }] })).records.length, 1)
+})
+
+test('a missing required table or marker is damage, never recreated empty', async () => {
+  for (const drop of ['fences', 'requests', 'receipts', 'revisions']) {
+    const wd = world()
+    await openSession(wd)
+    const { id, written } = await remember(wd.k)
+    await approved(wd, () => wd.k.knowledge_control({ item: ITEM, operation: 'exclude', target: id, expected_hash: written.records[0].hash }))
+    const raw = await openDatabase(join(wd.w.home, 'mind/knowledge', DB_FILE))
+    raw.exec(`DROP TABLE ${drop}`)
+    await assert.rejects(() => openStore(wd.w.home, wd.env), err => err.code === 'state_unreadable' && err.message.includes(drop), drop)
+    assert.equal(raw.get("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = ?", drop).n, 0, drop)
+  }
+  const wd = world()
+  await openStore(wd.w.home, wd.env)
+  const raw = await openDatabase(join(wd.w.home, 'mind/knowledge', DB_FILE))
+  raw.run("DELETE FROM meta WHERE key = 'schema'")
+  await assert.rejects(() => openStore(wd.w.home, wd.env), /no schema marker/)
+})
+
+test('reusing a retained source restores and verifies its file', async () => {
+  const wd = world()
+  await openSession(wd)
+  const first = await wd.k.knowledge_ingest({ request_id: 'a', source: { kind: 'text', title: 'Chat', text: DECISION } })
+  const file = join(wd.w.home, 'mind/knowledge/sources', `${first.hash}.txt`)
+  writeFileSync(file, 'damaged')
+  const again = await wd.k.knowledge_ingest({ request_id: 'b', source: { kind: 'text', title: 'Chat', text: DECISION } })
+  assert.equal(again.reused, true)
+  assert.equal(readFileSync(file, 'utf8'), DECISION)
+})
+
+test('an expired retry receipt neither replays nor conflicts', async () => {
+  const wd = world()
+  await openSession(wd)
+  const first = await wd.k.knowledge_ingest({ request_id: 'old', source: { kind: 'text', title: 'Chat', text: DECISION } })
+  const ctx = await openStore(wd.w.home, wd.env)
+  ctx.db.run("UPDATE requests SET at = ? WHERE request_id = 'old'", new Date(wd.clock.t - (LIMITS.retryDays + 1) * 86400000).toISOString())
+  // No other write in between: the lookup itself applies the cutoff.
+  const other = await wd.k.knowledge_ingest({ request_id: 'old', source: { kind: 'text', title: 'Other', text: 'A different passage.\n' } })
+  assert.equal(other.replayed, undefined)
+  assert.notEqual(other.source_id, first.source_id)
+})
+
+test('an unsupported Node refuses a receipt before asking the owner or creating anything', async () => {
+  const wd = world()
+  const k = Object.fromEntries(knowledgeTools(orcaGoalsHost({ bot: wd.w.bot, home: wd.w.home, env: wd.env, orca: wd.orca, session: {}, clock: () => new Date(wd.clock.t), nodeVersion: '20.6.0' })).map(t => [t.name, t.handler]))
+  await assert.rejects(() => k.knowledge_control({ item: ITEM, operation: 'receipt', change: { kind: 'session', operations: ['read'], expires_at: expiry(wd) } }), err => err.code === 'storage_unavailable' && err.message.includes(NODE_FLOOR))
+  assert.equal(existsSync(join(wd.w.home, 'mind/approvals')), false)
+  assert.equal(existsSync(join(wd.w.home, 'mind/knowledge')), false)
+})
+
+test('a list page verifies only the rows it examines', async () => {
+  const wd = world()
+  await openSession(wd)
+  const src = await wd.k.knowledge_ingest({ request_id: 's', source: { kind: 'text', title: 'Chat', text: DECISION } })
+  for (let n = 0; n < 4; n++) await wd.k.knowledge_write({ request_id: `w${n}`, records: Array.from({ length: 25 }, (_, i) => ({ kind: 'page', title: `R${n}-${i}`, body: `Body ${n}-${i}`, evidence: [{ source_id: src.source_id, start_line: 1, end_line: 1 }] })) })
+  const ctx = await openStore(wd.w.home, wd.env)
+  const { list } = await import('../lib/knowledge/store.mjs')
+  let links = 0
+  const counting = () => { links++; return { memory: {}, entity: {} } }
+  const page = list(ctx, { args: { limit: 1 }, now: new Date(wd.clock.t), linkStatus: counting })
+  assert.equal(page.records.length, 1)
+  assert.equal(links, 1)
+  assert.equal(page.next_offset, 1)
+  assert.equal(page.total, 100)
+  // Paging covers every record exactly once.
+  const ids = new Set()
+  let offset = 0
+  while (offset !== null) {
+    const p = list(ctx, { args: { offset, limit: 30 }, now: new Date(wd.clock.t), linkStatus: none })
+    p.records.forEach(r => ids.add(r.id))
+    offset = p.next_offset
+  }
+  assert.equal(ids.size, 100)
 })

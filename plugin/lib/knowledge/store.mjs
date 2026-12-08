@@ -76,16 +76,50 @@ CREATE INDEX IF NOT EXISTS requests_at ON requests (at);
 CREATE TABLE IF NOT EXISTS receipts (item INTEGER NOT NULL, event TEXT NOT NULL, expires_at TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (item, event)) STRICT;
 `
 
-// Create the schema on a new database, or check an existing one. A database
-// with another schema is refused, never migrated or reset in place.
+export const REQUIRED_TABLES = ['meta', 'sources', 'records', 'revisions', 'fences', 'requests', 'receipts']
+
+// Create the schema only in a genuinely empty database. An existing one must
+// have every required table, its schema marker and a generation; anything
+// missing is damage and is refused, never recreated empty (a recreated
+// fences table would silently drop owner exclusions).
 export function prepare(db) {
   db.immediate(() => {
-    db.exec(TABLES)
-    const row = db.get("SELECT value FROM meta WHERE key = 'schema'")
-    if (!row) {
+    const tables = new Set(db.all("SELECT name FROM sqlite_master WHERE type = 'table'").map(r => r.name))
+    if (tables.size === 0) {
+      db.exec(TABLES)
       db.run("INSERT INTO meta (key, value) VALUES ('schema', ?)", STATE_SCHEMA)
       db.run("INSERT INTO meta (key, value) VALUES ('generation', '0')")
-    } else if (row.value !== STATE_SCHEMA) throw new StoreError(`Knowledge state has schema ${row.value}, not ${STATE_SCHEMA}; nothing was changed`, 'state_unreadable')
+      return
+    }
+    const missing = REQUIRED_TABLES.filter(t => !tables.has(t))
+    if (missing.length) throw new StoreError(`Knowledge state is damaged (missing ${missing.join(', ')}); nothing was changed`, 'state_unreadable')
+    const row = db.get("SELECT value FROM meta WHERE key = 'schema'")
+    if (!row) throw new StoreError('Knowledge state is damaged (no schema marker); nothing was changed', 'state_unreadable')
+    if (row.value !== STATE_SCHEMA) throw new StoreError(`Knowledge state has schema ${row.value}, not ${STATE_SCHEMA}; nothing was changed`, 'state_unreadable')
+    if (!Number.isInteger(generation(db))) throw new StoreError('Knowledge state is damaged (generation); nothing was changed', 'state_unreadable')
+  })
+}
+
+// Remove write-once files no row references (left by a crash or a rejected
+// write). It runs under BEGIN IMMEDIATE: every writer publishes its files
+// inside its own write transaction, so while this holds the write lock no
+// writer sits between publishing a file and committing the row for it.
+export function collectGarbage(ctx) {
+  const { db, io } = ctx
+  if (!io.list || !io.remove) return { removed: 0 }
+  return db.immediate(() => {
+    let removed = 0
+    const keep = { records: new Set(db.all('SELECT hash FROM revisions').map(r => r.hash)), sources: new Set(db.all('SELECT DISTINCT hash FROM sources').map(r => r.hash)) }
+    for (const [dir, ext] of [['records', '.md'], ['sources', '.txt']]) {
+      for (const name of io.list(dir)) {
+        const hash = name.endsWith(ext) ? name.slice(0, -ext.length) : null
+        if (hash && /^[0-9a-f]{64}$/.test(hash) && keep[dir].has(hash)) continue
+        // Only our own content-addressed names and their temp files.
+        if (!/^[0-9a-f]{64}\.(md|txt)(\.tmp-.*)?$/.test(name)) continue
+        try { io.remove(`${dir}/${name}`); removed++ } catch {}
+      }
+    }
+    return { removed }
   })
 }
 
@@ -111,7 +145,9 @@ function retainedBytes(db) {
 const NS_WRITE = 'write'
 const nsIngest = provider => `ingest:${provider}`
 
-function replay(db, ns, requestId, digest) {
+function replay(db, ns, requestId, digest, now) {
+  // An expired retry receipt is gone: it neither replays nor conflicts.
+  db.run('DELETE FROM requests WHERE at < ?', retryCutoff(now))
   const seen = db.get('SELECT digest, result FROM requests WHERE ns = ? AND request_id = ?', ns, requestId)
   if (!seen) return null
   if (seen.digest !== digest) throw new StoreError(`request_id ${requestId} was already used with a different payload; use a new request_id`, 'request_conflict')
@@ -120,9 +156,11 @@ function replay(db, ns, requestId, digest) {
 
 // Retry receipts are bounded: kept LIMITS.retryDays, at most
 // LIMITS.retryEntries. A retry older than that is a new request.
+const retryCutoff = now => new Date(now.getTime() - LIMITS.retryDays * 86400000).toISOString()
+
 function remember(db, ns, requestId, digest, result, now) {
   db.run('INSERT INTO requests (ns, request_id, digest, result, at) VALUES (?, ?, ?, ?, ?)', ns, requestId, digest, JSON.stringify(result), now.toISOString())
-  db.run('DELETE FROM requests WHERE at < ?', new Date(now.getTime() - LIMITS.retryDays * 86400000).toISOString())
+  db.run('DELETE FROM requests WHERE at < ?', retryCutoff(now))
   db.run('DELETE FROM requests WHERE rowid IN (SELECT rowid FROM requests ORDER BY at DESC, rowid DESC LIMIT -1 OFFSET ?)', LIMITS.retryEntries)
 }
 
@@ -269,7 +307,7 @@ export function ingest(ctx, { args, facts, now, secretCheck }) {
   const ns = nsIngest(facts.provider)
   const digest = digestOf({ tool: 'ingest', provider: facts.provider, args })
   return db.immediate(() => {
-    const seen = replay(db, ns, args.request_id, digest)
+    const seen = replay(db, ns, args.request_id, digest, now)
     if (seen) return seen
     const { text, title } = args.source
     if (secretCheck(text) || secretCheck(title)) throw new PolicyError('the source looks like it holds a credential or secret; Knowledge never retains those. Remove it and capture again')
@@ -281,11 +319,15 @@ export function ingest(ctx, { args, facts, now, secretCheck }) {
     if (!src) {
       const stored = Boolean(db.get('SELECT 1 AS x FROM sources WHERE hash = ? LIMIT 1', hash))
       if (!stored && retainedBytes(db) + bytes > LIMITS.botRetainedBytes) throw new StoreError(`retaining this source would exceed the ${LIMITS.botRetainedBytes}-byte Knowledge limit for this bot; nothing was stored`, 'capacity')
-      publish(io, sourcePath(hash), text)
       const id = randomUUID()
       db.run('INSERT INTO sources (id, provider, hash, bytes, lines, title, exposure, complete, captured_at, session) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)', id, facts.provider, hash, bytes, lineCount(text), title, 'agent_readable', now.toISOString(), facts.session?.id || null)
       src = getSource(db, id)
-    }
+    } else if (src.bytes !== bytes || src.lines !== lineCount(text)) throw new StoreError('the retained source row does not match this text; nothing was changed', 'damaged')
+    // Publish, or restore, the content-addressed file and verify it before
+    // reporting the capture as retained or reused.
+    publish(io, sourcePath(hash), text)
+    const check = inspect(io, sourcePath(hash), { fresh: true })
+    if (!check.ok || check.hash !== hash || check.bytes !== bytes) throw new StoreError('the source file could not be written intact; nothing was stored', 'store_error')
     const result = { source_id: src.id, hash, bytes: src.bytes, lines: src.lines, complete: true, reused, exposure: src.exposure }
     remember(db, ns, args.request_id, digest, result, now)
     bump(db)
@@ -315,13 +357,15 @@ function checkDelta(ctx, d, where, linkStatus, secretCheck) {
     if (e.end_line > got.src.lines) throw new PolicyError(`${where}.evidence[${i}]: lines ${e.start_line}-${e.end_line} are outside the source (${got.src.lines} lines)`)
     const text = passage(got.text, e.start_line, e.end_line)
     if (text.length > LIMITS.passageChars) throw new PolicyError(`${where}.evidence[${i}] cites ${text.length} characters; cite at most ${LIMITS.passageChars} per passage`)
-    refuseFenced(ctx.db, textKey(text), `${where}.evidence[${i}]`)
+    for (const key of captureKeys(text)) refuseFenced(ctx.db, key, `${where}.evidence[${i}]`)
     chars += text.length
     locators.push({ source_id: e.source_id, source_hash: got.src.hash, start_line: e.start_line, end_line: e.end_line })
   }
   if (chars > LIMITS.readWindowChars) throw new PolicyError(`${where} cites ${chars} characters in total; cite at most ${LIMITS.readWindowChars}`)
   const key = textKey(d.body)
-  refuseFenced(ctx.db, key, where)
+  // The whole body, each paragraph and each line: fenced owner wording
+  // cannot come back embedded in a longer record.
+  for (const k of captureKeys(d.body)) refuseFenced(ctx.db, k, where)
   return { locators, key }
 }
 
@@ -333,7 +377,9 @@ function putRevision(ctx, d, { id, prior, locators, key, now, author, correction
   const text = `---\n${JSON.stringify(meta, null, 2)}\n---\n${d.body}\n`
   const hash = sha256(text)
   const bytes = Buffer.byteLength(text)
-  publish(ctx.io, recordPath(hash), text)
+  // Staged: the caller publishes the file only after the whole batch and the
+  // quota pass, still inside the transaction.
+  ctx.staged.push([recordPath(hash), text])
   const data = JSON.stringify({ title: d.title, ...Object.fromEntries(META_FIELDS.filter(f => d[f] !== undefined).map(f => [f, d[f]])), evidence: locators })
   const corrected = correction || prior?.corrected || null
   ctx.db.run('INSERT INTO revisions (record_id, revision, hash, bytes, author, at, text_key) VALUES (?, ?, ?, ?, ?, ?, ?)', id, revision, hash, bytes, author, meta.revised_at, key)
@@ -356,13 +402,37 @@ function editable(ctx, id, where) {
   return { prior, owner: Boolean(owner) }
 }
 
+// One mutation that stages record files: rows first, files published by
+// publishStaged only after every check passed, then commit. A failure rolls
+// back the rows and collects any file it already published.
+// Store calls are synchronous, so the staging list can live on ctx for the
+// length of one call.
+function mutate(ctx, fn) {
+  ctx.staged = []
+  ctx.published = false
+  try {
+    return ctx.db.immediate(fn)
+  } catch (err) {
+    if (ctx.published) { try { collectGarbage(ctx) } catch {} }
+    throw err
+  } finally {
+    ctx.staged = null
+    ctx.published = false
+  }
+}
+
+function publishStaged(ctx) {
+  ctx.published = true
+  for (const [rel, text] of ctx.staged) publish(ctx.io, rel, text)
+}
+
 // knowledge_write: 1-25 new records or edits. Edits bind the current revision
 // and hash, checked inside the transaction.
 export function write(ctx, { args, now, linkStatus, secretCheck }) {
   const { db } = ctx
   const digest = digestOf({ tool: 'write', args })
-  return db.immediate(() => {
-    const seen = replay(db, NS_WRITE, args.request_id, digest)
+  return mutate(ctx, () => {
+    const seen = replay(db, NS_WRITE, args.request_id, digest, now)
     if (seen) return seen
     const before = retainedBytes(db)
     const receipts = []
@@ -382,6 +452,7 @@ export function write(ctx, { args, now, linkStatus, secretCheck }) {
       receipts.push({ id, revision: out.revision, hash: out.hash, created: !prior })
     }
     if (retainedBytes(db) > LIMITS.botRetainedBytes && retainedBytes(db) > before) throw new StoreError(`these records would exceed the ${LIMITS.botRetainedBytes}-byte Knowledge limit for this bot; nothing was stored`, 'capacity')
+    publishStaged(ctx)
     const result = { generation: generation(db) + 1, records: receipts, warnings: [] }
     remember(db, NS_WRITE, args.request_id, digest, result, now)
     bump(db)
@@ -411,7 +482,7 @@ export function checkControl(ctx, { operation, target, expected_hash, change, li
 // answers are fenced so they cannot come back as records or captures.
 export function correct(ctx, { target, expected_hash, change, approval, now, linkStatus, secretCheck }) {
   const { db } = ctx
-  return db.immediate(() => {
+  return mutate(ctx, () => {
     const prior = ownerTarget(ctx, target, expected_hash)
     if (change.kind !== prior.kind) throw new PolicyError(`a correction keeps the record's kind (${prior.kind})`)
     const { locators, key } = checkDelta(ctx, change, 'change', linkStatus, secretCheck)
@@ -419,6 +490,7 @@ export function correct(ctx, { target, expected_hash, change, approval, now, lin
     const before = retainedBytes(db)
     const out = putRevision(ctx, change, { id: target, prior, locators, key, now, author: 'owner', correction })
     if (retainedBytes(db) > LIMITS.botRetainedBytes && retainedBytes(db) > before) throw new StoreError('this correction would exceed the Knowledge byte limit for this bot; nothing was stored', 'capacity')
+    publishStaged(ctx)
     for (const h of prior.history) if (h.text_key !== key) db.run("INSERT INTO fences (text_key, kind, record_id) VALUES (?, 'corrected', ?) ON CONFLICT (text_key) DO NOTHING", h.text_key, target)
     bump(db)
     return { id: target, revision: out.revision, hash: out.hash, corrected: correction }
@@ -474,14 +546,20 @@ const bodyOf = text => text.slice(text.indexOf('\n---\n') + 5).replace(/\n$/, ''
 const fit = out => Buffer.byteLength(JSON.stringify(out, null, 2)) <= LIMITS.responseBytes
 
 // knowledge_read: one section of one record, in bounded windows.
-export function read(ctx, { args, facts, now, linkStatus }) {
+// The whole response comes from one read snapshot: status, header, rows and
+// the content-addressed files they name all belong to the same commit.
+export function read(ctx, opts) {
+  return ctx.db.snapshot(() => readSnapshot(ctx, opts))
+}
+
+function readSnapshot(ctx, { args, facts, now, linkStatus }) {
   const { db, io } = ctx
-  const row = db.get('SELECT id, status, revision, hash FROM records WHERE id = ?', args.id)
+  const row = db.get('SELECT * FROM records WHERE id = ?', args.id)
   if (!row) throw new StoreError(`record ${args.id} is not in this bot's Knowledge`, 'not_found')
-  if (row.status === 'excluded') return { id: row.id, excluded: true, reason: 'the owner excluded this record' }
+  if (row.status !== 'active') return { id: row.id, excluded: true, reason: 'the owner excluded this record' }
   const head = { id: row.id, revision: row.revision, hash: row.hash, generation: generation(db) }
   let rec
-  try { rec = getRecord(db, args.id) } catch (err) { return { ...head, withheld: true, reason: `${err.message}; the record is withheld` } }
+  try { rec = toRecord(db, row) } catch (err) { return { ...head, withheld: true, reason: `${err.message}; the record is withheld` } }
   if (args.revision !== undefined && args.revision !== rec.revision) throw new StoreError(`record ${rec.id} is at revision ${rec.revision}, not ${args.revision}`, 'conflict', { current: { id: rec.id, revision: rec.revision, hash: rec.hash } })
   const section = args.section || 'record'
   // Every section, history included, passes the same withholding check.
@@ -548,28 +626,44 @@ export function read(ctx, { args, facts, now, linkStatus }) {
 }
 
 // knowledge_list: current records, newest first, metadata only. Excluded
-// records are left out; withheld records are counted, not shown.
-export function list(ctx, { args, now, linkStatus }) {
+// records are left out; withheld records are counted, not shown. Rows are
+// read from one snapshot in bounded chunks, and only the rows a page
+// examines are verified: offset and next_offset count rows examined, so a
+// page never assembles the whole corpus.
+export const LIST_SCAN_MAX = 500
+const LIST_CHUNK = 50
+
+export function list(ctx, opts) {
+  return ctx.db.snapshot(() => listSnapshot(ctx, opts))
+}
+
+function listSnapshot(ctx, { args, now, linkStatus }) {
   const { db } = ctx
   const offset = args.offset || 0
   const limit = args.limit || LIMITS.listPage
-  let withheld = 0
-  const rows = []
-  const filter = args.kind ? db.all("SELECT * FROM records WHERE status = 'active' AND kind = ? ORDER BY updated_at DESC, id", args.kind) : db.all("SELECT * FROM records WHERE status = 'active' ORDER BY updated_at DESC, id")
-  for (const row of filter) {
-    let rec
-    try { rec = toRecord(db, row) } catch { withheld++; continue }
-    if (args.entity_id && !(rec.entity_ids || []).includes(args.entity_id)) continue
-    if (args.memory_id && !(rec.memory_ids || []).includes(args.memory_id)) continue
-    if (!verified(ctx, rec, linkStatus, { fresh: false }).ok) { withheld++; continue }
-    rows.push({ id: rec.id, kind: rec.kind, title: rec.title, ...(rec.claim_kind ? { claim_kind: rec.claim_kind } : {}), revision: rec.revision, hash: rec.hash, updated_at: rec.updated_at, ...(rec.event_date ? { event_date: rec.event_date } : {}), ...(rec.valid_until ? { valid_until: rec.valid_until } : {}), ...(rec.valid_until && rec.valid_until < today(now) ? { expired: true } : {}), ...(rec.corrected ? { corrected: true } : {}) })
+  const where = args.kind ? "status = 'active' AND kind = ?" : "status = 'active'"
+  const params = args.kind ? [args.kind] : []
+  const total = Number(db.get(`SELECT COUNT(*) AS n FROM records WHERE ${where}`, ...params).n)
+  const out = { generation: generation(db), total, withheld: 0, offset, next_offset: null, records: [], authority: AUTHORITY }
+  let pos = offset
+  let scanned = 0
+  outer: while (pos < total) {
+    const chunk = db.all(`SELECT * FROM records WHERE ${where} ORDER BY updated_at DESC, id LIMIT ? OFFSET ?`, ...params, LIST_CHUNK, pos)
+    if (!chunk.length) break
+    for (const row of chunk) {
+      if (out.records.length >= limit || scanned >= LIST_SCAN_MAX) break outer
+      pos++
+      scanned++
+      let rec
+      try { rec = toRecord(db, row) } catch { out.withheld++; continue }
+      if (args.entity_id && !(rec.entity_ids || []).includes(args.entity_id)) continue
+      if (args.memory_id && !(rec.memory_ids || []).includes(args.memory_id)) continue
+      if (!verified(ctx, rec, linkStatus, { fresh: false }).ok) { out.withheld++; continue }
+      out.records.push({ id: rec.id, kind: rec.kind, title: rec.title, ...(rec.claim_kind ? { claim_kind: rec.claim_kind } : {}), revision: rec.revision, hash: rec.hash, updated_at: rec.updated_at, ...(rec.event_date ? { event_date: rec.event_date } : {}), ...(rec.valid_until ? { valid_until: rec.valid_until } : {}), ...(rec.valid_until && rec.valid_until < today(now) ? { expired: true } : {}), ...(rec.corrected ? { corrected: true } : {}) })
+      if (!fit(out)) { out.records.pop(); pos--; break outer }
+    }
   }
-  const out = { generation: generation(db), total: rows.length, withheld, offset, next_offset: null, records: [], authority: AUTHORITY }
-  for (let i = offset; i < rows.length; i++) {
-    if (out.records.length >= limit) { out.next_offset = i; break }
-    out.records.push(rows[i])
-    if (!fit(out)) { out.records.pop(); out.next_offset = i; break }
-  }
+  out.next_offset = pos < total ? pos : null
   return out
 }
 

@@ -18,10 +18,10 @@
 //   never verified here.
 // - receipts: owner receipts that knowledge_control issued through the
 //   existing item-ask approval (lib/approval.mjs gate), read from the store.
-import { existsSync, lstatSync, readFileSync } from 'node:fs'
+import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { claudeSessionContext, defaultOrca, gate } from '../approval.mjs'
-import { botAgentOf, ensureDirIn, readJson, writeInHome } from '../files.mjs'
+import { botAgentOf, ensureDirIn, readJson, removeInHome, writeInHome } from '../files.mjs'
 import { resolveWritable } from '../guard.mjs'
 import { explainMemory } from '../memory.mjs'
 import { JOB_PREFIX } from '../paths.mjs'
@@ -29,8 +29,8 @@ import { redact } from '../privacy.mjs'
 import { readState } from '../state.mjs'
 import { isLiveRun } from '../run-status.mjs'
 import { SESSION } from './policy.mjs'
-import { openDatabase } from './sqlite.mjs'
-import { DB_FILE, prepare, receipts as storedReceipts } from './store.mjs'
+import { loadSqlite, openDatabase } from './sqlite.mjs'
+import { DB_FILE, collectGarbage, prepare, receipts as storedReceipts } from './store.mjs'
 import { validAutomations, validChats, validRunsPage } from './validate.mjs'
 
 const MAX_AUTOMATIONS = 64
@@ -197,6 +197,11 @@ export function storeIo(home, env = process.env) {
       try { return readFileSync(path, 'utf8') } catch (err) { if (err.code === 'ENOENT') return null; throw err }
     },
     write: (name, text) => { writeInHome(home, rel(name), text, env) },
+    remove: name => { removeInHome(home, rel(name), env) },
+    // File names in one store folder (records or sources), or [] when absent.
+    list(dir) {
+      try { return readdirSync(resolveWritable(home, rel(dir), env)) } catch (err) { if (err && err.code === 'ENOENT') return []; throw err }
+    },
     stat(name) {
       try { const st = lstatSync(resolveWritable(home, rel(name), env)); return st.isFile() ? { size: st.size, mtimeMs: st.mtimeMs, ino: st.ino } : null } catch { return null }
     },
@@ -205,10 +210,15 @@ export function storeIo(home, env = process.env) {
 
 // Open this bot's store: state.sqlite through the SQLite adapter (loaded only
 // here, so a bot without Knowledge never loads it), plus the file IO.
-export async function openStore(home, env = process.env, { busyMs } = {}) {
-  const db = await openDatabase(dbPath(home, env), busyMs === undefined ? {} : { busyMs })
+export async function openStore(home, env = process.env, { busyMs, nodeVersion } = {}) {
+  // Check the adapter before touching the disk, so an unsupported Node never
+  // creates the store folder or database.
+  await loadSqlite(nodeVersion)
+  const db = await openDatabase(dbPath(home, env), { ...(busyMs === undefined ? {} : { busyMs }), nodeVersion })
+  const ctx = { db, io: storeIo(home, env) }
   prepare(db)
-  return { db, io: storeIo(home, env) }
+  collectGarbage(ctx)
+  return ctx
 }
 
 function dbPath(home, env) {
@@ -259,7 +269,7 @@ export function entityStatus(entities, id) {
 // True when the local credential filter would change the text.
 export const looksSecret = text => redact(text) !== text
 
-export function orcaGoalsHost({ bot, home, env = process.env, session = {}, orca = null, clock = () => new Date(), deadlineMs = SCAN_DEADLINE_MS }) {
+export function orcaGoalsHost({ bot, home, env = process.env, session = {}, orca = null, clock = () => new Date(), deadlineMs = SCAN_DEADLINE_MS, nodeVersion }) {
   let cli = orca
   const getOrca = () => (cli ||= defaultOrca(env))
   let enabled
@@ -267,7 +277,7 @@ export function orcaGoalsHost({ bot, home, env = process.env, session = {}, orca
   // One store per server process, opened on first use. Opening creates the
   // store folder and state.sqlite, so only content tools and an existing
   // store call it.
-  const store = () => (opened ||= openStore(home, env).catch(err => { opened = null; throw err }))
+  const store = () => (opened ||= openStore(home, env, { nodeVersion }).catch(err => { opened = null; throw err }))
   return {
     enabled() {
       if (enabled === undefined) enabled = knowledgeFlag(home)
@@ -279,6 +289,8 @@ export function orcaGoalsHost({ bot, home, env = process.env, session = {}, orca
     clock,
     store,
     dbExists: () => dbExists(home),
+    // Whether the SQLite adapter can load here, without creating anything.
+    storageReady: () => loadSqlite(nodeVersion),
     linkStatus: linkStatusFor(home, env, clock),
     secretCheck: looksSecret,
     // The existing owner item-ask approval, bound to this chat session.
