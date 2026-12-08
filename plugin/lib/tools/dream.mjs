@@ -5,7 +5,7 @@ import { validationError } from '../validation.mjs'
 import { createHash, randomUUID } from 'node:crypto'
 import { readText, writeInHome } from '../files.mjs'
 import { resolveWritable } from '../guard.mjs'
-import { botShell, exactBotCommandLine } from '../platform.mjs'
+import { botShell, exactBotCommandLine, forgetFactIssue } from '../platform.mjs'
 import { localDate } from '../paths.mjs'
 import { REFLECTION_FRAMING, normalizeUserFraming, ownerReflectionLines, writeReflection } from '../reflection.mjs'
 import { reportBase, saveDayReport, pruneUpkeepReports } from '../reports.mjs'
@@ -154,8 +154,6 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       if (!['ok', 'blocked', 'failed'].includes(status)) throw validationError('status must be ok, blocked or failed')
       str(summary, 'summary', 20000)
       if (typeof no_change !== 'boolean') throw validationError('no_change must be boolean')
-      // Reject invalid direct facts before report cleanup changes coverage or session receipts.
-      if (job === 'dream' && Array.isArray(forget) && forget.some(f => typeof f === 'string' && f.trim() && Buffer.byteLength(f, 'utf8') > 4000)) throw validationError('Dream memory facts must be at most 4000 UTF-8 bytes; omit oversized facts and review them separately before retrying the report')
       const suggestionWarnings = []
       let messageGoal = job === 'goal-checkin' ? goal : message?.goal ?? undefined
       if (message && messageGoal !== undefined && (typeof messageGoal !== 'string' || !Object.hasOwn(readState(home, env).goals || {}, messageGoal))) {
@@ -175,6 +173,12 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
         return { report: repeat.report, status: current?.status || repeat.status, already_reported: true, note: `Batch ${coverage_batch} was already reported; this report changed nothing${ignored ? ' and its suggestion and removals were not recorded' : ''}. Read the next batch with digest_read next:true, or end the run.`, message: 'none', forget: [] }
       }
       const state = readState(home, env)
+      // Repeats ignore new removals; fresh reports validate before any cleanup.
+      if (job === 'dream') for (const fact of Array.isArray(forget) ? forget : []) {
+        if (typeof fact !== 'string' || !fact.trim()) continue
+        const reason = forgetFactIssue(fact, bot, state.nodePath || process.execPath)
+        if (reason) throw validationError(`Dream memory ${reason}; omit oversized facts and review them separately before retrying the report`)
+      }
       const binding = session.reportContracts?.get(key)
       const inputId = binding || session.reportInputContracts?.get(key) || state.health?.[key]?.id
       const identified = binding || session.reportInputContracts?.has(key)
@@ -296,7 +300,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
               queuedForgets = []
               droppedForgets = []
               for (const [index, fact] of forget.entries()) {
-                const reason = Buffer.byteLength(fact, 'utf8') > 4000 ? 'fact exceeds 4000 UTF-8 bytes' : !queued.some(existing => existing.trim() === fact.trim()) && queued.length >= 128 ? 'Dream suggestion queue is full' : null
+                const reason = forgetFactIssue(fact, bot, s.nodePath || process.execPath) || (!queued.some(existing => existing.trim() === fact.trim()) && queued.length >= 128 ? 'Dream suggestion queue is full' : null)
                 if (reason) { droppedForgets.push({ fact, index: index + 1, reason }); continue }
                 const existing = queued.find(candidate => candidate.trim() === fact.trim())
                 queuedForgets.push(existing ?? fact)
