@@ -191,7 +191,7 @@ export default function activate(orca, deps = {}) {
     if (runtimeErrors[bot]) throw new Error(`runtime upgrade incomplete: ${runtimeErrors[bot]}; run Enroll or reconcile bots`)
     if (readText(join(botHome(bot, env), 'mind/VERSION'), '').trim() !== expectedRuntime) throw new Error('runtime is incompatible; run Enroll or reconcile bots')
   }
-  const settingsOf = (s) => ({ ...Object.fromEntries(LAUNCH_SETTING_KEYS.map(key => [key, s[key]])), dreamTime: s.dreamTime, studyTime: s.studyTime, skillReviewDaily: s.skillReviewDaily, skillReviewDay: s.skillReviewDay, skillReviewTime: s.skillReviewTime })
+  const settingsOf = (s) => ({ ...Object.fromEntries(LAUNCH_SETTING_KEYS.map(key => [key, s[key]])), dreamTime: s.dreamTime, studyTime: s.studyTime, skillReviewDaily: s.skillReviewDaily, skillReviewDay: s.skillReviewDay, skillReviewTime: s.skillReviewTime, knowledgeBots: s.knowledgeBots })
 
   // The status bar counts what awaits the owner across bots. Reading files only:
   // no orca CLI call, no writes.
