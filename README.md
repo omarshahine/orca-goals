@@ -136,7 +136,7 @@ Approval gates cover goal setup, pause, stop, completion and retirement; action 
 
 ## Panel and Run now
 
-Open the **Background mind on this host** panel from the status bar's **Mind** item or the palette. It shows goals, learning state, pending decisions, the Feed and job health for the selected bots on this host.
+Open the **Background mind** panel from the status bar's **Mind** item or the palette. Its heading names the host it shows ("Bots on <host>"). It shows goals, learning state, pending decisions, the Feed and job health for the selected bots on that host.
 
 - **Run now** buttons start Dream, Study and Skill review. The palette has the same three commands. Other jobs can be started from Orca's own automation Run now. Direct manual Dream, Study, Skill review and Memory upkeep collect fresh digest inputs when their job calls `run_context`.
 - **Pause** and **Resume** stop or restart all of a bot's background jobs.
@@ -158,7 +158,7 @@ If a manual run cannot read every chat in time, it keeps the chats it has, says 
 
 Quiet scheduled skips retain `quiet_skip` in plugin health and structured run history. Orca currently requires a nonzero precheck exit to skip, and displays its generic “Precheck exited with code 1” message. Removing that message requires an Orca precheck-result API change; exit 0 would incorrectly start the model.
 
-The panel shows only bots on the host where it runs. It cannot follow the bot chat you have open (see [known gaps](#known-gaps)).
+The panel cannot follow the bot chat you have open (see [known gaps](#known-gaps)), so it starts on this computer's bots and says so. When Orca is paired with other Orca servers, a **Host** picker lists this computer and each paired server with its bots. Picking a paired server reads it through Orca's own CLI (`orca bot list`, `orca automations list` and `runs`, and `orca bot item list`, each with `--environment`), read-only: each bot's orca-goals jobs, their next and newest runs (with the run's output when Orca kept one) and the items that need you. Dreams, leads, goals and proposals stay in the bot's files on that server; Orca has no supported call that reads them from another computer, and the plugin does not read them over ssh. Run now and Pause work only on the bot's own host.
 
 ## Notifications and limits
 
@@ -355,7 +355,7 @@ Uninstalling without unenrolling leaves the bot jobs and MCP registrations behin
 
 ## Known gaps
 
-- The panel cannot follow the open bot chat. Orca's plugin API does not expose the active bot, chat or host ([issue 1](https://github.com/omarshahine/orca-goals/issues/1)).
+- The panel cannot follow the open bot chat. Orca's plugin API does not expose the active bot, chat or host ([issue 1](https://github.com/omarshahine/orca-goals/issues/1)). The Host picker shows a paired server's jobs and items, but not its dreams, leads, goals or proposals.
 - Connected sources are checked in scheduled bot turns, not by a cheap headless read or an instant wake. Orca has no bot-scoped headless connector API yet.
 - Orca has no reliable "conversation idle" signal, so delivery uses time windows and daily limits.
 - Action adapters cover GitHub issue comments and labels only.
