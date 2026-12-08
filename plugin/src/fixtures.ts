@@ -1,5 +1,5 @@
 // Synthetic panel data for checks and tests. No real bot content.
-import type { BotView, Overview } from './protocol'
+import type { BotView, Hosts, Overview, RemoteHost } from './protocol'
 
 const base = (bot: string): BotView => ({
   bot,
@@ -90,4 +90,30 @@ export const inboxBot: Overview = {
     leads: (b.leads || []).map(l => ({ ...l, snoozed: true, snoozeUntil: new Date('2026-12-11T08:00:00').getTime() })),
     decisions: [{ id: 'synthetic-decision', kind: 'repair', title: 'Review an example interaction', status: 'delivered', item: 42, snoozeUntil: null }]
   }))
+}
+
+// A computer paired with two example Orca servers; the second is not reachable.
+export const pairedHosts: Hosts = {
+  local: { name: 'Example Laptop', bots: ['Testbot'] },
+  paired: [
+    { environment: 'example-server', name: 'Example Server', bots: ['Remotebot'], reachable: true },
+    { environment: 'offline-server', name: 'Offline Server', bots: [], reachable: false }
+  ]
+}
+
+export const remoteHost: RemoteHost = {
+  environment: 'example-server',
+  name: 'Example Server',
+  at: Date.parse('2026-12-01T09:00:00Z'),
+  bots: [{
+    bot: 'Remotebot',
+    agent: 'claude',
+    paused: false,
+    enrolled: true,
+    jobs: [
+      { id: 'job-dream', name: 'dream', enabled: true, nextRun: Date.parse('2026-12-02T12:00:00Z'), lastRun: { status: 'completed', at: Date.parse('2026-12-01T12:05:00Z'), summary: null, error: null } },
+      { id: 'job-relationships', name: 'relationships', enabled: true, nextRun: null, lastRun: { status: 'completed', at: Date.parse('2026-12-01T14:00:00Z'), summary: 'Reviewed one example chunk. No pages needed changes.', error: null } }
+    ],
+    needsYou: [{ number: 7, title: 'Review an example lead' }]
+  }]
 }

@@ -1,6 +1,6 @@
 // `orca plugin test` runs this with Orca's test kit; the worker is faked.
 import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
-import { emptyBot, pausedBot, pendingBot, unhealthyBot } from './fixtures'
+import { emptyBot, pairedHosts, pausedBot, pendingBot, remoteHost, unhealthyBot } from './fixtures'
 import * as panelModule from './panel'
 
 let panel: TestPanel | undefined
@@ -74,9 +74,10 @@ test('shows what awaits the owner for a bot with a lead, a proposal and a goal w
   const host = mockHost({ requests: { 'mind.overview': () => pendingBot } })
   panel = await mount(panelModule, { host })
   assert.ok(panel.find({ text: /3 awaiting/ }))
-  assert.ok(panel.find({ type: 'Heading', text: 'Background mind on this host' }))
+  assert.ok(panel.find({ type: 'Heading', text: /^Bots on / }))
   assert.ok(panel.find({ type: 'Badge', text: '3 awaiting on this host' }))
-  assert.ok(panel.find({ text: /This list stays the same when you switch chats; paired hosts have their own bot data/ }))
+  assert.ok(panel.find({ text: /The open chat may belong to a bot on another host/ }))
+  assert.ok(!panel.find({ type: 'Select', label: 'Host' }))
   assert.ok(panel.find({ type: 'ListItem', label: 'Learning an example language' }))
   assert.ok(panel.find({ type: 'ListItem', label: 'Skill: weekly-summary' }))
   assert.ok(panel.find({ type: 'ListItem', label: 'Read more' }))
@@ -231,4 +232,42 @@ test('Run now shows the history warning returned by the worker', async () => {
   panel = await mount(panelModule, { host })
   await panel.press({ role: 'button', text: 'Run Skill review now' })
   assert.ok(panel.find({ text: /In-flight runs could not be checked/ }))
+})
+
+test('names this computer and offers paired servers without reading them until picked', async () => {
+  let remoteReads = 0
+  const host = mockHost({ requests: { 'mind.overview': () => pendingBot, 'mind.hosts': () => pairedHosts, 'mind.remote': () => { remoteReads++; return remoteHost } } })
+  panel = await mount(panelModule, { host })
+  assert.ok(panel.find({ type: 'Heading', text: 'Bots on Example Laptop' }))
+  assert.ok(panel.find({ type: 'Badge', text: '3 awaiting on Example Laptop' }))
+  assert.ok(panel.find({ type: 'Select', label: 'Host' }))
+  assert.ok(panel.find({ text: /pick above, not the chat/ }))
+  assert.equal(remoteReads, 0)
+  assert.deepEqual(panel.errors, [])
+})
+
+test('a picked paired server shows its jobs and items read-only, and switching back restores this computer', async () => {
+  const host = mockHost({ requests: { 'mind.overview': () => pendingBot, 'mind.hosts': () => pairedHosts, 'mind.remote': (input: { environment: string }) => { assert.equal(input.environment, 'example-server'); return remoteHost } } })
+  panel = await mount(panelModule, { host })
+  await panel.select({ type: 'Select', label: 'Host' }, 'example-server')
+  assert.ok(panel.find({ type: 'Heading', text: 'Bots on Example Server' }))
+  assert.ok(panel.find({ type: 'ListItem', label: 'Review an example lead' }))
+  assert.ok(panel.find({ text: /Item #7/ }))
+  assert.ok(panel.find({ text: /no supported way to read them from here/ }))
+  assert.ok(panel.find({ text: /Reviewed one example chunk/ }))
+  assert.ok(!panel.find({ type: 'Button', label: 'Run Dream now' }))
+  assert.ok(!panel.find({ type: 'ListItem', label: 'Learning an example language' }))
+  await panel.select({ type: 'Select', label: 'Host' }, 'local')
+  assert.ok(panel.find({ type: 'Heading', text: 'Bots on Example Laptop' }))
+  assert.ok(panel.find({ type: 'ListItem', label: 'Learning an example language' }))
+  assert.deepEqual(panel.errors, [])
+})
+
+test('an unreadable paired server says so instead of showing this computer', async () => {
+  const host = mockHost({ requests: { 'mind.overview': () => pendingBot, 'mind.hosts': () => pairedHosts, 'mind.remote': () => { throw new Error('Offline Server is not reachable') } } })
+  panel = await mount(panelModule, { host })
+  await panel.select({ type: 'Select', label: 'Host' }, 'offline-server')
+  assert.ok(panel.find({ type: 'Heading', text: 'Bots on Offline Server' }))
+  assert.ok(panel.find({ type: 'Callout', label: 'Could not read Offline Server' }))
+  assert.ok(!panel.find({ type: 'ListItem', label: 'Learning an example language' }))
 })

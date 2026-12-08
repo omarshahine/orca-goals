@@ -18,6 +18,7 @@ import { botIdOf } from './lib/precheck.mjs'
 import { updateState } from './lib/state.mjs'
 import { repairProposals } from './lib/tools/proposals.mjs'
 import { jobHealth } from './lib/health.mjs'
+import { hostsFrom, readRemoteHost } from './lib/hosts.mjs'
 
 const pluginRoot = dirname(fileURLToPath(import.meta.url))
 export const RUN_JOBS = ['dream', 'study', 'skill-review']
@@ -283,6 +284,28 @@ export default function activate(orca, deps = {}) {
     })))
     await refreshStatus(o)
     return o
+  })
+
+  // Hosts for the panel's host picker: this computer, named as Orca names it,
+  // and the paired Orca servers `orca bot list` reaches, with their bots. The
+  // plugin API does not say which chat is open (issue 1), so the owner picks.
+  async function hosts() {
+    const [list, name] = await Promise.all([
+      cli.call(['bot', 'list']),
+      cli.call(['host', 'name']).then(r => r?.machineName, () => null),
+    ])
+    return hostsFrom(list, name)
+  }
+  orca.panels.handle('mind.hosts', () => hosts())
+
+  // One paired server's orca-goals jobs, newest runs and items needing the
+  // owner, read through Orca's CLI with --environment; never its files.
+  orca.panels.handle('mind.remote', async input => {
+    const environment = input?.environment
+    const host = typeof environment === 'string' ? (await hosts()).paired.find(h => h.environment === environment) : null
+    if (!host) throw Object.assign(new Error(`not a paired Orca server: ${environment}`), { code: 'bad_host' })
+    if (host.reachable === false) throw Object.assign(new Error(`${host.name} is not reachable${host.error ? `: ${host.error}` : ''}`), { code: 'unavailable' })
+    return readRemoteHost(cli.call, host)
   })
 
   orca.panels.handle('mind.task.details', async input => {
