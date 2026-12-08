@@ -46,7 +46,12 @@ const remoteViews = atom<Record<string, RemoteHost>>({})
 const remoteFailures = atom<Record<string, string>>({})
 const remoteLoading = atom<Record<string, boolean>>({})
 // The newest read per host: an older answer that arrives late is dropped.
-const remoteSeq: Record<string, number> = {}
+const remoteSeq = new Map<string, number>()
+// Environment names are data: `constructor` or `toString` must never read
+// an inherited property of a host-keyed record.
+function own<T>(record: Record<string, T>, key: string): T | undefined {
+  return Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined
+}
 
 function message(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
@@ -91,9 +96,9 @@ async function loadHosts(): Promise<void> {
 }
 
 async function loadRemote(environment: string): Promise<void> {
-  const seq = (remoteSeq[environment] ?? 0) + 1
-  remoteSeq[environment] = seq
-  const latest = () => remoteSeq[environment] === seq
+  const seq = (remoteSeq.get(environment) ?? 0) + 1
+  remoteSeq.set(environment, seq)
+  const latest = () => remoteSeq.get(environment) === seq
   set(remoteLoading, { ...read(remoteLoading), [environment]: true })
   try {
     const r = await plugin.request('mind.remote', { environment }, { timeoutMs: 120000 })
@@ -111,7 +116,7 @@ async function loadRemote(environment: string): Promise<void> {
 
 function chooseHost(value: string): void {
   set(hostChoice, value)
-  if (value !== LOCAL && !read(remoteViews)[value]) void loadRemote(value)
+  if (value !== LOCAL && !own(read(remoteViews), value)) void loadRemote(value)
 }
 
 export function setup(ctx: PanelContext): void {
@@ -355,11 +360,11 @@ const when = (ms: number | null) => (ms === null ? 'none' : new Date(ms).toLocal
 function RemoteBotSection({ b, host, open }: { b: RemoteBot; host: string; open: boolean }) {
   const total = b.needsYouTotal ?? b.needsYou.length
   const count = `${total}${b.needsYouMore ? '+' : ''}`
-  const state = [b.itemsError ? 'items unavailable' : total ? `${count} need you` : 'nothing needs you', b.paused ? 'paused' : null, b.enrolled ? null : 'no orca-goals jobs'].filter(Boolean).join(', ')
+  const state = [b.itemsError ? 'items unavailable' : total ? `${count} need you` : 'nothing needs you', b.jobsError ? 'jobs unavailable' : null, b.paused ? 'paused' : null, b.enrolled || b.jobsError ? null : 'no orca-goals jobs'].filter(Boolean).join(', ')
   return (
-    <Collapsible title={b.bot} description={state} defaultOpen={open || total > 0 || Boolean(b.itemsError)}>
+    <Collapsible title={b.bot} description={state} defaultOpen={open || total > 0 || Boolean(b.itemsError || b.jobsError)}>
       <Stack gap="sm">
-        {!b.enrolled ? <Text muted size="sm">{`No orca-goals jobs for ${b.bot} on ${host}.`}</Text> : (
+        {b.jobsError ? <Callout tone="warning" title="Jobs unavailable">{`Could not read ${b.bot}'s orca-goals jobs: ${b.jobsError}`}</Callout> : !b.enrolled ? <Text muted size="sm">{`No orca-goals jobs for ${b.bot} on ${host}.`}</Text> : (
           <Table
             label="Jobs"
             columns={[
@@ -391,9 +396,9 @@ function RemoteBotSection({ b, host, open }: { b: RemoteBot; host: string; open:
 }
 
 function RemotePanel({ environment, name }: { environment: string; name: string }) {
-  const r = read(remoteViews)[environment]
-  const err = read(remoteFailures)[environment]
-  const loading = read(remoteLoading)[environment] === true
+  const r = own(read(remoteViews), environment)
+  const err = own(read(remoteFailures), environment)
+  const loading = own(read(remoteLoading), environment) === true
   return (
     <Stack gap="sm">
       <Text muted size="sm">{`Read through Orca from ${name}: each bot's orca-goals jobs, their newest runs and the items that need you. Dreams, leads, goals and proposals stay in the bot's files on ${name}; Orca offers no supported way to read them from here. Run now and Pause work only on the host where the bot lives.`}</Text>

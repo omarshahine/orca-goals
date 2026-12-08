@@ -16,6 +16,16 @@ const ITEM_LIMIT = 20
 export const REMOTE_CONCURRENCY = 4
 export const REMOTE_CALL_TIMEOUT_MS = 30000
 
+// A whole remote read must answer before the panel's 120 s request deadline,
+// so it stops waiting at this budget and returns what has arrived.
+export const REMOTE_BUDGET_MS = 90000
+
+const timeoutError = message => Object.assign(new Error(`timeout: ${message}`), { code: 'timeout' })
+
+// The worker makes one of these and shares it across every remote refresh,
+// so overlapping refreshes never add processes beyond `concurrency`. A call
+// may carry a deadline: if its turn comes after that, it is skipped without
+// starting a process, so a superseded or over-budget read leaves no backlog.
 export function limitCalls(call, { concurrency = REMOTE_CONCURRENCY, timeoutMs = REMOTE_CALL_TIMEOUT_MS } = {}) {
   let active = 0
   const waiting = []
@@ -24,14 +34,15 @@ export function limitCalls(call, { concurrency = REMOTE_CONCURRENCY, timeoutMs =
     if (next) next()
     else active--
   }
-  return async (args) => {
+  return async (args, { deadline = null } = {}) => {
     if (active >= concurrency) await new Promise(resolve => waiting.push(resolve))
     else active++
     let timer
     try {
+      if (deadline !== null && Date.now() >= deadline) throw timeoutError('not read within the refresh budget')
       return await Promise.race([
         call(args),
-        new Promise((_, reject) => { timer = setTimeout(() => reject(Object.assign(new Error(`timeout: orca ${args.slice(0, 2).join(' ')} took over ${timeoutMs / 1000}s`), { code: 'timeout' })), timeoutMs) }),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(timeoutError(`orca ${args.slice(0, 2).join(' ')} took over ${timeoutMs / 1000}s`)), timeoutMs) }),
       ])
     } finally {
       clearTimeout(timer)
@@ -82,41 +93,68 @@ const runOf = (rows) => {
   return { status: typeof r.status === 'string' ? r.status : 'unknown', at, summary: text(r.outputSnapshot?.content, SUMMARY_LIMIT) || null, error: text(r.error, 200) || null }
 }
 
-// One paired server's orca-goals view, read-only. `call(args)` runs one orca
-// CLI command with --json and resolves its result (lib/orca.mjs call).
-export async function readRemoteHost(rawCall, host, limits) {
-  const call = limitCalls(rawCall, limits)
+// One paired server's orca-goals view, read-only. `call(args, { deadline })`
+// runs one orca CLI command with --json and resolves its result; the worker
+// passes its shared limitCalls pool. Jobs and items are read independently:
+// a failure in one never hides the other. After `budgetMs` the read returns
+// what has arrived and marks each section still pending as timed out.
+export async function readRemoteHost(call, host, { budgetMs = REMOTE_BUDGET_MS } = {}) {
+  const deadline = Date.now() + budgetMs
+  const run = args => call(args, { deadline })
   const env = ['--environment', host.environment]
-  const listed = (await call(['bot', 'list', ...env])).bots || []
-  // The server's own bots are the ones it lists without a further server.
-  const bots = listed.filter(b => b && typeof b.name === 'string' && !b.server)
-  const automations = await call(['automations', 'list', ...env]).then(r => (Array.isArray(r) ? r : r.automations || []))
-  const views = await Promise.all(bots.map(async b => {
-    const jobs = automations
-      .filter(a => typeof a?.name === 'string' && a.name.startsWith(JOB_PREFIX) && a.bot?.botId === b.id)
-      .sort((x, y) => x.name.localeCompare(y.name))
-    const view = { bot: b.name, agent: typeof b.agent === 'string' ? b.agent : null, paused: b.paused === true, enrolled: jobs.length > 0, jobs: [], needsYou: [], needsYouTotal: 0, needsYouMore: false }
-    view.jobs = await Promise.all(jobs.map(async a => {
-      const job = { id: a.id, name: a.name.slice(JOB_PREFIX.length), enabled: a.enabled !== false, nextRun: typeof a.nextRunAt === 'number' ? a.nextRunAt : null, lastRun: null }
-      try { job.lastRun = runOf(await call(['automations', 'runs', '--id', a.id, '--limit', '1', ...env])) }
-      catch (err) { job.historyError = text(err?.message, 200) }
-      return job
-    }))
-    try {
-      // One extra row shows whether the list goes past what the panel shows.
-      const r = await call(['bot', 'item', 'list', '--bot', b.name, '--status', 'needs-you', '--limit', String(ITEM_LIMIT + 1), ...env])
-      const items = (r.items || []).filter(i => typeof i?.number === 'number').map(i => ({ number: i.number, title: text(i.title, 200) }))
-      view.needsYou = items.slice(0, ITEM_LIMIT)
-      // Orca's per-status counts give the exact total when it sends them;
-      // otherwise the panel can only say "20+".
-      const total = r.counts?.needs_you
-      if (Number.isInteger(total) && total >= view.needsYou.length) view.needsYouTotal = total
-      else {
-        view.needsYouTotal = view.needsYou.length
-        view.needsYouMore = items.length > ITEM_LIMIT || typeof r.nextCursor === 'string'
+  const pendingNote = 'timeout: not read within the refresh budget'
+  let budgetTimer
+  const budget = new Promise(resolve => { budgetTimer = setTimeout(resolve, Math.max(0, deadline - Date.now())) })
+  try {
+    const late = Symbol('late')
+    const listed = await Promise.race([run(['bot', 'list', ...env]), budget.then(() => late)])
+    if (listed === late) throw timeoutError(`${host.name} did not list its bots in time`)
+    // The server's own bots are the ones it lists without a further server.
+    const bots = (listed?.bots || []).filter(b => b && typeof b.name === 'string' && !b.server)
+    const views = bots.map(b => ({ id: b.id, view: { bot: b.name, agent: typeof b.agent === 'string' ? b.agent : null, paused: b.paused === true, enrolled: false, jobs: [], jobsError: pendingNote, needsYou: [], needsYouTotal: 0, needsYouMore: false, itemsError: pendingNote } }))
+
+    const items = views.map(async ({ view }) => {
+      try {
+        // One extra row shows whether the list goes past what the panel shows.
+        const r = await run(['bot', 'item', 'list', '--bot', view.bot, '--status', 'needs-you', '--limit', String(ITEM_LIMIT + 1), ...env])
+        const rows = (r.items || []).filter(i => typeof i?.number === 'number').map(i => ({ number: i.number, title: text(i.title, 200) }))
+        view.needsYou = rows.slice(0, ITEM_LIMIT)
+        // Orca's per-status counts give the exact total when it sends them;
+        // otherwise the panel can only say "20+".
+        const total = r.counts?.needs_you
+        if (Number.isInteger(total) && total >= view.needsYou.length) view.needsYouTotal = total
+        else {
+          view.needsYouTotal = view.needsYou.length
+          view.needsYouMore = rows.length > ITEM_LIMIT || typeof r.nextCursor === 'string'
+        }
+        delete view.itemsError
+      } catch (err) { view.itemsError = text(err?.message, 200) || 'unavailable' }
+    })
+
+    const jobs = (async () => {
+      let automations
+      try { automations = await run(['automations', 'list', ...env]).then(r => (Array.isArray(r) ? r : r.automations || [])) }
+      catch (err) {
+        for (const { view } of views) view.jobsError = text(err?.message, 200) || 'unavailable'
+        return
       }
-    } catch (err) { view.itemsError = text(err?.message, 200) }
-    return view
-  }))
-  return { environment: host.environment, name: host.name, bots: views.sort((a, b) => a.bot.localeCompare(b.bot)), at: Date.now() }
+      await Promise.all(views.map(async ({ id, view }) => {
+        const mine = automations
+          .filter(a => typeof a?.name === 'string' && a.name.startsWith(JOB_PREFIX) && a.bot?.botId === id)
+          .sort((x, y) => x.name.localeCompare(y.name))
+        view.enrolled = mine.length > 0
+        view.jobs = mine.map(a => ({ id: a.id, name: a.name.slice(JOB_PREFIX.length), enabled: a.enabled !== false, nextRun: typeof a.nextRunAt === 'number' ? a.nextRunAt : null, lastRun: null, historyError: pendingNote }))
+        delete view.jobsError
+        await Promise.all(mine.map(async (a, i) => {
+          const job = view.jobs[i]
+          try { job.lastRun = runOf(await run(['automations', 'runs', '--id', a.id, '--limit', '1', ...env])); delete job.historyError }
+          catch (err) { job.historyError = text(err?.message, 200) || 'unavailable' }
+        }))
+      }))
+    })()
+
+    await Promise.race([Promise.all([jobs, ...items]), budget])
+    // A copy: calls still in flight after the budget must not change the answer.
+    return structuredClone({ environment: host.environment, name: host.name, bots: views.map(v => v.view).sort((a, b) => a.bot.localeCompare(b.bot)), at: Date.now() })
+  } finally { clearTimeout(budgetTimer) }
 }

@@ -338,3 +338,32 @@ test('an older remote read that answers late never replaces a newer one', async 
   assert.ok(!panel.find({ type: 'ListItem', label: 'Older answer' }))
   assert.ok(!panel.find({ type: 'Spinner' }))
 })
+
+test('a failed job list shows its own error while Needs you items still show', async () => {
+  const remote = structuredClone(remoteHost)
+  Object.assign(remote.bots[0], { jobs: [], enrolled: false, jobsError: 'unavailable: scheduler busy' })
+  const host = mockHost({ requests: { 'mind.overview': () => pendingBot, 'mind.hosts': () => pairedHosts, 'mind.remote': () => remote } })
+  panel = await mount(panelModule, { host })
+  await panel.select({ type: 'Select', label: 'Host' }, 'example-server')
+  assert.ok(panel.find({ type: 'Callout', label: 'Jobs unavailable' }))
+  assert.ok(!panel.find({ text: /No orca-goals jobs/ }))
+  assert.ok(panel.find({ type: 'ListItem', label: 'Review an example lead' }))
+})
+
+test('paired servers named like object properties are read and shown', async () => {
+  for (const environment of ['constructor', 'toString', '__proto__']) {
+    const hosts = structuredClone(pairedHosts)
+    hosts.paired[0].environment = environment
+    hosts.paired[0].name = `Server ${environment}`
+    let reads = 0
+    const host = mockHost({ requests: { 'mind.overview': () => pendingBot, 'mind.hosts': () => hosts, 'mind.remote': (input: { environment: string }) => { reads++; return { ...structuredClone(remoteHost), environment: input.environment, name: `Server ${environment}` } } } })
+    panel = await mount(panelModule, { host })
+    await panel.select({ type: 'Select', label: 'Host' }, environment)
+    assert.equal(reads, 1, environment)
+    assert.ok(panel.find({ type: 'Heading', text: `Bots on Server ${environment}` }), environment)
+    assert.ok(panel.find({ type: 'ListItem', label: 'Review an example lead' }), environment)
+    assert.deepEqual(panel.errors, [], environment)
+    panel.unmount()
+    panel = undefined
+  }
+})

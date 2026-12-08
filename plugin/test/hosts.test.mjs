@@ -121,32 +121,98 @@ test('items: Orca\'s per-status count is the total; without it a full page reads
   assert.deepEqual([bot.needsYou.length, bot.needsYouTotal, bot.needsYouMore], [20, 20, false])
 })
 
-test('a remote refresh shares one small pool of CLI calls across every bot and job', async () => {
-  let active = 0, peak = 0
+function busyServer({ bots = 6, jobsPerBot = 10, delay = 2, tally } = {}) {
   const automations = []
-  const bots = Array.from({ length: 6 }, (_, i) => ({ id: `r${i}`, name: `Bot${i}` }))
-  for (const b of bots) for (let j = 0; j < 10; j++) automations.push({ id: `${b.id}-${j}`, name: `orca-goals: job-${j}`, enabled: true, bot: { botId: b.id } })
-  const call = async args => {
-    active++; peak = Math.max(peak, active)
-    await new Promise(resolve => setTimeout(resolve, 2))
-    active--
+  const list = Array.from({ length: bots }, (_, i) => ({ id: `r${i}`, name: `Bot${i}` }))
+  for (const b of list) for (let j = 0; j < jobsPerBot; j++) automations.push({ id: `${b.id}-${j}`, name: `orca-goals: job-${j}`, enabled: true, bot: { botId: b.id } })
+  return async args => {
+    tally.active++; tally.started++; tally.peak = Math.max(tally.peak, tally.active)
+    await new Promise(resolve => setTimeout(resolve, typeof delay === 'function' ? delay(args) : delay))
+    tally.active--
     const key = args.slice(0, 2).join(' ')
-    if (key === 'bot list') return { bots }
+    if (key === 'bot list') return { bots: list }
     if (key === 'automations list') return { automations }
-    if (key === 'automations runs') return { runs: [] }
+    if (key === 'automations runs') return { runs: [{ status: 'completed', finishedAt: 1 }] }
     return { items: [] }
   }
-  const r = await readRemoteHost(call, { environment: 'example-server', name: 'Example Server' })
-  assert.equal(r.bots.reduce((n, b) => n + b.jobs.length, 0), 60)
-  assert.ok(peak <= 4, `peak ${peak}`)
-  assert.ok(peak > 1)
+}
+
+test('overlapping refreshes of several hosts share one pool of four CLI calls', async () => {
+  const tally = { active: 0, peak: 0, started: 0 }
+  const pool = limitCalls(busyServer({ tally }))
+  const reads = await Promise.all(['one', 'two', 'three'].map(environment => readRemoteHost(pool, { environment, name: environment })))
+  for (const r of reads) assert.equal(r.bots.reduce((n, b) => n + b.jobs.length, 0), 60)
+  assert.ok(tally.peak <= 4, `peak ${tally.peak}`)
+  assert.ok(tally.peak > 1)
 })
 
 test('a stuck remote call times out on its own deadline and frees its slot', async () => {
   const limited = limitCalls(args => (args[0] === 'stuck' ? new Promise(() => {}) : Promise.resolve('ok')), { concurrency: 1, timeoutMs: 20 })
   await assert.rejects(limited(['stuck', 'call']), e => e.code === 'timeout')
   assert.equal(await limited(['next', 'call']), 'ok')
-  const { call } = remoteCall({ 'automations runs': () => new Promise(() => {}) })
-  const r = await readRemoteHost(call, { environment: 'example-server', name: 'Example Server' }, { timeoutMs: 20 })
-  assert.match(r.bots.find(b => b.bot === 'Remotebot').jobs[0].historyError, /timeout/)
+})
+
+test('a queued call whose deadline has passed is skipped without starting a process', async () => {
+  let started = 0
+  const limited = limitCalls(async () => { started++; await new Promise(resolve => setTimeout(resolve, 30)); return 'ok' }, { concurrency: 1 })
+  const first = limited(['a', 'b'])
+  await assert.rejects(limited(['c', 'd'], { deadline: Date.now() + 5 }), e => e.code === 'timeout')
+  assert.equal(await first, 'ok')
+  assert.equal(started, 1)
+})
+
+test('a slow host returns what arrived within the budget and marks the rest timed out', async () => {
+  const tally = { active: 0, peak: 0, started: 0 }
+  // History reads are slow; items are fast. 60 histories at 4 at a time cannot finish in 300 ms.
+  const pool = limitCalls(busyServer({ tally, delay: args => (args[1] === 'runs' ? 40 : 1) }))
+  const started = Date.now()
+  const r = await readRemoteHost(pool, { environment: 'slow', name: 'Slow' }, { budgetMs: 300 })
+  assert.ok(Date.now() - started < 3000, 'answered near the budget')
+  const jobs = r.bots.flatMap(b => b.jobs)
+  assert.equal(jobs.length, 60)
+  const done = jobs.filter(j => j.lastRun), late = jobs.filter(j => !j.lastRun)
+  assert.ok(done.length > 0, 'keeps the runs that arrived')
+  assert.ok(late.length > 0)
+  assert.ok(late.every(j => /timeout/.test(j.historyError)))
+  assert.ok(done.every(j => j.historyError === undefined))
+  assert.ok(r.bots.every(b => b.itemsError === undefined))
+  // Calls still queued after the budget are skipped, not started later.
+  await new Promise(resolve => setTimeout(resolve, 200))
+  assert.ok(tally.started < 2 + 6 + 60, `started ${tally.started}`)
+})
+
+test('a failed automations list shows jobs unavailable and still reads each bot\'s items', async () => {
+  const { call } = remoteCall({ 'automations list': new Error('unavailable: scheduler busy') })
+  const r = await readRemoteHost(call, { environment: 'example-server', name: 'Example Server' })
+  const bot = r.bots.find(b => b.bot === 'Remotebot')
+  assert.match(bot.jobsError, /scheduler busy/)
+  assert.deepEqual(bot.jobs, [])
+  assert.deepEqual(bot.needsYou, [{ number: 3, title: 'Example question' }])
+  assert.equal(bot.itemsError, undefined)
+})
+
+test('worker: overlapping refreshes of one host share a single read', async () => {
+  const w = fakeWorld()
+  const { host, requests } = fakeHost({ bots: '' })
+  let botLists = 0
+  const remote = remoteCall()
+  const cli = {
+    call: async args => {
+      if (args[0] === 'host') return { machineName: 'Example Laptop' }
+      if (args.includes('--environment')) {
+        if (args[0] === 'bot' && args[1] === 'list') { botLists++; await new Promise(resolve => setTimeout(resolve, 20)) }
+        return remote.call(args)
+      }
+      return structuredClone(botList)
+    },
+    listAutomations: async () => [],
+  }
+  activate(host, { cli, env: w.env })
+  try {
+    const [a, b] = await Promise.all([requests['mind.remote']({ environment: 'example-server' }), requests['mind.remote']({ environment: 'example-server' })])
+    assert.equal(botLists, 1)
+    assert.deepEqual(a, b)
+    await requests['mind.remote']({ environment: 'example-server' })
+    assert.equal(botLists, 2, 'a later refresh reads again')
+  } finally { deactivate() }
 })

@@ -19,7 +19,7 @@ import { botIdOf } from './lib/precheck.mjs'
 import { updateState } from './lib/state.mjs'
 import { repairProposals } from './lib/tools/proposals.mjs'
 import { jobHealth } from './lib/health.mjs'
-import { hostsFrom, readRemoteHost } from './lib/hosts.mjs'
+import { hostsFrom, limitCalls, readRemoteHost } from './lib/hosts.mjs'
 
 const pluginRoot = dirname(fileURLToPath(import.meta.url))
 export const RUN_JOBS = ['dream', 'study', 'skill-review']
@@ -316,12 +316,20 @@ export default function activate(orca, deps = {}) {
 
   // One paired server's orca-goals jobs, newest runs and items needing the
   // owner, read through Orca's CLI with --environment; never its files.
+  // One pool of CLI processes for every remote refresh, and at most one
+  // read per host: a refresh while one is running shares its answer.
+  const remoteCall = deps.remoteCall || limitCalls(args => cli.call(args))
+  const remoteReads = new Map()
   orca.panels.handle('mind.remote', async input => {
     const environment = input?.environment
     const host = typeof environment === 'string' ? (await hosts()).paired.find(h => h.environment === environment) : null
     if (!host) throw Object.assign(new Error(`not a paired Orca server: ${environment}`), { code: 'bad_host' })
     if (host.reachable === false) throw Object.assign(new Error(`${host.name} is not reachable${host.error ? `: ${host.error}` : ''}`), { code: 'unavailable' })
-    return readRemoteHost(cli.call, host)
+    const running = remoteReads.get(environment)
+    if (running) return running
+    const read = readRemoteHost(remoteCall, host, deps.remoteBudgetMs ? { budgetMs: deps.remoteBudgetMs } : undefined)
+    remoteReads.set(environment, read)
+    try { return await read } finally { if (remoteReads.get(environment) === read) remoteReads.delete(environment) }
   })
 
   orca.panels.handle('mind.task.details', async input => {
