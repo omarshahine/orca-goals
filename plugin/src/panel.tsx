@@ -41,6 +41,7 @@ const feedDetails = atom<Record<string, boolean>>({})
 // so the owner picks the host whose bots to show. 'local' is this computer.
 const LOCAL = 'local'
 const hostList = atom<Hosts | null>(null)
+const hostsFailure = atom<string | null>(null)
 const hostChoice = atom<string>(LOCAL)
 const remoteViews = atom<Record<string, RemoteHost>>({})
 const remoteFailures = atom<Record<string, string>>({})
@@ -91,8 +92,12 @@ const pause = (bot: string, paused: boolean) =>
   })
 
 async function loadHosts(): Promise<void> {
-  try { set(hostList, await plugin.request('mind.hosts', undefined, { timeoutMs: 30000 })) }
-  catch { set(hostList, null) } // The panel still shows this computer's bots.
+  // A failed discovery keeps the last host list and says so; the local
+  // overview stays usable either way.
+  try {
+    set(hostList, await plugin.request('mind.hosts', undefined, { timeoutMs: 30000 }))
+    set(hostsFailure, null)
+  } catch (err) { set(hostsFailure, message(err)) }
 }
 
 async function loadRemote(environment: string): Promise<void> {
@@ -413,7 +418,7 @@ function RemotePanel({ environment, name }: { environment: string; name: string 
 
 function HostPicker({ hosts, choice }: { hosts: Hosts | null; choice: string }) {
   if (!hosts || !hosts.paired.length) return null
-  const label = (name: string, bots: string[], suffix = '') => `${name}${suffix}${bots.length ? `: ${bots.join(', ')}` : ''}`
+  const label = (name: string, bots: string[], suffix = '') => `${name}${suffix}: ${bots.length ? bots.join(', ') : 'no bots'}`
   return (
     <Select
       label="Host"
@@ -446,6 +451,14 @@ export default function Panel() {
         </Row>
       </Row>
       <HostPicker hosts={hosts} choice={remote ? choice : LOCAL} />
+      {read(hostsFailure) ? (
+        <Callout tone="warning" title="Could not list paired hosts">
+          <Stack gap="xs">
+            <Text size="sm">{`${hosts ? 'The picker shows the last list read.' : 'The picker appears once paired hosts can be read.'} ${read(hostsFailure)}`}</Text>
+            <Row><Button size="sm" icon="refresh" onPress={() => loadHosts()}>Retry</Button></Row>
+          </Stack>
+        </Callout>
+      ) : null}
       <Text muted size="sm">{`The open chat may belong to a bot on another host. Orca does not tell plugins which chat is open, so this panel shows the host you pick${hosts?.paired.length ? ' above' : ''}, not the chat.`}</Text>
       {remote ? <RemotePanel environment={remote.environment} name={remote.name} /> : null}
       {!remote && err ? (

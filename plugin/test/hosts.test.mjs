@@ -2,6 +2,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { hostsFrom, limitCalls, readRemoteHost } from '../lib/hosts.mjs'
+import { createOrca, pinLocal } from '../lib/orca.mjs'
+import { readFileSync } from 'node:fs'
 import activate, { deactivate } from '../worker.mjs'
 import { fakeHost, fakeWorld } from './helpers.mjs'
 
@@ -214,5 +216,75 @@ test('worker: overlapping refreshes of one host share a single read', async () =
     assert.deepEqual(a, b)
     await requests['mind.remote']({ environment: 'example-server' })
     assert.equal(botLists, 2, 'a later refresh reads again')
+  } finally { deactivate() }
+})
+
+test('local CLI calls are pinned to this computer, whatever ORCA_ENVIRONMENT says', async () => {
+  const seen = []
+  const runner = async args => { seen.push(args); return { code: 0, stdout: JSON.stringify({ ok: true, result: {} }) } }
+  const local = createOrca(runner, { local: true })
+  await local.call(['bot', 'list'])
+  await local.call(['host', 'name'])
+  await local.call(['bot', 'list', '--environment', 'example-server'])
+  await local.call(['environment', 'list'])
+  assert.deepEqual(seen, [
+    ['bot', 'list', '--environment', 'local', '--json'],
+    ['host', 'name', '--environment', 'local', '--json'],
+    ['bot', 'list', '--environment', 'example-server', '--json'],
+    ['environment', 'list', '--json'],
+  ])
+  seen.length = 0
+  await createOrca(runner).call(['bot', 'list'])
+  assert.deepEqual(seen, [['bot', 'list', '--json']], 'bot-side callers keep their own CLI context')
+  assert.deepEqual(pinLocal(['automations', 'list']), ['automations', 'list', '--environment', 'local'])
+  // The worker and the owner's local scripts read this computer's bot homes.
+  const read = f => readFileSync(new URL(f, import.meta.url), 'utf8')
+  assert.match(read('../worker.mjs'), /createOrca\(undefined, \{ local: true \}\)/)
+  assert.match(read('../scripts/enroll.mjs'), /createOrca\(undefined, \{ local: true \}\)/)
+  assert.match(read('../scripts/run-now.mjs'), /createOrca\(undefined, \{ local: true \}\)/)
+})
+
+test('hosts: saved pairings seed the list, so a reachable server with no bots still shows', () => {
+  const environments = { environments: [{ id: 'id-example', name: 'Example Server' }, { id: 'id-empty', name: 'Empty Server' }] }
+  const h = hostsFrom(botList, 'Example Laptop', environments)
+  assert.deepEqual(h.paired, [
+    { environment: 'id-empty', name: 'Empty Server', bots: [], reachable: true },
+    { environment: 'example-server', name: 'Example Server', bots: ['Otherbot', 'Remotebot'], reachable: true },
+    { environment: 'offline-server', name: 'Offline Server', bots: [], reachable: false, error: 'connection refused' },
+  ].sort((a, b) => a.name.localeCompare(b.name)).map(x => x.name === 'Example Server' ? { ...x, environment: 'id-example' } : x))
+  // A server Orca names by id matches its saved pairing too.
+  const byId = hostsFrom({ bots: [{ name: 'Remotebot', server: { name: 'Example Server', on: 'id-example' } }] }, 'Laptop', environments)
+  assert.deepEqual(byId.paired.find(p => p.environment === 'id-example').bots, ['Remotebot'])
+  assert.equal(byId.paired.length, 2)
+})
+
+test('worker: host discovery reads this computer once per overlap and goes through the shared pool', async () => {
+  const w = fakeWorld()
+  const { host, requests } = fakeHost({ bots: '' })
+  const counts = {}
+  let active = 0, peak = 0
+  const cli = {
+    call: async args => {
+      const key = args.filter(a => a !== '--environment').slice(0, 2).join(' ') + (args.includes('--environment') ? ' remote' : '')
+      counts[key] = (counts[key] || 0) + 1
+      active++; peak = Math.max(peak, active)
+      await new Promise(resolve => setTimeout(resolve, 5))
+      active--
+      if (args[0] === 'host') return { machineName: 'Example Laptop' }
+      if (args[0] === 'environment') return { environments: [{ id: 'id-empty', name: 'Empty Server' }] }
+      if (args.includes('--environment')) return args[1] === 'list' && args[0] === 'bot' ? { bots: [] } : { automations: [] }
+      return structuredClone(botList)
+    },
+    listAutomations: async () => [],
+  }
+  activate(host, { cli, env: w.env })
+  try {
+    const answers = await Promise.all([requests['mind.hosts'](), requests['mind.hosts'](), requests['mind.remote']({ environment: 'id-empty' }), requests['mind.remote']({ environment: 'id-empty' })])
+    assert.equal(counts['bot list'], 1, 'one discovery for overlapping requests')
+    assert.equal(counts['host name'], 1)
+    assert.equal(counts['bot list remote'], 1, 'one read of the host for overlapping refreshes')
+    assert.ok(peak <= 4, `peak ${peak}`)
+    assert.ok(answers[0].paired.some(p => p.environment === 'id-empty' && p.bots.length === 0))
+    assert.deepEqual(answers[2].bots, [])
   } finally { deactivate() }
 })

@@ -17,7 +17,7 @@ export async function main(args, { orca, env = process.env, output = console.log
   const warnings = []
   let automation
   try {
-    automation = await runNow({ bot: values.bot, job: values.job, goal: values.goal ?? null, orca: orca ?? createOrca(), env, onWarning: warning => warnings.push(warning) })
+    automation = await runNow({ bot: values.bot, job: values.job, goal: values.goal ?? null, orca: orca ?? createOrca(undefined, { local: true }), env, onWarning: warning => warnings.push(warning) })
   } catch (error) {
     if (error?.code !== 'nothing_to_deliver') throw error
     // Holding is the expected inbox-delivery outcome when nothing is due.

@@ -56,33 +56,55 @@ const text = (value, limit) => {
   return s.length > limit ? `${s.slice(0, limit - 1)}…` : s
 }
 
-// `orca bot list` names a paired server's bots with `server: { name, on }`;
-// `on` is the selector --environment takes. Bots without `server` live here.
-export function hostsFrom(botList, localName) {
+// Paired servers come from `orca environment list` (this computer's saved
+// pairings, with stable ids), so a reachable server with no bots still shows.
+// `orca bot list` adds each server's bots (`server: { name, on }`, where `on`
+// is the server's name or id) and lists unreachable servers; a server it
+// names that is not saved still shows, keyed by `on`. Bots without `server`
+// live on this computer. `environment` is the --environment selector: the
+// saved id when there is one.
+export function hostsFrom(botList, localName, environments = null) {
   const bots = Array.isArray(botList?.bots) ? botList.bots : []
   const paired = new Map()
+  const aliases = new Map()
+  const saved = Array.isArray(environments?.environments) ? environments.environments : Array.isArray(environments) ? environments : []
+  for (const e of saved) {
+    const id = typeof e?.id === 'string' && e.id ? e.id : null
+    const name = typeof e?.name === 'string' && e.name ? e.name : id
+    if (!id && !name) continue
+    const host = { environment: id || name, name, bots: [], reachable: true }
+    paired.set(host.environment, host)
+    for (const key of [id, name]) if (key && !aliases.has(key)) aliases.set(key, host)
+  }
+  const hostFor = (on, name) => {
+    const known = aliases.get(on) || (name ? aliases.get(name) : undefined)
+    if (known) return known
+    const host = { environment: on, name: name || on, bots: [], reachable: true }
+    paired.set(on, host)
+    aliases.set(on, host)
+    return host
+  }
   const local = []
   for (const b of bots) {
     if (!b || typeof b.name !== 'string') continue
     const server = b.server && typeof b.server === 'object' ? b.server : null
     if (!server) { local.push(b.name); continue }
-    const environment = typeof server.on === 'string' && server.on ? server.on : typeof server.name === 'string' ? server.name : null
-    if (!environment) continue
-    const host = paired.get(environment) || { environment, name: typeof server.name === 'string' && server.name ? server.name : environment, bots: [], reachable: true }
-    host.bots.push(b.name)
-    paired.set(environment, host)
+    const serverName = typeof server.name === 'string' && server.name ? server.name : null
+    const on = typeof server.on === 'string' && server.on ? server.on : serverName
+    if (!on) continue
+    hostFor(on, serverName).bots.push(b.name)
   }
   for (const u of Array.isArray(botList?.unreachable) ? botList.unreachable : []) {
-    const environment = typeof u === 'string' ? u : u?.on || u?.name
-    if (typeof environment !== 'string' || !environment) continue
-    const host = paired.get(environment) || { environment, name: typeof u?.name === 'string' ? u.name : environment, bots: [] }
+    const name = typeof u?.name === 'string' && u.name ? u.name : null
+    const on = typeof u === 'string' ? u : (typeof u?.on === 'string' && u.on) || name
+    if (typeof on !== 'string' || !on) continue
+    const host = hostFor(on, name)
     host.reachable = false
     if (typeof u?.error === 'string') host.error = text(u.error, 200)
-    paired.set(environment, host)
   }
   return {
     local: { name: typeof localName === 'string' && localName.trim() ? localName.trim() : 'this computer', bots: local.sort() },
-    paired: [...paired.values()].map(h => ({ ...h, bots: h.bots.sort() })).sort((a, b) => a.name.localeCompare(b.name)),
+    paired: [...paired.values()].map(h => ({ ...h, bots: [...h.bots].sort() })).sort((a, b) => a.name.localeCompare(b.name)),
   }
 }
 

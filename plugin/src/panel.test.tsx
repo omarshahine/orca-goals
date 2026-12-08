@@ -367,3 +367,31 @@ test('paired servers named like object properties are read and shown', async () 
     panel = undefined
   }
 })
+
+test('a paired server with no bots is still offered in the picker', async () => {
+  const hosts = structuredClone(pairedHosts)
+  hosts.paired = [{ environment: 'empty-server', name: 'Empty Server', bots: [], reachable: true }]
+  const host = mockHost({ requests: { 'mind.overview': () => pendingBot, 'mind.hosts': () => hosts, 'mind.remote': () => ({ environment: 'empty-server', name: 'Empty Server', bots: [], at: 0 }) } })
+  panel = await mount(panelModule, { host })
+  assert.ok(panel.find({ type: 'Select', label: 'Host' }))
+  assert.ok(JSON.stringify(panel.tree()).includes('Empty Server: no bots'))
+  await panel.select({ type: 'Select', label: 'Host' }, 'empty-server')
+  assert.ok(panel.find({ type: 'EmptyState', label: 'No bots on Empty Server' }))
+})
+
+test('a failed host discovery says so, keeps the last picker and can be retried', async () => {
+  let fail = true
+  const host = mockHost({ requests: { 'mind.overview': () => pendingBot, 'mind.hosts': () => { if (fail) throw new Error('timeout: host discovery'); return pairedHosts } } })
+  panel = await mount(panelModule, { host })
+  assert.ok(panel.find({ type: 'Callout', label: 'Could not list paired hosts' }))
+  assert.ok(panel.find({ type: 'ListItem', label: 'Learning an example language' }), 'the local overview stays usable')
+  fail = false
+  await panel.press({ type: 'Button', text: 'Retry' })
+  assert.ok(!panel.find({ type: 'Callout', label: 'Could not list paired hosts' }))
+  assert.ok(panel.find({ type: 'Select', label: 'Host' }))
+  fail = true
+  await panel.press({ type: 'IconButton', label: 'Refresh' })
+  assert.ok(panel.find({ type: 'Callout', label: 'Could not list paired hosts' }))
+  assert.ok(panel.find({ type: 'Select', label: 'Host' }), 'a failed refresh keeps the last picker')
+  assert.ok(panel.find({ text: /The picker shows the last list read/ }))
+})

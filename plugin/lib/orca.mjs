@@ -44,10 +44,20 @@ export function execRunner(bin = findOrca(), timeoutMs = 20000, platform = HOST.
     })
 }
 
-export function createOrca(runner = execRunner()) {
+// local: pin every call without its own --environment to this machine's
+// Orca. The CLI otherwise follows ORCA_ENVIRONMENT or ORCA_PAIRING_CODE, so a
+// process that inherited them would read or change another computer's bots
+// while it reads this computer's bot homes. `orca environment` reads this
+// machine's saved pairings and refuses --environment, so it is left alone.
+export function pinLocal(args) {
+  return args.includes('--environment') || args[0] === 'environment' ? args : [...args, '--environment', 'local']
+}
+
+export function createOrca(runner = execRunner(), { local = false } = {}) {
   let historySupported = null
   let historyProbe = null
-  async function call(args) {
+  async function call(rawArgs) {
+    const args = local ? pinLocal(rawArgs) : rawArgs
     const res = await runner([...args, '--json'])
     let parsed
     try {

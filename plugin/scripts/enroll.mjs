@@ -46,7 +46,7 @@ if (!values.unenroll) {
     console.log(`Settings diff (saved → requested): ${JSON.stringify(loaded.diff)}`)
   } catch (error) { console.error(error.message); process.exit(1) }
 }
-const orca = createOrca()
+const orca = createOrca(undefined, { local: true })
 let failed = false
 for (const bot of values.bot) {
   let p
