@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "goals",
   "name": "Goals for Orca",
-  "version": "1.2.9",
+  "version": "1.2.10",
   "description": "Gives your Orca bots a background mind: cited memory, people pages, daily Ideas, nightly reflection and goal research, kept as plain files you can read, edit and approve.",
   "author": {
     "name": "Goals for Orca contributors"
@@ -354,6 +354,14 @@
         "type": "string",
         "default": "05:00",
         "maxLength": 5
+      },
+      {
+        "key": "knowledgeBots",
+        "title": "Knowledge bots (preview)",
+        "description": "Comma-separated bot names that get Knowledge, a local evidence vault. Empty keeps it off for every bot. This preview adds only knowledge_status; run Enroll or reconcile bots after a change, and new bot sessions pick it up.",
+        "type": "string",
+        "default": "",
+        "maxLength": 400
       }
     ],
     "panels": [

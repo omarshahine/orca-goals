@@ -12,6 +12,10 @@ See the [project README](../README.md) for what each job does, install and upgra
 
 From the repository root, run `node --test plugin/test/`, `orca plugin test plugin`, `orca plugin validate plugin` and `orca plugin check plugin`.
 
+## Knowledge module
+
+`lib/knowledge/` is self-contained so it can become its own plugin later. `policy.mjs` holds limits and strict schemas. `authority.mjs` decides who may read or write content. `index.mjs` registers tools only for bots with the Knowledge flag. `host.mjs` is the only file that imports the rest of the plugin, and `lib/tools/knowledge.mjs` joins it to `allTools`. See the [Knowledge design](../docs/design/knowledge.md#m0-result-pr-a-2026-12-08).
+
 ## Digest privacy and storage
 
 Collected source text is redacted locally before it enters the coverage cache or a new digest. The filter covers credential-bearing URLs (credential query keys are matched after normalizing case and separators), common API key formats, bearer tokens and `Authorization` values, labelled credentials and grouped license codes. Ordinary query names (such as postcode, barcode, keyword, author, signup or country code) and bearer used in prose stay readable. Built-in patterns carry a version; when it changes, retained sources are rescrubbed on the next upkeep, and a source that cannot be read yet is retried later. It is a pattern filter, not a guarantee that arbitrary prose contains no secrets.
