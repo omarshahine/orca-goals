@@ -80,5 +80,5 @@ export async function openDatabase(path, { busyMs = 10000 } = {}) {
 export async function hasFts5() {
   const { DatabaseSync } = await loadSqlite()
   const db = new DatabaseSync(':memory:')
-  try { db.exec("CREATE VIRTUAL TABLE t USING fts5(title, body, tokenize='porter unicode61')"); return true } catch { return false } finally { db.close() }
+  try { db.exec("CREATE VIRTUAL TABLE t USING fts5(title, body, tokenize='unicode61')"); return true } catch { return false } finally { db.close() }
 }
