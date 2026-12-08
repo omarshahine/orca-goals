@@ -204,7 +204,7 @@ Nightly quiet probes check for changes with at most 20 reads in 15 seconds. Unfi
 
 Knowledge will be a local evidence vault for each bot: sources you choose, cited records, and explicit search, kept beside native memory rather than replacing it. The [design](docs/design/knowledge.md) covers the full plan.
 
-This version ships only the switch and a status tool. Knowledge is off for every bot. To turn it on for one bot, add its name to **Knowledge bots**, then run **Goals for Orca: Enroll or reconcile bots**. New chats with that bot get `knowledge_status`, which reports the store path, limits, and who may read or write content. Nothing is stored yet. The only file is the switch itself, `mind/knowledge.json`, and no jobs or databases are created. If Orca cannot read the plugin settings during a reconcile, each bot keeps its current switch. Bots that are not listed see no change.
+This version ships only the switch and a status tool. Knowledge is off for every bot. To turn it on for one bot, add its name to **Knowledge bots**, then run **Goals for Orca: Enroll or reconcile bots**. New chats with that bot get `knowledge_status`, which reports the store path, limits, and who may read or write content. Nothing is stored yet. The only file is the switch itself, `mind/knowledge.json`, and no jobs or databases are created. If Orca cannot read the plugin settings, reconcile and the other commands change nothing and say so. Bots that are not listed see no change.
 
 ## Install
 
