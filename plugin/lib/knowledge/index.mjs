@@ -19,10 +19,11 @@ export const TOOL_NAMES = ['knowledge_status']
 
 // The per-bot flag from the owner's knowledgeBots setting: comma-separated bot
 // names, compared like bot folders (case-insensitive). undefined means the
-// setting was not supplied, so the recorded flag stays as it is.
+// setting was not supplied or is not a string, so the recorded flag stays.
 export function flagFromSetting(bot, value) {
-  if (value === undefined || value === null) return undefined
-  return String(value).split(',').map(name => name.trim().toLowerCase()).filter(name => /^[a-z0-9][a-z0-9_-]{0,63}$/.test(name)).includes(String(bot).toLowerCase())
+  // The manifest declares a string. Anything else is unreadable, not a choice.
+  if (typeof value !== 'string') return undefined
+  return value.split(',').map(name => name.trim().toLowerCase()).filter(name => /^[a-z0-9][a-z0-9_-]{0,63}$/.test(name)).includes(String(bot).toLowerCase())
 }
 
 const STATUS_SCHEMA = { type: 'object', properties: {}, additionalProperties: false }

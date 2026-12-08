@@ -54,9 +54,11 @@ async function readSettings(orca, env, strict = false) {
   let s = {}
   let failed = false
   try {
+    // An invalid reply is a failed read: a strict (automatic) read stops, so
+    // nothing is refreshed from guessed defaults.
     const got = validSettings(await orca.host.call('settings.get'))
-    if (got.ok) s = got.value
-    else { failed = true; orca.log(`settings.get: ${got.reason}`) }
+    if (!got.ok) throw new Error(got.reason)
+    s = got.value
   } catch (err) {
     failed = true
     orca.log(`settings.get failed: ${err && err.message}`)
@@ -72,7 +74,11 @@ async function readSettings(orca, env, strict = false) {
 
 // Run fn for each enrolled bot; one bot's failure never stops the others.
 async function eachBot(orca, fn, env) {
-  const settings = await readSettings(orca, env)
+  // Commands write, so they never act on guessed defaults: an unreadable or
+  // invalid settings reply changes nothing.
+  let settings
+  try { settings = await readSettings(orca, env, true) }
+  catch (err) { return `Settings unavailable (${err && err.message}); nothing changed.` }
   const lines = []
   for (const bot of parseBots(settings.bots)) {
     try {
@@ -87,7 +93,7 @@ async function eachBot(orca, fn, env) {
 
 // A panel request names one bot; it must be one in the Bots setting.
 async function settingsBot(orca, bot, env) {
-  const bots = parseBots((await readSettings(orca, env)).bots)
+  const bots = parseBots((await readSettings(orca, env, true)).bots)
   if (typeof bot !== 'string' || !bots.includes(bot)) {
     const err = new Error(`not a bot in the orca-goals Bots setting: ${bot}`)
     err.code = 'bad_bot'

@@ -84,12 +84,18 @@ export async function sessionFacts(home, env, { orca, bot }) {
   if (!chats.ok) return unbound(`chat list unreadable: ${chats.reason}`)
   const chat = chats.value.find(c => c.id === sid)
   if (!chat || chat.closed) return unbound("this session is not one of the bot's open chats")
-  if (chat.title.startsWith(JOB_PREFIX)) return { id: sid, source, chat: false, background: true, reason: 'this is an orca-goals background run' }
+  const background = reason => ({ id: sid, source, chat: false, background: true, reason })
+  const orcaRun = chat.title.startsWith(JOB_PREFIX)
+  // A Claude bot's transcript must exist for every session, background runs
+  // included, before the session is bound.
   if (provider === 'claude') {
     const transcript = claudeSessionContext(home, env)
-    if (transcript.title?.startsWith(JOB_PREFIX)) return { id: sid, source, chat: false, background: true, reason: transcript.reason }
+    if (!transcript.file || !existsSync(transcript.file)) return unbound(`Claude transcript check failed: ${transcript.reason || 'no transcript for this session'}`)
+    if (orcaRun || transcript.title?.startsWith(JOB_PREFIX)) return background('this is an orca-goals background run')
     if (!transcript.chat) return unbound(`Claude transcript check failed: ${transcript.reason}`)
+    return { id: sid, source, chat: true, background: false }
   }
+  if (orcaRun) return background('this is an orca-goals background run')
   return { id: sid, source, chat: true, background: false }
 }
 
@@ -108,7 +114,7 @@ export async function runFacts(env, botId, orca, { deadlineMs = SCAN_DEADLINE_MS
   const deadline = Date.now() + deadlineMs
   const timed = promise => {
     let timer
-    const limit = new Promise((_, reject) => { timer = setTimeout(() => reject(new DeadlineError()), Math.max(0, deadline - Date.now())); timer.unref?.() })
+    const limit = new Promise((_, reject) => { timer = setTimeout(() => reject(new DeadlineError()), Math.max(0, deadline - Date.now())) })
     return Promise.race([promise, limit]).finally(() => clearTimeout(timer))
   }
   const late = `automation history scan exceeded ${deadlineMs / 1000} s`

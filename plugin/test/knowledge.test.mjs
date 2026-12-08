@@ -418,7 +418,7 @@ test('a malformed settings reply keeps Knowledge enrollment; a valid empty one a
     bad.host.host.call = async method => method === 'settings.get' ? reply : null
     activate(bad.host, { cli, env: w.env })
     deactivate()
-    await bad.handlers.reconcile()
+    assert.match(await bad.handlers.reconcile(), /nothing changed/)
     assert.equal(knowledgeFlag(w.home), true, JSON.stringify(reply))
   }
   const empty = fakeHost({})
@@ -472,7 +472,7 @@ test('reconcile keeps Knowledge enrollment when settings cannot be read', async 
   broken.host.host.call = async method => { if (method === 'settings.get') throw new Error('settings unavailable'); return null }
   activate(broken.host, { cli, env: w.env })
   deactivate()
-  assert.match(await broken.handlers.reconcile(), /Testbot: \d+ steps/)
+  assert.match(await broken.handlers.reconcile(), /Settings unavailable \(settings unavailable\); nothing changed/)
   assert.equal(knowledgeFlag(w.home), true)
   // A successfully read empty setting is an owner choice and turns it off.
   const off = fakeHost({ bots: w.bot, knowledgeBots: '' })
@@ -546,4 +546,86 @@ test('the shared run-history adapter refuses a reply with no runs list instead o
   await assert.rejects(() => cli.automationRuns('auto-a'), /bad_response/)
   assert.deepEqual(await cli.automationRuns('auto-a'), [{ id: 'r' }])
   await assert.rejects(() => cli.automationRuns('auto-a'), /bad_response/)
+})
+
+// --- Review round 4 --------------------------------------------------------
+
+test('an invalid settings reply refreshes no bot and changes nothing', async () => {
+  const w = fakeWorld({ bot: 'Selectedbot' })
+  const cli = fakeOrca()
+  const first = fakeHost({ bots: w.bot })
+  activate(first.host, { cli, env: w.env })
+  deactivate()
+  await first.handlers.reconcile()
+  // An enrolled bot the owner did not select, with a stale runtime.
+  const other = fakeWorld({ bot: 'Otherbot' })
+  Object.assign(process.env, w.env)
+  const otherHome = join(w.env.ORCA_GOALS_BOTS_ROOT, 'otherbot')
+  mkdirSync(join(otherHome, 'mind'), { recursive: true })
+  writeFileSync(join(otherHome, 'bot.json'), JSON.stringify({ id: OTHER_ID, name: 'Otherbot', agent: 'claude' }))
+  writeFileSync(join(otherHome, 'mind/VERSION'), 'stale\n')
+  for (const reply of [null, {}, { settings: null }, { settings: 'x' }]) {
+    const bad = fakeHost({})
+    const logs = []
+    bad.host.log = line => logs.push(line)
+    bad.host.host.call = async method => method === 'settings.get' ? reply : null
+    const before = cli.calls.length
+    activate(bad.host, { cli, env: w.env })
+    deactivate()
+    for (const command of ['reconcile', 'pause', 'resume', 'unenroll']) assert.match(await bad.handlers[command](), /nothing changed/, `${command} ${JSON.stringify(reply)}`)
+    assert.equal(readFileSync(join(otherHome, 'mind/VERSION'), 'utf8'), 'stale\n')
+    assert.equal(cli.calls.length, before)
+    assert.ok(logs.some(line => /activation: settings unavailable/.test(line)))
+    await assert.rejects(() => bad.requests['mind.run']({ bot: w.bot, job: 'dream' }), /settings/)
+  }
+  assert.ok(other)
+})
+
+test('a non-string knowledgeBots value is unreadable and changes nothing', async () => {
+  for (const value of [['Testbot'], { Testbot: true }, 1, true]) assert.equal(flagFromSetting('Testbot', value), undefined, JSON.stringify(value))
+  assert.equal(flagFromSetting('Testbot', ''), false)
+  const w = fakeWorld()
+  const orca = fakeOrca()
+  const run = async settings => {
+    const p = await plan({ bot: w.bot, orca, pluginRoot, nodePath: '/usr/local/bin/node', settings })
+    await apply(p, { orca, pluginRoot, now: new Date('2026-12-08T09:00:00') })
+    return p.steps.filter(s => s.kind === 'record-knowledge').length
+  }
+  assert.equal(await run({ knowledgeBots: ['Testbot'] }), 0)
+  assert.equal(knowledgeFlagState(w.home), 'missing')
+  await run({ knowledgeBots: 'Testbot' })
+  assert.equal(await run({ knowledgeBots: {} }), 0)
+  assert.equal(knowledgeFlagState(w.home), 'on')
+})
+
+test('a Claude background chat needs its transcript too', async () => {
+  const w = fakeWorld()
+  const orca = fakeOrca({ chats: [{ id: 'chat-job-00001', title: 'orca-goals: dream' }] })
+  const env = { ...w.env, ORCA_AGENT_SESSION_ID: 'chat-job-00001', CLAUDE_CODE_SESSION_ID: 'sess-not-there' }
+  const missing = await sessionFacts(w.home, env, { orca, bot: w.bot })
+  assert.deepEqual([missing.id, missing.background], [null, false])
+  assert.match(missing.reason, /Claude transcript check failed/)
+  assert.deepEqual([(await sessionFacts(w.home, { ...env, CLAUDE_CODE_SESSION_ID: '' }, { orca, bot: w.bot })).id], [null])
+  const job = fakeSession(w, { id: 'sess-dream-run2', title: 'orca-goals: dream' })
+  const bound = await sessionFacts(w.home, { ...env, CLAUDE_CODE_SESSION_ID: job.id }, { orca, bot: w.bot })
+  assert.deepEqual([bound.id, bound.background, bound.chat], ['chat-job-00001', true, false])
+  // An ordinary transcript inside an Orca background chat is still background.
+  const plainTranscript = fakeSession(w, { id: 'sess-plain-001' })
+  const mixed = await sessionFacts(w.home, { ...env, CLAUDE_CODE_SESSION_ID: plainTranscript.id }, { orca, bot: w.bot })
+  assert.deepEqual([mixed.id, mixed.background], ['chat-job-00001', true])
+})
+
+test('the scan deadline keeps the process alive and returns unknown for a hung adapter', async () => {
+  const hostUrl = new URL('../lib/knowledge/host.mjs', import.meta.url).href
+  const source = `import { runFacts } from ${JSON.stringify(hostUrl)}
+const orca = { automationsRaw: () => new Promise(() => {}) }
+const out = await runFacts({ ORCA_AGENT_SESSION_ID: 'chat-run-0001' }, 'bot-1', orca, { deadlineMs: 100 })
+process.stdout.write(JSON.stringify(out))`
+  const child = spawn(process.execPath, ['--input-type=module', '-e', source], { env: { ...process.env, ORCA_GOALS_ORCA_BIN: '/nonexistent/orca' } })
+  let out = ''
+  child.stdout.on('data', d => (out += d))
+  const code = await new Promise(resolve => child.on('close', resolve))
+  assert.equal(code, 0)
+  assert.equal(JSON.parse(out).state, 'unknown')
+  assert.match(JSON.parse(out).reason, /exceeded/)
 })
