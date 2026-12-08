@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { allTools } from '../lib/tools/index.mjs'
 import { runPrecheck } from '../lib/precheck.mjs'
 import { readState } from '../lib/state.mjs'
-import { fakeWorld, fakeOrca, BOT_ID } from './helpers.mjs'
+import { fakeWorld, fakeOrca, BOT_ID, testTempDir } from './helpers.mjs'
 
 const now = new Date('2026-12-05T12:00:00Z')
 const SECTIONS = ['Portrait of the owner', 'How to work with the owner', 'Current frictions', 'Relationship guidance', 'Interactions to repair']
@@ -230,11 +230,10 @@ test('round 1: dream_write-only imports expire and archive claims like reflectio
 // --- Round 2 review ---------------------------------------------------------
 
 test('round 2: a symlinked latest.md is refused before anything is read, archived or imported', async () => {
- const { mkdirSync, mkdtempSync, symlinkSync, existsSync } = await import('node:fs')
- const { tmpdir } = await import('node:os')
+ const { mkdirSync, symlinkSync, existsSync } = await import('node:fs')
  for (const tool of ['dream_write', 'reflection_update']) {
   const w = fakeWorld()
-  const outside = join(mkdtempSync(join(tmpdir(), 'orca-goals-outside-')), 'outside.md')
+  const outside = join(testTempDir('orca-goals-outside-'), 'outside.md')
   writeFileSync(outside, dream('Outside'))
   mkdirSync(join(w.home, 'dreams/alignment'), { recursive: true })
   symlinkSync(outside, join(w.home, 'dreams/alignment/latest.md'))

@@ -10,7 +10,7 @@ Listing art for the Orca plugin directory lives in `assets/`: `icon.png` (512×5
 
 See the [project README](../README.md) for what each job does, install and upgrade steps, settings, privacy and uninstall. See the [design](../docs/design.md) for storage and approval contracts.
 
-From the repository root, run `node --test plugin/test/`, `orca plugin test plugin`, `orca plugin validate plugin` and `orca plugin check plugin`.
+From the repository root, run `node scripts/test.mjs`, `orca plugin test plugin`, `orca plugin validate plugin` and `orca plugin check plugin`.
 
 ## Digest privacy and storage
 

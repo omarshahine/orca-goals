@@ -360,7 +360,7 @@ From the repository root:
 
 ```sh
 node scripts/check-personal-data.mjs
-node --test plugin/test/ scripts/test/
+node scripts/test.mjs
 orca plugin test plugin
 orca plugin validate plugin
 orca plugin check plugin

@@ -19,5 +19,5 @@ jobs:
         env:
           PERSONAL_DATA_DENYLIST: ${{ secrets.PERSONAL_DATA_DENYLIST }}
         run: node scripts/check-personal-data.mjs
-      - name: Test
-        run: node --test --test-timeout=120000 plugin/test/ scripts/test/
+      - name: Test and check temp directory cleanup
+        run: node scripts/test.mjs

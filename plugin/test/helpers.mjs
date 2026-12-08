@@ -5,12 +5,15 @@ import { claudeProjectDir } from '../lib/paths.mjs'
 import { HOST } from '../lib/platform.mjs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { testTempDir } from './temp.mjs'
+
+export { testTempDir } from './temp.mjs'
 
 export const BOT_ID = '00000000-0000-4000-8000-000000000001'
 export const OTHER_ID = '00000000-0000-4000-8000-000000000002'
 
 export function fakeWorld({ bot = 'Testbot' } = {}) {
-  const root = mkdtempSync(join(tmpdir(), 'orca-goals-test-'))
+  const root = testTempDir()
   const env = {
     ORCA_GOALS_BOTS_ROOT: join(root, 'bots'),
     ORCA_GOALS_SHARED_ROOT: join(root, 'shared'),
