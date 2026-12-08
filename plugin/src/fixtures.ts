@@ -25,7 +25,28 @@ const jobs = [
   { id: 'auto-3', name: 'Weekly tidy', enabled: true, schedule: 'FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=0', nextRun: null, ours: false }
 ]
 
-export const emptyBot: Overview = { bots: [{ ...base('Testbot'), enrolled: false, version: null }], awaiting: 0, at: 0 }
+export const emptyBot: Overview = {
+  bots: [{
+    ...base('Testbot'),
+    enrolled: false,
+    version: null,
+    dailySchedule: {
+      preview: true,
+      paused: false,
+      groups: [
+        { agent: null, model: 'claude-opus-5-5', effort: 'high', launchSource: 'explicit', dailyRuns: 4, judgmentJobs: ['dream', 'study', 'skill-review', 'ideas'], checkinJobs: [], readingJobs: [], deliveryRuns: 0, hourlyJobs: [], hourlyReadingJobs: [], hourlyOtherJobs: [] },
+        { agent: null, model: 'claude-sonnet-5-5', effort: 'medium', launchSource: 'explicit', dailyRuns: 0, judgmentJobs: [], checkinJobs: [], readingJobs: [], deliveryRuns: 0, hourlyJobs: ['memory-upkeep', 'relationships'], hourlyReadingJobs: ['memory-upkeep', 'relationships'], hourlyOtherJobs: [] }
+      ],
+      notToday: [],
+      customSchedule: [{ key: 'inbox-delivery', schedule: 'FREQ=DAILY;BYHOUR=8,16;BYMINUTE=5', agent: null, model: 'claude-sonnet-5-5', effort: 'medium', launchSource: 'explicit' }],
+      disabledCount: 0,
+      checkinDefault: { agent: null, model: 'claude-opus-5-5', effort: 'high', launchSource: 'explicit' },
+      error: null
+    }
+  }],
+  awaiting: 0,
+  at: 0
+}
 
 export const unhealthyBot: Overview = {
   bots: [{
@@ -54,18 +75,33 @@ export const pendingBot: Overview = {
       ],
       proposals: [{ path: 'proposals/skills/weekly-summary', kind: 'skill', title: 'weekly-summary', date: '2026-11-29' }],
       jobs: [
-        ...jobs.map((j) => (j.name === 'orca-goals: dream' ? { ...j, key: 'dream', lastRun: { date: '2026-11-29', status: 'ok', file: 'mind/reports/2026-11-29-dream.md' } } : j)),
+        ...jobs.map((j) => (j.name === 'orca-goals: dream' ? { ...j, key: 'dream', model: 'claude-opus-5-5', effort: 'high', lastRun: { date: '2026-11-29', status: 'ok', file: 'mind/reports/2026-11-29-dream.md' } } : j)),
         {
           id: 'auto-5',
           name: 'orca-goals: goal-checkin learn-swift-6',
           key: 'goal-checkin learn-swift-6',
           enabled: true,
           schedule: 'FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=0',
+          model: 'claude-opus-5-5',
+          effort: 'high',
           nextRun: null,
           ours: true,
           lastRun: { date: '2026-11-30', status: 'failed', file: 'mind/reports/2026-11-30-goal-checkin--learn-swift-6.md' }
         }
       ],
+      dailySchedule: {
+        preview: false,
+        paused: false,
+        groups: [
+          { agent: null, model: 'claude-opus-5-5', effort: 'high', launchSource: 'explicit', dailyRuns: 4, judgmentJobs: ['dream', 'study', 'ideas'], checkinJobs: ['goal-checkin learn-swift-6'], readingJobs: [], deliveryRuns: 0, hourlyJobs: [], hourlyReadingJobs: [], hourlyOtherJobs: [] },
+          { agent: null, model: 'claude-sonnet-5-5', effort: 'medium', launchSource: 'explicit', dailyRuns: 0, judgmentJobs: [], checkinJobs: [], readingJobs: [], deliveryRuns: 1, hourlyJobs: ['memory-upkeep', 'relationships'], hourlyReadingJobs: ['memory-upkeep', 'relationships'], hourlyOtherJobs: [] }
+        ],
+        notToday: [{ key: 'skill-review', schedule: 'SU' }],
+        customSchedule: [],
+        disabledCount: 0,
+        checkinDefault: null,
+        error: null
+      },
       lastRuns: {
         dream: { date: '2026-11-29', status: 'ok', file: 'mind/reports/2026-11-29-dream.md' }
       },
@@ -78,7 +114,12 @@ export const pendingBot: Overview = {
 }
 
 export const pausedBot: Overview = {
-  bots: [{ ...base('Testbot'), paused: true, jobs: jobs.map((j) => (j.ours ? { ...j, enabled: false } : j)) }, { bot: 'Ghost', ok: false, error: 'no bot home on this host', awaiting: 0 }],
+  bots: [{
+    ...base('Testbot'),
+    paused: true,
+    jobs: jobs.map((j) => (j.ours ? { ...j, enabled: false } : j)),
+    dailySchedule: { preview: false, paused: true, groups: [], notToday: [], customSchedule: [], disabledCount: 3, checkinDefault: null, error: null }
+  }, { bot: 'Ghost', ok: false, error: 'no bot home on this host', awaiting: 0 }],
   awaiting: 0,
   at: 0
 }

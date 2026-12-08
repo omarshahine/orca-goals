@@ -6,7 +6,11 @@ export type Decision = { id: string; kind: string; title: string; status: string
 export type Goal = { parent?: string | null; completion?: { outcome: string; at: string } | null; muted?: boolean; openChildren?: { slug: string; title: string; status: string }[]; slug: string; title: string; status: string; kind: string | null; item: string | null; itemStatus: string | null; checkpoint: string | null; checkin?: string | null; blocked?: string | null; noItem: boolean }
 export type Proposal = { path: string; kind: 'soul' | 'user-core' | 'skill'; title: string; date: string | null }
 export type LastRunRef = { date: string; status: string; file: string }
-export type Job = { id: string; name: string; key?: string | null; enabled: boolean; schedule: string | null; nextRun: string | null; ours: boolean; lastRun?: LastRunRef | null; health?: { status: string; reason?: string; started?: number; finished?: number; retries?: number } | null; historyError?: string }
+export type LaunchSource = 'explicit' | 'bot-default' | 'unknown'
+export type Job = { id: string; name: string; key?: string | null; enabled: boolean; schedule: string | null; onceEvent?: boolean | null; timezone?: string | null; agent?: string | null; model?: string | null; effort?: string | null; launchSource?: LaunchSource; nextRun: string | null; ours: boolean; lastRun?: LastRunRef | null; health?: { status: string; reason?: string; started?: number; finished?: number; retries?: number } | null; historyError?: string }
+export type DailyModelGroup = { agent?: string | null; model: string | null; effort: string | null; launchSource?: LaunchSource; dailyRuns: number; judgmentJobs: string[]; checkinJobs: string[]; readingJobs?: string[]; deliveryRuns: number; hourlyJobs: string[]; hourlyReadingJobs?: string[]; hourlyOtherJobs?: string[] }
+export type CustomScheduleEntry = { key: string; schedule: string; agent?: string | null; model: string | null; effort: string | null; launchSource?: LaunchSource }
+export type DailySchedule = { preview: boolean; paused: boolean; groups: DailyModelGroup[]; notToday: { key: string; schedule: string | null }[]; customSchedule?: CustomScheduleEntry[]; disabledCount: number; checkinDefault?: { agent?: string | null; model: string | null; effort: string | null; launchSource?: LaunchSource } | null; error?: string | null }
 export type LastRun = { date: string; status: string; file: string }
 export type FeedCard = { id: string; kind: string; title: string; text: string; at: number; status: string; goal?: string | null; item?: number | null; path?: string }
 export type BotView = {
@@ -33,6 +37,7 @@ export type BotView = {
   proposals?: Proposal[]
   decisions?: Decision[]
   jobs?: Job[]
+  dailySchedule?: DailySchedule
   lastRuns?: Record<string, LastRun>
   ordinaryDelivery?: { limit: number; sent: number; start: string; end: string; timezone: string }
   messagedToday?: boolean

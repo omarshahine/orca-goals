@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node
 import { dirname, join, relative } from 'node:path'
 import { atomicWriteAbs, botAgentOf, ensureDirIn, readJson, readText, removeInHome, writeInHome } from './files.mjs'
 import { mirrorChanges, writeMirrors } from './mirror.mjs'
-import { CHECKIN_JOB, DEFAULTS, LAUNCH_SETTING_KEYS, launchRecord, SYSTEM_JOBS, WEEKDAYS, checkinName, checkinSpec, createArgs, findJob, jobSpec, launchFor, launchOf, launchSettingsKey, parseAgentModels, recordLaunch, reconcileJob, rrule, stableNode } from './jobs.mjs'
+import { CHECKIN_JOB, DEFAULTS, LAUNCH_SETTING_KEYS, launchRecord, SYSTEM_JOBS, WEEKDAYS, checkinName, checkinSpec, createArgs, effectiveJobSettings, findJob, jobSpec, launchFor, launchOf, launchSettingsKey, parseAgentModels, recordLaunch, reconcileJob, rrule, stableNode } from './jobs.mjs'
 import { commandLine } from './orca.mjs'
 import { HOST, commandString, pathFor } from './platform.mjs'
 import { JOB_PREFIX, MCP_NAME, botHome, jobName, localDate, userCorePath } from './paths.mjs'
@@ -198,7 +198,7 @@ export async function plan({ bot, orca, pluginRoot, nodePath = null, settings = 
     if (found.length && !state[key]?.automationSeen) steps.push({ kind: `record-${marker}-seen` })
   }
   for (const job of [...SYSTEM_JOBS, ...upkeepJobs.filter(([job, key]) => state[key]?.enabled !== false && !(state[key]?.automationSeen && !state[key]?.creating && !findJob(automations, botId, jobName(job)).length)).map(([job]) => job)]) {
-    const spec = jobSpec(job, { bot, home, nodePath: node, settings: { ...settings, ...(job === 'skill-review' && settings.skillReviewDaily === true ? { skillReviewDay: 'DAILY' } : {}), ordinaryDeliveryTrigger: state.deliveryPolicy?.pendingTrigger || state.deliveryPolicy?.trigger, ordinaryDeliveryLimit: state.deliveryPolicy?.limit ?? (existsSync(join(home, 'mind/VERSION')) ? 1 : 2) }, agent, platform })
+    const spec = jobSpec(job, { bot, home, nodePath: node, settings: effectiveJobSettings(job, settings, { state, enrolled: existsSync(join(home, 'mind/VERSION')) }), agent, platform })
     const requestedSchedule = spec.rrule
     const observedSkill = job === 'skill-review' && findJob(automations, botId, spec.name)[0]
     const explicitDaily = settings.skillReviewDaily === true || (settings.skillReviewDay === 'DAILY' && applied[job]?.requestedSchedule?.startsWith('FREQ=WEEKLY'))

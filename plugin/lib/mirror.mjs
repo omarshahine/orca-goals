@@ -2,15 +2,23 @@
 import { readdirSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { ensureDirIn, readText, removeInHome, toYaml, writeInHome } from './files.mjs'
+import { launchOf } from './jobs.mjs'
 
 const HEADER = '# Read-only mirror written by orca-goals from `orca automations list`.\n# Do not edit. Change the automation in Orca; this file is rewritten.\n'
 
 function schedule(a) {
-  if (a.once) return { once_by: a.once.by ? new Date(a.once.by).toISOString() : null }
+  if (a.once) {
+    const hasEvents = Array.isArray(a.on) ? a.on.length > 0 : Boolean(a.on)
+    return {
+      once_by: a.once.by ? new Date(a.once.by).toISOString() : null,
+      once_event: hasEvents,
+    }
+  }
   return { rrule: a.rrule ?? null }
 }
 
 export function mirrorDoc(a) {
+  const launch = launchOf(a)
   return (
     HEADER +
     toYaml({
@@ -23,8 +31,10 @@ export function mirrorDoc(a) {
       results_to: a.bot?.resultsTo ?? null,
       precheck: a.precheck ?? null,
       item: a.item ?? a.bot?.item ?? null,
-      model: a.model ?? null,
-      effort: a.effort ?? null,
+      agent: a.bot?.agentSetup?.agent ?? null,
+      model: launch.model,
+      effort: launch.effort,
+      launch_listed: launch.listed,
       next_run: a.nextRunAt ? new Date(a.nextRunAt).toISOString() : null,
     })
   )

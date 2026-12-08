@@ -232,3 +232,58 @@ test('Run now shows the history warning returned by the worker', async () => {
   await panel.press({ role: 'button', text: 'Run Skill review now' })
   assert.ok(panel.find({ text: /In-flight runs could not be checked/ }))
 })
+
+test('shows count-first daily scheduled models with collapsible breakdown, enrollment preview, pause, unknown launch and degraded error', async () => {
+  panel = await mount(panelModule, { host: mockHost({ requests: { 'mind.overview': () => pendingBot } }) })
+  assert.ok(panel.find({ type: 'Callout', label: "Today's scheduled models" }))
+  assert.ok(panel.find({ text: /claude-opus-5-5 \(high\): up to 4 runs on today's cadence \(3 judgment, 1 goal check-in\)/ }))
+  assert.ok(panel.find({ text: /claude-sonnet-5-5 \(medium\): 2 hourly reading jobs \(skip without new text\); 1 delivery check \(skips when nothing due\)/ }))
+  assert.ok(panel.find({ text: /1 not scheduled today\./ }))
+  assert.ok(panel.find({ text: /Typical-day cadence summary from cron\.d mirrors/ }))
+  assert.ok(panel.find({ type: 'Collapsible', label: 'Scheduled model breakdown' }))
+  await panel.toggle({ type: 'Collapsible', label: 'Scheduled model breakdown' })
+  assert.ok(panel.find({ text: /Not scheduled today: skill-review \(SU\)/ }))
+  assert.deepEqual(panel.errors, [])
+  panel.unmount()
+
+  panel = await mount(panelModule, { host: mockHost({ requests: { 'mind.overview': () => emptyBot } }) })
+  assert.ok(panel.find({ type: 'Callout', label: 'Typical day before enrollment' }))
+  assert.ok(panel.find({ text: /Plus 1 cadence opportunity per scheduled goal check-in \(claude-opus-5-5 \(high\)\)/ }))
+  assert.ok(panel.find({ text: /1 with cadence not known\./ }))
+  assert.ok(panel.find({ text: /Typical-day preview from plugin settings/ }))
+  assert.deepEqual(panel.errors, [])
+  panel.unmount()
+
+  panel = await mount(panelModule, { host: mockHost({ requests: { 'mind.overview': () => pausedBot } }) })
+  assert.ok(panel.find({ text: /Paused: 0 scheduled runs today\./ }))
+  assert.deepEqual(panel.errors, [])
+  panel.unmount()
+
+  const unknownAndOther = structuredClone(pendingBot)
+  unknownAndOther.bots[0].dailySchedule = {
+    preview: false,
+    paused: false,
+    groups: [
+      { agent: 'codex', model: null, effort: 'low', launchSource: 'explicit', dailyRuns: 1, judgmentJobs: ['study'], checkinJobs: [], readingJobs: [], deliveryRuns: 0, hourlyJobs: [], hourlyReadingJobs: [], hourlyOtherJobs: [] },
+      { agent: null, model: null, effort: null, launchSource: 'unknown', dailyRuns: 0, judgmentJobs: [], checkinJobs: [], readingJobs: [], deliveryRuns: 0, hourlyJobs: ['inbox-delivery'], hourlyReadingJobs: [], hourlyOtherJobs: ['inbox-delivery'] },
+    ],
+    notToday: [],
+    customSchedule: [],
+    disabledCount: 0,
+    checkinDefault: null,
+    error: null,
+  }
+  panel = await mount(panelModule, { host: mockHost({ requests: { 'mind.overview': () => unknownAndOther } }) })
+  assert.ok(panel.find({ text: /codex default \(low\): up to 1 run on today's cadence \(1 judgment\)/ }))
+  assert.ok(panel.find({ text: /Model not known \(no override in mirror\): 1 hourly job/ }))
+  assert.ok(!panel.find({ text: /Model not known \(no override in mirror\):.*skip without new text/ }))
+  assert.deepEqual(panel.errors, [])
+  panel.unmount()
+
+  const degraded = structuredClone(emptyBot)
+  degraded.bots[0].dailySchedule = { preview: true, paused: false, groups: [], notToday: [], customSchedule: [], disabledCount: 0, checkinDefault: null, error: 'bad agent model "broken"' }
+  panel = await mount(panelModule, { host: mockHost({ requests: { 'mind.overview': () => degraded } }) })
+  assert.ok(panel.find({ text: /Could not compute scheduled models: bad agent model "broken"/ }))
+  assert.ok(panel.find({ type: 'Callout', label: 'Not enrolled' }))
+  assert.deepEqual(panel.errors, [])
+})

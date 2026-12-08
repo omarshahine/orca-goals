@@ -26,7 +26,7 @@ import {
   Text,
   type PanelContext
 } from 'orca'
-import type { TaskDetail, FeedCard, BotView, Goal, Job, LastRunRef, Overview } from './protocol'
+import type { TaskDetail, FeedCard, BotView, DailyModelGroup, Goal, Job, LastRunRef, LaunchSource, Overview } from './protocol'
 
 const view = atom<Overview | null>(null)
 const failure = atom<string | null>(null)
@@ -191,6 +191,120 @@ function lastRunText(job: Job, run?: LastRunRef | null): string {
   return job.ours ? 'none yet' : ''
 }
 
+function formatLaunch({
+  agent = null,
+  model = null,
+  effort = null,
+  launchSource = 'unknown',
+}: {
+  agent?: string | null
+  model?: string | null
+  effort?: string | null
+  launchSource?: LaunchSource
+}): string {
+  if (model) return effort ? `${model} (${effort})` : model
+  if (agent) return effort ? `${agent} default (${effort})` : `${agent} default`
+  if (effort) return `Model not known (${effort})`
+  if (launchSource === 'bot-default') return 'Bot default model'
+  return 'Model not known (no override in mirror)'
+}
+
+function formatGroupCounts(g: DailyModelGroup): string {
+  const parts: string[] = []
+  const reading = g.readingJobs ?? []
+  const hourlyReading = g.hourlyReadingJobs ?? []
+  const hourlyOther = g.hourlyOtherJobs ?? (g.hourlyReadingJobs ? [] : g.hourlyJobs)
+  if (g.dailyRuns > 0) {
+    const pieces: string[] = []
+    if (g.judgmentJobs.length) pieces.push(`${g.judgmentJobs.length} judgment`)
+    if (g.checkinJobs.length) pieces.push(`${g.checkinJobs.length} goal ${g.checkinJobs.length === 1 ? 'check-in' : 'check-ins'}`)
+    if (reading.length) pieces.push(`${reading.length} reading (skips without new text)`)
+    parts.push(`up to ${g.dailyRuns} ${g.dailyRuns === 1 ? 'run' : 'runs'} on today's cadence (${pieces.join(', ')})`)
+  }
+  if (hourlyReading.length) parts.push(`${hourlyReading.length} hourly reading ${hourlyReading.length === 1 ? 'job' : 'jobs'} (skip without new text)`)
+  if (hourlyOther.length) parts.push(`${hourlyOther.length} ${hourlyReading.length ? 'other ' : ''}hourly ${hourlyOther.length === 1 ? 'job' : 'jobs'}`)
+  if (g.deliveryRuns > 0) parts.push(`${g.deliveryRuns} delivery ${g.deliveryRuns === 1 ? 'check' : 'checks'} (skips when nothing due)`)
+  return `${formatLaunch(g)}: ${parts.join('; ')}`
+}
+
+function formatGroupDetail(g: DailyModelGroup): string {
+  const names: string[] = []
+  const reading = g.readingJobs ?? []
+  if (g.judgmentJobs.length) names.push(`judgment: ${g.judgmentJobs.join(', ')}`)
+  if (g.checkinJobs.length) names.push(`check-ins: ${g.checkinJobs.join(', ')}`)
+  if (reading.length) names.push(`reading: ${reading.join(', ')}`)
+  if (g.hourlyJobs.length) names.push(`hourly jobs: ${g.hourlyJobs.join(', ')}`)
+  if (g.deliveryRuns > 0) names.push(`inbox-delivery (${g.deliveryRuns}/day)`)
+  return `${formatLaunch(g)} — ${names.join('; ')}`
+}
+
+function DailyRuns({ b }: { b: BotView }) {
+  const d = b.dailySchedule
+  if (!d) return null
+  const title = d.preview ? 'Typical day before enrollment' : "Today's scheduled models"
+  if (d.error) {
+    return (
+      <Callout tone="warning" title={title}>
+        {`Could not compute scheduled models: ${d.error}`}
+      </Callout>
+    )
+  }
+  if (d.paused) {
+    return (
+      <Callout tone="neutral" title={title}>
+        Paused: 0 scheduled runs today.
+      </Callout>
+    )
+  }
+  const custom = d.customSchedule ?? []
+  if (!d.groups.length && !d.notToday.length && !custom.length) return null
+  const extraCounts = [
+    d.notToday.length ? `${d.notToday.length} not scheduled today` : null,
+    custom.length ? `${custom.length} with cadence not known` : null,
+  ].filter(Boolean).join('; ')
+  return (
+    <Callout tone="neutral" title={title}>
+      <Stack gap="xs">
+        {d.groups.map((g) => (
+          <Text key={`${g.launchSource ?? 'unknown'}:${g.agent ?? ''}:${g.model ?? 'default'}:${g.effort ?? ''}`} size="sm">
+            {formatGroupCounts(g)}
+          </Text>
+        ))}
+        {d.preview && d.checkinDefault ? (
+          <Text muted size="sm">
+            {`Plus 1 cadence opportunity per scheduled goal check-in (${formatLaunch(d.checkinDefault)}).`}
+          </Text>
+        ) : null}
+        {extraCounts ? <Text muted size="sm">{`${extraCounts}.`}</Text> : null}
+        <Collapsible title="Scheduled model breakdown" defaultOpen={false}>
+          <Stack gap="xs">
+            {d.groups.map((g) => (
+              <Text key={`detail:${g.launchSource ?? 'unknown'}:${g.agent ?? ''}:${g.model ?? 'default'}:${g.effort ?? ''}`} size="xs">
+                {formatGroupDetail(g)}
+              </Text>
+            ))}
+            {d.notToday.length ? (
+              <Text muted size="xs">
+                {`Not scheduled today: ${d.notToday.map((x) => `${x.key}${x.schedule ? ` (${x.schedule})` : ''}`).join(', ')}.`}
+              </Text>
+            ) : null}
+            {custom.length ? (
+              <Text muted size="xs">
+                {`Cadence not known: ${custom.map((x) => `${x.key} (${x.schedule}; ${formatLaunch(x)})`).join(', ')}.`}
+              </Text>
+            ) : null}
+          </Stack>
+        </Collapsible>
+        <Text muted size="xs">
+          {d.preview
+            ? 'Typical-day preview from plugin settings (not remaining runs after now). Local prechecks skip quiet jobs without starting a model.'
+            : 'Typical-day cadence summary from cron.d mirrors (not remaining runs after now). Local prechecks skip quiet jobs without starting a model.'}
+        </Text>
+      </Stack>
+    </Callout>
+  )
+}
+
 async function showTask(bot: string, id: string): Promise<void> {
   try { set(taskViews, { ...read(taskViews), [`${bot}:${id}`]: await plugin.request('mind.task.details', { bot, id }) }) }
   catch (err) { set(notice, `Task details failed: ${message(err)}`) }
@@ -200,7 +314,7 @@ function TaskDetails({ b }: { b: BotView }) {
     const detail = read(taskViews)[`${b.bot}:${j.id}`]
     return <Collapsible key={j.id} title={`Task details: ${j.name}`} defaultOpen={false} onChange={open => { if (open) void showTask(b.bot, j.id) }}>
       <Stack>
-        <Text>{`Schedule: ${j.schedule || 'unavailable'}; next run: ${j.nextRun || 'unavailable'}`}</Text>
+        <Text>{`Schedule: ${j.schedule || 'not known'}; model: ${formatLaunch(j)}; next run: ${j.nextRun || 'unavailable'}`}</Text>
         {detail ? <Stack>
           <Text>{detail.scope}</Text>
           <Text>{`Local health: ${detail.health?.status || 'no local evidence'}${detail.health?.reason ? `: ${detail.health.reason}` : ''}`}</Text>
@@ -294,6 +408,7 @@ function BotSection({ b, open }: { b: BotView; open: boolean }) {
           </Button>
         </Row>
         {b.ideasUpkeepWarning ? <Callout tone="warning" title="Ideas need attention">{b.ideasUpkeepWarning}</Callout> : null}
+        <DailyRuns b={b} />
         {b.ordinaryDelivery ? <Text muted size="sm">{`Ordinary sends: ${b.ordinaryDelivery.sent}/${b.ordinaryDelivery.limit} today; waking window ${b.ordinaryDelivery.start}-${b.ordinaryDelivery.end} (${b.ordinaryDelivery.timezone}). Per bot on this host.`}</Text> : null}
         <Feed b={b} />
         <Awaiting b={b} />

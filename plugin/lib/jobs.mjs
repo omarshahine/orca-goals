@@ -123,6 +123,15 @@ const TRIGGERS = {
   'inbox-delivery': s => s.ordinaryDeliveryTrigger || (s.ordinaryDeliveryLimit === 2 ? 'FREQ=DAILY;BYHOUR=8,16;BYMINUTE=5' : rrule('08:05')),
 }
 
+export function effectiveJobSettings(job, settings = {}, { state = {}, enrolled = false } = {}) {
+  return {
+    ...settings,
+    ...(job === 'skill-review' && settings.skillReviewDaily === true ? { skillReviewDay: 'DAILY' } : {}),
+    ordinaryDeliveryTrigger: state.deliveryPolicy?.pendingTrigger || state.deliveryPolicy?.trigger,
+    ordinaryDeliveryLimit: state.deliveryPolicy?.limit ?? (enrolled ? 1 : 2),
+  }
+}
+
 // agent is the bot's agent (claude, codex, copilot...). launch, when given,
 // is the {model, effort} to use as is (a check-in the bot creates reuses what
 // reconcile applied); otherwise it comes from the settings for that agent.
