@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, renameSync, symlinkSync, readFileSync } from 'node:fs'
+import { mkdirSync, writeFileSync, renameSync, symlinkSync, readFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { join } from 'node:path'
-import { tmpdir } from 'node:os'
 import { test } from 'node:test'
 import { scanText, collectPrText, collectPushText, loadDenylist, main } from '../check-personal-data.mjs'
+import { testTempDir } from '../../plugin/test/temp.mjs'
 
 test('reserved examples and ordinary references pass', () => {
   assert.deepEqual(scanText('alex@example.com alex@example.org alex@example.net 123+alex@users.noreply.github.com @AGENTS.md 10.0.0.1'), [])
@@ -109,7 +109,7 @@ test('an unavailable default-branch old tip scans reachable replacement history'
 })
 
 test('main resolves the repository root and handles deleted and non-regular tracked paths',()=>{
- const root=mkdtempSync(join(tmpdir(),'public-guard-')), logs=[]
+ const root=testTempDir('public-guard-'), logs=[]
  execFileSync('git',['init','-q'],{cwd:root})
  mkdirSync(join(root,'nested'));writeFileSync(join(root,'ordinary.txt'),'safe text')
  execFileSync('git',['add','ordinary.txt'],{cwd:root})
@@ -127,7 +127,7 @@ test('main resolves the repository root and handles deleted and non-regular trac
 })
 
 test('main scans author and committer identities in Actions commit ranges',()=>{
- const root=mkdtempSync(join(tmpdir(),'public-guard-')),logs=[],denied='Synthetic Forbidden'
+ const root=testTempDir('public-guard-'),logs=[],denied='Synthetic Forbidden'
  const git=args=>execFileSync('git',args,{cwd:root,encoding:'utf8',stdio:['ignore','pipe','pipe']})
  git(['init','-q','-b','main']);writeFileSync(join(root,'safe.txt'),'safe');git(['add','safe.txt'])
  git(['-c',`user.name=${denied}`,'-c','user.email=author@example.com','commit','-qm','Synthetic commit'])
@@ -156,7 +156,7 @@ test('hosted web-merge and agent noreply identities pass while personal mailboxe
  for(const email of [address('person','github.com'),address('person','private.test'),address('noreply','unknown.test'),address('noreply','github.com.invalid.test')])assert.equal(scanText(email)[0].rule,'email')
 })
 test('main accepts a hosted merge committer and agent trailers but rejects a personal author',()=>{
- const root=mkdtempSync(join(tmpdir(),'hosted-identity-')),logs=[]
+ const root=testTempDir('hosted-identity-'),logs=[]
  const address=(local,domain)=>[local,domain].join('@')
  const git=(args,env={})=>execFileSync('git',args,{cwd:root,encoding:'utf8',stdio:['ignore','pipe','pipe'],env:{...process.env,...env}})
  git(['init','-q','-b','main']);writeFileSync(join(root,'safe.txt'),'safe');git(['add','safe.txt'])

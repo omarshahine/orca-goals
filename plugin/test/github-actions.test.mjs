@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { githubActions } from '../lib/github-actions.mjs'
+import { testTempDir } from './temp.mjs'
 
 test('refused redirects are definitive and never reach a redirected target', async () => {
   const previous = globalThis.fetch; const calls = []
@@ -45,10 +46,9 @@ test('transport preserves unicode across chunks and masks provider error bodies'
 
 
 test('stored credentials are selected for the approved account without changing global auth', { skip: process.platform === 'win32' }, async () => {
-  const { mkdtempSync, writeFileSync } = await import('node:fs')
-  const { tmpdir } = await import('node:os')
+  const { writeFileSync } = await import('node:fs')
   const { join, delimiter } = await import('node:path')
-  const root = mkdtempSync(join(tmpdir(), 'github-action-auth-'))
+  const root = testTempDir('github-action-auth-')
   writeFileSync(join(root, 'gh'), '#!/usr/bin/env node\nif (JSON.stringify(process.argv.slice(2)) !== JSON.stringify(["auth","token","--hostname","github.com","--user","fixture-owner"])) process.exit(2); process.stdout.write("synthetic-stored-token");\n', { mode: 0o755 })
   const previous = globalThis.fetch
   globalThis.fetch = async (_url, options) => {
@@ -80,10 +80,9 @@ test('pagination accepts GitHub repository-id aliases only for the original repo
 
 
 test('a wrong-login environment token cannot shadow the approved mixed-case stored login', { skip: process.platform === 'win32' }, async () => {
-  const { mkdtempSync, writeFileSync } = await import('node:fs')
-  const { tmpdir } = await import('node:os')
+  const { writeFileSync } = await import('node:fs')
   const { join, delimiter } = await import('node:path')
-  const root = mkdtempSync(join(tmpdir(), 'github-action-shadow-'))
+  const root = testTempDir('github-action-shadow-')
   writeFileSync(join(root, 'gh'), '#!/usr/bin/env node\nif (process.env.GH_TOKEN || process.env.GITHUB_TOKEN || JSON.stringify(process.argv.slice(2)) !== JSON.stringify(["auth","token","--hostname","github.com","--user","Fixture-Owner"])) process.exit(2); process.stdout.write("synthetic-approved-token");\n', { mode: 0o755 })
   const previous = globalThis.fetch
   globalThis.fetch = async (_url, options) => new Response(JSON.stringify({ login: options.headers.Authorization === 'Bearer synthetic-approved-token' ? 'fixture-owner' : 'other-login' }))
