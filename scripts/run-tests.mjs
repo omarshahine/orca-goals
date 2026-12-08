@@ -2,6 +2,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { constants, tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 
 const help = spawnSync(process.execPath, ['--help'], { encoding: 'utf8' })
 if (help.error) throw help.error
@@ -54,6 +55,23 @@ try {
     child.once('error', reject)
     child.once('close', (status, signal) => resolve({ status, signal }))
   })
+  if ((interrupted || result.signal) && process.platform !== 'win32' && child.pid && !interruptError) {
+    const deadline = performance.now() + 5000
+    while (true) {
+      try {
+        process.kill(-child.pid, 0)
+      } catch (error) {
+        if (error.code === 'ESRCH') break
+        interruptError = error
+        break
+      }
+      if (performance.now() >= deadline) {
+        interruptError = new Error('Test process group still exists after 5 seconds; temporary root retained.')
+        break
+      }
+      await delay(50)
+    }
+  }
   if (interruptError) throw interruptError
   const leaks = readdirSync(root).filter(name => name.startsWith('orca-goals-'))
   if (leaks.length) console.error(`Temp directory guard failed: ${leaks.length} orca-goals-* entries left after tests.`)

@@ -4,6 +4,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync
 import { basename, join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { setTimeout as delay } from 'node:timers/promises'
 import { testTempDir } from '../../plugin/test/temp.mjs'
 
 const runner = fileURLToPath(new URL('../run-tests.mjs', import.meta.url))
@@ -67,6 +68,38 @@ for (const [signal, status] of [['SIGINT', 130], ['SIGTERM', 143]]) {
     assert.ok(ready, output)
     assert.deepEqual(result, { code: status, signal: null }, output)
     assertPreserved(existing, sibling)
+  })
+}
+
+for (const mode of ['delayed-exit', 'retained-exit']) {
+  test(`POSIX interruption ${mode === 'delayed-exit' ? 'waits for descendants before cleanup' : 'retains fixtures when descendants outlive the deadline'}`, { skip: process.platform === 'win32' ? 'requires POSIX process groups' : false, timeout: 30000 }, async t => {
+    const { existing, sibling, env } = setup(mode)
+    const record = join(sibling, 'descendant.json')
+    env.TEST_DESCENDANT_RECORD = record
+    t.after(() => {
+      if (existsSync(record + '.pid') && !existsSync(record)) {
+        try { process.kill(Number(readFileSync(record + '.pid', 'utf8')), 'SIGKILL') }
+        catch (error) { if (error.code !== 'ESRCH') throw error }
+      }
+    })
+    const { result, output, ready } = await interruptRun(t, env, 'SIGTERM')
+    const wrapperFinished = Date.now()
+    assert.ok(ready, output)
+    if (mode === 'delayed-exit') {
+      assert.deepEqual(result, { code: 143, signal: null }, output)
+      const descendant = JSON.parse(readFileSync(record, 'utf8'))
+      assert.equal(descendant.fixtureAvailable, true, 'fixtures remain available during descendant shutdown')
+      assert.ok(descendant.finished <= wrapperFinished, 'descendant finishes before wrapper cleanup')
+      assertPreserved(existing, sibling)
+    } else {
+      assert.equal(result.code, 1, output)
+      assert.match(output, /process group still exists after 5 seconds; temporary root retained/)
+      assert.equal(readdirSync(existing).filter(name => name.startsWith('orca-goals-suite-')).length, 1)
+      const deadline = performance.now() + 15000
+      while (!existsSync(record) && performance.now() < deadline) await delay(50)
+      assert.equal(JSON.parse(readFileSync(record, 'utf8')).fixtureAvailable, true)
+      assert.equal(readFileSync(join(sibling, 'sentinel.txt'), 'utf8'), 'Keep this older fixture.')
+    }
   })
 }
 
