@@ -746,8 +746,17 @@ test('trim-equivalent arrivals during a held snapshot share its review and gener
 })
 
 
+function acceptedControlFact(bot) {
+  const commandLength = fact => exactBotCommandLine(['bot', 'memory', 'forget', '--fact', fact, '--bot', bot], 'node.exe', 'powershell').length
+  const baseline = commandLength('')
+  const growth = commandLength('\u0001') - baseline
+  const count = Math.floor((32767 - 4096 - 512 - baseline) / growth)
+  assert.ok(count > 0, 'the resolver URL must leave room for a test fact')
+  return '\u0001'.repeat(count)
+}
+
 test('encoded fact validation accounts for configured executable and bot lengths', () => {
-  const fact = '\u0001'.repeat(3400), bot = 'fixture'
+  const bot = 'fixture', fact = acceptedControlFact(bot)
   assert.equal(forgetFactIssue(fact, bot, 'node.exe'), null)
   const longNode = 'C:\\synthetic\\' + 'x'.repeat(1000) + '\\node.exe'
   assert.match(forgetFactIssue(fact, bot, longNode), /encoded Windows/)
@@ -755,7 +764,7 @@ test('encoded fact validation accounts for configured executable and bot lengths
 })
 
 test('encoded command validation reserves exactly 4096 characters below the Windows limit', () => {
-  const fact = '\u0001'.repeat(3300), bot = 'fixture'
+  const bot = 'fixture', fact = acceptedControlFact(bot)
   const args = ['bot', 'memory', 'forget', '--fact', fact, '--bot', bot]
   const initial = exactBotCommandLine(args, 'node.exe', 'powershell')
   const node = 'node.exe' + 'x'.repeat(32767 - 4096 - 1 - initial.length)
@@ -766,7 +775,7 @@ test('encoded command validation reserves exactly 4096 characters below the Wind
 })
 
 test('accepted encoded facts retain headroom for a longer Windows resolver URL', () => {
-  const fact = '\u0001'.repeat(3400), bot = 'fixture'
+  const bot = 'fixture', fact = acceptedControlFact(bot)
   const command = exactBotCommandLine(['bot', 'memory', 'forget', '--fact', fact, '--bot', bot], 'node.exe', 'powershell')
   assert.equal(forgetFactIssue(fact, bot, 'node.exe'), null)
   const tokens = command.match(/'(?:[^']|'')*'|[^\s]+/g).map(token => token.startsWith("'") ? token.slice(1, -1).replace(/''/g, "'") : token)
@@ -774,7 +783,7 @@ test('accepted encoded facts retain headroom for a longer Windows resolver URL',
   const program = Buffer.from(payload, 'base64').toString('utf8')
   const resolver = JSON.stringify(new URL('../lib/orca.mjs', import.meta.url).href)
   assert.ok(program.includes(resolver))
-  const relocated = program.replace(resolver, JSON.stringify('file:///C:/Synthetic/Programs/' + 'long-install-directory/'.repeat(64) + 'plugin/lib/orca.mjs'))
+  const relocated = program.replace(resolver, JSON.stringify('file:///C:/Synthetic/Programs/' + 'x'.repeat(resolver.length + 1536) + '/plugin/lib/orca.mjs'))
   const relocatedPayload = Buffer.from(relocated, 'utf8').toString('base64')
   assert.ok(relocatedPayload.length > payload.length)
   assert.ok(command.length + relocatedPayload.length - payload.length < 32767)
