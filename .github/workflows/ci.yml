@@ -20,4 +20,4 @@ jobs:
           PERSONAL_DATA_DENYLIST: ${{ secrets.PERSONAL_DATA_DENYLIST }}
         run: node scripts/check-personal-data.mjs
       - name: Test and check temp directory cleanup
-        run: node scripts/test.mjs
+        run: node scripts/run-tests.mjs
