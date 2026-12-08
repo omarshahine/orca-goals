@@ -1,8 +1,7 @@
 // Regression tests for the round 1 Codex review of PR #1.
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, symlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
@@ -11,7 +10,7 @@ import { appendInHome, writeInHome } from '../lib/files.mjs'
 import { GuardError, resolveWritable } from '../lib/guard.mjs'
 import { log } from '../lib/precheck.mjs'
 import { readState } from '../lib/state.mjs'
-import { fakeOrca, fakeWorld, SYMLINK_SKIP } from './helpers.mjs'
+import { fakeOrca, fakeWorld, SYMLINK_SKIP, testTempDir } from './helpers.mjs'
 
 const pluginRoot = fileURLToPath(new URL('..', import.meta.url))
 const memory = (home) => readFileSync(join(home, 'MEMORY.md'), 'utf8')
@@ -34,7 +33,7 @@ test('P1-1: a log file symlinked to MEMORY.md is refused and MEMORY.md is unchan
 
 test('P1-1: a symlinked logs folder is refused and nothing is written outside', { skip: SYMLINK_SKIP }, () => {
   const { home } = fakeWorld()
-  const outside = mkdtempSync(join(tmpdir(), 'orca-goals-outside-'))
+  const outside = testTempDir('orca-goals-outside-')
   mkdirSync(join(home, 'mind'), { recursive: true })
   symlinkSync(outside, join(home, 'mind/logs'))
   assert.equal(log(home, 'marker'), false)
@@ -83,7 +82,7 @@ test('P1-2: a runtime file hard-linked to MEMORY.md is refused and MEMORY.md is 
 
 test('P1-2: a dangling runtime symlink pointing outside is refused and creates nothing', { skip: SYMLINK_SKIP }, async () => {
   const { home, bot } = fakeWorld()
-  const outside = join(mkdtempSync(join(tmpdir(), 'orca-goals-outside-')), 'created.mjs')
+  const outside = join(testTempDir('orca-goals-outside-'), 'created.mjs')
   mkdirSync(join(home, 'mind/bin'), { recursive: true })
   symlinkSync(outside, join(home, 'mind/bin/mcp.mjs'))
   await assert.rejects(enroll(bot, fakeOrca()), /symlink/)

@@ -2,13 +2,12 @@
 import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
 import { spawn } from 'node:child_process'
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, symlinkSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, lstatSync, mkdirSync, readdirSync, renameSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { atomicWriteAbs, recheckParent, writeInHome } from '../lib/files.mjs'
 import { readState, readVersioned, updateState } from '../lib/state.mjs'
-import { fakeWorld, SYMLINK_SKIP } from './helpers.mjs'
+import { fakeWorld, SYMLINK_SKIP, testTempDir } from './helpers.mjs'
 
 function runChildren(n, env) {
   const start = String(Date.now() + 600)
@@ -103,7 +102,7 @@ test('R3: four processes, ten updates each: all forty kept', async () => {
 test('P3: a parent folder swapped for a symlink before the rename aborts the write', { skip: SYMLINK_SKIP }, () => {
   const { home } = fakeWorld()
   writeInHome(home, 'goals/a/notes.md', 'v1\n')
-  const outside = mkdtempSync(join(tmpdir(), 'orca-goals-outside-'))
+  const outside = testTempDir('orca-goals-outside-')
   // Capture the identity of goals/a as writeInHome does, then swap it.
   const st = lstatSync(join(home, 'goals/a'))
   const identity = `${st.dev}:${st.ino}`

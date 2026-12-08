@@ -1,14 +1,13 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { appendFileSync, cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { appendFileSync, cpSync, existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import { apply, outsideCommands, plan, runNow, runtimeStamp, setPaused, SOUL_LINE } from '../lib/enroll.mjs'
 import { userCorePath } from '../lib/paths.mjs'
 import { readState } from '../lib/state.mjs'
-import { fakeOrca, fakeWorld } from './helpers.mjs'
+import { fakeOrca, fakeWorld, testTempDir } from './helpers.mjs'
 
 const pluginRoot = fileURLToPath(new URL('..', import.meta.url))
 const R2 = ['AGENTS.md', 'CLAUDE.md', 'bot.json', 'SOUL.md', 'MEMORY.md', 'skills/example/SKILL.md']
@@ -96,7 +95,7 @@ test('existing USER.md, USER-CORE.md and an applied SOUL line are kept', async (
 })
 
 function pluginCopy() {
-  const root = mkdtempSync(join(tmpdir(), 'orca-goals-plugin-'))
+  const root = testTempDir('orca-goals-plugin-')
   for (const f of ['orca-plugin.json', 'bin', 'lib', 'templates']) cpSync(join(pluginRoot, f), join(root, f), { recursive: true })
   return root
 }

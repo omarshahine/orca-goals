@@ -338,11 +338,11 @@ test('parseSince takes days, hours or an ISO date', () => {
 // nothing.
 test('bin/precheck.mjs: budgeted run, --backfill with progress, then a fast precheck', { timeout: 120000, skip: process.platform === 'win32' ? 'POSIX fake orca' : false }, async () => {
   const { spawn } = await import('node:child_process')
-  const { chmodSync, mkdtempSync } = await import('node:fs')
-  const { tmpdir } = await import('node:os')
+  const { chmodSync } = await import('node:fs')
+  const { testTempDir } = await import('./temp.mjs')
   const { fileURLToPath } = await import('node:url')
   const w = copilotWorld()
-  const dir = mkdtempSync(path.join(tmpdir(), 'orca-goals-fake-orca-'))
+  const dir = testTempDir('orca-goals-fake-orca-')
   const readsLog = path.join(dir, 'reads.log')
   const now = Date.now()
   const chats = Array.from({ length: 60 }, (_, i) => ({ id: id(i + 1), title: `Chat ${i + 1}`, lastActivityAt: now - HOUR - (59 - i) * 60000, lastAsked: 'hi' }))
