@@ -679,3 +679,64 @@ for (const status of ['failed', 'blocked']) test(`oversized ${status} Dream repo
   assert.deepEqual(readState(w.home, w.env), before)
   assert.deepEqual([...session.readChunks], readChunks)
 })
+
+test('encoded Windows command length rejects C0 control-character facts under 4000 raw UTF-8 bytes in Dream and queue ingestion', () => {
+  const w = world(), tools = w.tools()
+  const controlFact = '\x01'.repeat(4000)
+  assert.equal(Buffer.byteLength(controlFact, 'utf8'), 4000)
+  assert.ok(exactBotCommandLine(['bot', 'memory', 'forget', '--fact', controlFact, '--bot', w.bot], process.execPath, 'powershell').length >= 32767)
+  assert.throws(() => tools.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Review.', forget: [controlFact] }), /32767-character/)
+  const queued = tools.run_report({ job: 'study', status: 'ok', no_change: true, summary: 'Review.', forget: [controlFact, 'Valid synthetic fact.'] })
+  assert.deepEqual(queued.forget_suggestions, ['Valid synthetic fact.'])
+  assert.deepEqual(queued.forget_dropped, [{ fact: controlFact, index: 1, reason: 'encoded Windows command reaches the 32767-character limit' }])
+  assert.deepEqual(readState(w.home, w.env).forgetSuggestions, ['Valid synthetic fact.'])
+})
+
+test('repeated Dream run_report on an already-reported batch stays idempotent even with an oversized fact', () => {
+  const w = world(), session = {}
+  const tools = Object.fromEntries(allTools({ ...w, session }).map(t => [t.name, t.handler]))
+  archiveSources(w.home, [{ id: 'repeat-batch', title: 'Synthetic Dream input', lastActivityAt: 1234, messages: [{ role: 'user', at: 1234, text: 'Synthetic input to consume.' }] }], w.env)
+  const batch = prepareCoverage(w.home, 'dream', { sinceMs: 0, env: w.env })
+  for (const chunk of batch.chunks) {
+    tools.digest_read({ job: 'dream', batch: batch.id, chunk: chunk.id })
+    tools.digest_consume({ job: 'dream', batch: batch.id, chunk: chunk.id })
+  }
+  const first = tools.run_report({ job: 'dream', status: 'ok', no_change: true, coverage_batch: batch.id, summary: 'First commit.' })
+  const repeat = tools.run_report({ job: 'dream', status: 'ok', no_change: true, coverage_batch: batch.id, summary: 'Duplicate commit.', forget: ['x'.repeat(4001)] })
+  assert.equal(repeat.already_reported, true)
+  assert.equal(repeat.report, first.report)
+  assert.deepEqual(repeat.forget, [])
+})
+
+test('run_context flags legacy oversized queued facts separately and a successful Dream report clears them', async () => {
+  const w = world(), dream = w.tools()
+  const legacyOversized = '茶'.repeat(1334)
+  assert.ok(legacyOversized.length <= 4000 && Buffer.byteLength(legacyOversized, 'utf8') > 4000)
+  const valid = 'Valid synthetic fact.'
+  updateState(w.home, s => ({
+    ...s,
+    forgetSuggestions: [legacyOversized, valid],
+    forgetSuggestionTokens: { [legacyOversized]: 'tok-legacy', [valid]: 'tok-valid' },
+  }), w.env)
+  const context = await dream.run_context({ job: 'dream' })
+  assert.deepEqual(context.forget_suggestions, [valid])
+  assert.deepEqual(context.forget_oversized, [{ fact: legacyOversized, reason: 'fact exceeds 4000 UTF-8 bytes' }])
+  assert.match(context.forget_note, /forget_oversized/)
+  assert.match(context.forget_note, /omit them from run_report forget/)
+  const reviewed = dream.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Reviewed queue.', forget: [valid] })
+  assert.deepEqual(reviewed.forget_facts, [valid])
+  assert.deepEqual(readState(w.home, w.env).forgetSuggestions, [])
+})
+
+test('trimmed-equivalent arrival during a held Dream snapshot keeps its generation token and is acknowledged with that snapshot', async () => {
+  const w = world(), source = w.tools(), dream = w.tools()
+  source.run_report({ job: 'study', status: 'ok', no_change: true, summary: 'Queue fact.', forget: [' Synthetic stale fact. '] })
+  const token = readState(w.home, w.env).forgetSuggestionTokens[' Synthetic stale fact. ']
+  const context = await dream.run_context({ job: 'dream' })
+  assert.deepEqual(context.forget_suggestions, [' Synthetic stale fact. '])
+  source.run_report({ job: 'memory-upkeep', status: 'ok', no_change: true, summary: 'Queue trimmed equivalent.', forget: ['Synthetic stale fact.'] })
+  assert.deepEqual(readState(w.home, w.env).forgetSuggestions, [' Synthetic stale fact. '])
+  assert.equal(readState(w.home, w.env).forgetSuggestionTokens[' Synthetic stale fact. '], token)
+  dream.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Reviewed snapshot.' })
+  assert.deepEqual(readState(w.home, w.env).forgetSuggestions, [])
+})
