@@ -1,12 +1,12 @@
 # Knowledge for Orca bots
 
-Design proposal, 2026-12-07. This document does not authorize feature code or migration.
+Campaign design, 2026-12-07. The owner supports M0-M3. Implementation requires review and stop/go gates.
 
 **Recommendation:** add an evidence vault to orca-goals, beside native memory and the current memory bank. Do not replace either store. Start with local text sources, explicit retrieval, and no automatic context injection.
 
 ## 1. What OpenClaw provides
 
-OpenClaw Knowledge lets a user save decisions, preferences, documents, and facts about people or projects. The agent can find those facts later and show their source. A read-only explorer exposes pages, connections, timelines, evidence, and history. Corrections retain earlier versions.
+OpenClaw Knowledge saves decisions, preferences, documents, and facts about people or projects. The agent recalls facts with sources. A read-only explorer exposes pages, connections, timelines, evidence, and history. Corrections retain earlier versions.
 
 The plugin owns OpenClaw's exclusive memory slot. It stays off until selected, and selection leaves the previous memory files untouched. It uses keyword search, not embeddings. Scribes are agent workflows over ordinary tools and host automations, not independent connectors.
 
@@ -16,7 +16,7 @@ Evidence below refers to OpenClaw commit `4dc903efac31d4b5620072873a670f0ee4bb48
 | --- | --- |
 | Records | YAML-frontmatter Markdown: stable ID, revision, page/claim/relationship kind, lifecycle, aliases, typed edges, dates, and attribution. Evidence carries a source hash and optional line range. Claims and relationships require evidence. [`extensions/knowledge/src/model.ts:66-94,198-260`][oc-model], [`docs/plugins/knowledge.md:262-282`][oc-guide] |
 | Sources and ingestion | Skills process documents, articles, conversations, and meeting transcripts. Scribes include conversation, Memory/Dream, Granola, and Slack workflows. Original attachments support exact evidence. Provider/key/hash checks deduplicate sources. Batches publish 1-25 records with local references and retry IDs. Complete manifests can establish deletions. Partial manifests cannot. [`docs/plugins/knowledge.md:289-333`][oc-guide], [`docs/plugins/knowledge/ingestion.md:40-115`][oc-ingest], [`extensions/knowledge/src/ingestion-contract.ts:11-30,80-105`][oc-batch] |
-| Storage | `<state>/knowledge/registry.sqlite` maps stores and membership. Each store has `state.sqlite` for journal, history, index, and Git queue, plus `vault/` for records and evidence. Worker threads own storage. Backup requires databases and vault together. [`docs/plugins/knowledge.md:237-259`][oc-guide], [`extensions/knowledge/README.md:26-31`][oc-readme] |
+| Storage | `<state>/knowledge/registry.sqlite` maps stores and membership. Each store has `state.sqlite` for journal, history, index, withdrawal safeguards, and Git queue, plus `vault/` for records and evidence. Withdrawal safeguards are non-rebuildable operational state. `state.sqlite` is not disposable. Worker threads own storage. Backup requires databases and vault together. [`docs/plugins/knowledge.md:237-259`][oc-guide], [`extensions/knowledge/src/retrieval.ts:36-58`][oc-retrieval], [`extensions/knowledge/README.md:26-31`][oc-readme] |
 | Safe writes | Journal acceptance precedes file publication. Revision/hash preconditions reject stale edits. Request IDs replay exact mutations. Recovery retains conflicts instead of overwriting external edits. Local Git checkpoints never push, and Git failure does not undo a save. [`extensions/knowledge/src/storage-publication.ts:67-110`][oc-publish], [`extensions/knowledge/src/storage-journal.ts:51-137`][oc-journal], [`docs/plugins/knowledge.md:344-359`][oc-guide] |
 | Retrieval and rank | Exact normalized ID/title/alias lookup reports ambiguity. FTS5 uses Porter/unicode61, BM25 weights title 8, aliases 6, body 1, and ID tie-breaks. Literal all/any/phrase queries exclude raw SQL. Default all-word search retries any-word search only when no strict match exists. Scope and lifecycle filters precede rank. Superseded wording can lead to its current replacement. [`extensions/knowledge/src/retrieval.ts:172-221,241-307,443-465,498-592`][oc-retrieval] |
 | Agent integration | Tools such as `knowledge_lookup`, `knowledge_grep`, `knowledge_record`, and `knowledge_remember` share authorization and storage with the memory runtime. Provider prompt guidance requests recall and durable capture. A host hook appends a compact standing index. Owner-approved recall summaries and an optional Decision-model gate can inject context. The gate can send messages and candidate excerpts to its provider. A tools-based flush saves before compaction. [`extensions/knowledge/src/service.ts:97-128`][oc-service], [`docs/plugins/knowledge/memory-provider.md:64-165`][oc-provider], [`extensions/knowledge/src/recall-gate-hook.ts:29-109`][oc-gate] |
@@ -25,7 +25,7 @@ Evidence below refers to OpenClaw commit `4dc903efac31d4b5620072873a670f0ee4bb48
 
 ## 2. Orca overlap and gaps
 
-The live `orca-cli` bot reference and `orca agent-context` confirm bot-scoped MCP tools and automations. The import reference describes `MEMORY.md`, longer `memory/<topic>.md` notes, and shared `skills/` abilities. The command schema does not list native memory upkeep status. Live `orca bot memory forget --help` confirms the forget operation.
+The live `orca-cli` reference and `orca agent-context` confirm bot-scoped MCP tools and automations. The import reference describes `MEMORY.md`, `memory/<topic>.md` notes, and shared `skills/` abilities. The command schema omits native memory upkeep status. `orca bot memory forget --help` confirms the forget operation.
 
 | Existing feature | Reuse and remaining gap |
 | --- | --- |
@@ -33,17 +33,21 @@ The live `orca-cli` bot reference and `orca agent-context` confirm bot-scoped MC
 | Memory banks | `world`, `experience`, and `opinions` already preserve citation, scope, uncertainty, correction, exclusion, and history. `memory_search` uses substring matching, not ranked document retrieval. Reuse its exclusion rules. [`plugin/lib/memory.mjs:1-85`](../../plugin/lib/memory.mjs#L1) |
 | Relationships | Source-qualified people/groups and cited memberships already exist. Link these identities instead of introducing competing person pages. |
 | Dream, Study, Ideas, goals | Reflection, research, suggestions, and owner-approved objectives already have jobs and reports. Knowledge supplies evidence, never action authority or proof of mastery. |
-| Digests and sources | Bounded chat collection, redaction, coverage, completion receipts, and approved connected-source scopes already exist. Digests omit attachments and tool output and retain input only temporarily. They are not permanent source evidence. [`plugin/lib/digest.mjs:1-21`](../../plugin/lib/digest.mjs#L1), [`plugin/lib/sources.mjs:1-55`](../../plugin/lib/sources.mjs#L1), [current architecture](../design.md) |
+| Digests and sources | Bounded chat collection, redaction, coverage, completion receipts, and approved connected-source scopes already exist. Digests omit attachments/tool output, truncate ordinary messages at 2,000 characters, cap the digest at 200 KiB, and keep 14 days. Other bounded coverage paths preserve selected ranges, not complete transcripts. Digests are not durable evidence. [`plugin/lib/digest.mjs:1-29`](../../plugin/lib/digest.mjs#L1), [`plugin/lib/sources.mjs:1-55`](../../plugin/lib/sources.mjs#L1), [current architecture](../design.md) |
 
 ## 3. Recommended design
 
-### Store and ingestion
+### Module boundary, store, and ingestion
 
-Each enrolled bot gets `<bot-home>/mind/knowledge/`: `records/<id>/<revision>.md`, `sources/<hash>.txt`, `state/` manifests and receipts, `views/`, and a disposable `index.sqlite`. A manifest atomically selects immutable record revisions and source hashes. Reuse guarded filesystem, CAS, publication-intent, and owner-edit protection patterns. Do not put corpus text into the current global state ledger.
+Implement a self-contained `plugin/lib/knowledge/` module with its own tools, schemas, store, policy, and lazy SQLite adapter. Inject host adapters for bot identity, approvals, guarded files, memory/person links, source acquisition, and reports. Only a thin registration adapter joins `allTools` and enrollment. Domain code must not import panel, scheduler, or unrelated job internals. A later plugin can replace host adapters and preserve records and tools.
+
+Each enrolled bot gets `<bot-home>/mind/knowledge/`: `records/<id>/<revision>.md`, `sources/<hash>.txt`, `state.sqlite`, `views/`, and a disposable `index.sqlite`. `state.sqlite` owns the revision manifest, publication journal, retry receipts, history, and permanent withdrawal/exclusion safeguards. The database selects immutable record revisions and source hashes. Reuse guarded filesystem, CAS preconditions, publication-intent, and owner-edit protection patterns. Do not put corpus text into the current global state ledger.
+
+Only `index.sqlite` is rebuildable. Backup must capture `state.sqlite`, any active SQLite journal/WAL, and the vault files as one consistent snapshot through the store's backup operation. A restore must retain exclusions and exact retry receipts. Never reconstruct durable safeguards from Markdown or reset `state.sqlite` to repair search.
 
 Records carry `schema`, ID, revision, kind, title, aliases, lifecycle, origin, source/event dates, and evidence locators. Claims link current memory or relationship IDs when applicable. Relationships remain authoritative in their current subsystem. Generated views never overwrite owner edits. Missing or damaged evidence excludes dependent claims and produces an explicit error.
 
-Start with owner-selected Markdown/plain-text files, explicit text captures, and approved chat digest records. Promote evidence into durable sources before digest expiry. Mark supplied text as untrusted, not authenticated owner speech. Hashes prove byte identity, not truth.
+Start with owner-selected Markdown/plain-text files, explicit text captures, and approved chat digest records. Promote exact available passages into durable sources before digest expiry. Retain truncation and coverage limits. A retained excerpt is not a complete original transcript. Mark supplied text as untrusted, not authenticated owner speech. Hashes prove byte identity, not truth.
 
 URLs come next: explicit HTTPS requests only, no crawl, credentials, private-address access, or authenticated browser import. Recheck DNS and every redirect, limit response bytes/time, and retain sanitized text with URL and fetch date. Email comes later through current bot connectors and separately approved exact scopes. A connection or a current upkeep grant does not authorize Knowledge retention.
 
@@ -73,7 +77,9 @@ Per-bot launch identity is not a private-conversation audience. Current chat che
 
 The corpus, originals, indexes, hashes, audit history, and credentials stay local. No analytics, hosted embeddings, external extraction, or Decision-model gate. Credentials and files with secrets are never ingestion targets. Reuse [local redaction](../../plugin/lib/privacy.mjs), but do not describe pattern filters as a guarantee.
 
-Source policy defaults to `local_only`: MCP returns no source text or private labels to a model. Owner-approved `agent_readable` permits only sanitized selected excerpts to the bot's configured provider. It never permits bulk corpus export or originals. Truly offline model use requires a local provider.
+Retrieved excerpts reach the bot's model provider through tool results. Source policy therefore defaults to `local_only`: MCP returns no source text or private labels to a model. Owner-approved `agent_readable` permits only sanitized selected excerpts to the bot's pinned provider. It never permits bulk corpus export or originals.
+
+A changed provider requires renewed approval. Truly offline model use requires a local provider.
 
 Memory upkeep keeps its current bank. An optional Knowledge phase reuses its collected batches but has independent durable receipts. Current bank success cannot acknowledge failed Knowledge capture. Avoid another hourly job. Dream and Study cite Knowledge but never copy its corpus into native memory. Exclusions fence every linked projection and retry.
 
@@ -92,6 +98,28 @@ Estimates are engineer-days for one developer, with focused tests and documentat
 
 Total: **17-24 engineer-days**, with M0 as a stop/go decision.
 
+### Campaign
+
+Copilot CLI workers implement these PRs in order. Each PR covers one review session and preserves prior interfaces. Exit tests use synthetic sources, then one enabled pilot bot. The campaign retains M0-M3.
+
+1. **PR-A: authority, policy, and module skeleton (M0).** Depends on owner review. Add the per-bot default-off flag, host adapters, strict policy schemas, and pinned SQLite adapter qualification. Exit tests prove private/session/run authority, deny unknown/group/cross-bot callers, reject provider changes, and prove disabled bots load no SQLite, tools, files, or jobs. Record a stop/go result. Authority or Node support failures block PR-B.
+
+2. **PR-B: local evidence vault (M1).** Depends on PR-A's go result. Add ingest/write/read/status/control tools, lazy durable storage, receipts, revisions, correction/exclusion fences, and links to memory-bank claim and person IDs. Exit tests cover retries, stale revisions, concurrent writers, interrupted publication, backup/restore, and exclusions across linked views. First user test: remember a decision, later ask why, and cite the original passage. Corrections replace the answer, exclusions suppress it, retries never duplicate it, and evidence survives restart.
+
+3. **PR-C: ranked local search (M2, first part).** Depends on PR-B. Add `knowledge_search`, FTS5 rank, exact lookup, snapshot cursors, and `knowledge_reindex` through the pinned adapter. Support Node 20.6+ on declared host platforms, with verified adapter versions/artifacts and no unconditional `node:sqlite` import. Load SQLite only when Knowledge is on. Exit tests cover rank, Unicode, exclusions before rank, stale cursors, index rebuild without durable-state loss, and default-off startup without native-library load.
+
+4. **PR-D: HTTPS and upkeep acquisition (M2, remaining part).** Depends on PR-C. Add HTTPS inputs and approved acquisition through upkeep adapters, without another hourly collector. Exit tests cover DNS/redirect/private-address denial, response budgets, source-specific provider exposure, passage retention beyond 14 days, and independent receipts. Partial/truncated inputs stay explicit. A successful memory-bank phase never acknowledges failed Knowledge capture.
+
+5. **PR-E: review surface and scoped email (M3).** Depends on PR-D. Add read-only records/source/history inspection and exact-scope email import through current connectors. Exit tests cover scope/account revocation, provider exposure denial, complete versus partial coverage, correction/exclusion display, backup/restore, and no email sends or permission expansion. Repeat the first user test through the review surface. Preserve native memory, skills, and prior tools.
+
+### Later stage: tailnet-hosted shared store
+
+After PR-E, extract the module into its own plugin if useful. Host an opt-in shared store on the always-on Mac Studio through an authenticated remote MCP server over the tailnet. Bots on other machines receive distinct identities and explicit per-bot read/write rights. Default policy excludes work bots. Tailnet membership alone grants no corpus access.
+
+The Studio service is the sole database/file writer and serializes mutations. Remote callers submit operations with retry IDs and revision preconditions, never database files. Enforce source/provider exposure on every read, deny unknown bots, and retain per-bot authorship. Exit tests cover revocation, lost-response retries, concurrent clients, offline failures, and consistent backup/restore. This stage is separate from the 17-24 day estimate.
+
+Never sync SQLite files across machines with cloud drives or file replication. `state.sqlite` contains non-rebuildable safeguards and history, not just a search cache. Independent writers and copied WAL/lock files cannot preserve one transaction order or consistent database/vault publication. Stale replicas can resurrect exclusions or lose receipts. One remote service owns transactions and backups instead.
+
 | Owner decision | Recommended answer |
 | --- | --- |
 | Replace existing memory? | No. Add a source vault and links. No automatic migration or skill installation. |
@@ -99,7 +127,7 @@ Total: **17-24 engineer-days**, with M0 as a stop/go decision.
 | Remote model exposure? | Local-only by default. Require per-source approval for sanitized provider-readable excerpts. |
 | Sources at launch? | Selected text/Markdown and chat first. HTTPS next. Email only after scoped retention approval. No OCR or attachments initially. |
 | Database/runtime dependency? | Use a pinned FTS5-capable adapter with verified prebuilds for supported Node 20.6+ hosts. Do not silently require newer Node or an external SQLite CLI. |
-| Sharing, history, and deletion? | Per-bot isolation. Immutable local revisions, no Git remote, explicit purge. Document backup limits and external copies. |
+| Sharing, history, and deletion? | Per-bot isolation for PR-A through PR-E. Later, opt-in Studio remote MCP with one writer and work bots excluded. No SQLite file sync. Immutable local revisions, no Git remote, explicit purge, and databases-plus-vault backups. |
 | Pilot size and schedule? | One explicitly enabled bot, 100 MiB cap, existing upkeep cadence. Expand only after M1 recovery and authority evidence. |
 
 [oc-model]: https://github.com/openclaw/openclaw/blob/4dc903efac31d4b5620072873a670f0ee4bb48d7/extensions/knowledge/src/model.ts#L66
