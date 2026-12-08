@@ -44,7 +44,9 @@ const hostList = atom<Hosts | null>(null)
 const hostChoice = atom<string>(LOCAL)
 const remoteViews = atom<Record<string, RemoteHost>>({})
 const remoteFailures = atom<Record<string, string>>({})
-const remoteLoading = atom<string | null>(null)
+const remoteLoading = atom<Record<string, boolean>>({})
+// The newest read per host: an older answer that arrives late is dropped.
+const remoteSeq: Record<string, number> = {}
 
 function message(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
@@ -89,17 +91,21 @@ async function loadHosts(): Promise<void> {
 }
 
 async function loadRemote(environment: string): Promise<void> {
-  set(remoteLoading, environment)
+  const seq = (remoteSeq[environment] ?? 0) + 1
+  remoteSeq[environment] = seq
+  const latest = () => remoteSeq[environment] === seq
+  set(remoteLoading, { ...read(remoteLoading), [environment]: true })
   try {
     const r = await plugin.request('mind.remote', { environment }, { timeoutMs: 120000 })
+    if (!latest()) return
     set(remoteViews, { ...read(remoteViews), [environment]: r })
     const failures = { ...read(remoteFailures) }
     delete failures[environment]
     set(remoteFailures, failures)
   } catch (err) {
-    set(remoteFailures, { ...read(remoteFailures), [environment]: message(err) })
+    if (latest()) set(remoteFailures, { ...read(remoteFailures), [environment]: message(err) })
   } finally {
-    if (read(remoteLoading) === environment) set(remoteLoading, null)
+    if (latest()) set(remoteLoading, { ...read(remoteLoading), [environment]: false })
   }
 }
 
@@ -347,9 +353,11 @@ function BotSection({ b, open }: { b: BotView; open: boolean }) {
 const when = (ms: number | null) => (ms === null ? 'none' : new Date(ms).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }))
 
 function RemoteBotSection({ b, host, open }: { b: RemoteBot; host: string; open: boolean }) {
-  const state = [b.needsYou.length ? `${b.needsYou.length} need you` : 'nothing needs you', b.paused ? 'paused' : null, b.enrolled ? null : 'no orca-goals jobs'].filter(Boolean).join(', ')
+  const total = b.needsYouTotal ?? b.needsYou.length
+  const count = `${total}${b.needsYouMore ? '+' : ''}`
+  const state = [b.itemsError ? 'items unavailable' : total ? `${count} need you` : 'nothing needs you', b.paused ? 'paused' : null, b.enrolled ? null : 'no orca-goals jobs'].filter(Boolean).join(', ')
   return (
-    <Collapsible title={b.bot} description={state} defaultOpen={open || b.needsYou.length > 0}>
+    <Collapsible title={b.bot} description={state} defaultOpen={open || total > 0 || Boolean(b.itemsError)}>
       <Stack gap="sm">
         {!b.enrolled ? <Text muted size="sm">{`No orca-goals jobs for ${b.bot} on ${host}.`}</Text> : (
           <Table
@@ -371,12 +379,12 @@ function RemoteBotSection({ b, host, open }: { b: RemoteBot; host: string; open:
             <Text>{j.lastRun!.summary!}</Text>
           </Collapsible>
         ))}
-        {b.needsYou.length ? (
-          <List label={`Needs you (${b.needsYou.length})`}>
+        {b.itemsError ? <Callout tone="warning" title="Items unavailable">{`Could not read the items that need you: ${b.itemsError}`}</Callout> : b.needsYou.length ? (
+          <List label={`Needs you (${count})`}>
             {b.needsYou.map(i => <ListItem key={`item:${i.number}`} icon="flag" title={i.title} description={`Item #${i.number}. Answer it in ${b.bot}'s chat.`} />)}
           </List>
         ) : <Text muted size="sm">No items need you.</Text>}
-        {b.itemsError ? <Text muted size="sm">{`Items unavailable: ${b.itemsError}`}</Text> : null}
+        {!b.itemsError && (b.needsYouMore || total > b.needsYou.length) ? <Text muted size="sm">{`Showing the newest ${b.needsYou.length} of ${count}. ${b.bot}'s chat has the rest.`}</Text> : null}
       </Stack>
     </Collapsible>
   )
@@ -385,7 +393,7 @@ function RemoteBotSection({ b, host, open }: { b: RemoteBot; host: string; open:
 function RemotePanel({ environment, name }: { environment: string; name: string }) {
   const r = read(remoteViews)[environment]
   const err = read(remoteFailures)[environment]
-  const loading = read(remoteLoading) === environment
+  const loading = read(remoteLoading)[environment] === true
   return (
     <Stack gap="sm">
       <Text muted size="sm">{`Read through Orca from ${name}: each bot's orca-goals jobs, their newest runs and the items that need you. Dreams, leads, goals and proposals stay in the bot's files on ${name}; Orca offers no supported way to read them from here. Run now and Pause work only on the host where the bot lives.`}</Text>
@@ -440,7 +448,7 @@ export default function Panel() {
           {err}
         </Callout>
       ) : null}
-      {note ? <Callout tone={note.startsWith('Failed') ? 'danger' : 'success'}>{note}</Callout> : null}
+      {!remote && note ? <Callout tone={note.startsWith('Failed') ? 'danger' : 'success'}>{note}</Callout> : null}
       {!remote && !o && !err ? <Spinner label="Reading bot homes" /> : null}
       {!remote && o && !o.bots.some((b) => b.enrolled) ? <EmptyState icon="bot" title={`No enrolled bots to show on ${localName}`} description="Choose local bot names in the orca-goals Bots setting, then run Enroll or reconcile bots." /> : null}
       {!remote && o ? o.bots.map((b) => <BotSection key={b.bot} b={b} open={o.bots.length === 1} />) : null}

@@ -1,5 +1,6 @@
 // `orca plugin test` runs this with Orca's test kit; the worker is faked.
 import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
+import type { RemoteHost } from './protocol'
 import { emptyBot, pairedHosts, pausedBot, pendingBot, remoteHost, unhealthyBot } from './fixtures'
 import * as panelModule from './panel'
 
@@ -255,7 +256,7 @@ test('a picked paired server shows its jobs and items read-only, and switching b
   assert.ok(panel.find({ text: /Item #7/ }))
   assert.ok(panel.find({ text: /no supported way to read them from here/ }))
   assert.ok(panel.find({ text: /Reviewed one example chunk/ }))
-  assert.ok(!panel.find({ type: 'Button', label: 'Run Dream now' }))
+  assert.ok(!panel.find({ type: 'Button', text: 'Run Dream now' }))
   assert.ok(!panel.find({ type: 'ListItem', label: 'Learning an example language' }))
   await panel.select({ type: 'Select', label: 'Host' }, 'local')
   assert.ok(panel.find({ type: 'Heading', text: 'Bots on Example Laptop' }))
@@ -270,4 +271,70 @@ test('an unreadable paired server says so instead of showing this computer', asy
   assert.ok(panel.find({ type: 'Heading', text: 'Bots on Offline Server' }))
   assert.ok(panel.find({ type: 'Callout', label: 'Could not read Offline Server' }))
   assert.ok(!panel.find({ type: 'ListItem', label: 'Learning an example language' }))
+})
+
+test('an unreadable item list is shown as an error, never as nothing needing you', async () => {
+  const remote = structuredClone(remoteHost)
+  remote.bots[0].needsYou = []
+  remote.bots[0].needsYouTotal = 0
+  remote.bots[0].itemsError = 'unavailable: server busy'
+  const host = mockHost({ requests: { 'mind.overview': () => pendingBot, 'mind.hosts': () => pairedHosts, 'mind.remote': () => remote } })
+  panel = await mount(panelModule, { host })
+  await panel.select({ type: 'Select', label: 'Host' }, 'example-server')
+  assert.ok(panel.find({ type: 'Callout', label: 'Items unavailable' }))
+  assert.ok(JSON.stringify(panel.tree()).includes('items unavailable'))
+  assert.ok(!JSON.stringify(panel.tree()).includes('nothing needs you'))
+  assert.ok(!panel.find({ text: /nothing needs you/ }))
+  assert.ok(!panel.find({ text: /No items need you/ }))
+})
+
+test('a capped item list says it is partial: an exact total, or 20+ without one', async () => {
+  const items = Array.from({ length: 20 }, (_, i) => ({ number: i + 1, title: `Example item ${i + 1}` }))
+  for (const [total, more, label] of [[34, false, '34'], [20, true, '20+']] as const) {
+    const remote = structuredClone(remoteHost)
+    Object.assign(remote.bots[0], { needsYou: items, needsYouTotal: total, needsYouMore: more })
+    const host = mockHost({ requests: { 'mind.overview': () => pendingBot, 'mind.hosts': () => pairedHosts, 'mind.remote': () => remote } })
+    panel = await mount(panelModule, { host })
+    await panel.select({ type: 'Select', label: 'Host' }, 'example-server')
+    assert.ok(JSON.stringify(panel.tree()).includes(`${label} need you`), label)
+    assert.ok(panel.find({ type: 'List', label: `Needs you (${label})` }), label)
+    assert.ok(panel.find({ text: new RegExp(`Showing the newest 20 of ${label.replace('+', '\\+')}`) }), label)
+    panel.unmount()
+    panel = undefined
+  }
+})
+
+test('a local Run now notice stays in the local view', async () => {
+  const host = mockHost({ requests: { 'mind.overview': () => pendingBot, 'mind.hosts': () => pairedHosts, 'mind.remote': () => remoteHost, 'mind.run': () => ({ started: 'dream' }) } })
+  panel = await mount(panelModule, { host })
+  assert.ok(panel.find({ type: 'Button', text: 'Run Dream now' }))
+  await panel.press({ type: 'Button', text: 'Run Dream now' })
+  assert.ok(panel.find({ text: /Dream started for/ }))
+  await panel.select({ type: 'Select', label: 'Host' }, 'example-server')
+  assert.ok(!panel.find({ text: /Dream started for/ }))
+  await panel.select({ type: 'Select', label: 'Host' }, 'local')
+  assert.ok(panel.find({ text: /Dream started for/ }))
+})
+
+test('an older remote read that answers late never replaces a newer one', async () => {
+  const resolvers: ((value: RemoteHost) => void)[] = []
+  const older = structuredClone(remoteHost)
+  older.bots[0].needsYou = [{ number: 1, title: 'Older answer' }]
+  const newer = structuredClone(remoteHost)
+  newer.bots[0].needsYou = [{ number: 2, title: 'Newer answer' }]
+  const host = mockHost({ requests: { 'mind.overview': () => pendingBot, 'mind.hosts': () => pairedHosts, 'mind.remote': () => new Promise(resolve => resolvers.push(resolve)) } })
+  panel = await mount(panelModule, { host })
+  const picked = panel.select({ type: 'Select', label: 'Host' }, 'example-server')
+  await new Promise(resolve => setTimeout(resolve, 0))
+  const refreshed = panel.press({ type: 'IconButton', label: 'Refresh' })
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(resolvers.length, 2)
+  resolvers[1](newer)
+  await new Promise(resolve => setTimeout(resolve, 0))
+  resolvers[0](older)
+  await Promise.all([picked, refreshed])
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.ok(panel.find({ type: 'ListItem', label: 'Newer answer' }))
+  assert.ok(!panel.find({ type: 'ListItem', label: 'Older answer' }))
+  assert.ok(!panel.find({ type: 'Spinner' }))
 })

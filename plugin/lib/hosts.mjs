@@ -10,6 +10,35 @@
 export const JOB_PREFIX = 'orca-goals: '
 const SUMMARY_LIMIT = 1200
 const ITEM_LIMIT = 20
+// One refresh shares this many Orca CLI processes across all bots and jobs,
+// and each call gets its own deadline, so a server with many bots and goal
+// jobs never starts a burst of processes or waits on one stuck call.
+export const REMOTE_CONCURRENCY = 4
+export const REMOTE_CALL_TIMEOUT_MS = 30000
+
+export function limitCalls(call, { concurrency = REMOTE_CONCURRENCY, timeoutMs = REMOTE_CALL_TIMEOUT_MS } = {}) {
+  let active = 0
+  const waiting = []
+  const release = () => {
+    const next = waiting.shift()
+    if (next) next()
+    else active--
+  }
+  return async (args) => {
+    if (active >= concurrency) await new Promise(resolve => waiting.push(resolve))
+    else active++
+    let timer
+    try {
+      return await Promise.race([
+        call(args),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(Object.assign(new Error(`timeout: orca ${args.slice(0, 2).join(' ')} took over ${timeoutMs / 1000}s`), { code: 'timeout' })), timeoutMs) }),
+      ])
+    } finally {
+      clearTimeout(timer)
+      release()
+    }
+  }
+}
 
 const text = (value, limit) => {
   const s = typeof value === 'string' ? value.trim() : ''
@@ -55,7 +84,8 @@ const runOf = (rows) => {
 
 // One paired server's orca-goals view, read-only. `call(args)` runs one orca
 // CLI command with --json and resolves its result (lib/orca.mjs call).
-export async function readRemoteHost(call, host) {
+export async function readRemoteHost(rawCall, host, limits) {
+  const call = limitCalls(rawCall, limits)
   const env = ['--environment', host.environment]
   const listed = (await call(['bot', 'list', ...env])).bots || []
   // The server's own bots are the ones it lists without a further server.
@@ -65,7 +95,7 @@ export async function readRemoteHost(call, host) {
     const jobs = automations
       .filter(a => typeof a?.name === 'string' && a.name.startsWith(JOB_PREFIX) && a.bot?.botId === b.id)
       .sort((x, y) => x.name.localeCompare(y.name))
-    const view = { bot: b.name, agent: typeof b.agent === 'string' ? b.agent : null, paused: b.paused === true, enrolled: jobs.length > 0, jobs: [], needsYou: [] }
+    const view = { bot: b.name, agent: typeof b.agent === 'string' ? b.agent : null, paused: b.paused === true, enrolled: jobs.length > 0, jobs: [], needsYou: [], needsYouTotal: 0, needsYouMore: false }
     view.jobs = await Promise.all(jobs.map(async a => {
       const job = { id: a.id, name: a.name.slice(JOB_PREFIX.length), enabled: a.enabled !== false, nextRun: typeof a.nextRunAt === 'number' ? a.nextRunAt : null, lastRun: null }
       try { job.lastRun = runOf(await call(['automations', 'runs', '--id', a.id, '--limit', '1', ...env])) }
@@ -73,8 +103,18 @@ export async function readRemoteHost(call, host) {
       return job
     }))
     try {
-      const r = await call(['bot', 'item', 'list', '--bot', b.name, '--status', 'needs-you', '--limit', String(ITEM_LIMIT), ...env])
-      view.needsYou = (r.items || []).filter(i => typeof i?.number === 'number').map(i => ({ number: i.number, title: text(i.title, 200) }))
+      // One extra row shows whether the list goes past what the panel shows.
+      const r = await call(['bot', 'item', 'list', '--bot', b.name, '--status', 'needs-you', '--limit', String(ITEM_LIMIT + 1), ...env])
+      const items = (r.items || []).filter(i => typeof i?.number === 'number').map(i => ({ number: i.number, title: text(i.title, 200) }))
+      view.needsYou = items.slice(0, ITEM_LIMIT)
+      // Orca's per-status counts give the exact total when it sends them;
+      // otherwise the panel can only say "20+".
+      const total = r.counts?.needs_you
+      if (Number.isInteger(total) && total >= view.needsYou.length) view.needsYouTotal = total
+      else {
+        view.needsYouTotal = view.needsYou.length
+        view.needsYouMore = items.length > ITEM_LIMIT || typeof r.nextCursor === 'string'
+      }
     } catch (err) { view.itemsError = text(err?.message, 200) }
     return view
   }))

@@ -1,7 +1,7 @@
 // Issue 1: the panel's host picker and its read-only view of a paired server.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { hostsFrom, readRemoteHost } from '../lib/hosts.mjs'
+import { hostsFrom, limitCalls, readRemoteHost } from '../lib/hosts.mjs'
 import activate, { deactivate } from '../worker.mjs'
 import { fakeHost, fakeWorld } from './helpers.mjs'
 
@@ -102,4 +102,51 @@ test('worker: mind.hosts lists hosts; mind.remote refuses anything but a reachab
     assert.ok(calls.some(a => a.includes('--environment') && a.includes('example-server')))
     assert.ok(!calls.some(a => a.includes('offline-server') || a.includes('made-up')))
   } finally { deactivate() }
+})
+
+test('items: Orca\'s per-status count is the total; without it a full page reads as 20+', async () => {
+  const many = n => Array.from({ length: n }, (_, i) => ({ number: i + 1, title: `Item ${i + 1}` }))
+  let { call, calls } = remoteCall({ 'bot item': args => (args.includes('Remotebot') ? { items: many(21), counts: { needs_you: 34 } } : { items: [] }) })
+  let r = await readRemoteHost(call, { environment: 'example-server', name: 'Example Server' })
+  let bot = r.bots.find(b => b.bot === 'Remotebot')
+  assert.ok(calls.some(a => a[1] === 'item' && a.includes('--limit') && a[a.indexOf('--limit') + 1] === '21'))
+  assert.deepEqual([bot.needsYou.length, bot.needsYouTotal, bot.needsYouMore], [20, 34, false])
+  ;({ call } = remoteCall({ 'bot item': args => (args.includes('Remotebot') ? { items: many(21) } : { items: [] }) }))
+  r = await readRemoteHost(call, { environment: 'example-server', name: 'Example Server' })
+  bot = r.bots.find(b => b.bot === 'Remotebot')
+  assert.deepEqual([bot.needsYou.length, bot.needsYouTotal, bot.needsYouMore], [20, 20, true])
+  ;({ call } = remoteCall({ 'bot item': args => (args.includes('Remotebot') ? { items: many(20) } : { items: [] }) }))
+  r = await readRemoteHost(call, { environment: 'example-server', name: 'Example Server' })
+  bot = r.bots.find(b => b.bot === 'Remotebot')
+  assert.deepEqual([bot.needsYou.length, bot.needsYouTotal, bot.needsYouMore], [20, 20, false])
+})
+
+test('a remote refresh shares one small pool of CLI calls across every bot and job', async () => {
+  let active = 0, peak = 0
+  const automations = []
+  const bots = Array.from({ length: 6 }, (_, i) => ({ id: `r${i}`, name: `Bot${i}` }))
+  for (const b of bots) for (let j = 0; j < 10; j++) automations.push({ id: `${b.id}-${j}`, name: `orca-goals: job-${j}`, enabled: true, bot: { botId: b.id } })
+  const call = async args => {
+    active++; peak = Math.max(peak, active)
+    await new Promise(resolve => setTimeout(resolve, 2))
+    active--
+    const key = args.slice(0, 2).join(' ')
+    if (key === 'bot list') return { bots }
+    if (key === 'automations list') return { automations }
+    if (key === 'automations runs') return { runs: [] }
+    return { items: [] }
+  }
+  const r = await readRemoteHost(call, { environment: 'example-server', name: 'Example Server' })
+  assert.equal(r.bots.reduce((n, b) => n + b.jobs.length, 0), 60)
+  assert.ok(peak <= 4, `peak ${peak}`)
+  assert.ok(peak > 1)
+})
+
+test('a stuck remote call times out on its own deadline and frees its slot', async () => {
+  const limited = limitCalls(args => (args[0] === 'stuck' ? new Promise(() => {}) : Promise.resolve('ok')), { concurrency: 1, timeoutMs: 20 })
+  await assert.rejects(limited(['stuck', 'call']), e => e.code === 'timeout')
+  assert.equal(await limited(['next', 'call']), 'ok')
+  const { call } = remoteCall({ 'automations runs': () => new Promise(() => {}) })
+  const r = await readRemoteHost(call, { environment: 'example-server', name: 'Example Server' }, { timeoutMs: 20 })
+  assert.match(r.bots.find(b => b.bot === 'Remotebot').jobs[0].historyError, /timeout/)
 })

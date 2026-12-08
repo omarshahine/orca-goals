@@ -43,7 +43,7 @@ export type Overview = { bots: BotView[]; awaiting: number; at: number }
 export type PairedHost = { environment: string; name: string; bots: string[]; reachable?: boolean; error?: string }
 export type Hosts = { local: { name: string; bots: string[] }; paired: PairedHost[] }
 export type RemoteJob = { id: string; name: string; enabled: boolean; nextRun: number | null; lastRun: { status: string; at: number | null; summary: string | null; error: string | null } | null; historyError?: string }
-export type RemoteBot = { bot: string; agent: string | null; paused: boolean; enrolled: boolean; jobs: RemoteJob[]; needsYou: { number: number; title: string }[]; itemsError?: string }
+export type RemoteBot = { bot: string; agent: string | null; paused: boolean; enrolled: boolean; jobs: RemoteJob[]; needsYou: { number: number; title: string }[]; needsYouTotal?: number; needsYouMore?: boolean; itemsError?: string }
 export type RemoteHost = { environment: string; name: string; bots: RemoteBot[]; at: number }
 
 declare module 'orca' {
