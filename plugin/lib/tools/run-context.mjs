@@ -11,6 +11,7 @@ import { defaultOrca } from '../approval.mjs'
 import { SIGNAL_JOBS } from '../source-signals.mjs'
 import { JOBS, runPrecheck } from '../precheck.mjs'
 import { healthKey, artifactSnapshot, runInputs, retainHealthRuns, runCorrelationPath } from '../health.mjs'
+import { forgetSizeError } from './dream.mjs'
 
 export function runContextTools({ bot, home, env = process.env, session = {}, orca = null, clock = () => new Date() }) {
   session.reportContracts ||= new Map()
@@ -26,7 +27,20 @@ export function runContextTools({ bot, home, env = process.env, session = {}, or
       const suggestionState = job === 'dream' ? readState(home, env) : {}
       const suggestions = [...(suggestionState.forgetSuggestions || [])]
       if (job === 'dream') { session.forgetSuggestions = suggestions; session.forgetSuggestionTokens = { ...suggestionState.forgetSuggestionTokens } }
-      const handoff = suggestions.length ? { forget_suggestions: suggestions, forget_note: 'Review these queued suggestions against MEMORY.md and evidence. Include only clearly stale exact facts in run_report forget; omit the rest. A successful Dream report acknowledges this snapshot. Never ask the owner.' } : {}
+      const validSuggestions = []
+      const oversizedSuggestions = []
+      for (const fact of suggestions) {
+        const reason = typeof fact === 'string' ? forgetSizeError(fact, bot, suggestionState.nodePath) : 'fact is not a string'
+        if (reason) oversizedSuggestions.push({ fact, reason })
+        else validSuggestions.push(fact)
+      }
+      const handoff = suggestions.length ? {
+        forget_suggestions: validSuggestions,
+        ...(oversizedSuggestions.length ? { forget_oversized: oversizedSuggestions } : {}),
+        forget_note: oversizedSuggestions.length
+          ? 'Review these queued suggestions against MEMORY.md and evidence. Include only clearly stale exact facts from forget_suggestions in run_report forget; omit the rest. Entries in forget_oversized were queued before the current byte/command-length bound and cannot be passed to run_report forget: omit them from run_report forget and review them separately. A successful Dream report acknowledges this snapshot (including forget_oversized). Never ask the owner.'
+          : 'Review these queued suggestions against MEMORY.md and evidence. Include only clearly stale exact facts in run_report forget; omit the rest. A successful Dream report acknowledges this snapshot. Never ask the owner.',
+      } : {}
 
       const warning = detail => {
         const current = readState(home, env).health?.[key]

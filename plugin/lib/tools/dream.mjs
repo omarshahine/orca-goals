@@ -25,6 +25,19 @@ const HEADING = /^#{1,6}\s+\S/
 const COMMENT = /^\s*<!--.*-->\s*$/
 export const MESSAGE_KINDS = ['lead', 'proposal', 'repair']
 export const JOB_NAMES = ['dream', 'study', 'goal-checkin', 'skill-review', 'inbox-delivery', 'memory-upkeep', 'relationships', 'ideas']
+export const MAX_FORGET_BYTES = 4000
+export const WINDOWS_COMMAND_LIMIT = 32767
+
+// Measure both raw UTF-8 bytes and the encoded Windows PowerShell command
+// length so JSON escaping (for example C0 control characters) cannot push a
+// fact past the 32,767-character Windows native command-line limit.
+export function forgetSizeError(fact, bot, nodePath = process.execPath) {
+  if (Buffer.byteLength(fact, 'utf8') > MAX_FORGET_BYTES) return `fact exceeds ${MAX_FORGET_BYTES} UTF-8 bytes`
+  if (exactBotCommandLine(['bot', 'memory', 'forget', '--fact', fact, '--bot', bot], nodePath || process.execPath, 'powershell').length >= WINDOWS_COMMAND_LIMIT) {
+    return `encoded Windows command reaches the ${WINDOWS_COMMAND_LIMIT}-character limit`
+  }
+  return null
+}
 
 function str(v, name, max = 200000) {
   if (typeof v !== 'string' || !v.trim()) throw validationError(`${name} is required`)
@@ -154,8 +167,6 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       if (!['ok', 'blocked', 'failed'].includes(status)) throw validationError('status must be ok, blocked or failed')
       str(summary, 'summary', 20000)
       if (typeof no_change !== 'boolean') throw validationError('no_change must be boolean')
-      // Reject invalid direct facts before report cleanup changes coverage or session receipts.
-      if (job === 'dream' && Array.isArray(forget) && forget.some(f => typeof f === 'string' && f.trim() && Buffer.byteLength(f, 'utf8') > 4000)) throw validationError('Dream memory facts must be at most 4000 UTF-8 bytes; omit oversized facts and review them separately before retrying the report')
       const suggestionWarnings = []
       let messageGoal = job === 'goal-checkin' ? goal : message?.goal ?? undefined
       if (message && messageGoal !== undefined && (typeof messageGoal !== 'string' || !Object.hasOwn(readState(home, env).goals || {}, messageGoal))) {
@@ -175,6 +186,15 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
         return { report: repeat.report, status: current?.status || repeat.status, already_reported: true, note: `Batch ${coverage_batch} was already reported; this report changed nothing${ignored ? ' and its suggestion and removals were not recorded' : ''}. Read the next batch with digest_read next:true, or end the run.`, message: 'none', forget: [] }
       }
       const state = readState(home, env)
+      // Reject invalid direct facts after the repeat check and before report
+      // cleanup changes coverage or session receipts.
+      if (job === 'dream' && Array.isArray(forget)) {
+        for (const f of forget) {
+          if (typeof f !== 'string' || !f.trim()) continue
+          const reason = forgetSizeError(f, bot, state.nodePath)
+          if (reason) throw validationError(`Dream memory facts must be at most ${MAX_FORGET_BYTES} UTF-8 bytes and fit below the ${WINDOWS_COMMAND_LIMIT}-character Windows command limit (${reason}); omit oversized facts and review them separately before retrying the report`)
+        }
+      }
       const binding = session.reportContracts?.get(key)
       const inputId = binding || session.reportInputContracts?.get(key) || state.health?.[key]?.id
       const identified = binding || session.reportInputContracts?.has(key)
@@ -296,7 +316,8 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
               queuedForgets = []
               droppedForgets = []
               for (const [index, fact] of forget.entries()) {
-                const reason = Buffer.byteLength(fact, 'utf8') > 4000 ? 'fact exceeds 4000 UTF-8 bytes' : !queued.some(existing => existing.trim() === fact.trim()) && queued.length >= 128 ? 'Dream suggestion queue is full' : null
+                const sizeError = forgetSizeError(fact, bot, s.nodePath)
+                const reason = sizeError || (!queued.some(existing => existing.trim() === fact.trim()) && queued.length >= 128 ? 'Dream suggestion queue is full' : null)
                 if (reason) { droppedForgets.push({ fact, index: index + 1, reason }); continue }
                 const existing = queued.find(candidate => candidate.trim() === fact.trim())
                 queuedForgets.push(existing ?? fact)
