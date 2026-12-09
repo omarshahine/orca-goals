@@ -570,7 +570,7 @@ test('review r3: a restored vault never trusts an index built from another branc
   // Same vault identity too (an in-place restore): the state fingerprint alone forces the rebuild.
   const ctx = await openStore(wd.w.home, wd.env)
   const idx = (await openIndex(wd.w.home, wd.env)).db
-  ctx.vault = idx.get("SELECT value FROM meta WHERE key = 'vault'").value
+  ctx.vault = idx.get("SELECT value FROM meta WHERE key = 'built'").value.split('|')[0]
   const args = q => ({ args: { query: q }, facts: { provider: 'codex' }, now: new Date(wd.clock.t), linkStatus: () => ({ memory: {}, entity: {} }) })
   const omega = storeSearch(ctx, idx, args('omega'))
   assert.equal(omega.index.synced, 'rebuilt')
@@ -648,4 +648,92 @@ test('review r3: earlier-revision matches are deduplicated before the record cap
   assert.deepEqual(found.map(r => r.id), [busy.id, quiet.id], 'twenty revisions of one record do not crowd out the other')
   const all = await wd.k.knowledge_search({ query: 'zephyr' })
   assert.deepEqual(new Set(all.results.map(r => r.id)), new Set([busy.id, quiet.id]))
+})
+
+test('review r4: an earlier revision repeating excluded wording across lines is not indexed', async () => {
+  const wd = world()
+  await openSession(wd)
+  const x = await page(wd.k, 'nx', { title: 'Mooring', body: 'North dock' })
+  let y = await page(wd.k, 'ny', { title: 'Pier list', body: 'North\ndock', text: 'North\n' })
+  y = await edit(wd.k, 'ny-e', y, 'South pier')
+  assert.ok((await wd.k.knowledge_search({ query: 'north dock', mode: 'phrase' })).results.some(r => r.id === y.id))
+  await approved(wd, () => wd.k.knowledge_control({ item: ITEM, operation: 'exclude', target: x.id, expected_hash: x.hash }))
+  for (const [query, mode] of [['north dock', 'phrase'], ['north dock', 'all'], ['north', 'any']]) {
+    const out = await wd.k.knowledge_search({ query, mode })
+    assert.equal(out.results.length, 0, `${mode}: ${query}`)
+  }
+  assert.deepEqual((await wd.k.knowledge_search({ query: 'south pier' })).results.map(r => r.id), [y.id])
+})
+
+test('review r4: a restore that adds a different exclusion rebuilds the index', async () => {
+  const wd = world()
+  await openSession(wd)
+  const a = await page(wd.k, 'ra', { title: 'Fruit A', body: 'Apple crumble' })
+  const b = await page(wd.k, 'rb', { title: 'Fruit B', body: 'Banana bread' })
+  let c = await page(wd.k, 'rc', { title: 'Fruit C', body: 'Banana bread', text: 'C capture.\n' })
+  c = await edit(wd.k, 'rc-e', c, 'Cherry pie')
+  const backup = join(wd.w.home, 'backup-store-r4')
+  cpSync(wd.store, backup, { recursive: true, filter: src => !src.includes(INDEX_FILE) })
+  // Branch X excludes A and builds an index that still holds C's old wording.
+  await approved(wd, () => wd.k.knowledge_control({ item: ITEM, operation: 'exclude', target: a.id, expected_hash: a.hash }))
+  assert.ok((await wd.k.knowledge_search({ query: 'banana' })).results.some(r => r.id === c.id))
+  const saved = join(wd.w.home, 'saved-index-r4')
+  mkdirSync(saved)
+  for (const f of readdirSync(wd.store).filter(f => f.startsWith(INDEX_FILE))) cpSync(join(wd.store, f), join(saved, f))
+  // Branch Y: the backup restored in place, B excluded instead, X's index put back.
+  rmSync(wd.store, { recursive: true })
+  cpSync(backup, wd.store, { recursive: true })
+  const k = wd.tools()
+  await approved({ ...wd, k }, () => k.knowledge_control({ item: ITEM, operation: 'exclude', target: b.id, expected_hash: b.hash }))
+  for (const f of readdirSync(saved)) cpSync(join(saved, f), join(wd.store, f))
+  const ctx = await openStore(wd.w.home, wd.env)
+  const idx = (await openIndex(wd.w.home, wd.env)).db
+  ctx.vault = idx.get("SELECT value FROM meta WHERE key = 'built'").value.split('|')[0]
+  const args = q => ({ args: { query: q }, facts: { provider: 'codex' }, now: new Date(wd.clock.t), linkStatus: () => ({ memory: {}, entity: {} }) })
+  const banana = storeSearch(ctx, idx, args('banana'))
+  assert.equal(banana.index.synced, 'rebuilt')
+  assert.equal(banana.results.length, 0, 'B is excluded and C\'s old wording repeats it')
+  assert.deepEqual(storeSearch(ctx, idx, args('apple')).results.map(r => r.id), [a.id])
+})
+
+test('review r4: cursors stay valid while an earlier revision stays missing', async () => {
+  const wd = world()
+  await openSession(wd)
+  let m = await page(wd.k, 'gm', { title: 'Gap', body: 'Old gap wording.' })
+  m = await edit(wd.k, 'gm-e', m, 'Meteor gap now.')
+  for (let i = 0; i < 3; i++) await page(wd.k, `gm${i}`, { title: `Meteor ${i}`, body: `Meteor shower ${i}.` })
+  const file = await revisionFile(wd.k, wd.store, m.id, 1)
+  const saved = readFileSync(file, 'utf8')
+  unlinkSync(file)
+  const p1 = await wd.k.knowledge_search({ query: 'meteor', limit: 1 })
+  assert.equal(p1.index.unindexed, 1)
+  const p2 = await wd.k.knowledge_search({ query: 'meteor', limit: 1, cursor: p1.next_cursor })
+  assert.equal(p2.index.unindexed, 1, 'the gap is still reported')
+  const p3 = await wd.k.knowledge_search({ query: 'meteor', limit: 1, cursor: p2.next_cursor })
+  assert.equal(new Set([p1, p2, p3].map(p => p.results[0].id)).size, 3)
+  writeFileSync(file, saved)
+  await assert.rejects(() => wd.k.knowledge_search({ query: 'meteor', limit: 1, cursor: p3.next_cursor }), { code: 'stale_cursor' })
+})
+
+test('review r4: truncated only when more than the candidate cap matches', async () => {
+  const wd = world()
+  await openSession(wd)
+  const cap = LIMITS.searchCandidates
+  const lines = Array.from({ length: cap + 1 }, (_, i) => `Plover sighting number ${i}.`)
+  const src = await wd.k.knowledge_ingest({ request_id: 'tr-src', source: { kind: 'text', title: 'Bird log', text: `${lines.join('\n')}\n` } })
+  const write = async (from, to) => {
+    for (let i = from; i < to; i += LIMITS.recordsPerWrite) {
+      const records = []
+      for (let j = i; j < Math.min(to, i + LIMITS.recordsPerWrite); j++) records.push({ kind: 'page', title: `Plover ${j}`, body: `Plover sighting number ${j}.`, evidence: [{ source_id: src.source_id, start_line: j + 1, end_line: j + 1 }] })
+      await wd.k.knowledge_write({ request_id: `tr-${i}`, records })
+    }
+  }
+  await write(0, cap)
+  const exact = await wd.k.knowledge_search({ query: 'plover' })
+  assert.equal(exact.total, cap)
+  assert.equal(exact.truncated, undefined, 'exactly the cap: nothing left out')
+  await write(cap, cap + 1)
+  const over = await wd.k.knowledge_search({ query: 'plover' })
+  assert.equal(over.total, cap)
+  assert.equal(over.truncated, true)
 })
