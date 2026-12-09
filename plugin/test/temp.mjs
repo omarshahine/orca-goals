@@ -2,11 +2,11 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync }
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { after } from 'node:test'
-import { FIXTURE_REGISTRY, STANDALONE_FIXTURE, retained } from '../../scripts/process-group.mjs'
+import { FIXTURE_REGISTRY, STANDALONE_FIXTURE, TEST_ROOT_ENV, retained } from '../../scripts/process-group.mjs'
 
 export function testTempDir(prefix = 'orca-goals-test-') {
   const dir = mkdtempSync(join(tmpdir(), prefix))
-  if (basename(tmpdir()).startsWith('orca-goals-suite-')) {
+  if (process.env[TEST_ROOT_ENV] === tmpdir()) {
     // The wrapper collects these only after all reserved groups stop.
     const registry = join(tmpdir(), FIXTURE_REGISTRY)
     mkdirSync(registry, { recursive: true })

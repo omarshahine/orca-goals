@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto'
 
 export const FIXTURE_REGISTRY = '.fixture-registry'
 export const STANDALONE_FIXTURE = '.fixture-root-'
+export const TEST_ROOT_ENV = 'ORCA_GOALS_SUITE_ROOT'
 
 // Probe executable-independent process metadata only. Zombies cannot access
 // fixtures, and may persist indefinitely under a non-reaping container init.

@@ -155,6 +155,7 @@ async function scanRuns(botId, orca, deadline, match) {
   let raw
   try { raw = await timed(orca.automationsRaw()) } catch (err) { return unknownRun(err instanceof DeadlineError ? late : `automation list unavailable: ${brief(err)}`) }
   const list = validAutomations(raw, botId)
+  if (deadline.expired()) return unknownRun(late)
   if (!list.ok) return unknownRun(`automation list unreadable: ${list.reason}`)
   if (list.value.length > MAX_AUTOMATIONS) return unknownRun(`more than ${MAX_AUTOMATIONS} automations to check`)
   let inconclusive = null

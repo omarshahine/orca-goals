@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { constants, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { FIXTURE_REGISTRY, groupAlive, retained, reserveRoots } from './process-group.mjs'
+import { FIXTURE_REGISTRY, TEST_ROOT_ENV, groupAlive, retained, reserveRoots } from './process-group.mjs'
 
 const help = spawnSync(process.execPath, ['--help'], { encoding: 'utf8' })
 if (help.error) throw help.error
@@ -50,7 +50,7 @@ try {
   const reservation = process.platform === 'win32' ? null : reserveRoots(root)
   if (reservation) releaseRoots = reservation.release
   child = spawn(process.execPath, ['--test', ...timeout, ...files], {
-    env: { ...process.env, TMPDIR: root, TMP: root, TEMP: root },
+    env: { ...process.env, TMPDIR: root, TMP: root, TEMP: root, [TEST_ROOT_ENV]: root },
     stdio: 'inherit',
     // A separate process group lets interruption reach all test workers.
     detached: process.platform !== 'win32',

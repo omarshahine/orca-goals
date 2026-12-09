@@ -56,6 +56,23 @@ test('a normal test exit that leaves a descendant retains the suite fixtures', {
 const runner = fileURLToPath(new URL('../run-tests.mjs', import.meta.url))
 const fixture = fileURLToPath(new URL('./fixtures/temp-run.mjs', import.meta.url))
 
+test('standalone cleanup works inside a directory named like a retained suite root', async () => {
+  const parent = testTempDir('orca-goals-suite-debug-')
+  const standalone = join(parent, 'standalone.test.mjs'), location = join(parent, 'location.json')
+  const helper = new URL('../../plugin/test/temp.mjs', import.meta.url).href
+  writeFileSync(standalone, `import { test } from 'node:test';
+import { writeFileSync } from 'node:fs';
+import { testTempDir } from ${JSON.stringify(helper)};
+test('standalone cleanup', () => { writeFileSync(${JSON.stringify(location)}, JSON.stringify({ root: testTempDir() })); });
+`)
+  const env = { ...process.env, TMPDIR: parent, TMP: parent, TEMP: parent }
+  delete env.NODE_TEST_CONTEXT
+  const child = spawn(process.execPath, ['--test', standalone], { env, stdio: 'ignore' })
+  const status = await new Promise(resolve => child.once('close', resolve))
+  assert.equal(status, 0)
+  assert.equal(existsSync(JSON.parse(readFileSync(location, 'utf8')).root), false)
+})
+
 test('standalone teardown preserves a nested runner fixture while its descendant is alive', { skip: process.platform === 'win32', timeout: 15000 }, async () => {
   const parent = testTempDir('orca-goals-standalone-parent-')
   const standalone = join(parent, 'standalone.test.mjs'), record = join(parent, 'descendant.json'), location = join(parent, 'location.json')

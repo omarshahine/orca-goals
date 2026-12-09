@@ -6,6 +6,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, 
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
+import { createHash } from 'node:crypto'
 import { decide } from '../lib/knowledge/authority.mjs'
 import { openStore, orcaGoalsHost } from '../lib/knowledge/host.mjs'
 import { KNOWLEDGE_GUIDANCE, TOOL_NAMES, knowledgeTools } from '../lib/knowledge/index.mjs'
@@ -15,6 +16,32 @@ import { NODE_FLOOR, StorageUnavailable, hasFts5, loadSqlite, nodeSupported, ope
 import { updateState } from '../lib/state.mjs'
 import { allTools } from '../lib/tools/index.mjs'
 import { BOT_ID, fakeOrca, fakeWorld, testTempDir, SYMLINK_SKIP } from './helpers.mjs'
+
+for (const evidence of ['author', 'correction']) {
+  test(`owner ${evidence} present only in a historical file prevents a bot revision`, async () => {
+    const wd = world()
+    await openSession(wd)
+    const { id, src, written } = await remember(wd.k)
+    const delta = { kind: 'claim', claim_kind: 'decision', origin: 'source', title: 'Weekly review', body: 'The review stays on Friday.', evidence: [{ source_id: src.source_id, start_line: 2, end_line: 3 }] }
+    const next = await wd.k.knowledge_write({ request_id: 'file-only-next', records: [{ ...delta, id, expected_revision: 1, expected_hash: written.records[0].hash }] })
+    const text = readFileSync(join(wd.w.home, 'mind/knowledge/records', `${written.records[0].hash}.md`), 'utf8')
+    const end = text.indexOf('\n---\n'), meta = JSON.parse(text.slice(4, end))
+    if (evidence === 'author') meta.author = 'owner'
+    else meta.correction = { item: ITEM, event: 'synthetic-owner-event', at: new Date(wd.clock.t).toISOString() }
+    const changed = `---\n${JSON.stringify(meta, null, 2)}\n---\n${text.slice(end + 5)}`
+    const hash = createHash('sha256').update(changed).digest('hex')
+    const ctx = await openStore(wd.w.home, wd.env)
+    try {
+      writeFileSync(join(wd.w.home, 'mind/knowledge/records', `${hash}.md`), changed)
+      ctx.db.run('UPDATE revisions SET hash = ?, bytes = ? WHERE record_id = ? AND revision = 1', hash, Buffer.byteLength(changed), id)
+      assert.ok(ctx.db.all('SELECT author FROM revisions WHERE record_id = ?', id).every(r => r.author === 'bot'))
+      assert.equal(ctx.db.get('SELECT corrected FROM records WHERE id = ?', id).corrected, null)
+      await assert.rejects(() => wd.k.knowledge_write({ request_id: 'file-only-blocked', records: [{ ...delta, id, expected_revision: 2, expected_hash: next.records[0].hash }] }), /owner corrected/)
+      assert.equal(ctx.db.get('SELECT revision FROM records WHERE id = ?', id).revision, 2)
+      assert.equal(ctx.db.get('SELECT COUNT(*) AS n FROM revisions WHERE record_id = ?', id).n, 2)
+    } finally { ctx.db.close() }
+  })
+}
 
 test('an owner author in an older manifest row still prevents bot edits', async () => {
   const wd = world()

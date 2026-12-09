@@ -93,6 +93,16 @@ test('a history page parsed after its deadline cannot bind a run or prove none',
   }
 })
 
+test('late automation-list validation cannot prove none when every automation belongs to another bot', async () => {
+  let expired = false
+  const deadline = { timed: p => p, expired: () => expired, late: 'scan exceeded deadline' }
+  const orca = fakeOrca()
+  orca.automationsRaw = async () => ({ automations: [{ id: 'other-automation', get bot() { expired = true; return { botId: 'other-bot' } } }] })
+  const out = await runFacts({ ORCA_AGENT_SESSION_ID: 'chat-run-0001' }, BOT_ID, orca, { deadline })
+  assert.equal(out.state, 'unknown')
+  assert.match(out.reason, /exceeded deadline/)
+})
+
 test('jobs list starts before a slow inbox backlog consumes the refresh budget', async () => {
   const calls = []
   const pool = limitCalls(async args => {
