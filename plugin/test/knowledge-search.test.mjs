@@ -12,6 +12,73 @@ import { DatabaseSync } from 'node:sqlite'
 import { INDEX_FILE, nameKey, queryTerms, ranked, search as storeSearch, snippet, stateFingerprint, stem } from '../lib/knowledge/search.mjs'
 import { BOT_ID, fakeOrca, fakeWorld } from './helpers.mjs'
 
+test('a missing current file becomes pending after an unrelated write', async () => {
+  const wd = world()
+  await openSession(wd)
+  const record = await page(wd.k, 'current-missing', { title: 'Comet record', body: 'Current comet observation.' })
+  assert.equal((await wd.k.knowledge_search({ query: 'comet' })).results.length, 1)
+  unlinkSync(join(wd.store, 'records', `${record.hash}.md`))
+  await page(wd.k, 'unrelated-current', { title: 'New record', body: 'A different observation.' })
+  const out = await wd.k.knowledge_search({ query: 'comet' })
+  assert.equal(out.total, 0)
+  assert.equal(out.index.unindexed, 1)
+  assert.equal((await wd.k.knowledge_status({})).index.complete, false)
+})
+
+for (const missing of ['revision', 'evidence']) {
+  test(`incremental sync drops historical wording after its ${missing} disappears`, async () => {
+    const wd = world()
+    await openSession(wd)
+    const first = await page(wd.k, 'prior-wording', { title: 'Old record', body: 'Historical quasar wording.' })
+    const source = await wd.k.knowledge_ingest({ request_id: 'current-source', source: { kind: 'text', title: 'Current source', text: 'Current comet wording.' } })
+    await wd.k.knowledge_write({ request_id: 'current-wording', records: [{ id: first.id, expected_revision: 1, expected_hash: first.hash, kind: 'page', title: 'Current record', body: 'Current comet wording.', evidence: [{ source_id: source.source_id, start_line: 1, end_line: 1 }] }] })
+    assert.equal((await wd.k.knowledge_search({ query: 'quasar' })).results[0].match, 'superseded')
+    if (missing === 'revision') unlinkSync(join(wd.store, 'records', `${first.hash}.md`))
+    else {
+      const ctx = await openStore(wd.w.home, wd.env)
+      try { const row = ctx.db.get('SELECT hash FROM sources WHERE id = ?', first.source_id); unlinkSync(join(wd.store, 'sources', `${row.hash}.txt`)) }
+      finally { ctx.db.close() }
+    }
+    await page(wd.k, 'unrelated-record', { title: 'Unrelated', body: 'A new observation.' })
+    const out = await wd.k.knowledge_search({ query: 'quasar' })
+    assert.equal(out.results.length, 0)
+    assert.equal(out.index.unindexed, 1)
+  })
+}
+
+test('search continuation refuses forged expiry cutoffs and stale calendar days', async () => {
+  const wd = world()
+  await openSession(wd)
+  for (let i = 0; i < 3; i++) await page(wd.k, `cutoff-${i}`, { title: `Comet ${i}`, body: 'Comet observation.' })
+  const first = await wd.k.knowledge_search({ query: 'comet', limit: 1 })
+  assert.ok(first.next_cursor)
+  const original = JSON.parse(Buffer.from(first.next_cursor, 'base64url').toString())
+  for (const d of ['0000-01-01', '9999-12-31', '2026-02-31']) {
+    const cursor = Buffer.from(JSON.stringify({ ...original, d })).toString('base64url')
+    await assert.rejects(() => wd.k.knowledge_search({ query: 'comet', limit: 1, cursor }), /cursor/)
+  }
+  const ctx = await openStore(wd.w.home, wd.env), idx = await openIndex(wd.w.home, wd.env)
+  try {
+    assert.throws(() => storeSearch(ctx, idx.db, { args: { query: 'comet', limit: 1, cursor: first.next_cursor }, facts: { provider: 'codex' }, now: new Date(wd.clock.t + 2 * 86400000), linkStatus: () => ({ memory: {}, entity: {} }) }), /cursor/)
+  } finally { ctx.db.close(); idx.db.close() }
+})
+
+test('one changed record does not re-read unrelated record files when syncing search', async () => {
+  const wd = world()
+  await openSession(wd)
+  for (let i = 0; i < 5; i++) await page(wd.k, `incremental-${i}`, { title: `Comet ${i}`, body: 'Comet observation.' })
+  await wd.k.knowledge_reindex({})
+  await page(wd.k, 'incremental-new', { title: 'New comet', body: 'Comet arrival.' })
+  const ctx = await openStore(wd.w.home, wd.env), idx = await openIndex(wd.w.home, wd.env)
+  try {
+    let reads = 0
+    const original = ctx.io.read
+    ctx.io.read = name => { if (name.startsWith('records/')) reads++; return original(name) }
+    storeSearch(ctx, idx.db, { args: { query: 'arrival' }, facts: { provider: 'codex' }, now: new Date(wd.clock.t), linkStatus: () => ({ memory: {}, entity: {} }) })
+    assert.ok(reads <= 2, `read ${reads} records for one changed record and one hit`)
+  } finally { ctx.db.close(); idx.db.close() }
+})
+
 const CHAT = 'chat-open-0001'
 const ITEM = 7
 const DECISION = [
@@ -799,6 +866,7 @@ test('review r5: the state fingerprint orders fences by key and kind', () => {
   const make = rows => {
     const d = new DatabaseSync(':memory:')
     d.exec("CREATE TABLE meta (key TEXT, value TEXT); INSERT INTO meta VALUES ('generation', '3'); CREATE TABLE records (id TEXT, status TEXT, hash TEXT); CREATE TABLE fences (text_key TEXT, kind TEXT, record_id TEXT);")
+    d.exec('CREATE TABLE revisions(record_id TEXT, revision INTEGER, hash TEXT); CREATE TABLE sources(id TEXT, hash TEXT)')
     for (const [k, kind] of rows) d.prepare('INSERT INTO fences VALUES (?, ?, ?)').run(k, kind, 'r')
     return { all: (sql, ...p) => d.prepare(sql).all(...p), get: (sql, ...p) => d.prepare(sql).get(...p) }
   }

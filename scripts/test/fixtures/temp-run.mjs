@@ -11,7 +11,7 @@ test('synthetic temp directory lifecycle', async () => {
   for (const prefix of ['orca-goals-outside-', 'orca-goals-fake-orca-', 'orca-goals-plugin-']) testTempDir(prefix)
   if (process.env.TEST_TEMP_MODE === 'leak') mkdtempSync(join(tmpdir(), 'orca-goals-leaked-'))
   if (process.env.TEST_TEMP_MODE === 'fail') assert.fail('synthetic test failure')
-  if (['delayed-exit', 'retained-exit'].includes(process.env.TEST_TEMP_MODE)) {
+  if (['delayed-exit', 'retained-exit', 'normal-retained'].includes(process.env.TEST_TEMP_MODE)) {
     const sentinel = join(testTempDir('orca-goals-descendant-'), 'sentinel.txt')
     writeFileSync(sentinel, 'Keep the descendant fixture.')
     const child = spawn(process.execPath, ['-e', `
@@ -24,6 +24,10 @@ process.on('SIGTERM', () => setTimeout(() => {
   process.exit(0);
 }, ${process.env.TEST_TEMP_MODE === 'delayed-exit' ? 300 : 6500}));
 setInterval(() => {}, 1000);
+if (process.env.TEST_TEMP_MODE === 'normal-retained') setTimeout(() => {
+  fs.writeFileSync(record, JSON.stringify({ fixtureAvailable: fs.existsSync(process.env.TEST_DESCENDANT_FIXTURE) }));
+  process.exit(0);
+}, 6500);
 process.send('ready');
 `], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'], env: { ...process.env, TEST_DESCENDANT_FIXTURE: sentinel } })
     await new Promise((resolve, reject) => {
@@ -31,6 +35,7 @@ process.send('ready');
       child.once('message', resolve)
     })
     child.disconnect()
+    if (process.env.TEST_TEMP_MODE === 'normal-retained') child.unref()
   }
   if (['wait', 'delayed-exit', 'retained-exit'].includes(process.env.TEST_TEMP_MODE)) {
     console.log('TEMP_FIXTURE_READY')

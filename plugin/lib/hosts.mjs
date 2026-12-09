@@ -35,18 +35,32 @@ export function limitCalls(call, { concurrency = REMOTE_CONCURRENCY, timeoutMs =
     else active--
   }
   return async (args, { deadline = null } = {}) => {
-    if (active >= concurrency) await new Promise(resolve => waiting.push(resolve))
+    if (active >= concurrency) await new Promise((resolve, reject) => {
+      let timer
+      const ready = () => { clearTimeout(timer); resolve() }
+      waiting.push(ready)
+      if (deadline !== null) timer = setTimeout(() => {
+        const pos = waiting.indexOf(ready)
+        if (pos !== -1) waiting.splice(pos, 1)
+        reject(timeoutError('not read within the refresh budget'))
+      }, Math.max(0, deadline - Date.now()))
+    })
     else active++
     let timer
+    let running
     try {
       if (deadline !== null && Date.now() >= deadline) throw timeoutError('not read within the refresh budget')
+      running = Promise.resolve().then(() => call(args))
+      // A deadline ends the caller's wait, not the CLI process. The shared
+      // slot remains occupied until that process resolves or rejects.
+      running.then(release, release)
       return await Promise.race([
-        call(args),
-        new Promise((_, reject) => { timer = setTimeout(() => reject(timeoutError(`orca ${args.slice(0, 2).join(' ')} took over ${timeoutMs / 1000}s`)), timeoutMs) }),
+        running,
+        new Promise((_, reject) => { timer = setTimeout(() => reject(timeoutError(`orca ${args.slice(0, 2).join(' ')} exceeded its read budget`)), Math.max(0, Math.min(timeoutMs, deadline === null ? Infinity : deadline - Date.now()))) }),
       ])
     } finally {
       clearTimeout(timer)
-      release()
+      if (!running) release()
     }
   }
 }
@@ -157,6 +171,9 @@ export async function readRemoteHost(call, host, { budgetMs = REMOTE_BUDGET_MS }
     // The server's own bots are the ones it lists without a further server.
     const bots = (listed?.bots || []).filter(b => b && typeof b.name === 'string' && !b.server)
     const views = bots.map(b => ({ id: b.id, view: { bot: b.name, agent: typeof b.agent === 'string' ? b.agent : null, paused: b.paused === true, enrolled: false, jobs: [], jobsError: pendingNote, needsYou: [], needsYouTotal: 0, needsYouMore: false, itemsError: pendingNote } }))
+    // Discover jobs ahead of the per-bot inbox backlog.
+    const automationList = run(['automations', 'list', ...env])
+    automationList.catch(() => {})
 
     const items = views.map(async ({ view }) => {
       try {
@@ -180,7 +197,7 @@ export async function readRemoteHost(call, host, { budgetMs = REMOTE_BUDGET_MS }
 
     const jobs = (async () => {
       let automations
-      try { automations = await run(['automations', 'list', ...env]).then(r => (Array.isArray(r) ? r : r.automations || [])) }
+      try { automations = await automationList.then(r => (Array.isArray(r) ? r : r.automations || [])) }
       catch (err) {
         for (const { view } of views) view.jobsError = text(err?.message, 200) || 'unavailable'
         return

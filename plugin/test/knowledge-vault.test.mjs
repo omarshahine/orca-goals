@@ -1,11 +1,12 @@
 // Knowledge PR-B (M1): the local evidence vault, owner receipts, revisions,
 // corrections and exclusions (docs/design/knowledge.md). All data is synthetic.
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
+import { createHash } from 'node:crypto'
 import { decide } from '../lib/knowledge/authority.mjs'
 import { openStore, orcaGoalsHost } from '../lib/knowledge/host.mjs'
 import { KNOWLEDGE_GUIDANCE, TOOL_NAMES, knowledgeTools } from '../lib/knowledge/index.mjs'
@@ -14,7 +15,128 @@ import { DB_FILE, read as storeRead, write as storeWrite } from '../lib/knowledg
 import { NODE_FLOOR, StorageUnavailable, hasFts5, loadSqlite, nodeSupported, openDatabase } from '../lib/knowledge/sqlite.mjs'
 import { updateState } from '../lib/state.mjs'
 import { allTools } from '../lib/tools/index.mjs'
-import { BOT_ID, fakeOrca, fakeWorld } from './helpers.mjs'
+import { BOT_ID, fakeOrca, fakeWorld, testTempDir, SYMLINK_SKIP } from './helpers.mjs'
+
+for (const evidence of ['author', 'correction']) {
+  test(`owner ${evidence} present only in a historical file prevents a bot revision`, async () => {
+    const wd = world()
+    await openSession(wd)
+    const { id, src, written } = await remember(wd.k)
+    const delta = { kind: 'claim', claim_kind: 'decision', origin: 'source', title: 'Weekly review', body: 'The review stays on Friday.', evidence: [{ source_id: src.source_id, start_line: 2, end_line: 3 }] }
+    const next = await wd.k.knowledge_write({ request_id: 'file-only-next', records: [{ ...delta, id, expected_revision: 1, expected_hash: written.records[0].hash }] })
+    const text = readFileSync(join(wd.w.home, 'mind/knowledge/records', `${written.records[0].hash}.md`), 'utf8')
+    const end = text.indexOf('\n---\n'), meta = JSON.parse(text.slice(4, end))
+    if (evidence === 'author') meta.author = 'owner'
+    else meta.correction = { item: ITEM, event: 'synthetic-owner-event', at: new Date(wd.clock.t).toISOString() }
+    const changed = `---\n${JSON.stringify(meta, null, 2)}\n---\n${text.slice(end + 5)}`
+    const hash = createHash('sha256').update(changed).digest('hex')
+    const ctx = await openStore(wd.w.home, wd.env)
+    try {
+      writeFileSync(join(wd.w.home, 'mind/knowledge/records', `${hash}.md`), changed)
+      ctx.db.run('UPDATE revisions SET hash = ?, bytes = ? WHERE record_id = ? AND revision = 1', hash, Buffer.byteLength(changed), id)
+      assert.ok(ctx.db.all('SELECT author FROM revisions WHERE record_id = ?', id).every(r => r.author === 'bot'))
+      assert.equal(ctx.db.get('SELECT corrected FROM records WHERE id = ?', id).corrected, null)
+      await assert.rejects(() => wd.k.knowledge_write({ request_id: 'file-only-blocked', records: [{ ...delta, id, expected_revision: 2, expected_hash: next.records[0].hash }] }), /owner corrected/)
+      assert.equal(ctx.db.get('SELECT revision FROM records WHERE id = ?', id).revision, 2)
+      assert.equal(ctx.db.get('SELECT COUNT(*) AS n FROM revisions WHERE record_id = ?', id).n, 2)
+    } finally { ctx.db.close() }
+  })
+}
+
+test('an owner author in an older manifest row still prevents bot edits', async () => {
+  const wd = world()
+  await openSession(wd)
+  const { id, src, written } = await remember(wd.k)
+  const delta = { kind: 'claim', claim_kind: 'decision', origin: 'source', title: 'Weekly review', body: 'The review stays on Friday.', evidence: [{ source_id: src.source_id, start_line: 2, end_line: 3 }] }
+  const next = await wd.k.knowledge_write({ request_id: 'owner-row-next', records: [{ ...delta, id, expected_revision: 1, expected_hash: written.records[0].hash }] })
+  const ctx = await openStore(wd.w.home, wd.env)
+  try { ctx.db.run("UPDATE revisions SET author = 'owner' WHERE record_id = ? AND revision = 1", id) }
+  finally { ctx.db.close() }
+  await assert.rejects(() => wd.k.knowledge_write({ request_id: 'owner-row-blocked', records: [{ ...delta, id, expected_revision: 2, expected_hash: next.records[0].hash }] }), /owner corrected|damaged/)
+})
+
+test('owner exclusion still hides a current record when an older revision is missing', async () => {
+  const wd = world()
+  await openSession(wd)
+  const { id, src, written } = await remember(wd.k)
+  const changed = await wd.k.knowledge_write({ request_id: 'exclude-missing-history', records: [{ id, expected_revision: 1, expected_hash: written.records[0].hash, kind: 'claim', claim_kind: 'decision', origin: 'source', title: 'Weekly review', body: 'The review stays on Friday.', evidence: [{ source_id: src.source_id, start_line: 2, end_line: 3 }] }] })
+  unlinkSync(join(wd.w.home, 'mind/knowledge/records', `${written.records[0].hash}.md`))
+  const args = { item: ITEM, operation: 'exclude', target: id, expected_hash: changed.records[0].hash }
+  await approved(wd, () => wd.k.knowledge_control(structuredClone(args)))
+  assert.equal((await wd.k.knowledge_read({ id })).excluded, true)
+  assert.equal((await wd.k.knowledge_list({})).records.length, 0)
+})
+
+test('sidecar tests skip when the Windows symlink privilege is unavailable', () => {
+  const dir = testTempDir(), preload = join(dir, 'no-symlinks.cjs')
+  writeFileSync(preload, `require('node:os'); require('node:path');
+const fs = require('node:fs');
+fs.symlinkSync = () => { throw Object.assign(new Error('synthetic missing privilege'), { code: 'EPERM' }); };
+Object.defineProperty(process, 'platform', { value: 'win32' });
+require('node:module').syncBuiltinESMExports();
+`)
+  const env = { ...process.env }
+  delete env.NODE_TEST_CONTEXT
+  const result = spawnSync(process.execPath, ['--require', preload, '--test', '--test-name-pattern=^database sidecar paths', fileURLToPath(import.meta.url)], { env, encoding: 'utf8' })
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.match(result.stdout, /(?:skipped 1|# skipped 1)/)
+})
+
+test('a publication sync failure rolls back the record manifest', async () => {
+  const wd = world()
+  await openSession(wd)
+  const { src } = await remember(wd.k)
+  const ctx = await openStore(wd.w.home, wd.env)
+  try {
+    const before = count(ctx, 'records')
+    ctx.io.sync = () => { throw new Error('synthetic durability failure') }
+    assert.throws(() => storeWrite(ctx, { args: { request_id: 'durability', records: [{ kind: 'page', title: 'Review', body: 'A synthetic note.', evidence: [{ source_id: src.source_id, start_line: 1, end_line: 1 }] }] }, now: new Date(wd.clock.t), linkStatus: none, secretCheck: noSecret, facts: CODEX }), /durability/)
+    assert.equal(count(ctx, 'records'), before)
+  } finally { ctx.db.close() }
+})
+
+test('historical authors and timestamps come from verified revision files', async () => {
+  const wd = world()
+  await openSession(wd)
+  const { id, src, written } = await remember(wd.k)
+  await wd.k.knowledge_write({ request_id: 'next-revision', records: [{ id, expected_revision: 1, expected_hash: written.records[0].hash, kind: 'claim', claim_kind: 'decision', origin: 'source', title: 'Weekly review', body: 'The review stays on Friday.', evidence: [{ source_id: src.source_id, start_line: 2, end_line: 3 }] }] })
+  const ctx = await openStore(wd.w.home, wd.env)
+  try {
+    ctx.db.run("UPDATE revisions SET author = 'owner', at = '2000-01-01T00:00:00Z' WHERE record_id = ? AND revision = 1", id)
+    const out = storeRead(ctx, { args: { id, section: 'history' }, facts: CODEX, now: new Date(wd.clock.t), linkStatus: none })
+    assert.equal(out.history[0].author, 'bot')
+    assert.notEqual(out.history[0].at, '2000-01-01T00:00:00Z')
+  } finally { ctx.db.close() }
+})
+
+test('database sidecar paths refuse symlinks before SQLite opens them', { skip: SYMLINK_SKIP }, async () => {
+  for (const suffix of ['-journal', '-wal', '-shm']) {
+    const w = fakeWorld()
+    mkdirSync(join(w.home, 'mind/knowledge'), { recursive: true })
+    const outside = join(w.home, 'untouched.txt')
+    writeFileSync(outside, 'Keep this synthetic file.')
+    symlinkSync(outside, join(w.home, `mind/knowledge/state.sqlite${suffix}`))
+    await assert.rejects(() => openStore(w.home, w.env), /symlink|link/)
+    assert.equal(readFileSync(outside, 'utf8'), 'Keep this synthetic file.')
+  }
+})
+
+test('ordinary record reads do not materialize the entire revision history', async () => {
+  const wd = world()
+  await openSession(wd)
+  const { id } = await remember(wd.k)
+  const ctx = await openStore(wd.w.home, wd.env)
+  try {
+    const all = ctx.db.all
+    ctx.db.all = (sql, ...args) => {
+      assert.doesNotMatch(sql, /SELECT revision, hash, bytes, author, at, text_key FROM revisions.*ORDER BY revision$/)
+      return all(sql, ...args)
+    }
+    const out = storeRead(ctx, { args: { id }, facts: CODEX, now: new Date(wd.clock.t), linkStatus: none })
+    assert.equal(out.withheld, undefined, out.reason)
+    assert.equal(out.id, id)
+  } finally { ctx.db.close() }
+})
 
 const CHAT = 'chat-open-0001'
 const RUN_CHAT = 'chat-run-0002'
