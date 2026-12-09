@@ -12,6 +12,39 @@ import { DatabaseSync } from 'node:sqlite'
 import { INDEX_FILE, nameKey, queryTerms, ranked, search as storeSearch, snippet, stateFingerprint, stem } from '../lib/knowledge/search.mjs'
 import { BOT_ID, fakeOrca, fakeWorld } from './helpers.mjs'
 
+test('search continuation refuses forged expiry cutoffs and stale calendar days', async () => {
+  const wd = world()
+  await openSession(wd)
+  for (let i = 0; i < 3; i++) await page(wd.k, `cutoff-${i}`, { title: `Comet ${i}`, body: 'Comet observation.' })
+  const first = await wd.k.knowledge_search({ query: 'comet', limit: 1 })
+  assert.ok(first.next_cursor)
+  const original = JSON.parse(Buffer.from(first.next_cursor, 'base64url').toString())
+  for (const d of ['0000-01-01', '9999-12-31', '2026-02-31']) {
+    const cursor = Buffer.from(JSON.stringify({ ...original, d })).toString('base64url')
+    await assert.rejects(() => wd.k.knowledge_search({ query: 'comet', limit: 1, cursor }), /cursor/)
+  }
+  const ctx = await openStore(wd.w.home, wd.env), idx = await openIndex(wd.w.home, wd.env)
+  try {
+    assert.throws(() => storeSearch(ctx, idx.db, { args: { query: 'comet', limit: 1, cursor: first.next_cursor }, facts: { provider: 'codex' }, now: new Date(wd.clock.t + 2 * 86400000), linkStatus: () => ({ memory: {}, entity: {} }) }), /cursor/)
+  } finally { ctx.db.close(); idx.db.close() }
+})
+
+test('one changed record does not re-read unrelated record files when syncing search', async () => {
+  const wd = world()
+  await openSession(wd)
+  for (let i = 0; i < 5; i++) await page(wd.k, `incremental-${i}`, { title: `Comet ${i}`, body: 'Comet observation.' })
+  await wd.k.knowledge_reindex({})
+  await page(wd.k, 'incremental-new', { title: 'New comet', body: 'Comet arrival.' })
+  const ctx = await openStore(wd.w.home, wd.env), idx = await openIndex(wd.w.home, wd.env)
+  try {
+    let reads = 0
+    const original = ctx.io.read
+    ctx.io.read = name => { if (name.startsWith('records/')) reads++; return original(name) }
+    storeSearch(ctx, idx.db, { args: { query: 'arrival' }, facts: { provider: 'codex' }, now: new Date(wd.clock.t), linkStatus: () => ({ memory: {}, entity: {} }) })
+    assert.ok(reads <= 2, `read ${reads} records for one changed record and one hit`)
+  } finally { ctx.db.close(); idx.db.close() }
+})
+
 const CHAT = 'chat-open-0001'
 const ITEM = 7
 const DECISION = [
@@ -799,6 +832,7 @@ test('review r5: the state fingerprint orders fences by key and kind', () => {
   const make = rows => {
     const d = new DatabaseSync(':memory:')
     d.exec("CREATE TABLE meta (key TEXT, value TEXT); INSERT INTO meta VALUES ('generation', '3'); CREATE TABLE records (id TEXT, status TEXT, hash TEXT); CREATE TABLE fences (text_key TEXT, kind TEXT, record_id TEXT);")
+    d.exec('CREATE TABLE revisions(record_id TEXT, revision INTEGER, hash TEXT); CREATE TABLE sources(id TEXT, hash TEXT)')
     for (const [k, kind] of rows) d.prepare('INSERT INTO fences VALUES (?, ?, ?)').run(k, kind, 'r')
     return { all: (sql, ...p) => d.prepare(sql).all(...p), get: (sql, ...p) => d.prepare(sql).get(...p) }
   }

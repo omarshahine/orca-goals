@@ -2,7 +2,7 @@
 // corrections and exclusions (docs/design/knowledge.md). All data is synthetic.
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
@@ -15,6 +15,62 @@ import { NODE_FLOOR, StorageUnavailable, hasFts5, loadSqlite, nodeSupported, ope
 import { updateState } from '../lib/state.mjs'
 import { allTools } from '../lib/tools/index.mjs'
 import { BOT_ID, fakeOrca, fakeWorld } from './helpers.mjs'
+
+test('a publication sync failure rolls back the record manifest', async () => {
+  const wd = world()
+  await openSession(wd)
+  const { src } = await remember(wd.k)
+  const ctx = await openStore(wd.w.home, wd.env)
+  try {
+    const before = count(ctx, 'records')
+    ctx.io.sync = () => { throw new Error('synthetic durability failure') }
+    assert.throws(() => storeWrite(ctx, { args: { request_id: 'durability', records: [{ kind: 'page', title: 'Review', body: 'A synthetic note.', evidence: [{ source_id: src.source_id, start_line: 1, end_line: 1 }] }] }, now: new Date(wd.clock.t), linkStatus: none, secretCheck: noSecret, facts: CODEX }), /durability/)
+    assert.equal(count(ctx, 'records'), before)
+  } finally { ctx.db.close() }
+})
+
+test('historical authors and timestamps come from verified revision files', async () => {
+  const wd = world()
+  await openSession(wd)
+  const { id, src, written } = await remember(wd.k)
+  await wd.k.knowledge_write({ request_id: 'next-revision', records: [{ id, expected_revision: 1, expected_hash: written.records[0].hash, kind: 'claim', claim_kind: 'decision', origin: 'source', title: 'Weekly review', body: 'The review stays on Friday.', evidence: [{ source_id: src.source_id, start_line: 2, end_line: 3 }] }] })
+  const ctx = await openStore(wd.w.home, wd.env)
+  try {
+    ctx.db.run("UPDATE revisions SET author = 'owner', at = '2000-01-01T00:00:00Z' WHERE record_id = ? AND revision = 1", id)
+    const out = storeRead(ctx, { args: { id, section: 'history' }, facts: CODEX, now: new Date(wd.clock.t), linkStatus: none })
+    assert.equal(out.history[0].author, 'bot')
+    assert.notEqual(out.history[0].at, '2000-01-01T00:00:00Z')
+  } finally { ctx.db.close() }
+})
+
+test('database sidecar paths refuse symlinks before SQLite opens them', async () => {
+  for (const suffix of ['-wal', '-shm']) {
+    const w = fakeWorld()
+    mkdirSync(join(w.home, 'mind/knowledge'), { recursive: true })
+    const outside = join(w.home, 'untouched.txt')
+    writeFileSync(outside, 'Keep this synthetic file.')
+    symlinkSync(outside, join(w.home, `mind/knowledge/state.sqlite${suffix}`))
+    await assert.rejects(() => openStore(w.home, w.env), /symlink|link/)
+    assert.equal(readFileSync(outside, 'utf8'), 'Keep this synthetic file.')
+  }
+})
+
+test('ordinary record reads do not materialize the entire revision history', async () => {
+  const wd = world()
+  await openSession(wd)
+  const { id } = await remember(wd.k)
+  const ctx = await openStore(wd.w.home, wd.env)
+  try {
+    const all = ctx.db.all
+    ctx.db.all = (sql, ...args) => {
+      assert.doesNotMatch(sql, /SELECT revision, hash, bytes, author, at, text_key FROM revisions.*ORDER BY revision$/)
+      return all(sql, ...args)
+    }
+    const out = storeRead(ctx, { args: { id }, facts: CODEX, now: new Date(wd.clock.t), linkStatus: none })
+    assert.equal(out.withheld, undefined, out.reason)
+    assert.equal(out.id, id)
+  } finally { ctx.db.close() }
+})
 
 const CHAT = 'chat-open-0001'
 const RUN_CHAT = 'chat-run-0002'

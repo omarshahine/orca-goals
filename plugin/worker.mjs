@@ -260,9 +260,13 @@ export default function activate(orca, deps = {}) {
   // cron.d mirrors of enrolled bots (KTD8), unless it asks not to.
   orca.panels.handle('mind.overview', async (input) => {
     await runtimeReady
-    const bots = parseBots((await readSettings(orca, env)).bots)
+    let settings, settingsError
+    try { settings = await readSettings(orca, env, true) }
+    catch (err) { settingsError = `settings unavailable: ${err.message}`; settings = { bots: enrolledBots(env).join(',') } }
+    const bots = parseBots(settings.bots)
     const errors = {}
-    if (!input || input.refreshMirrors !== false) {
+    if (settingsError) for (const b of bots) errors[b] = settingsError
+    if (!settingsError && (!input || input.refreshMirrors !== false)) {
       let automations = null
       try {
         automations = await cli.listAutomations()

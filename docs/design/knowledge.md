@@ -158,10 +158,12 @@ Differences from section 3, chosen for this milestone:
 
 - **Suffix folding instead of a stemming tokenizer.** The index uses the `unicode61` tokenizer with diacritics removed. Text and queries go through a small built-in English suffix folding first (plurals, -ed, -ing, final e), applied identically on both sides. It keeps matching predictable and leaves the tokenizer name out of stored schema.
 - **Superseded wording.** Records have no separate superseded lifecycle yet, so earlier revisions (bot edits and owner-corrected wording) play that role: they are indexed apart from current text and only ever lead to the current revision.
-- **Exclusions before rank.** Fences change without changing the excluded-from records' hashes, so a change in the number of excluded fences rebuilds the whole index. Record bodies, titles, aliases, citations and earlier-revision lines that repeat excluded wording never enter it.
+- **Exclusions before rank.** Fences change without changing the excluded-from records' hashes, so any change in fence content rebuilds the whole index. Record bodies, titles, aliases, citations and earlier-revision lines that repeat excluded wording never enter it.
 - **Expiry filter.** Records past `valid_until` are left out by default; `include_expired` brings them back marked `expired`.
-- **Cursor scope.** A cursor binds the manifest generation and a digest of the query and filters. Any committed change, an owner receipt included, makes it stale.
+- **Cursor scope.** A cursor binds the manifest generation and a digest of the query and filters. Any committed change, an owner receipt included, makes it stale. The cutoff must be a valid calendar day from today or yesterday, preserving continuation across midnight while bounding old cutoffs.
 - **Index location and lifetime.** `index.sqlite` sits next to `state.sqlite` and is opened only for an enabled bot, after the store. A file replaced or deleted under a running server is detected by inode and reopened. Backups need not include it.
+
+Search sync fingerprints records, full revision rows, sources and fences, including restored history with an unchanged current head. It replaces only changed or pending records unless vault identity, fence content or an existing source changes, which require a full rebuild. Publication syncs record and source files before the manifest commits. Reads validate history counts without materializing every revision; history pages read bounded rows and report authors and timestamps from verified files. Cached verification includes device and ctime, and database sidecars pass the same path guard as their database.
 
 Next: PR-D (HTTPS and upkeep acquisition).
 

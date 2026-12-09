@@ -181,6 +181,8 @@ function publish(io, rel, text) {
   let current = null
   try { current = io.read(rel) } catch {}
   if (current !== text) io.write(rel, text)
+  // Publish durable bytes before committing the SQLite reference to them.
+  io.sync?.(rel)
 }
 
 const fileCache = new Map()
@@ -194,18 +196,18 @@ function frontmatter(text) {
 }
 
 // Verified facts about one vault file. Fresh reads always rehash; lists reuse
-// an earlier verification while size, mtime and inode are unchanged.
+// an earlier verification while size, mtime, ctime, device and inode agree.
 export function inspect(io, rel, { fresh }) {
   const st = io.stat ? io.stat(rel) : null
   const hit = fileCache.get(rel)
-  if (!fresh && st && hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs && hit.ino === st.ino) return { ok: true, ...hit }
+  if (!fresh && st && hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs && hit.ino === st.ino && hit.dev === st.dev && hit.ctimeMs === st.ctimeMs) return { ok: true, ...hit }
   let text
   try { text = io.read(rel) } catch { text = null }
   if (text === null) { fileCache.delete(rel); return { ok: false } }
   const record = rel.startsWith('records/')
   // Fence keys travel with the verification, so lists can check exclusions
   // without rereading: a record's body keys, or a source's key per line.
-  const entry = { size: st?.size, mtimeMs: st?.mtimeMs, ino: st?.ino, hash: sha256(text), bytes: Buffer.byteLength(text), lines: lineCount(text), meta: record ? frontmatter(text) : null, ...(record ? { bodyKeys: [...captureKeys(bodyOf(text))] } : { lineKeys: lineKeysOf(text) }) }
+  const entry = { size: st?.size, mtimeMs: st?.mtimeMs, ino: st?.ino, dev: st?.dev, ctimeMs: st?.ctimeMs, hash: sha256(text), bytes: Buffer.byteLength(text), lines: lineCount(text), meta: record ? frontmatter(text) : null, ...(record ? { bodyKeys: [...captureKeys(bodyOf(text))] } : { lineKeys: lineKeysOf(text) }) }
   if (st && st.size === entry.bytes) {
     if (fileCache.size >= FILE_CACHE_MAX) fileCache.clear()
     fileCache.set(rel, entry)
@@ -227,13 +229,17 @@ export function toRecord(db, row) {
     corrected = row.corrected === null ? null : JSON.parse(row.corrected)
     excluded = row.excluded === null ? null : JSON.parse(row.excluded)
   } catch { throw new StoreError(`record ${row.id} has a damaged row`, 'damaged') }
-  const history = db.all('SELECT revision, hash, bytes, author, at, text_key FROM revisions WHERE record_id = ? ORDER BY revision', row.id)
+  const stats = db.get('SELECT COUNT(*) AS n, MIN(revision) AS first, MAX(revision) AS last FROM revisions WHERE record_id = ?', row.id)
+  const latest = db.get('SELECT hash, bytes, author FROM revisions WHERE record_id = ? AND revision = ?', row.id, row.revision)
   if (row.status === 'active' && (!data || typeof data.title !== 'string' || !Array.isArray(data.evidence))) throw new StoreError(`record ${row.id} has a damaged row`, 'damaged')
-  if (!history.length || history.length !== row.revision || history.some((h, i) => h.revision !== i + 1) || history.at(-1).hash !== row.hash || history.at(-1).author !== row.author) throw new StoreError(`record ${row.id} has damaged revision history`, 'damaged')
+  if (stats.n !== row.revision || stats.first !== 1 || stats.last !== row.revision || !latest || latest.hash !== row.hash || latest.author !== row.author) throw new StoreError(`record ${row.id} has damaged revision history`, 'damaged')
   // An owner revision without its correction evidence is damage, never a
   // plain bot revision.
   if (row.author === 'owner' && !corrected) throw new StoreError(`record ${row.id} lost its owner correction evidence`, 'damaged')
-  return { ...data, id: row.id, kind: row.kind, status: row.status, revision: row.revision, hash: row.hash, bytes: history.at(-1).bytes, author: row.author, corrected, excluded, created_at: row.created_at, updated_at: row.updated_at, history }
+  let history
+  return { ...data, id: row.id, kind: row.kind, status: row.status, revision: row.revision, hash: row.hash, bytes: latest.bytes, author: row.author, corrected, excluded, created_at: row.created_at, updated_at: row.updated_at,
+    get history() { return history ||= db.all('SELECT revision, hash, bytes, author, at, text_key FROM revisions WHERE record_id = ? ORDER BY revision', row.id) },
+  }
 }
 
 function getRecord(db, id) {
@@ -448,7 +454,12 @@ function editable(ctx, id, where) {
   if (prior.status === 'excluded') throw new PolicyError(`${where}: the owner excluded record ${id}; it cannot be edited`)
   const agree = fileAgrees(ctx, prior, { fresh: true })
   if (!agree.ok) throw new StoreError(`${where}: ${agree.reason}; nothing was changed`, 'damaged')
-  const owner = prior.corrected || prior.history.some(h => h.author === 'owner') || agree.file.meta?.author === 'owner' || agree.file.meta?.correction
+  let owner = prior.corrected || agree.file.meta?.author === 'owner' || agree.file.meta?.correction
+  for (const h of prior.history) {
+    const file = inspect(ctx.io, recordPath(h.hash), { fresh: true })
+    if (!file.ok || file.hash !== h.hash || file.meta?.id !== id || file.meta?.revision !== h.revision) throw new StoreError(`${where}: damaged revision history; nothing was changed`, 'damaged')
+    owner ||= file.meta.author === 'owner' || file.meta.correction
+  }
   return { prior, owner: Boolean(owner) }
 }
 
@@ -631,14 +642,15 @@ function readSnapshot(ctx, { args, facts, now, linkStatus }) {
   if (section === 'history') {
     const offset = args.offset || 0
     const limit = Math.min(args.limit || HISTORY_PAGE, HISTORY_PAGE)
-    const out = { ...head, history: [], offset, next_offset: null, total: rec.history.length, ...(rec.corrected ? { corrected: rec.corrected } : {}) }
-    for (let i = offset; i < rec.history.length; i++) {
-      const h = rec.history[i]
-      if (out.history.length >= limit) { out.next_offset = i; break }
+    const out = { ...head, history: [], offset, next_offset: null, total: rec.revision, ...(rec.corrected ? { corrected: rec.corrected } : {}) }
+    const page = db.all('SELECT revision, hash, bytes, author, at FROM revisions WHERE record_id = ? ORDER BY revision LIMIT ? OFFSET ?', rec.id, limit, offset)
+    for (const [j, h] of page.entries()) {
+      const i = offset + j
       const file = inspect(io, recordPath(h.hash), { fresh: false })
-      out.history.push(file.ok && file.hash === h.hash ? { revision: h.revision, hash: h.hash, at: h.at, author: h.author } : { revision: h.revision, withheld: true, reason: 'revision file is missing or damaged' })
+      out.history.push(file.ok && file.hash === h.hash && file.meta?.id === rec.id && file.meta?.revision === h.revision ? { revision: h.revision, hash: h.hash, at: file.meta.revised_at, author: file.meta.author } : { revision: h.revision, withheld: true, reason: 'revision file is missing or damaged' })
       if (!fit(out)) { out.history.pop(); out.next_offset = i; break }
     }
+    if (out.next_offset === null && offset + out.history.length < rec.revision) out.next_offset = offset + out.history.length
     return out
   }
   const offset = args.offset || 0

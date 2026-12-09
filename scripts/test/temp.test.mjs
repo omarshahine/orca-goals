@@ -6,6 +6,52 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { testTempDir } from '../../plugin/test/temp.mjs'
+import { groupAlive, liveGroup, retained, retainRoots } from '../process-group.mjs'
+
+test('process group verification ignores zombie-only groups', () => {
+  assert.equal(liveGroup('42 Z\n42 Zs\n43 S', 42), false)
+  assert.equal(liveGroup('42 Z\n42 S', 42), true)
+})
+
+test('nested active roots protect their containing fixtures until the group stops', { skip: process.platform === 'win32' }, async () => {
+  const root = testTempDir('orca-goals-suite-nested-')
+  const middle = join(root, 'fixtures'), nested = join(middle, 'orca-goals-suite-inner')
+  mkdirSync(nested, { recursive: true })
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' })
+  const release = retainRoots(nested, child.pid)
+  try {
+    assert.equal(retained(root), true)
+    assert.equal(retained(middle), true)
+  } finally {
+    child.kill('SIGKILL')
+    await new Promise(resolve => child.once('close', resolve))
+    release()
+  }
+  assert.equal(retained(root), false)
+  assert.equal(groupAlive(child.pid), false)
+})
+
+test('a normal test exit that leaves a descendant retains the suite fixtures', { skip: process.platform === 'win32', timeout: 15000 }, async () => {
+  const { existing, sibling, env } = setup('normal-retained')
+  const record = join(sibling, 'normal-descendant.json')
+  env.TEST_DESCENDANT_RECORD = record
+  const child = spawn(process.execPath, [runner, fixture], { env })
+  let output = ''
+  child.stdout.on('data', data => { output += data })
+  child.stderr.on('data', data => { output += data })
+  const status = await new Promise(resolve => child.once('close', resolve))
+  try {
+    assert.equal(status, 1, output)
+    assert.match(output, /process group still exists after 5 seconds/)
+    const deadline = performance.now() + 8000
+    while (!existsSync(record) && performance.now() < deadline) await delay(30)
+    assert.equal(JSON.parse(readFileSync(record, 'utf8')).fixtureAvailable, true)
+  } finally {
+    if (existsSync(record + '.pid') && !existsSync(record)) {
+      try { process.kill(Number(readFileSync(record + '.pid', 'utf8')), 'SIGKILL') } catch (err) { if (err.code !== 'ESRCH') throw err }
+    }
+  }
+})
 
 const runner = fileURLToPath(new URL('../run-tests.mjs', import.meta.url))
 const fixture = fileURLToPath(new URL('./fixtures/temp-run.mjs', import.meta.url))

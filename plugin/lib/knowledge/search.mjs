@@ -33,7 +33,7 @@ import { createHash } from 'node:crypto'
 import { LIMITS, PolicyError } from './policy.mjs'
 import { AUTHORITY, StoreError, bodyOf, captureKeys, checkSource, digestOf, excludedHit, generation, inspect, passage, passageKeys, recordPath, textKeys, toRecord, verified } from './store.mjs'
 
-export const INDEX_SCHEMA = 'orca-goals.knowledge.index/2'
+export const INDEX_SCHEMA = 'orca-goals.knowledge.index/3'
 export const INDEX_FILE = 'index.sqlite'
 // Title, aliases, body.
 export const WEIGHTS = [8, 6, 1]
@@ -51,11 +51,12 @@ CREATE INDEX links_link ON links (kind, link);
 CREATE TABLE prior_docs (p INTEGER PRIMARY KEY, n INTEGER NOT NULL) STRICT;
 CREATE INDEX prior_docs_n ON prior_docs (n);
 CREATE TABLE pending (id TEXT PRIMARY KEY, reason TEXT NOT NULL) STRICT;
+CREATE TABLE inputs (id TEXT PRIMARY KEY, hash TEXT NOT NULL) STRICT;
 CREATE TABLE names (key TEXT NOT NULL, n INTEGER NOT NULL, field TEXT NOT NULL, superseded INTEGER NOT NULL, PRIMARY KEY (key, n, field, superseded)) STRICT;
 CREATE VIRTUAL TABLE fts USING fts5(title, aliases, body, ${TOKENIZE});
 CREATE VIRTUAL TABLE prior USING fts5(title, aliases, body, ${TOKENIZE});
 `
-const INDEX_NAMES = ['meta', 'docs', 'links', 'names', 'prior_docs', 'pending', 'fts', 'prior']
+const INDEX_NAMES = ['meta', 'docs', 'links', 'names', 'prior_docs', 'pending', 'inputs', 'fts', 'prior']
 
 // --- Text folding ------------------------------------------------------------
 
@@ -149,7 +150,7 @@ const setMeta = (idx, key, value) => idx.run('INSERT INTO meta (key, value) VALU
 const allLinksActive = ({ memory_ids = [], entity_ids = [] }) => ({ memory: Object.fromEntries(memory_ids.map(id => [id, 'active'])), entity: Object.fromEntries(entity_ids.map(id => [id, 'active'])) })
 
 function clearIndex(idx) {
-  for (const t of ['docs', 'links', 'names', 'prior_docs', 'pending']) idx.run(`DELETE FROM ${t}`)
+  for (const t of ['docs', 'links', 'names', 'prior_docs', 'pending', 'inputs']) idx.run(`DELETE FROM ${t}`)
   idx.run('DELETE FROM fts')
   idx.run('DELETE FROM prior')
 }
@@ -223,7 +224,9 @@ function addDoc(ctx, idx, row) {
 export function stateFingerprint(db) {
   const h = createHash('sha256')
   h.update(`g:${generation(db)}\n`)
-  for (const r of db.all('SELECT id, status, hash FROM records ORDER BY id')) h.update(`r:${r.id}:${r.status}:${r.hash}\n`)
+  for (const r of db.all('SELECT * FROM records ORDER BY id')) h.update(`r:${JSON.stringify(r)}\n`)
+  for (const r of db.all('SELECT * FROM revisions ORDER BY record_id, revision')) h.update(`h:${JSON.stringify(r)}\n`)
+  for (const r of db.all('SELECT * FROM sources ORDER BY id')) h.update(`s:${JSON.stringify(r)}\n`)
   for (const f of db.all('SELECT DISTINCT text_key, kind FROM fences ORDER BY text_key, kind')) h.update(`f:${f.text_key}:${f.kind}\n`)
   return h.digest('hex')
 }
@@ -234,10 +237,10 @@ export function stateFingerprint(db) {
 //
 // The index is tied to the exact vault it was built from: the store's file
 // identity (ctx.vault, from the host) and a fingerprint of the state rows
-// (record statuses and hashes, every fence by content, the generation). When
-// either differs, or records are still pending, the whole index is rebuilt;
-// there is no incremental path to get wrong, and the vault is small enough
-// (100 MiB cap) for a full rebuild to stay cheap.
+// (records, their full revision history, sources, fences and generation).
+// Changed and pending records are replaced individually. A changed fence,
+// vault identity or existing source forces a full rebuild because it can
+// affect wording in any record, including an earlier revision.
 //
 // The epoch names the searchable contents: the fingerprint plus the pending
 // records and their reasons. A rebuild over the same inputs keeps it, so a
@@ -249,18 +252,50 @@ export function sync(ctx, idx, { full = false } = {}) {
   const built = `${String(ctx.vault || '')}|${stateFingerprint(ctx.db)}`
   const pendingBefore = Number(idx.get('SELECT COUNT(*) AS n FROM pending').n)
   if (!full && metaValue(idx, 'built') === built && !pendingBefore) return { synced: 'none', errors: [], epoch: metaValue(idx, 'epoch') }
-  clearIndex(idx)
+  const rows = ctx.db.all("SELECT * FROM records WHERE status = 'active' ORDER BY id")
+  const histories = new Map()
+  for (const h of ctx.db.all('SELECT * FROM revisions ORDER BY record_id, revision')) {
+    if (!histories.has(h.record_id)) histories.set(h.record_id, [])
+    histories.get(h.record_id).push(h)
+  }
+  const inputs = new Map(rows.map(r => [r.id, digestOf([r, histories.get(r.id)])]))
+  const sources = new Map(ctx.db.all('SELECT * FROM sources ORDER BY id').map(r => [`source:${r.id}`, digestOf(r)]))
+  const old = new Map(idx.all('SELECT id, hash FROM inputs').map(r => [r.id, r.hash]))
+  const global = digestOf([ctx.vault || '', ctx.db.all('SELECT text_key, kind FROM fences ORDER BY text_key, kind')])
+  const reset = full || metaValue(idx, 'global') !== global || [...old].some(([id, hash]) => id.startsWith('source:') && sources.get(id) !== hash)
+  if (reset) clearIndex(idx)
+  else {
+    for (const [id, hash] of old) {
+      if (id.startsWith('source:') || inputs.get(id) === hash && !idx.get('SELECT id FROM pending WHERE id = ?', id)) continue
+      removeDoc(idx, id)
+    }
+  }
   const errors = []
-  for (const row of ctx.db.all("SELECT * FROM records WHERE status = 'active' ORDER BY id")) {
+  for (const row of rows) {
+    if (!reset && old.get(row.id) === inputs.get(row.id) && !idx.get('SELECT id FROM pending WHERE id = ?', row.id)) continue
     const out = addDoc(ctx, idx, row)
     if (out.error) errors.push({ id: row.id, reason: out.error })
   }
+  idx.run('DELETE FROM inputs')
+  for (const [id, hash] of [...inputs, ...sources]) idx.run('INSERT INTO inputs (id, hash) VALUES (?, ?)', id, hash)
+  idx.run('DELETE FROM pending')
   for (const e of errors) idx.run('INSERT INTO pending (id, reason) VALUES (?, ?)', e.id, e.reason)
   const epoch = createHash('sha256').update(JSON.stringify([built, errors])).digest('hex').slice(0, 32)
   setMeta(idx, 'generation', g)
   setMeta(idx, 'built', built)
   setMeta(idx, 'epoch', epoch)
+  setMeta(idx, 'global', global)
   return { synced: 'rebuilt', errors, epoch }
+}
+
+function removeDoc(idx, id) {
+  const doc = idx.get('SELECT n FROM docs WHERE id = ?', id)
+  if (doc) {
+    for (const p of idx.all('SELECT p FROM prior_docs WHERE n = ?', doc.n)) idx.run('DELETE FROM prior WHERE rowid = ?', p.p)
+    for (const table of ['links', 'names', 'prior_docs']) idx.run(`DELETE FROM ${table} WHERE n = ?`, doc.n)
+    idx.run('DELETE FROM fts WHERE rowid = ?', doc.n)
+    idx.run('DELETE FROM docs WHERE n = ?', doc.n)
+  }
 }
 
 // Index work as one unit: the state snapshot outside, the index write
@@ -450,11 +485,14 @@ function firstPassage(ctx, rec, facts) {
 function cursorFor(g, epoch, digest, day, offset) {
   return Buffer.from(JSON.stringify({ g, e: epoch, q: digest, d: day, o: offset })).toString('base64url')
 }
-function readCursor(cursor, g, epoch, digest) {
+function readCursor(cursor, g, epoch, digest, now) {
   let c
   try { c = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) } catch { c = null }
   if (!c || typeof c !== 'object' || Object.keys(c).sort().join() !== 'd,e,g,o,q' || !Number.isInteger(c.g) || !Number.isInteger(c.o) || c.o < 0 || typeof c.e !== 'string' || typeof c.q !== 'string' || typeof c.d !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(c.d)) throw new PolicyError('cursor is not one this search returned')
   if (c.q !== digest) throw new PolicyError('cursor belongs to a different query; search again without it')
+  const date = Date.parse(`${c.d}T00:00:00Z`)
+  const today = Date.parse(now.toISOString().slice(0, 10))
+  if (!Number.isFinite(date) || new Date(date).toISOString().slice(0, 10) !== c.d || date > today || today - date > 86400000) throw new PolicyError('cursor expiry cutoff is invalid or too old; search again without it')
   if (c.g !== g || c.e !== epoch) throw new StoreError('the searchable records changed since this cursor was issued; search again without it to start from the first page', 'stale_cursor', { current_generation: g })
   return { offset: c.o, day: c.d }
 }
@@ -470,7 +508,7 @@ export function search(ctx, idx, { args, facts, now, linkStatus }) {
     const g = generation(ctx.db)
     const digest = digestOf({ query: args.query, mode: args.mode || 'all', kind: args.kind || null, entity_id: args.entity_id || null, memory_id: args.memory_id || null, include_expired: Boolean(args.include_expired) }).slice(0, 32)
     const epoch = s.epoch
-    const resume = args.cursor ? readCursor(args.cursor, g, epoch, digest) : null
+    const resume = args.cursor ? readCursor(args.cursor, g, epoch, digest, now) : null
     const offset = resume ? resume.offset : 0
     const today = resume ? resume.day : now.toISOString().slice(0, 10)
     const limit = args.limit || LIMITS.searchDefault

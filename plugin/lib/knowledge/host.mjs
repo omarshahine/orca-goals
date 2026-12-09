@@ -18,8 +18,8 @@
 //   never verified here.
 // - receipts: owner receipts that knowledge_control issued through the
 //   existing item-ask approval (lib/approval.mjs gate), read from the store.
-import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { closeSync, constants, existsSync, fsyncSync, lstatSync, openSync, readFileSync, readdirSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { claudeSessionContext, defaultOrca, gate } from '../approval.mjs'
 import { botAgentOf, ensureDirIn, readJson, removeInHome, writeInHome } from '../files.mjs'
 import { resolveWritable } from '../guard.mjs'
@@ -170,6 +170,7 @@ async function scanRuns(botId, orca, deadline, match) {
         break
       }
       const valid = validRunsPage(page, automation.id)
+      if (deadline.expired()) return unknownRun(late)
       if (!valid.ok) { inconclusive ||= `automation history unreadable: ${valid.reason}`; break }
       const run = valid.value.runs.find(match)
       if (run) return { state: 'bound', id: run.id, automationId: automation.id, trigger: run.trigger, live: isLiveRun(run), chatSessionId: run.chatSessionId }
@@ -198,13 +199,23 @@ export function storeIo(home, env = process.env) {
       try { return readFileSync(path, 'utf8') } catch (err) { if (err.code === 'ENOENT') return null; throw err }
     },
     write: (name, text) => { writeInHome(home, rel(name), text, env) },
+    sync(name) {
+      const path = resolveWritable(home, rel(name), env)
+      const fd = openSync(path, constants.O_RDWR | (constants.O_NOFOLLOW || 0))
+      try { fsyncSync(fd) } finally { closeSync(fd) }
+      // Directory handles cannot be opened this way on Windows.
+      if (process.platform !== 'win32') {
+        const dir = openSync(dirname(path), constants.O_RDONLY)
+        try { fsyncSync(dir) } finally { closeSync(dir) }
+      }
+    },
     remove: name => { removeInHome(home, rel(name), env) },
     // File names in one store folder (records or sources), or [] when absent.
     list(dir) {
       try { return readdirSync(resolveWritable(home, rel(dir), env)) } catch (err) { if (err && err.code === 'ENOENT') return []; throw err }
     },
     stat(name) {
-      try { const st = lstatSync(resolveWritable(home, rel(name), env)); return st.isFile() ? { size: st.size, mtimeMs: st.mtimeMs, ino: st.ino } : null } catch { return null }
+      try { const st = lstatSync(resolveWritable(home, rel(name), env)); return st.isFile() ? { size: st.size, mtimeMs: st.mtimeMs, ino: st.ino, dev: st.dev, ctimeMs: st.ctimeMs } : null } catch { return null }
     },
   }
 }
@@ -240,7 +251,12 @@ export async function openStore(home, env = process.env, { busyMs, nodeVersion }
 
 function dbPath(home, env) {
   ensureDirIn(home, STORE_REL, env)
-  return resolveWritable(home, `${STORE_REL}/${DB_FILE}`, env)
+  return guardedDatabasePath(home, DB_FILE, env)
+}
+
+function guardedDatabasePath(home, name, env) {
+  for (const suffix of ['-wal', '-shm']) resolveWritable(home, `${STORE_REL}/${name}${suffix}`, env)
+  return resolveWritable(home, `${STORE_REL}/${name}`, env)
 }
 
 export const dbExists = home => existsSync(join(storePath(home), DB_FILE))
@@ -258,7 +274,7 @@ const damagedFile = err => err && (NOT_A_DATABASE.has(err.errcode) || NOT_A_DATA
 // the caller closes the handle.
 export async function inspectIndex(home, env = process.env, { nodeVersion } = {}) {
   if (!indexExists(home)) return null
-  return openDatabase(resolveWritable(home, `${STORE_REL}/${INDEX_FILE}`, env), { nodeVersion, readOnly: true, busyMs: 2000 })
+  return openDatabase(guardedDatabasePath(home, INDEX_FILE, env), { nodeVersion, readOnly: true, busyMs: 2000 })
 }
 
 // Open the disposable search index (index.sqlite in the store folder). A file
@@ -266,7 +282,7 @@ export async function inspectIndex(home, env = process.env, { nodeVersion } = {}
 // other failure is an error, never an empty index. Returns { db, ino }.
 export async function openIndex(home, env = process.env, { busyMs, nodeVersion } = {}) {
   const io = storeIo(home, env)
-  const path = resolveWritable(home, `${STORE_REL}/${INDEX_FILE}`, env)
+  const path = guardedDatabasePath(home, INDEX_FILE, env)
   const opts = { ...(busyMs === undefined ? {} : { busyMs }), nodeVersion }
   for (let attempt = 0; ; attempt++) {
     let db = null
