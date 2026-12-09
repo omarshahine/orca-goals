@@ -12,6 +12,27 @@ import { DatabaseSync } from 'node:sqlite'
 import { INDEX_FILE, nameKey, queryTerms, ranked, search as storeSearch, snippet, stateFingerprint, stem } from '../lib/knowledge/search.mjs'
 import { BOT_ID, fakeOrca, fakeWorld } from './helpers.mjs'
 
+for (const missing of ['revision', 'evidence']) {
+  test(`incremental sync drops historical wording after its ${missing} disappears`, async () => {
+    const wd = world()
+    await openSession(wd)
+    const first = await page(wd.k, 'prior-wording', { title: 'Old record', body: 'Historical quasar wording.' })
+    const source = await wd.k.knowledge_ingest({ request_id: 'current-source', source: { kind: 'text', title: 'Current source', text: 'Current comet wording.' } })
+    await wd.k.knowledge_write({ request_id: 'current-wording', records: [{ id: first.id, expected_revision: 1, expected_hash: first.hash, kind: 'page', title: 'Current record', body: 'Current comet wording.', evidence: [{ source_id: source.source_id, start_line: 1, end_line: 1 }] }] })
+    assert.equal((await wd.k.knowledge_search({ query: 'quasar' })).results[0].match, 'superseded')
+    if (missing === 'revision') unlinkSync(join(wd.store, 'records', `${first.hash}.md`))
+    else {
+      const ctx = await openStore(wd.w.home, wd.env)
+      try { const row = ctx.db.get('SELECT hash FROM sources WHERE id = ?', first.source_id); unlinkSync(join(wd.store, 'sources', `${row.hash}.txt`)) }
+      finally { ctx.db.close() }
+    }
+    await page(wd.k, 'unrelated-record', { title: 'Unrelated', body: 'A new observation.' })
+    const out = await wd.k.knowledge_search({ query: 'quasar' })
+    assert.equal(out.results.length, 0)
+    assert.equal(out.index.unindexed, 1)
+  })
+}
+
 test('search continuation refuses forged expiry cutoffs and stale calendar days', async () => {
   const wd = world()
   await openSession(wd)

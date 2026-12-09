@@ -56,8 +56,29 @@ test('a normal test exit that leaves a descendant retains the suite fixtures', {
 const runner = fileURLToPath(new URL('../run-tests.mjs', import.meta.url))
 const fixture = fileURLToPath(new URL('./fixtures/temp-run.mjs', import.meta.url))
 
+test('containing fixtures are reserved before a detached child can start', { skip: process.platform === 'win32' }, async () => {
+  const { existing, sibling, env } = setup('pass')
+  const container = join(existing, 'orca-goals-suite-container')
+  mkdirSync(container)
+  Object.assign(env, { TMPDIR: container, TMP: container, TEMP: container })
+  const preload = join(sibling, 'reservation.cjs'), record = join(sibling, 'reservation.json')
+  writeFileSync(preload, `const fs = require('node:fs'), cp = require('node:child_process'), path = require('node:path');
+const original = cp.spawn;
+cp.spawn = (bin, args, options) => {
+  const parent = path.dirname(options.env.TMPDIR);
+  fs.writeFileSync(${JSON.stringify(record)}, JSON.stringify({ protected: fs.readdirSync(parent).some(n => n.startsWith('.retained-workers-')) }));
+  return original(bin, args, options);
+};
+require('node:module').syncBuiltinESMExports();
+`)
+  const child = spawn(process.execPath, ['--require', preload, runner, fixture], { env, stdio: 'ignore' })
+  const status = await new Promise(resolve => child.once('close', resolve))
+  assert.equal(status, 0)
+  assert.equal(JSON.parse(readFileSync(record, 'utf8')).protected, true)
+})
+
 for (const failAt of [1, 2]) {
-  test(`marker registration failure at write ${failAt} retains the started workers' root`, { skip: process.platform === 'win32', timeout: 10000 }, async () => {
+  test(`marker reservation failure at write ${failAt} prevents detached workers from starting`, { skip: process.platform === 'win32', timeout: 10000 }, async () => {
     const { existing, sibling, env } = setup('wait')
     const container = join(existing, 'orca-goals-suite-container')
     mkdirSync(container)
@@ -78,16 +99,16 @@ require('node:module').syncBuiltinESMExports();
     child.stdout.on('data', data => { output += data })
     child.stderr.on('data', data => { output += data })
     const status = await new Promise(resolve => child.once('close', resolve))
-    const { pid, root } = JSON.parse(readFileSync(record, 'utf8'))
+    const spawned = existsSync(record) ? JSON.parse(readFileSync(record, 'utf8')) : null
     try {
       assert.equal(status, 1, output)
-      assert.match(output, /Temporary test directory retained/)
-      assert.ok(existsSync(root), 'post-spawn setup failure cannot delete active fixtures')
-      assert.equal(groupAlive(pid), false, 'the wrapper waits for its stopped direct child')
+      assert.match(output, /synthetic marker setup failure/)
+      assert.equal(spawned, null, 'reservation must finish before spawn')
+      assert.deepEqual(readdirSync(container), [], 'a pre-spawn failure cleans its own root')
     } finally {
-      try { process.kill(-pid, 'SIGKILL') } catch (err) { if (err.code !== 'ESRCH') throw err }
+      if (spawned) try { process.kill(-spawned.pid, 'SIGKILL') } catch (err) { if (err.code !== 'ESRCH') throw err }
       const deadline = performance.now() + 3000
-      while (groupAlive(pid) && performance.now() < deadline) await delay(20)
+      while (spawned && groupAlive(spawned.pid) && performance.now() < deadline) await delay(20)
     }
   })
 }

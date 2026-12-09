@@ -16,6 +16,18 @@ import { updateState } from '../lib/state.mjs'
 import { allTools } from '../lib/tools/index.mjs'
 import { BOT_ID, fakeOrca, fakeWorld, testTempDir, SYMLINK_SKIP } from './helpers.mjs'
 
+test('an owner author in an older manifest row still prevents bot edits', async () => {
+  const wd = world()
+  await openSession(wd)
+  const { id, src, written } = await remember(wd.k)
+  const delta = { kind: 'claim', claim_kind: 'decision', origin: 'source', title: 'Weekly review', body: 'The review stays on Friday.', evidence: [{ source_id: src.source_id, start_line: 2, end_line: 3 }] }
+  const next = await wd.k.knowledge_write({ request_id: 'owner-row-next', records: [{ ...delta, id, expected_revision: 1, expected_hash: written.records[0].hash }] })
+  const ctx = await openStore(wd.w.home, wd.env)
+  try { ctx.db.run("UPDATE revisions SET author = 'owner' WHERE record_id = ? AND revision = 1", id) }
+  finally { ctx.db.close() }
+  await assert.rejects(() => wd.k.knowledge_write({ request_id: 'owner-row-blocked', records: [{ ...delta, id, expected_revision: 2, expected_hash: next.records[0].hash }] }), /owner corrected|damaged/)
+})
+
 test('owner exclusion still hides a current record when an older revision is missing', async () => {
   const wd = world()
   await openSession(wd)

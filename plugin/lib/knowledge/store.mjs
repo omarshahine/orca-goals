@@ -458,7 +458,7 @@ function editable(ctx, id, where, { verifyHistory = true } = {}) {
   for (const h of verifyHistory ? prior.history : []) {
     const file = inspect(ctx.io, recordPath(h.hash), { fresh: true })
     if (!file.ok || file.hash !== h.hash || file.meta?.id !== id || file.meta?.revision !== h.revision) throw new StoreError(`${where}: damaged revision history; nothing was changed`, 'damaged')
-    owner ||= file.meta.author === 'owner' || file.meta.correction
+    owner ||= h.author === 'owner' || file.meta.author === 'owner' || file.meta.correction
   }
   return { prior, owner: Boolean(owner) }
 }

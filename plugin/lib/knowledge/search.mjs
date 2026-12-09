@@ -231,6 +231,13 @@ export function stateFingerprint(db) {
   return h.digest('hex')
 }
 
+function fileFingerprint(ctx) {
+  const h = createHash('sha256')
+  for (const r of ctx.db.all('SELECT v.hash FROM revisions v JOIN records r ON r.id = v.record_id WHERE v.revision < r.revision ORDER BY v.record_id, v.revision')) h.update(JSON.stringify([r.hash, ctx.io.stat?.(recordPath(r.hash)) || null]))
+  for (const r of ctx.db.all('SELECT hash FROM sources ORDER BY id')) h.update(JSON.stringify([r.hash, ctx.io.stat?.(`sources/${r.hash}.txt`) || null]))
+  return h.digest('hex')
+}
+
 // Bring the index to the state snapshot the caller holds. Runs inside the
 // caller's index write transaction, so the rebuild is atomic: every reader
 // sees the old index or the new one, never a mix.
@@ -250,16 +257,17 @@ export function sync(ctx, idx, { full = false } = {}) {
   const g = generation(ctx.db)
   if (!Number.isInteger(g)) throw new StoreError('Knowledge state generation is damaged; nothing was indexed', 'state_unreadable')
   const built = `${String(ctx.vault || '')}|${stateFingerprint(ctx.db)}`
+  const files = fileFingerprint(ctx)
   const pendingBefore = Number(idx.get('SELECT COUNT(*) AS n FROM pending').n)
-  if (!full && metaValue(idx, 'built') === built && !pendingBefore) return { synced: 'none', errors: [], epoch: metaValue(idx, 'epoch') }
+  if (!full && metaValue(idx, 'built') === built && metaValue(idx, 'files') === files && !pendingBefore) return { synced: 'none', errors: [], epoch: metaValue(idx, 'epoch') }
   const rows = ctx.db.all("SELECT * FROM records WHERE status = 'active' ORDER BY id")
   const histories = new Map()
   for (const h of ctx.db.all('SELECT * FROM revisions ORDER BY record_id, revision')) {
     if (!histories.has(h.record_id)) histories.set(h.record_id, [])
     histories.get(h.record_id).push(h)
   }
-  const inputs = new Map(rows.map(r => [r.id, digestOf([r, histories.get(r.id)])]))
-  const sources = new Map(ctx.db.all('SELECT * FROM sources ORDER BY id').map(r => [`source:${r.id}`, digestOf(r)]))
+  const inputs = new Map(rows.map(r => [r.id, digestOf([r, (histories.get(r.id) || []).map(h => [h, h.revision < r.revision ? ctx.io.stat?.(recordPath(h.hash)) || null : null])])]))
+  const sources = new Map(ctx.db.all('SELECT * FROM sources ORDER BY id').map(r => [`source:${r.id}`, digestOf([r, ctx.io.stat?.(`sources/${r.hash}.txt`) || null])]))
   const old = new Map(idx.all('SELECT id, hash FROM inputs').map(r => [r.id, r.hash]))
   const global = digestOf([ctx.vault || '', ctx.db.all('SELECT text_key, kind FROM fences ORDER BY text_key, kind')])
   const reset = full || metaValue(idx, 'global') !== global || [...old].some(([id, hash]) => id.startsWith('source:') && sources.get(id) !== hash)
@@ -280,9 +288,10 @@ export function sync(ctx, idx, { full = false } = {}) {
   for (const [id, hash] of [...inputs, ...sources]) idx.run('INSERT INTO inputs (id, hash) VALUES (?, ?)', id, hash)
   idx.run('DELETE FROM pending')
   for (const e of errors) idx.run('INSERT INTO pending (id, reason) VALUES (?, ?)', e.id, e.reason)
-  const epoch = createHash('sha256').update(JSON.stringify([built, errors])).digest('hex').slice(0, 32)
+  const epoch = createHash('sha256').update(JSON.stringify([built, files, errors])).digest('hex').slice(0, 32)
   setMeta(idx, 'generation', g)
   setMeta(idx, 'built', built)
+  setMeta(idx, 'files', files)
   setMeta(idx, 'epoch', epoch)
   setMeta(idx, 'global', global)
   return { synced: 'rebuilt', errors, epoch }
@@ -344,7 +353,7 @@ export function indexSummary(ctx, idx) {
       if (schema !== INDEX_SCHEMA || !INDEX_NAMES.every(t => tables.has(t))) return { exists: true, readable: false, reason: 'the index has another schema or is incomplete; the next search rebuilds it' }
       const g = Number(metaValue(idx, 'generation'))
       const pending = Number(idx.get('SELECT COUNT(*) AS n FROM pending').n)
-      const built = metaValue(idx, 'built') === `${String(ctx.vault || '')}|${stateFingerprint(ctx.db)}`
+      const built = metaValue(idx, 'built') === `${String(ctx.vault || '')}|${stateFingerprint(ctx.db)}` && metaValue(idx, 'files') === fileFingerprint(ctx)
       return { exists: true, generation: g, current: built && pending === 0, complete: pending === 0, ...(pending ? { pending, note: 'Some records could not be indexed fully; each search retries them.' } : {}), ...(!built ? { note: 'The index was built from another state of the vault; the next search updates it.' } : {}), records: Number(idx.get('SELECT COUNT(*) AS n FROM docs').n) }
     }))
   } catch (err) { return { exists: true, readable: false, reason: `${String(err.message).slice(0, 200)}; the next search rebuilds it` } }

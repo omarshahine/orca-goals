@@ -12,7 +12,7 @@ test('synthetic temp directory lifecycle', async () => {
   if (process.env.TEST_TEMP_MODE === 'leak') mkdtempSync(join(tmpdir(), 'orca-goals-leaked-'))
   if (process.env.TEST_TEMP_MODE === 'fail') assert.fail('synthetic test failure')
   if (['delayed-exit', 'retained-exit', 'normal-retained'].includes(process.env.TEST_TEMP_MODE)) {
-    const sentinel = process.env.TEST_TEMP_MODE === 'normal-retained' ? join(tmpdir(), 'sentinel.txt') : join(testTempDir('orca-goals-descendant-'), 'sentinel.txt')
+    const sentinel = join(testTempDir('orca-goals-descendant-'), 'sentinel.txt')
     writeFileSync(sentinel, 'Keep the descendant fixture.')
     const child = spawn(process.execPath, ['-e', `
 const fs = require('node:fs');
