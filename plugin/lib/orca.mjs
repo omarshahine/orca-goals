@@ -38,9 +38,20 @@ export function execRunner(bin = findOrca(), timeoutMs = 20000, platform = HOST.
         resolve({ code: 1, stdout: '', stderr: `orca-goals runs Orca's CLI without a shell; ${bin} is a script. Point ORCA_GOALS_ORCA_BIN at orca.exe.` })
         return
       }
-      execFile(bin, args, { timeout: timeoutMs, maxBuffer: 32 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
+      let forceTimer, finished = false
+      const child = execFile(bin, args, { timeout: timeoutMs, maxBuffer: 32 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
+        finished = true
+        clearTimeout(forceTimer)
         resolve({ code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, stdout: String(stdout), stderr: String(stderr) })
       })
+      // execFile's timeout sends SIGTERM, which a CLI can ignore. Escalate
+      // after a short grace period, but resolve only through its close
+      // callback so the shared pool never counts a live process as stopped.
+      if (!finished && timeoutMs > 0) forceTimer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL')
+        } catch {}
+      }, timeoutMs + 1000)
     })
 }
 

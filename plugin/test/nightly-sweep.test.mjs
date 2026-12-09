@@ -12,6 +12,29 @@ import { openDatabase } from '../lib/knowledge/sqlite.mjs'
 import fs from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import { storeIo } from '../lib/knowledge/host.mjs'
+import { execRunner } from '../lib/orca.mjs'
+import { testTempDir } from './helpers.mjs'
+
+test('a CLI ignoring SIGTERM is killed before its pool slot is reused', { skip: process.platform === 'win32', timeout: 8000 }, async () => {
+  const dir = testTempDir(), script = join(dir, 'ignores-term.mjs'), record = join(dir, 'child.pid')
+  writeFileSync(script, "import { writeFileSync } from 'node:fs'; process.on('SIGTERM', () => {}); writeFileSync(process.argv[2], String(process.pid)); setInterval(() => {}, 1000);\n")
+  const runner = execRunner(process.execPath, 500)
+  const running = []
+  const pool = limitCalls(args => { const p = runner(args); running.push(p); return p }, { concurrency: 1, timeoutMs: 1000 })
+  try {
+    await assert.rejects(pool([script, record], { deadline: Date.now() + 50 }), { code: 'timeout' })
+    const ready = Date.now() + 1000
+    while (!fs.existsSync(record) && Date.now() < ready) await new Promise(resolve => setTimeout(resolve, 10))
+    assert.ok(fs.existsSync(record), 'the signal handler must be installed before the CLI timeout')
+    const next = await pool(['-e', "console.log('healthy')"], { deadline: Date.now() + 3000 })
+    assert.equal(next.code, 0)
+    assert.equal(next.stdout.trim(), 'healthy')
+    assert.throws(() => process.kill(Number(fs.readFileSync(record, 'utf8')), 0), { code: 'ESRCH' })
+  } finally {
+    if (fs.existsSync(record)) try { process.kill(Number(fs.readFileSync(record, 'utf8')), 'SIGKILL') } catch (err) { if (err.code !== 'ESRCH') throw err }
+    await Promise.allSettled(running)
+  }
+})
 
 test('publication sync persists the store entry of a newly created records or sources directory', { skip: process.platform === 'win32' }, () => {
   const w = fakeWorld(), io = storeIo(w.home, w.env)

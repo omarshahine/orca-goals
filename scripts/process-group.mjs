@@ -1,9 +1,10 @@
 import { spawnSync } from 'node:child_process'
-import { readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 
 export const FIXTURE_REGISTRY = '.fixture-registry'
+export const STANDALONE_FIXTURE = '.fixture-root-'
 
 // Probe executable-independent process metadata only. Zombies cannot access
 // fixtures, and may persist indefinitely under a non-reaping container init.
@@ -45,7 +46,7 @@ export function reserveRoots(root) {
     parents.push(path)
     if (dirname(path) === path) break
   }
-  const last = parents.findLastIndex(path => basename(path).startsWith('orca-goals-suite-'))
+  const last = parents.findLastIndex(path => basename(path).startsWith('orca-goals-suite-') || existsSync(join(dirname(path), `${STANDALONE_FIXTURE}${basename(path)}`)))
   const name = `.retained-workers-${randomUUID()}`
   // Protect the outermost suite first. No detached process can exist until
   // every ancestor has a conservative reservation.

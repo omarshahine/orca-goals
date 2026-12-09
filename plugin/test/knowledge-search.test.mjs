@@ -12,6 +12,19 @@ import { DatabaseSync } from 'node:sqlite'
 import { INDEX_FILE, nameKey, queryTerms, ranked, search as storeSearch, snippet, stateFingerprint, stem } from '../lib/knowledge/search.mjs'
 import { BOT_ID, fakeOrca, fakeWorld } from './helpers.mjs'
 
+test('a missing current file becomes pending after an unrelated write', async () => {
+  const wd = world()
+  await openSession(wd)
+  const record = await page(wd.k, 'current-missing', { title: 'Comet record', body: 'Current comet observation.' })
+  assert.equal((await wd.k.knowledge_search({ query: 'comet' })).results.length, 1)
+  unlinkSync(join(wd.store, 'records', `${record.hash}.md`))
+  await page(wd.k, 'unrelated-current', { title: 'New record', body: 'A different observation.' })
+  const out = await wd.k.knowledge_search({ query: 'comet' })
+  assert.equal(out.total, 0)
+  assert.equal(out.index.unindexed, 1)
+  assert.equal((await wd.k.knowledge_status({})).index.complete, false)
+})
+
 for (const missing of ['revision', 'evidence']) {
   test(`incremental sync drops historical wording after its ${missing} disappears`, async () => {
     const wd = world()

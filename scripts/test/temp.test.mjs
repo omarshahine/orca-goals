@@ -56,6 +56,45 @@ test('a normal test exit that leaves a descendant retains the suite fixtures', {
 const runner = fileURLToPath(new URL('../run-tests.mjs', import.meta.url))
 const fixture = fileURLToPath(new URL('./fixtures/temp-run.mjs', import.meta.url))
 
+test('standalone teardown preserves a nested runner fixture while its descendant is alive', { skip: process.platform === 'win32', timeout: 15000 }, async () => {
+  const parent = testTempDir('orca-goals-standalone-parent-')
+  const standalone = join(parent, 'standalone.test.mjs'), record = join(parent, 'descendant.json'), location = join(parent, 'location.json')
+  const helper = new URL('../../plugin/test/temp.mjs', import.meta.url).href
+  writeFileSync(standalone, `import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+import { testTempDir } from ${JSON.stringify(helper)};
+test('standalone fixture owner', async () => {
+  const root = testTempDir('orca-goals-parent-fixture-');
+  writeFileSync(${JSON.stringify(location)}, JSON.stringify({ root }));
+  const env = { ...process.env, TMPDIR: root, TMP: root, TEMP: root, TEST_TEMP_MODE: 'normal-retained', TEST_DESCENDANT_RECORD: ${JSON.stringify(record)} };
+  delete env.NODE_TEST_CONTEXT;
+  const child = spawn(process.execPath, [${JSON.stringify(runner)}, ${JSON.stringify(fixture)}], { env, stdio: 'ignore' });
+  assert.equal(await new Promise(resolve => child.once('close', resolve)), 1);
+});
+`)
+  const env = { ...process.env, TMPDIR: parent, TMP: parent, TEMP: parent }
+  delete env.NODE_TEST_CONTEXT
+  const child = spawn(process.execPath, ['--test', standalone], { env, stdio: 'ignore' })
+  const status = await new Promise(resolve => child.once('close', resolve))
+  const { root } = JSON.parse(readFileSync(location, 'utf8'))
+  try {
+    assert.equal(status, 0)
+    assert.equal(existsSync(record), false, 'the descendant must still be running at standalone teardown')
+    assert.ok(existsSync(root), 'standalone teardown must retain the parent fixtures')
+    const deadline = Date.now() + 8000
+    while (!existsSync(record) && Date.now() < deadline) await delay(20)
+    assert.equal(JSON.parse(readFileSync(record, 'utf8')).fixtureAvailable, true)
+  } finally {
+    if (existsSync(record + '.pid') && !existsSync(record)) try { process.kill(Number(readFileSync(record + '.pid', 'utf8')), 'SIGKILL') } catch (err) { if (err.code !== 'ESRCH') throw err }
+    if (existsSync(record + '.pid')) {
+      const pid = Number(readFileSync(record + '.pid', 'utf8')), deadline = Date.now() + 3000
+      while (groupAlive(pid) && Date.now() < deadline) await delay(20)
+    }
+  }
+})
+
 test('containing fixtures are reserved before a detached child can start', { skip: process.platform === 'win32' }, async () => {
   const { existing, sibling, env } = setup('pass')
   const container = join(existing, 'orca-goals-suite-container')

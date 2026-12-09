@@ -266,7 +266,7 @@ export function sync(ctx, idx, { full = false } = {}) {
     if (!histories.has(h.record_id)) histories.set(h.record_id, [])
     histories.get(h.record_id).push(h)
   }
-  const inputs = new Map(rows.map(r => [r.id, digestOf([r, (histories.get(r.id) || []).map(h => [h, h.revision < r.revision ? ctx.io.stat?.(recordPath(h.hash)) || null : null])])]))
+  const inputs = new Map(rows.map(r => [r.id, digestOf([r, (histories.get(r.id) || []).map(h => [h, ctx.io.stat?.(recordPath(h.hash)) || null])])]))
   const sources = new Map(ctx.db.all('SELECT * FROM sources ORDER BY id').map(r => [`source:${r.id}`, digestOf([r, ctx.io.stat?.(`sources/${r.hash}.txt`) || null])]))
   const old = new Map(idx.all('SELECT id, hash FROM inputs').map(r => [r.id, r.hash]))
   const global = digestOf([ctx.vault || '', ctx.db.all('SELECT text_key, kind FROM fences ORDER BY text_key, kind')])
