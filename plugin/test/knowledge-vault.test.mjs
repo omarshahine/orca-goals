@@ -1,7 +1,7 @@
 // Knowledge PR-B (M1): the local evidence vault, owner receipts, revisions,
 // corrections and exclusions (docs/design/knowledge.md). All data is synthetic.
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -14,7 +14,34 @@ import { DB_FILE, read as storeRead, write as storeWrite } from '../lib/knowledg
 import { NODE_FLOOR, StorageUnavailable, hasFts5, loadSqlite, nodeSupported, openDatabase } from '../lib/knowledge/sqlite.mjs'
 import { updateState } from '../lib/state.mjs'
 import { allTools } from '../lib/tools/index.mjs'
-import { BOT_ID, fakeOrca, fakeWorld } from './helpers.mjs'
+import { BOT_ID, fakeOrca, fakeWorld, testTempDir, SYMLINK_SKIP } from './helpers.mjs'
+
+test('owner exclusion still hides a current record when an older revision is missing', async () => {
+  const wd = world()
+  await openSession(wd)
+  const { id, src, written } = await remember(wd.k)
+  const changed = await wd.k.knowledge_write({ request_id: 'exclude-missing-history', records: [{ id, expected_revision: 1, expected_hash: written.records[0].hash, kind: 'claim', claim_kind: 'decision', origin: 'source', title: 'Weekly review', body: 'The review stays on Friday.', evidence: [{ source_id: src.source_id, start_line: 2, end_line: 3 }] }] })
+  unlinkSync(join(wd.w.home, 'mind/knowledge/records', `${written.records[0].hash}.md`))
+  const args = { item: ITEM, operation: 'exclude', target: id, expected_hash: changed.records[0].hash }
+  await approved(wd, () => wd.k.knowledge_control(structuredClone(args)))
+  assert.equal((await wd.k.knowledge_read({ id })).excluded, true)
+  assert.equal((await wd.k.knowledge_list({})).records.length, 0)
+})
+
+test('sidecar tests skip when the Windows symlink privilege is unavailable', () => {
+  const dir = testTempDir(), preload = join(dir, 'no-symlinks.cjs')
+  writeFileSync(preload, `require('node:os'); require('node:path');
+const fs = require('node:fs');
+fs.symlinkSync = () => { throw Object.assign(new Error('synthetic missing privilege'), { code: 'EPERM' }); };
+Object.defineProperty(process, 'platform', { value: 'win32' });
+require('node:module').syncBuiltinESMExports();
+`)
+  const env = { ...process.env }
+  delete env.NODE_TEST_CONTEXT
+  const result = spawnSync(process.execPath, ['--require', preload, '--test', '--test-name-pattern=^database sidecar paths', fileURLToPath(import.meta.url)], { env, encoding: 'utf8' })
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.match(result.stdout, /(?:skipped 1|# skipped 1)/)
+})
 
 test('a publication sync failure rolls back the record manifest', async () => {
   const wd = world()
@@ -43,8 +70,8 @@ test('historical authors and timestamps come from verified revision files', asyn
   } finally { ctx.db.close() }
 })
 
-test('database sidecar paths refuse symlinks before SQLite opens them', async () => {
-  for (const suffix of ['-wal', '-shm']) {
+test('database sidecar paths refuse symlinks before SQLite opens them', { skip: SYMLINK_SKIP }, async () => {
+  for (const suffix of ['-journal', '-wal', '-shm']) {
     const w = fakeWorld()
     mkdirSync(join(w.home, 'mind/knowledge'), { recursive: true })
     const outside = join(w.home, 'untouched.txt')

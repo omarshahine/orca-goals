@@ -447,7 +447,7 @@ function putRevision(ctx, d, { id, prior, locators, key, now, author, correction
 // The current state of a record that is about to change, checked against its
 // own file. An owner revision anywhere in its history, in the rows or in the
 // file, means only an owner correction can change it.
-function editable(ctx, id, where) {
+function editable(ctx, id, where, { verifyHistory = true } = {}) {
   let prior
   try { prior = getRecord(ctx.db, id) } catch (err) { throw new StoreError(`${where}: ${err.message}; nothing was changed`, 'damaged') }
   if (!prior) throw new StoreError(`${where}: record ${id} is not in this bot's Knowledge`, 'not_found')
@@ -455,7 +455,7 @@ function editable(ctx, id, where) {
   const agree = fileAgrees(ctx, prior, { fresh: true })
   if (!agree.ok) throw new StoreError(`${where}: ${agree.reason}; nothing was changed`, 'damaged')
   let owner = prior.corrected || agree.file.meta?.author === 'owner' || agree.file.meta?.correction
-  for (const h of prior.history) {
+  for (const h of verifyHistory ? prior.history : []) {
     const file = inspect(ctx.io, recordPath(h.hash), { fresh: true })
     if (!file.ok || file.hash !== h.hash || file.meta?.id !== id || file.meta?.revision !== h.revision) throw new StoreError(`${where}: damaged revision history; nothing was changed`, 'damaged')
     owner ||= file.meta.author === 'owner' || file.meta.correction
@@ -524,7 +524,10 @@ export function write(ctx, { args, now, linkStatus, secretCheck, facts }) {
 // --- Owner controls ----------------------------------------------------------
 
 function ownerTarget(ctx, target, expectedHash) {
-  const { prior } = editable(ctx, target, 'target')
+  // Historical file checks protect against bot edits erasing owner work.
+  // Owner controls still work when old files are missing: revisionKeys uses
+  // the stored text keys to fence every unavailable revision's whole body.
+  const { prior } = editable(ctx, target, 'target', { verifyHistory: false })
   if (prior.hash !== expectedHash) throw new StoreError(`record ${target} changed; it is at revision ${prior.revision} with hash ${prior.hash}`, 'conflict', { current: { id: target, revision: prior.revision, hash: prior.hash } })
   return prior
 }

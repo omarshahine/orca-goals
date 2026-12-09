@@ -149,8 +149,8 @@ test('overlapping refreshes of several hosts share one pool of four CLI calls', 
   assert.ok(tally.peak > 1)
 })
 
-test('a stuck remote call times out on its own deadline and frees its slot', async () => {
-  const limited = limitCalls(args => (args[0] === 'stuck' ? new Promise(() => {}) : Promise.resolve('ok')), { concurrency: 1, timeoutMs: 20 })
+test('a slow remote call times out for the caller and frees its slot when it settles', async () => {
+  const limited = limitCalls(args => (args[0] === 'stuck' ? new Promise(resolve => setTimeout(resolve, 50)) : Promise.resolve('ok')), { concurrency: 1, timeoutMs: 20 })
   await assert.rejects(limited(['stuck', 'call']), e => e.code === 'timeout')
   assert.equal(await limited(['next', 'call']), 'ok')
 })

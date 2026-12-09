@@ -9,6 +9,38 @@ import { runFacts } from '../lib/knowledge/host.mjs'
 import { inspect } from '../lib/knowledge/store.mjs'
 import { stateFingerprint } from '../lib/knowledge/search.mjs'
 import { openDatabase } from '../lib/knowledge/sqlite.mjs'
+import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+import { storeIo } from '../lib/knowledge/host.mjs'
+
+test('publication sync persists the store entry of a newly created records or sources directory', { skip: process.platform === 'win32' }, () => {
+  const w = fakeWorld(), io = storeIo(w.home, w.env)
+  const originalOpen = fs.openSync, originalSync = fs.fsyncSync
+  const paths = new Map(), synced = []
+  fs.openSync = (path, ...args) => { const fd = originalOpen(path, ...args); paths.set(fd, path); return fd }
+  fs.fsyncSync = fd => { synced.push(paths.get(fd)); return originalSync(fd) }
+  syncBuiltinESMExports()
+  try {
+    for (const name of ['records/synthetic.md', 'sources/synthetic.txt']) {
+      synced.length = 0
+      io.write(name, 'Synthetic publication.')
+      io.sync(name)
+      assert.ok(synced.includes(fs.realpathSync(join(w.home, 'mind/knowledge'))), 'the store directory must be synced')
+    }
+  } finally { fs.openSync = originalOpen; fs.fsyncSync = originalSync; syncBuiltinESMExports() }
+})
+
+test('a timed-out remote call occupies its slot until the underlying work settles', async () => {
+  let finish, started = 0
+  const pool = limitCalls(() => { started++; return started === 1 ? new Promise(resolve => { finish = resolve }) : Promise.resolve('next') }, { concurrency: 1, timeoutMs: 1000 })
+  await assert.rejects(pool(['first', 'call'], { deadline: Date.now() + 20 }), { code: 'timeout' })
+  const next = pool(['second', 'call'])
+  try {
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(started, 1)
+  } finally { finish('done') }
+  assert.equal(await next, 'next')
+})
 
 test('overview retains read-only fallback after settings fail without refreshing files', async () => {
   const w = fakeWorld()

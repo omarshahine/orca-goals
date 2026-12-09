@@ -205,8 +205,12 @@ export function storeIo(home, env = process.env) {
       try { fsyncSync(fd) } finally { closeSync(fd) }
       // Directory handles cannot be opened this way on Windows.
       if (process.platform !== 'win32') {
-        const dir = openSync(dirname(path), constants.O_RDONLY)
-        try { fsyncSync(dir) } finally { closeSync(dir) }
+        // Persist both the file entry and a records/ or sources/ directory
+        // that this first publication may have created in the store.
+        for (const parent of new Set([dirname(path), resolveWritable(home, STORE_REL, env)])) {
+          const dir = openSync(parent, constants.O_RDONLY)
+          try { fsyncSync(dir) } finally { closeSync(dir) }
+        }
       }
     },
     remove: name => { removeInHome(home, rel(name), env) },
@@ -255,7 +259,7 @@ function dbPath(home, env) {
 }
 
 function guardedDatabasePath(home, name, env) {
-  for (const suffix of ['-wal', '-shm']) resolveWritable(home, `${STORE_REL}/${name}${suffix}`, env)
+  for (const suffix of ['-journal', '-wal', '-shm']) resolveWritable(home, `${STORE_REL}/${name}${suffix}`, env)
   return resolveWritable(home, `${STORE_REL}/${name}`, env)
 }
 

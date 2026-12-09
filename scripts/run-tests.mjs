@@ -55,7 +55,15 @@ try {
   })
   // Mark before yielding to signal handlers, so an outer interruption
   // preserves nested workers whose retained root has not been reported yet.
-  if (process.platform !== 'win32' && child.pid) releaseRoots = retainRoots(root, child.pid)
+  if (process.platform !== 'win32' && child.pid) {
+    try { releaseRoots = retainRoots(root, child.pid) }
+    catch (error) {
+      // Setup failed after spawn. Never unwind into fixture cleanup while
+      // workers may still use the root, even when no marker was written.
+      interruptError = error
+      forwardSignal('SIGTERM')
+    }
+  }
   const result = await new Promise((resolve, reject) => {
     child.once('error', reject)
     child.once('close', (status, signal) => resolve({ status, signal }))

@@ -56,6 +56,42 @@ test('a normal test exit that leaves a descendant retains the suite fixtures', {
 const runner = fileURLToPath(new URL('../run-tests.mjs', import.meta.url))
 const fixture = fileURLToPath(new URL('./fixtures/temp-run.mjs', import.meta.url))
 
+for (const failAt of [1, 2]) {
+  test(`marker registration failure at write ${failAt} retains the started workers' root`, { skip: process.platform === 'win32', timeout: 10000 }, async () => {
+    const { existing, sibling, env } = setup('wait')
+    const container = join(existing, 'orca-goals-suite-container')
+    mkdirSync(container)
+    Object.assign(env, { TMPDIR: container, TMP: container, TEMP: container })
+    const preload = join(sibling, 'marker-failure.cjs'), record = join(sibling, 'spawned.json')
+    writeFileSync(preload, `const fs = require('node:fs'), cp = require('node:child_process');
+const write = fs.writeFileSync, spawn = cp.spawn;
+let markers = 0;
+fs.writeFileSync = (path, ...args) => {
+  if (String(path).includes('.retained-workers-') && ++markers === ${failAt}) throw Object.assign(new Error('synthetic marker setup failure'), { code: 'EACCES' });
+  return write(path, ...args);
+};
+cp.spawn = (bin, args, options) => { const child = spawn(bin, args, { ...options, stdio: 'ignore' }); write(${JSON.stringify(record)}, JSON.stringify({ pid: child.pid, root: options.env.TMPDIR })); return child; };
+require('node:module').syncBuiltinESMExports();
+`)
+    const child = spawn(process.execPath, ['--require', preload, runner, fixture], { env })
+    let output = ''
+    child.stdout.on('data', data => { output += data })
+    child.stderr.on('data', data => { output += data })
+    const status = await new Promise(resolve => child.once('close', resolve))
+    const { pid, root } = JSON.parse(readFileSync(record, 'utf8'))
+    try {
+      assert.equal(status, 1, output)
+      assert.match(output, /Temporary test directory retained/)
+      assert.ok(existsSync(root), 'post-spawn setup failure cannot delete active fixtures')
+      assert.equal(groupAlive(pid), false, 'the wrapper waits for its stopped direct child')
+    } finally {
+      try { process.kill(-pid, 'SIGKILL') } catch (err) { if (err.code !== 'ESRCH') throw err }
+      const deadline = performance.now() + 3000
+      while (groupAlive(pid) && performance.now() < deadline) await delay(20)
+    }
+  })
+}
+
 function setup(mode) {
   const existing = testTempDir('orca-goals-existing-')
   const sibling = join(existing, 'orca-goals-older')

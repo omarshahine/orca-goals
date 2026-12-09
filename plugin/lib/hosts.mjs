@@ -47,15 +47,20 @@ export function limitCalls(call, { concurrency = REMOTE_CONCURRENCY, timeoutMs =
     })
     else active++
     let timer
+    let running
     try {
       if (deadline !== null && Date.now() >= deadline) throw timeoutError('not read within the refresh budget')
+      running = Promise.resolve().then(() => call(args))
+      // A deadline ends the caller's wait, not the CLI process. The shared
+      // slot remains occupied until that process resolves or rejects.
+      running.then(release, release)
       return await Promise.race([
-        call(args),
+        running,
         new Promise((_, reject) => { timer = setTimeout(() => reject(timeoutError(`orca ${args.slice(0, 2).join(' ')} exceeded its read budget`)), Math.max(0, Math.min(timeoutMs, deadline === null ? Infinity : deadline - Date.now()))) }),
       ])
     } finally {
       clearTimeout(timer)
-      release()
+      if (!running) release()
     }
   }
 }
