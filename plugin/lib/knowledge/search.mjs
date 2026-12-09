@@ -171,10 +171,17 @@ function olderRevisions(ctx, rec) {
     const title = typeof f.meta?.title === 'string' ? f.meta.title : ''
     const aliases = Array.isArray(f.meta?.aliases) ? f.meta.aliases.filter(a => typeof a === 'string') : []
     const keys = new Set([...captureKeys(body), ...textKeys(title), ...aliases.flatMap(a => [...textKeys(a)])])
+    // Cited sources are read and hashed afresh (a cached verification has no
+    // text for whole-passage keys) and must match the citation. Anything
+    // unverifiable fails closed: the revision is not indexed and the record
+    // stays pending.
+    let unverified = false
     for (const e of Array.isArray(f.meta?.evidence) ? f.meta.evidence : []) {
-      const got = checkSource(ctx, e.source_id, { fresh: false })
-      if (got.ok) for (const k of passageKeys(got, e)) keys.add(k)
+      const got = checkSource(ctx, e.source_id, { fresh: true })
+      if (!got.ok || typeof got.text !== 'string' || got.src.hash !== e.source_hash) { unverified = true; break }
+      for (const k of passageKeys(got, e)) keys.add(k)
     }
+    if (unverified) { missing.push(h.revision); continue }
     if (excludedHit(ctx.db, keys)) continue
     out.push({ title, aliases, body })
   }
@@ -206,7 +213,7 @@ function addDoc(ctx, idx, row) {
   }
   // The current revision stays searchable; the record stays pending until
   // its whole history indexes.
-  if (older.missing.length) return { n, error: `earlier revision ${older.missing.join(', ')} is missing or damaged; its wording is not searchable yet` }
+  if (older.missing.length) return { n, error: `earlier revision ${older.missing.join(', ')} or its cited evidence is missing or damaged; its wording is not searchable yet` }
   return { n }
 }
 
@@ -217,7 +224,7 @@ export function stateFingerprint(db) {
   const h = createHash('sha256')
   h.update(`g:${generation(db)}\n`)
   for (const r of db.all('SELECT id, status, hash FROM records ORDER BY id')) h.update(`r:${r.id}:${r.status}:${r.hash}\n`)
-  for (const f of db.all('SELECT text_key, kind FROM fences ORDER BY text_key')) h.update(`f:${f.text_key}:${f.kind}\n`)
+  for (const f of db.all('SELECT DISTINCT text_key, kind FROM fences ORDER BY text_key, kind')) h.update(`f:${f.text_key}:${f.kind}\n`)
   return h.digest('hex')
 }
 
@@ -259,13 +266,19 @@ export function sync(ctx, idx, { full = false } = {}) {
 // Index work as one unit: the state snapshot outside, the index write
 // transaction inside. A failure of the index itself is an error, never an
 // empty result.
+// A SQLite error that means the index file itself is damaged (corrupt or not
+// a database). The caller (index.mjs) then has the host remove the file and
+// retries once on a fresh index.
+const CORRUPT = new Set([11, 26])
+export const corruptIndexError = err => Boolean(err) && (CORRUPT.has(err.errcode) || CORRUPT.has(err.errcode & 0xff) || /malformed|not a database|corrupt/i.test(err.message || ''))
+
 function withIndex(ctx, idx, fn) {
   return ctx.db.snapshot(() => {
     try {
       return idx.immediate(() => fn())
     } catch (err) {
       if (err instanceof StoreError || err instanceof PolicyError || err?.code === 'busy') throw err
-      throw new StoreError(`the Knowledge search index failed (${err.message}); run knowledge_reindex. The vault is unchanged`, 'index_unavailable')
+      throw new StoreError(`the Knowledge search index failed (${err.message}); run knowledge_reindex. The vault is unchanged`, 'index_unavailable', { corrupt: corruptIndexError(err) })
     }
   })
 }
@@ -392,8 +405,14 @@ export function snippet(body, terms) {
   let hi = 0
   for (const h of hits) {
     const start = Math.max(0, h.start - 60)
-    while (lo < hi && hits[lo].start < start) { const w = hits[lo++].w; const n = counts.get(w) - 1; if (n) counts.set(w, n); else counts.delete(w) }
-    if (hi < lo) hi = lo
+    // Leave every match that starts before the window; only those already
+    // counted (below hi) are uncounted. A match longer than the window is
+    // never counted and never left behind.
+    while (lo < hits.length && hits[lo].start < start) {
+      if (lo < hi) { const w = hits[lo].w; const n = counts.get(w) - 1; if (n) counts.set(w, n); else counts.delete(w) }
+      lo++
+    }
+    hi = Math.max(hi, lo)
     while (hi < hits.length && hits[hi].end <= start + max) { const w = hits[hi++].w; counts.set(w, (counts.get(w) || 0) + 1) }
     if (counts.size > best.score) best = { start, score: counts.size }
   }
@@ -465,8 +484,12 @@ export function search(ctx, idx, { args, facts, now, linkStatus }) {
     }
     let pos = offset
     let scanned = 0
+    // For each accepted hit: the position and withheld count before it and
+    // just after it, so the page can be rewound if the final cursor grows.
+    const accepted = []
     while (pos < c.list.length && out.results.length < limit && scanned < LIMITS.searchCandidates) {
       const cand = c.list[pos]
+      const before = { pos, withheld: out.withheld }
       pos++
       scanned++
       const row = ctx.db.get('SELECT * FROM records WHERE id = ?', cand.id)
@@ -499,10 +522,20 @@ export function search(ctx, idx, { args, facts, now, linkStatus }) {
         pos--
         break
       }
+      accepted.push({ before, after: { pos, withheld: out.withheld } })
     }
-    // The final cursor never encodes more digits than the one checked above.
-    out.next_cursor = pos < c.list.length ? cursorFor(g, epoch, digest, today, pos) : null
-    if (!fit(out)) throw new StoreError('search page does not fit in one response', 'too_large')
+    // Withheld candidates after the last hit advance the position and the
+    // withheld count, which can lengthen the final cursor past the budget.
+    // Rewind first to just after the last hit, then drop hits, until it fits.
+    const finish = () => { out.next_cursor = pos < c.list.length ? cursorFor(g, epoch, digest, today, pos) : null; return fit(out) }
+    if (!finish() && accepted.length) { const last = accepted.at(-1).after; pos = last.pos; out.withheld = last.withheld }
+    while (!finish()) {
+      if (!accepted.length) throw new StoreError('search page does not fit in one response', 'too_large')
+      const { before } = accepted.pop()
+      out.results.pop()
+      pos = before.pos
+      out.withheld = before.withheld
+    }
     return out
   })
 }

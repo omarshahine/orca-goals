@@ -2,14 +2,14 @@
 // the disposable index, and the first user test through knowledge_search
 // (docs/design/knowledge.md). All data is synthetic.
 import assert from 'node:assert/strict'
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, cpSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { openIndex, openStore, orcaGoalsHost } from '../lib/knowledge/host.mjs'
 import { TOOL_NAMES, knowledgeTools } from '../lib/knowledge/index.mjs'
 import { LIMITS } from '../lib/knowledge/policy.mjs'
 import { DatabaseSync } from 'node:sqlite'
-import { INDEX_FILE, nameKey, queryTerms, ranked, search as storeSearch, snippet, stem } from '../lib/knowledge/search.mjs'
+import { INDEX_FILE, nameKey, queryTerms, ranked, search as storeSearch, snippet, stateFingerprint, stem } from '../lib/knowledge/search.mjs'
 import { BOT_ID, fakeOrca, fakeWorld } from './helpers.mjs'
 
 const CHAT = 'chat-open-0001'
@@ -736,4 +736,123 @@ test('review r4: truncated only when more than the candidate cap matches', async
   const over = await wd.k.knowledge_search({ query: 'plover' })
   assert.equal(over.total, cap)
   assert.equal(over.truncated, true)
+})
+
+// Overwrite a file in place (same inode) from offset to its end.
+function scribble(path, from) {
+  const fd = openSync(path, 'r+')
+  try { const size = fstatSync(fd).size; if (size > from) writeSync(fd, Buffer.alloc(size - from, 0xa5), 0, size - from, from) } finally { closeSync(fd) }
+}
+
+test('review r5: earlier-revision evidence is read afresh; a multiline exclusion in it is caught', async () => {
+  const wd = world()
+  await openSession(wd)
+  const src = await wd.k.knowledge_ingest({ request_id: 'ev-src', source: { kind: 'text', title: 'Harbor log', text: 'North\ndock\nSouth pier.\n' } })
+  const x = await page(wd.k, 'ev-x', { title: 'Mooring', body: 'North dock' })
+  let y = (await wd.k.knowledge_write({ request_id: 'ev-y1', records: [{ kind: 'page', title: 'Pier list', body: 'Pier notes kept here.', evidence: [{ source_id: src.source_id, start_line: 1, end_line: 2 }] }] })).records[0]
+  y = (await wd.k.knowledge_write({ request_id: 'ev-y2', records: [{ id: y.id, expected_revision: 1, expected_hash: y.hash, kind: 'page', title: 'Pier list', body: 'South pier only.', evidence: [{ source_id: src.source_id, start_line: 3, end_line: 3 }] }] })).records[0]
+  assert.deepEqual((await wd.k.knowledge_search({ query: 'notes kept' })).results.map(r => [r.id, r.match]), [[y.id, 'superseded']])
+  await approved(wd, () => wd.k.knowledge_control({ item: ITEM, operation: 'exclude', target: x.id, expected_hash: x.hash }))
+  // The current revision of y verifies the same source first (warming the cache).
+  assert.equal((await wd.k.knowledge_search({ query: 'notes kept' })).results.length, 0)
+  assert.deepEqual((await wd.k.knowledge_search({ query: 'south pier only' })).results.map(r => r.id), [y.id])
+})
+
+test('review r5: an earlier revision whose cited source is missing stays pending', async () => {
+  const wd = world()
+  await openSession(wd)
+  const s1 = await wd.k.knowledge_ingest({ request_id: 'ms-1', source: { kind: 'text', title: 'Old capture', text: 'Kelp forest survey.\n' } })
+  const s2 = await wd.k.knowledge_ingest({ request_id: 'ms-2', source: { kind: 'text', title: 'New capture', text: 'Reef survey.\n' } })
+  let y = (await wd.k.knowledge_write({ request_id: 'ms-y1', records: [{ kind: 'page', title: 'Survey', body: 'Kelp forest survey done.', evidence: [{ source_id: s1.source_id, start_line: 1, end_line: 1 }] }] })).records[0]
+  y = (await wd.k.knowledge_write({ request_id: 'ms-y2', records: [{ id: y.id, expected_revision: 1, expected_hash: y.hash, kind: 'page', title: 'Survey', body: 'Reef survey done.', evidence: [{ source_id: s2.source_id, start_line: 1, end_line: 1 }] }] })).records[0]
+  const file = join(wd.store, 'sources', `${s1.hash}.txt`)
+  const saved = readFileSync(file, 'utf8')
+  unlinkSync(file)
+  const out = await wd.k.knowledge_search({ query: 'kelp forest' })
+  assert.equal(out.results.length, 0, 'an unverifiable earlier revision is not indexed')
+  assert.equal(out.index.unindexed, 1)
+  assert.equal((await wd.k.knowledge_status({})).index.complete, false)
+  assert.deepEqual((await wd.k.knowledge_search({ query: 'reef survey' })).results.map(r => r.id), [y.id])
+  // A damaged source fails the same way.
+  writeFileSync(file, 'Kelp forest survey, altered.\n')
+  assert.equal((await wd.k.knowledge_search({ query: 'kelp forest' })).results.length, 0)
+  writeFileSync(file, saved)
+  assert.deepEqual((await wd.k.knowledge_search({ query: 'kelp forest' })).results.map(r => [r.id, r.match]), [[y.id, 'superseded']])
+  assert.equal((await wd.k.knowledge_status({})).index.complete, true)
+})
+
+test('review r5: an index damaged under an open handle heals on the next search', async () => {
+  const wd = world()
+  await openSession(wd)
+  const { id } = await remember(wd.k)
+  assert.equal((await wd.k.knowledge_search({ query: 'weekly review' })).results[0].id, id)
+  for (const f of readdirSync(wd.store).filter(f => f.startsWith(INDEX_FILE))) scribble(join(wd.store, f), f === INDEX_FILE ? 100 : 0)
+  const healed = await wd.k.knowledge_search({ query: 'weekly review' })
+  assert.deepEqual(healed.results.map(r => r.id), [id])
+  assert.equal(healed.index.synced, 'rebuilt')
+  // Concurrent searches share one open handle and all succeed.
+  const many = await Promise.all(Array.from({ length: 5 }, () => wd.k.knowledge_search({ query: 'weekly review' })))
+  assert.ok(many.every(o => o.results[0].id === id))
+})
+
+test('review r5: the state fingerprint orders fences by key and kind', () => {
+  const make = rows => {
+    const d = new DatabaseSync(':memory:')
+    d.exec("CREATE TABLE meta (key TEXT, value TEXT); INSERT INTO meta VALUES ('generation', '3'); CREATE TABLE records (id TEXT, status TEXT, hash TEXT); CREATE TABLE fences (text_key TEXT, kind TEXT, record_id TEXT);")
+    for (const [k, kind] of rows) d.prepare('INSERT INTO fences VALUES (?, ?, ?)').run(k, kind, 'r')
+    return { all: (sql, ...p) => d.prepare(sql).all(...p), get: (sql, ...p) => d.prepare(sql).get(...p) }
+  }
+  const a = make([['k1', 'excluded'], ['k1', 'corrected'], ['k2', 'excluded']])
+  const b = make([['k2', 'excluded'], ['k1', 'corrected'], ['k1', 'excluded'], ['k1', 'excluded']])
+  assert.equal(stateFingerprint(a), stateFingerprint(b))
+})
+
+test('review r5: a matched word longer than the snippet window is never counted', () => {
+  const long = `${'x'.repeat(300)}`
+  const body = `${long} alpha ${'filler '.repeat(80)}beta gamma ${'filler '.repeat(80)}`
+  const out = snippet(body, [stem(long), 'alpha', 'beta', 'gamma'])
+  assert.match(out.text, /beta gamma/)
+})
+
+test('review r5: withheld candidates after the last hit never push a page over budget', async () => {
+  // A group: n large hits, twelve small records whose files go missing after
+  // indexing (withheld at query time), then a large tail that cannot fit.
+  // The probe runs in its own world: its missing files would leave records
+  // pending there and change every later search.
+  const n = 7
+  const bytes = out => Buffer.byteLength(JSON.stringify(out, null, 2))
+  const group = async (tag, extra) => {
+    const wd = world()
+    await openSession(wd)
+    for (let i = 0; i < n; i++) {
+      const pad = 3300 + extra[i]
+      assert.ok(pad <= 3990)
+      await page(wd.k, `${tag}-b${i}`, { title: `${tag} ${tag} big ${i}`, body: `Short ${tag}.`, text: `${tag} ${i} ${'y'.repeat(pad)}\n` })
+    }
+    const small = []
+    for (let i = 0; i < 12; i++) small.push(await page(wd.k, `${tag}-s${i}`, { title: `Small ${i}`, body: `${tag}`, text: `small ${tag} ${i}\n` }))
+    await page(wd.k, `${tag}-t`, { title: 'Tail', body: `${tag} ${'tail words here '.repeat(30)}`, text: `${tag} tail ${'z'.repeat(3900)}\n` })
+    await wd.k.knowledge_search({ query: 'warm' })
+    for (const r of small) unlinkSync(join(wd.store, 'records', `${r.hash}.md`))
+    return wd
+  }
+  const probeWorld = await group('whprobe', Array(n).fill(0))
+  const probe = await probeWorld.k.knowledge_search({ query: 'whprobe', limit: LIMITS.searchPage })
+  assert.equal(probe.results.length, n)
+  assert.equal(probe.withheld, 12)
+  assert.ok(probe.next_cursor)
+  // Pad the same group in a fresh world so its page, ending after the
+  // withheld records, is exactly one byte over the budget.
+  const d = LIMITS.responseBytes + 1 - bytes(probe)
+  assert.ok(d >= 0)
+  const extra = Array(n).fill(Math.floor(d / n))
+  extra[0] += d - Math.floor(d / n) * n
+  const wd = await group('whtight', extra)
+  const out = await wd.k.knowledge_search({ query: 'whtight', limit: LIMITS.searchPage })
+  assert.ok(bytes(out) <= LIMITS.responseBytes)
+  assert.equal(out.results.length, n)
+  assert.equal(out.withheld, 0, 'rewound to just after the last hit')
+  const rest = await wd.k.knowledge_search({ query: 'whtight', limit: LIMITS.searchPage, cursor: out.next_cursor })
+  assert.equal(rest.withheld, 12)
+  assert.equal(new Set([...out.results, ...rest.results].map(r => r.id)).size, n + 1)
 })

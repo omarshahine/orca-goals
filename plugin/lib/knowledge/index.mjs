@@ -18,6 +18,7 @@
 //   dbExists()           -> boolean, whether state.sqlite exists (read-only check)
 //   index()              -> Promise<db>, the search index (index.sqlite), opened
 //                           after the store and rebuilt when missing or damaged
+//   resetIndex()         -> Promise<db>, remove a damaged index and open a fresh one
 //   indexExists()        -> boolean, read-only check
 //   inspectIndex()       -> Promise<db | null>, a read-only handle on an existing
 //                           index for status (never repairs); caller closes it
@@ -29,6 +30,19 @@
 import { authoritySummary, decide } from './authority.mjs'
 import { KNOWLEDGE_SCHEMA, LIMITS, PolicyError, SEARCH_MODES, validateControl, validateIngest, validateList, validateRead, validateReceipt, validateSearch, validateWrite } from './policy.mjs'
 import { indexSummary, reindex, search } from './search.mjs'
+
+// Run one index operation. When SQLite reports the index file damaged, the
+// host removes it and the operation runs once more on a fresh index (which
+// rebuilds from the vault); a second failure is returned as an error.
+async function onIndex(host, fn) {
+  const ctx = await host.store()
+  try {
+    return fn(ctx, await host.index())
+  } catch (err) {
+    if (!err?.corrupt || !host.resetIndex) throw err
+    return fn(ctx, await host.resetIndex())
+  }
+}
 import { NODE_FLOOR, nodeSupported } from './sqlite.mjs'
 import * as store from './store.mjs'
 
@@ -280,7 +294,7 @@ export function knowledgeTools(host) {
     handler: async (args) => {
       validateSearch(args)
       const facts = await allow(host, 'read')
-      return capped('knowledge_search', search(await host.store(), await host.index(), { args, facts, now: host.clock(), linkStatus: host.linkStatus }))
+      return capped('knowledge_search', await onIndex(host, (ctx, idx) => search(ctx, idx, { args, facts, now: host.clock(), linkStatus: host.linkStatus })))
     },
   }, {
     name: 'knowledge_reindex',
@@ -289,7 +303,7 @@ export function knowledgeTools(host) {
     handler: async (args) => {
       noArgs(args, 'knowledge_reindex')
       await allow(host, 'read')
-      return capped('knowledge_reindex', reindex(await host.store(), await host.index()))
+      return capped('knowledge_reindex', await onIndex(host, (ctx, idx) => reindex(ctx, idx)))
     },
   }, {
     name: 'knowledge_control',

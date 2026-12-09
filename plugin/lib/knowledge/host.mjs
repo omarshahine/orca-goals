@@ -339,17 +339,34 @@ export function orcaGoalsHost({ bot, home, env = process.env, session = {}, orca
   // The search index, opened after the store. When its file was deleted or
   // replaced underneath this process, the old handle is closed and the index
   // is opened (and rebuilt) again.
-  let indexOpen = null
-  const index = async () => {
-    await store()
-    const current = indexOpen && await indexOpen.catch(() => null)
-    if (current && current.ino !== null && current.ino === inodeOf(indexFile(home))) return current.db
-    if (current) { try { current.db.close() } catch {} }
-    const opening = openIndex(home, env, { nodeVersion })
-    indexOpen = opening
-    opening.catch(() => { if (indexOpen === opening) indexOpen = null })
-    return (await opening).db
+  //
+  // Opening, reopening and resetting run one at a time, so concurrent calls
+  // never race to open the file or leak a handle.
+  let indexHandle = null
+  let indexQueue = Promise.resolve()
+  const serial = fn => {
+    const run = indexQueue.then(fn, fn)
+    indexQueue = run.catch(() => {})
+    return run
   }
+  const closeIndex = () => { if (indexHandle) { try { indexHandle.db.close() } catch {} } indexHandle = null }
+  const index = () => serial(async () => {
+    await store()
+    if (indexHandle && indexHandle.ino !== null && indexHandle.ino === inodeOf(indexFile(home))) return indexHandle.db
+    closeIndex()
+    indexHandle = await openIndex(home, env, { nodeVersion })
+    return indexHandle.db
+  })
+  // A damaged index (SQLite reported it corrupt): close the handle, remove
+  // the file with its -wal and -shm, and open a fresh one. Derived data only.
+  const resetIndex = () => serial(async () => {
+    await store()
+    closeIndex()
+    const io = storeIo(home, env)
+    for (const name of [INDEX_FILE, `${INDEX_FILE}-wal`, `${INDEX_FILE}-shm`]) { try { io.remove(name) } catch {} }
+    indexHandle = await openIndex(home, env, { nodeVersion })
+    return indexHandle.db
+  })
   return {
     enabled() {
       if (enabled === undefined) enabled = knowledgeFlag(home)
@@ -362,6 +379,7 @@ export function orcaGoalsHost({ bot, home, env = process.env, session = {}, orca
     store,
     dbExists: () => dbExists(home),
     index,
+    resetIndex,
     indexExists: () => indexExists(home),
     inspectIndex: () => inspectIndex(home, env, { nodeVersion }),
     // Whether the SQLite adapter can load here, without creating anything.
