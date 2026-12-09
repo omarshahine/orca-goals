@@ -24,7 +24,7 @@ Your Orca bots forget what happened between chats. Goals for Orca gives them a b
    ```
 
 2. Review the approval request. The plugin runs a trusted worker on that host with your user account's access, so install it only from a source you trust. The only Orca capabilities it asks for are its own settings and desktop notifications.
-3. In **Settings → Plugins → Goals for Orca**, set **Bots** to the bot names you want.
+3. In **Settings → Plugins → Goals for Orca**, set **Bots** to the bot names you want, separated by commas. Write each name as Orca shows it; spaces and apostrophes are fine.
 4. Run **Goals for Orca: Enroll or reconcile bots** from the command palette, then review the `SOUL.md` line it proposes.
 5. Run **Goals for Orca: Show or hide the background mind panel** and press **Run now** on Dream to see a first result.
 6. Tell a bot about a goal in chat. It previews the goal and asks you to approve it on an item.
@@ -230,7 +230,7 @@ orca plugin install omarshahine/orca-goals
 
 This installs the newest release tag. To follow every merged change instead, add `--ref main`. Review the approval request: the plugin runs trusted code on that host.
 
-In plugin settings, set **Bots** to the bot names you want, then run **Goals for Orca: Enroll or reconcile bots**. Enrollment copies the runtime and job templates into each bot's home, creates the jobs, registers the bot's `orca-goals` MCP tools and proposes a `SOUL.md` line for you to review. From a source checkout you can preview first:
+In plugin settings, set **Bots** to the bot names you want, then run **Goals for Orca: Enroll or reconcile bots**. Separate names with commas and write each one as Orca shows it, such as `Helper Bot, Example's Research Bot`. A name that contains a comma goes in double quotes (`"Bot, the second"`). **Knowledge bots** takes the same list. Enrollment copies the runtime and job templates into each bot's home, creates the jobs, registers the bot's `orca-goals` MCP tools and proposes a `SOUL.md` line for you to review. From a source checkout you can preview first:
 
 ```sh
 node plugin/scripts/enroll.mjs --bot ExampleBot
@@ -315,6 +315,11 @@ What changes on the first update after upgrading to 1.2.13:
 What changes on the first update after upgrading to 1.2.14:
 
 - Nothing for bots that are not in **Knowledge bots**. Listed bots also get `knowledge_search` and `knowledge_reindex`. The first search builds `mind/knowledge/index.sqlite` from the records already kept; nothing else in the vault changes.
+
+What changes on the first update after upgrading to 1.2.15:
+
+- Nothing for bots you already manage. Bot names with spaces, apostrophes, accented or non-Latin letters now work in **Bots** and **Knowledge bots**; earlier versions skipped them without a message. Add such a bot to **Bots**, then run **Goals for Orca: Enroll or reconcile bots**.
+- On Windows, a bot whose name contains `"`, `%` or `^` cannot be enrolled, because those characters cannot be passed safely on a Windows command line. Enrollment says so and changes nothing.
 
 ### Moving from a development folder
 

@@ -1,0 +1,190 @@
+// Bot names with spaces, apostrophes, commas and non-ASCII letters, through
+// every path a name takes: the settings lists, the bot home, enrollment, the
+// precheck and MCP command lines, and the shell scripts. All names are synthetic.
+import assert from 'node:assert/strict'
+import { spawn, spawnSync } from 'node:child_process'
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { test } from 'node:test'
+import { parseArgs } from 'node:util'
+import { botArgs, botFolder, formatBotList, parseBotList } from '../lib/bot-names.mjs'
+import { mcpArgv, mcpCommand, plan } from '../lib/enroll.mjs'
+import { deliveryCommand } from '../lib/inbox.mjs'
+import { precheckCommand } from '../lib/jobs.mjs'
+import { flagFromSetting, knowledgeFlag } from '../lib/knowledge/host.mjs'
+import { botHome } from '../lib/paths.mjs'
+import { parseFrontmatter } from '../lib/tools/proposals.mjs'
+import { main as runNowScript } from '../scripts/run-now.mjs'
+import activate, { deactivate, enrolledBots } from '../worker.mjs'
+import { fakeHost, fakeOrca, fakeWorld, orcaSplit, testTempDir } from './helpers.mjs'
+
+const pluginRoot = join(dirname(new URL(import.meta.url).pathname), '..')
+const posixOnly = { skip: process.platform === 'win32' ? 'POSIX shell' : false }
+
+// Each name with the folder Orca gives its home.
+const NAMES = [
+  ['Bot With Spaces', 'bot-with-spaces'],
+  ["Helper on Example's Desk", 'helper-on-example-s-desk'],
+  ['Bót Ünïcode 机', 'bot-unicode'],
+]
+
+function botDir(root, folder, json) {
+  mkdirSync(join(root, folder), { recursive: true })
+  if (json) writeFileSync(join(root, folder, 'bot.json'), JSON.stringify(json))
+  return join(root, folder)
+}
+
+test('a bot list keeps names with spaces, apostrophes and non-ASCII letters, and quotes a comma', () => {
+  assert.deepEqual(parseBotList(" Plainbot, Bot With Spaces ,Helper on Example's Desk,, Bót Ünïcode 机 "), ['Plainbot', 'Bot With Spaces', "Helper on Example's Desk", 'Bót Ünïcode 机'])
+  assert.deepEqual(parseBotList('"Comma, Bot" , "Say ""hi""", Plainbot'), ['Comma, Bot', 'Say "hi"', 'Plainbot'])
+  const names = ['Plainbot', 'Bot With Spaces', "Helper on Example's Desk", 'Comma, Bot', 'Say "hi"', '-dash']
+  assert.deepEqual(parseBotList(formatBotList(names)), names)
+  // Not names Orca accepts: a control character, and more than 64 characters.
+  assert.deepEqual(parseBotList(`Bell\u0007Bot, ${'x'.repeat(65)}`), [])
+})
+
+test('the Knowledge bots setting matches names with spaces without regard to case', () => {
+  assert.equal(flagFromSetting("Helper on Example's Desk", "Plainbot, helper on example's desk"), true)
+  assert.equal(flagFromSetting('Bot With Spaces', 'Bot, With, Spaces'), false)
+  assert.equal(flagFromSetting('Comma, Bot', 'Plainbot, "Comma, Bot"'), true)
+})
+
+test('the home folder of a name follows Orca\'s folder naming', () => {
+  for (const [name, folder] of NAMES) assert.equal(botFolder(name), folder, name)
+  assert.equal(botFolder('机器人'), 'bot')
+  assert.equal(botFolder('Con'), 'con-bot')
+  assert.equal(botFolder('My_Bot'), 'my-bot')
+  assert.equal(botFolder(`${'a'.repeat(39)} tail`), 'a'.repeat(39))
+})
+
+test('botHome finds a home by the name in its bot.json and never leaves the bots root', () => {
+  const root = testTempDir()
+  const env = { ORCA_GOALS_BOTS_ROOT: root }
+  for (const [name, folder] of NAMES) {
+    botDir(root, folder, { id: 'x', name })
+    assert.equal(botHome(name, env), join(root, folder), name)
+  }
+  // The folder Orca would derive belongs to another bot, so this one got -2.
+  botDir(root, 'second-bot', { id: 'a', name: 'Second Bot!' })
+  botDir(root, 'second-bot-2', { id: 'b', name: 'Second Bot' })
+  assert.equal(botHome('Second Bot', env), join(root, 'second-bot-2'))
+  // A renamed bot keeps its folder.
+  botDir(root, 'first-name', { id: 'c', name: "Renamed Owner's Bot" })
+  assert.equal(botHome("Renamed Owner's Bot", env), join(root, 'first-name'))
+  // A setting typed in another case still finds the home.
+  assert.equal(botHome('bot with spaces', env), join(root, 'bot-with-spaces'))
+  // A plain name keeps its lowercased folder, with or without a bot.json.
+  assert.equal(botHome('Plainbot', env), join(root, 'plainbot'))
+  assert.equal(botHome('My_Bot', env), join(root, 'my_bot'))
+  // No name is used as a path.
+  for (const name of ['../x', '..', '/etc/passwd', 'a/../../b', 'C:\\x', '.']) assert.equal(dirname(botHome(name, env)), root, name)
+  for (const bad of ['', ' padded ', 'line\nbreak', 'nul\0', 'x'.repeat(65), null, undefined, 7]) assert.throws(() => botHome(bad, env), /bad bot name/, String(bad))
+})
+
+async function mcpInitialize(script, args, env) {
+  const child = spawn(process.execPath, [script, ...args], { env: { ...process.env, ...env, ORCA_GOALS_ORCA_BIN: '/nonexistent/orca', CLAUDE_CODE_SESSION_ID: '', ORCA_AGENT_SESSION_ID: '' } })
+  let out = ''
+  let errOut = ''
+  child.stdout.on('data', d => (out += d))
+  child.stderr.on('data', d => (errOut += d))
+  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\n')
+  const started = Date.now()
+  try {
+    await new Promise((resolve, reject) => {
+      const tick = () => (out.includes('\n') ? resolve() : Date.now() - started > 20000 || child.exitCode !== null ? reject(new Error(`the MCP server gave no answer: ${errOut}`)) : setTimeout(tick, 10))
+      tick()
+    })
+  } finally {
+    child.kill()
+  }
+  return JSON.parse(out.split('\n')[0])
+}
+
+for (const [name, folder] of NAMES) {
+  test(`a bot named ${JSON.stringify(name)} enrolls, runs and unenrolls`, posixOnly, async () => {
+    const w = fakeWorld({ bot: name, folder })
+    const cli = fakeOrca()
+    const { host, handlers, requests } = fakeHost({ bots: `Plainbot, ${name}`, knowledgeBots: name })
+    activate(host, { cli, env: w.env })
+    deactivate()
+
+    const out = await handlers.reconcile()
+    assert.match(out, new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}: \\d+ steps`, 'm'))
+    // Every orca call names the bot as one argv item.
+    const creates = cli.calls.filter(a => a[0] === 'automations' && a[1] === 'create')
+    assert.equal(creates.length, 7)
+    for (const args of [...creates, cli.calls.find(a => a[1] === 'tools' && a[2] === 'add')]) assert.equal(args[args.indexOf('--bot') + 1], name)
+    assert.equal(knowledgeFlag(w.home), true)
+    assert.equal(parseFrontmatter(readFileSync(join(w.home, 'proposals/soul', readdirSync(join(w.home, 'proposals/soul'))[0]), 'utf8')).data.bot, name)
+
+    // The MCP registration is the same argv Orca lists, so a second reconcile
+    // changes no automation and no tool.
+    const node = cli.state.automations[0].precheck.command ?? cli.state.automations[0].precheck
+    assert.equal(cli.state.tools.own[0].detail, [orcaSplit(node)[0], join(w.home, 'mind/bin/mcp.mjs'), '--bot', name].join(' '))
+    const again = await plan({ bot: name, orca: cli, pluginRoot, env: w.env, settings: { knowledgeBots: name } })
+    assert.deepEqual(again.steps.filter(s => s.args).map(s => s.kind), [])
+
+    // The MCP server starts for the name the registration passes.
+    const hello = await mcpInitialize(join(w.home, 'mind/bin/mcp.mjs'), ['--bot', name], w.env)
+    assert.equal(hello.result.serverInfo.name, 'orca-goals')
+
+    // The default bot selection finds the enrolled home again.
+    assert.deepEqual(enrolledBots(w.env), [name])
+    const upgraded = fakeHost({})
+    activate(upgraded.host, { cli, env: w.env })
+    deactivate()
+    assert.deepEqual((await upgraded.requests['mind.overview']({ refreshMirrors: false })).bots.map(b => [b.bot, b.enrolled]), [[name, true]])
+    assert.equal((await requests['mind.run']({ bot: name, job: 'dream' })).started, cli.state.automations.find(a => a.name === 'orca-goals: dream').id)
+    const lines = []
+    await runNowScript(['--bot', name, '--job', 'study'], { orca: cli, env: w.env, output: line => lines.push(line) })
+    assert.equal(JSON.parse(lines[0]).started, cli.state.automations.find(a => a.name === 'orca-goals: study').id)
+
+    // The precheck line, run by a real shell, reaches this bot's home: a
+    // paused bot answers "paused" before any Orca call.
+    assert.match(await upgraded.handlers.pause(), /: paused 7 automations/)
+    const precheck = cli.state.automations.find(a => a.name === 'orca-goals: dream').precheck
+    const run = spawnSync('/bin/sh', ['-c', precheck.command ?? precheck], { env: { ...process.env, ...w.env, ORCA_GOALS_ORCA_BIN: '/nonexistent/orca' }, encoding: 'utf8' })
+    assert.equal(JSON.parse(run.stdout).reason, 'paused', run.stderr)
+
+    assert.match(await handlers.unenroll(), /: removed:/)
+    assert.deepEqual(enrolledBots(w.env), [])
+  })
+}
+
+test('a name with a comma works when the Bots setting quotes it, and in the default selection', async () => {
+  const name = 'Comma, Bot'
+  const w = fakeWorld({ bot: name, folder: 'comma-bot' })
+  const cli = fakeOrca()
+  const { host, handlers } = fakeHost({ bots: 'Plainbot, "Comma, Bot"' })
+  activate(host, { cli, env: w.env })
+  deactivate()
+  assert.match(await handlers.reconcile(), /^Comma, Bot: \d+ steps/m)
+  const upgraded = fakeHost({})
+  activate(upgraded.host, { cli, env: w.env })
+  deactivate()
+  assert.match(await upgraded.handlers.pause(), /^Comma, Bot: paused 7 automations$/)
+})
+
+test('command lines carry a name with spaces and an apostrophe as one argument on each platform', () => {
+  const name = "Helper on Example's Desk"
+  const home = '/bots/helper-on-example-s-desk'
+  assert.deepEqual(orcaSplit(precheckCommand({ nodePath: '/usr/bin/node', home, bot: name, job: 'dream', platform: 'darwin' }), 'darwin').slice(2), ['--bot', name, '--job', 'dream'])
+  assert.deepEqual(orcaSplit(mcpCommand('/usr/bin/node', home, name, 'darwin'), 'darwin'), mcpArgv('/usr/bin/node', home, name, 'darwin'))
+  const winHome = 'C:\\bots\\helper-on-example-s-desk'
+  assert.ok(precheckCommand({ nodePath: 'C:\\node\\node.exe', home: winHome, bot: name, job: 'dream', platform: 'win32' }).includes(`--bot "${name}" --job dream`))
+  assert.deepEqual(orcaSplit(mcpCommand('C:\\node\\node.exe', winHome, name, 'win32'), 'win32'), mcpArgv('C:\\node\\node.exe', winHome, name, 'win32'))
+})
+
+test('the delivery command the bot runs quotes the name for its shell', posixOnly, () => {
+  const name = "Helper on Example's Desk"
+  const w = fakeWorld({ bot: name, folder: 'helper-on-example-s-desk' })
+  const { command } = deliveryCommand(w.home, name, { token: 'token-1' }, w.env)
+  const argv = spawnSync('/bin/sh', ['-c', `set -- ${command}; printf '%s\\n' "$@"`], { encoding: 'utf8' }).stdout.split('\n').slice(2, 6)
+  assert.deepEqual(argv, ['--bot', name, '--token', 'token-1'])
+})
+
+test('a name that starts with a hyphen cannot be read as an option by the scripts', () => {
+  assert.deepEqual(botArgs('Bot With Spaces'), ['--bot', 'Bot With Spaces'])
+  const argv = mcpArgv('/usr/bin/node', '/bots/x', '-x --job')
+  assert.equal(parseArgs({ args: argv.slice(2), options: { bot: { type: 'string' } } }).values.bot, '-x --job')
+})

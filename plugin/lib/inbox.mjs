@@ -13,6 +13,7 @@ import { readState, updateState } from './state.mjs'
 import { parseDoc } from './frontmatter.mjs'
 import { pruneClosedGoalHealth } from './health.mjs'
 import { botShell, psq, shq } from './platform.mjs'
+import { botArgs } from './bot-names.mjs'
 import { materialize, proposalStatus, proposalStatusFile } from './tools/proposals.mjs'
 
 const LEASE_MS = 5 * 60000
@@ -173,7 +174,7 @@ export function deliveryDue(home, env = process.env, now = new Date()) {
 
 export function deliveryCommand(home, bot, reservation, env = process.env) {
   const shell = botShell()
-  const argv = [readState(home, env).nodePath || process.execPath, join(home, 'mind/bin/deliver.mjs'), '--bot', bot, '--token', reservation.token]
+  const argv = [readState(home, env).nodePath || process.execPath, join(home, 'mind/bin/deliver.mjs'), ...botArgs(bot), '--token', reservation.token]
   return { shell, command: (shell === 'powershell' ? '& ' : '') + argv.map(shell === 'powershell' ? psq : shq).join(' ') }
 }
 

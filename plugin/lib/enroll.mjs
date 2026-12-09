@@ -3,10 +3,11 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
-import { atomicWriteAbs, botAgentOf, ensureDirIn, readJson, readText, removeInHome, writeInHome } from './files.mjs'
+import { atomicWriteAbs, botAgentOf, ensureDirIn, readJson, readText, removeInHome, writeInHome, yamlScalar } from './files.mjs'
 import { mirrorChanges, writeMirrors } from './mirror.mjs'
 import { CHECKIN_JOB, DEFAULTS, LAUNCH_SETTING_KEYS, launchRecord, SYSTEM_JOBS, WEEKDAYS, checkinName, checkinSpec, createArgs, findJob, jobSpec, launchFor, launchOf, launchSettingsKey, parseAgentModels, recordLaunch, reconcileJob, rrule, stableNode } from './jobs.mjs'
 import { commandLine } from './orca.mjs'
+import { botArgs } from './bot-names.mjs'
 import { HOST, commandString, pathFor } from './platform.mjs'
 import { JOB_PREFIX, MCP_NAME, botHome, jobName, localDate, userCorePath } from './paths.mjs'
 import { emptyState, readState, updateState, writeState } from './state.mjs'
@@ -14,8 +15,7 @@ import { runCorrelationPath, pruneRunCorrelations, runInputs } from './health.mj
 import { runPrecheck } from './precheck.mjs'
 import { modelHoldError, rejectedAgentModel, seedLaunchSince } from './model-health.mjs'
 import { isLiveRun } from './run-status.mjs'
-import { flagFromSetting } from './knowledge/index.mjs'
-import { FLAG_FILE, knowledgeFlagState } from './knowledge/host.mjs'
+import { FLAG_FILE, flagFromSetting, knowledgeFlagState } from './knowledge/host.mjs'
 import { goalItems, listGoals } from './tools/goals.mjs'
 
 export { DEFAULTS, WEEKDAYS, createArgs, launchFor, launchOf, launchSettingsKey, parseAgentModels, rrule, stableNode }
@@ -100,7 +100,7 @@ const CHECKIN_PREFIX = `${JOB_PREFIX} ${CHECKIN_JOB} `
 // Windows, where a backslash is a plain character), so it is quoted per
 // platform.
 export function mcpArgv(nodePath, home, bot, platform = HOST.platform) {
-  return [nodePath, pathFor(platform).join(home, 'mind', 'bin', 'mcp.mjs'), '--bot', bot]
+  return [nodePath, pathFor(platform).join(home, 'mind', 'bin', 'mcp.mjs'), ...botArgs(bot)]
 }
 
 export function mcpCommand(nodePath, home, bot, platform = HOST.platform) {
@@ -287,7 +287,7 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
       case 'soul-proposal': {
         const d = localDate(now)
         const t = readFileSync(join(pluginRoot, 'templates/soul-line-proposal.md'), 'utf8')
-        writeInHome(home, `proposals/soul/${d}-enroll-soul-line.md`, render(t, { BOT: bot, DATE: d, SOUL_LINE }), env)
+        writeInHome(home, `proposals/soul/${d}-enroll-soul-line.md`, render(t, { BOT: bot, BOT_YAML: /^[\w.-]+$/.test(bot) ? bot : yamlScalar(bot), DATE: d, SOUL_LINE }), env)
         break
       }
       case 'create-automation': {

@@ -14,6 +14,7 @@ import { feedInteraction, feedPage } from './lib/feed.mjs'
 import { overview, statusFor } from './lib/overview.mjs'
 import { goalItems } from './lib/tools/goals.mjs'
 import { botHome, botsRoot } from './lib/paths.mjs'
+import { formatBotList, isBotName, parseBotList } from './lib/bot-names.mjs'
 import { readJson, readText } from './lib/files.mjs'
 import { botIdOf } from './lib/precheck.mjs'
 import { updateState } from './lib/state.mjs'
@@ -25,11 +26,9 @@ const pluginRoot = dirname(fileURLToPath(import.meta.url))
 export const RUN_JOBS = ['dream', 'study', 'skill-review']
 const STATUS_EVERY_MS = 15 * 60 * 1000
 
+// The Bots setting: comma-separated bot names (lib/bot-names.mjs).
 export function parseBots(value) {
-  return String(value || '')
-    .split(',')
-    .map((s) => s.trim())
-    .filter((s) => /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(s))
+  return parseBotList(value)
 }
 
 // The default selects only homes already carrying this plugin's enrollment
@@ -46,7 +45,7 @@ export function enrolledBots(env = process.env) {
     const home = join(botsRoot(env), e.name)
     if (!existsSync(join(home, 'mind', 'VERSION'))) return []
     const name = readJson(join(home, 'bot.json'), {})?.name
-    if (typeof name !== 'string' || parseBots(name).length !== 1 || name !== parseBots(name)[0]) return []
+    if (!isBotName(name)) return []
     return botHome(name, env) === home ? [name] : []
   }).sort()
 }
@@ -69,7 +68,7 @@ async function readSettings(orca, env, strict = false) {
   // An unread or malformed settings reply is not an owner choice: leave knowledgeBots absent
   // so reconcile keeps each bot's recorded Knowledge flag.
   if (failed) delete settings.knowledgeBots
-  if (settings.bots === '@enrolled') settings.bots = enrolledBots(env).join(',')
+  if (settings.bots === '@enrolled') settings.bots = formatBotList(enrolledBots(env))
   return settings
 }
 
@@ -144,7 +143,8 @@ export default function activate(orca, deps = {}) {
   const expectedRuntime = runtimeStamp(pluginRoot)
   // Only homes carrying existing enrollment consent are eligible. This
   // updates plugin-owned files and adds default-on upkeep, preserving existing schedules and explicit off switches.
-  const runtimeErrors = {}
+  // No prototype: a bot may be named constructor or __proto__.
+  const runtimeErrors = Object.create(null)
   const runtimeReady = (async () => {
     let refreshed = 0, launchesChanged = 0, errors = 0, holds = 0
     let settings
@@ -262,9 +262,9 @@ export default function activate(orca, deps = {}) {
     await runtimeReady
     let settings, settingsError
     try { settings = await readSettings(orca, env, true) }
-    catch (err) { settingsError = `settings unavailable: ${err.message}`; settings = { bots: enrolledBots(env).join(',') } }
+    catch (err) { settingsError = `settings unavailable: ${err.message}`; settings = { bots: formatBotList(enrolledBots(env)) } }
     const bots = parseBots(settings.bots)
-    const errors = {}
+    const errors = Object.create(null)
     if (settingsError) for (const b of bots) errors[b] = settingsError
     if (!settingsError && (!input || input.refreshMirrors !== false)) {
       let automations = null

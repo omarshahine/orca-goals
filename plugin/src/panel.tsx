@@ -36,6 +36,8 @@ let visibility: PanelContext['visible'] | null = null
 const feedViews = atom<Record<string, { cards: FeedCard[]; next_offset: number | null; retained: number }>>({})
 const feedFilters = atom<Record<string, string>>({})
 const taskViews = atom<Record<string, TaskDetail>>({})
+// Views are keyed by bot name, which may be any text (constructor, __proto__).
+const viewOf = <T,>(map: Record<string, T>, key: string): T | undefined => (Object.prototype.hasOwnProperty.call(map, key) ? map[key] : undefined)
 const feedDetails = atom<Record<string, boolean>>({})
 // The host picker (issue 1): Orca does not tell plugins which chat is open,
 // so the owner picks the host whose bots to show. 'local' is this computer.
@@ -146,10 +148,10 @@ async function readFeed(bot: string, kind: string, offset = 0): Promise<void> {
   } catch (err) { set(notice, `Feed read failed: ${message(err)}`) }
 }
 function Feed({ b }: { b: BotView }) {
-  const page = read(feedViews)[b.bot] || b.feed
+  const page = viewOf(read(feedViews), b.bot) || b.feed
   if (!page) return null
   const details = read(feedDetails)
-  const kind = read(feedFilters)[b.bot] || 'all'
+  const kind = viewOf(read(feedFilters), b.bot) || 'all'
   return <Collapsible title="Feed" defaultOpen={false} onChange={open => { if (open) void readFeed(b.bot, kind) }}>
     <Stack>
       <Select label="Feed filter" value={kind} options={['all', 'idea', 'research', 'reflection', 'outcome', 'delivery'].map(value => ({ value, label: value }))} onChange={value => void readFeed(b.bot, value)} />

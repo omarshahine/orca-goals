@@ -1,7 +1,9 @@
 // Paths for one bot home and for the shared orca-goals folder.
-// Every path here is absolute. Nothing in this file touches the disk.
+// Every path here is absolute. Only botHome reads the disk (bot.json files).
+import { readFileSync, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, posix, resolve, win32 } from 'node:path'
+import { botFolder, checkBotName, plainBotFolder, sameBotName } from './bot-names.mjs'
 
 export const PLUGIN_ID = 'goals'
 export const MCP_NAME = 'orca-goals'
@@ -26,10 +28,37 @@ export function userCorePath(env = process.env) {
   return join(sharedRoot(env), 'USER-CORE.md')
 }
 
-// Bot folder names are the lowercased configured bot name.
+function nameIn(home) {
+  try {
+    const name = JSON.parse(readFileSync(join(home, 'bot.json'), 'utf8'))?.name
+    return typeof name === 'string' ? name : null
+  } catch {
+    return null
+  }
+}
+
+// The home of the bot with this name. The name is never part of the path: a
+// home is a folder directly under the bots root, found by the name in its
+// bot.json. The folder Orca derives from the name is read first (for a plain
+// name that is the lowercased name, as before), then every other folder, so a
+// name with spaces, a renamed bot and a folder with a -2 suffix all resolve.
+// When no bot.json carries the name, the answer is where that home would be.
 export function botHome(botName, env = process.env) {
-  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(botName)) throw new Error(`bad bot name: ${botName}`)
-  return join(botsRoot(env), botName.toLowerCase())
+  const name = checkBotName(botName)
+  const root = botsRoot(env)
+  const plain = plainBotFolder(name)
+  const first = [...new Set([plain, botFolder(name)].filter(Boolean))]
+  for (const folder of first) {
+    const known = nameIn(join(root, folder))
+    if (known !== null && sameBotName(known, name)) return join(root, folder)
+  }
+  let folders = []
+  try {
+    folders = readdirSync(root, { withFileTypes: true }).filter(e => e.isDirectory() && !first.includes(e.name)).map(e => e.name).sort()
+  } catch {}
+  const named = folders.map(folder => ({ folder, known: nameIn(join(root, folder)) })).filter(x => x.known !== null && sameBotName(x.known, name))
+  const found = named.find(x => x.known === name) || named[0]
+  return join(root, found ? found.folder : first[0])
 }
 
 // Claude Code keeps a bot's sessions under ~/.claude/projects/<home with / and . as ->.

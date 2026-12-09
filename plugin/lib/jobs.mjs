@@ -3,6 +3,7 @@
 // chat is exactly the one reconcile would create.
 import { HOST, commandString, pathFor, resolveNode } from './platform.mjs'
 import { jobName } from './paths.mjs'
+import { botArgs } from './bot-names.mjs'
 
 // Claude reading jobs use the cheaper model; judgment jobs use Opus.
 export const JOB_SETTINGS = {
@@ -108,7 +109,7 @@ export function checkSchedule(s) {
 // its exit code, so the line never starts with a quote and works both ways.
 export function precheckCommand({ nodePath, home, bot, job, goal = null, platform = HOST.platform }) {
   const script = pathFor(platform).join(home, 'mind', 'bin', 'precheck.mjs')
-  const line = commandString([nodePath, script, '--bot', bot, '--job', job, ...(goal ? ['--goal', goal] : [])], platform)
+  const line = commandString([nodePath, script, ...botArgs(bot), '--job', job, ...(goal ? ['--goal', goal] : [])], platform)
   return platform === 'win32' && line.startsWith('"') ? `call ${line}` : line
 }
 

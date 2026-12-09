@@ -21,6 +21,7 @@
 import { closeSync, constants, existsSync, fsyncSync, lstatSync, openSync, readFileSync, readdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { claudeSessionContext, defaultOrca, gate } from '../approval.mjs'
+import { parseBotList, sameBotName } from '../bot-names.mjs'
 import { botAgentOf, ensureDirIn, readJson, removeInHome, writeInHome } from '../files.mjs'
 import { resolveWritable } from '../guard.mjs'
 import { explainMemory } from '../memory.mjs'
@@ -52,6 +53,15 @@ export function knowledgeFlagState(home) {
   return value.enabled ? 'on' : 'off'
 }
 
+// The per-bot flag from the owner's knowledgeBots setting: a bot list
+// (lib/bot-names.mjs), names compared without regard to case. undefined means
+// the setting was not supplied or is not a string, so the recorded flag stays.
+export function flagFromSetting(bot, value) {
+  // The manifest declares a string. Anything else is unreadable, not a choice.
+  if (typeof value !== 'string') return undefined
+  return parseBotList(value).some(name => sameBotName(name, bot))
+}
+
 export function knowledgeFlag(home) {
   return knowledgeFlagState(home) === 'on'
 }
@@ -68,7 +78,7 @@ export function storePath(home) {
 
 export function launchFacts(bot, home) {
   const json = readJson(join(home, 'bot.json'), null)
-  const ok = json && typeof json.id === 'string' && json.id && typeof json.name === 'string' && json.name.toLowerCase() === String(bot).toLowerCase()
+  const ok = json && typeof json.id === 'string' && json.id && typeof json.name === 'string' && sameBotName(json.name, bot)
   return { bot, botId: ok ? json.id : null }
 }
 
