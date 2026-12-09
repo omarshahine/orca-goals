@@ -8,7 +8,8 @@ import { test } from 'node:test'
 import { openIndex, openStore, orcaGoalsHost } from '../lib/knowledge/host.mjs'
 import { TOOL_NAMES, knowledgeTools } from '../lib/knowledge/index.mjs'
 import { LIMITS } from '../lib/knowledge/policy.mjs'
-import { INDEX_FILE, nameKey, queryTerms, search as storeSearch, stem } from '../lib/knowledge/search.mjs'
+import { DatabaseSync } from 'node:sqlite'
+import { INDEX_FILE, nameKey, queryTerms, search as storeSearch, snippet, stem } from '../lib/knowledge/search.mjs'
 import { BOT_ID, fakeOrca, fakeWorld } from './helpers.mjs'
 
 const CHAT = 'chat-open-0001'
@@ -343,7 +344,8 @@ test('search is closed without a receipt, strict about input, and absent when Kn
   await assert.rejects(() => wd.k.knowledge_search({ query: 'x'.repeat(LIMITS.queryChars + 1) }), /longer than/)
   await assert.rejects(() => wd.k.knowledge_search({ query: 'x', limit: LIMITS.searchPage + 1 }), /at most/)
   await assert.rejects(() => wd.k.knowledge_reindex({ full: true }), /takes no arguments/)
-  await assert.rejects(() => wd.k.knowledge_search({ query: Array.from({ length: 40 }, (_, i) => `word${i}`).join(' ') }), /at most 32/)
+  const forty = Array.from({ length: 40 }, (_, i) => `word${i}`).join(' ')
+  for (const mode of ['all', 'any', 'phrase', 'exact']) await assert.rejects(() => wd.k.knowledge_search({ query: forty, mode }), /at most 32/, mode)
   // FTS5 and SQL syntax is literal text, never an operator.
   await remember(wd.k)
   for (const query of ['weekly" OR body:* --', 'NEAR(weekly review)', "review'; DROP TABLE records; --", '*', '"']) {
@@ -352,4 +354,102 @@ test('search is closed without a receipt, strict about input, and absent when Kn
   }
   assert.equal((await wd.k.knowledge_list({})).total, 1)
   assert.equal(readFileSync(join(wd.store, INDEX_FILE)).subarray(0, 15).toString(), 'SQLite format 3')
+})
+
+test('review r1: a page just under the byte limit keeps room for its continuation cursor', async () => {
+  const wd = world()
+  await openSession(wd)
+  // Warm the index so both measured searches report the same sync state.
+  await wd.k.knowledge_search({ query: 'warmup' })
+  const group = async (tag, len) => {
+    for (let i = 0; i < 9; i++) {
+      const line = `${tag} passage ${i} ${'x'.repeat(len)}`
+      await page(wd.k, `${tag}-${i}`, { title: `Group ${tag} item ${i}`, body: `Short body for ${tag} item ${i}.`, text: `${line}\n` })
+    }
+    return wd.k.knowledge_search({ query: tag, limit: LIMITS.searchPage })
+  }
+  const bytes = out => Buffer.byteLength(JSON.stringify({ ...out, next_cursor: null }, null, 2))
+  const first = await group('grpaa', 3000)
+  assert.ok(first.next_cursor)
+  const k = first.results.length
+  // Grow every passage so the same k hits leave less room than a cursor needs.
+  const slack = LIMITS.responseBytes - bytes(first)
+  const tight = await group('grpbb', 3000 + Math.floor((slack - 40) / k))
+  assert.ok(Buffer.byteLength(JSON.stringify(tight, null, 2)) <= LIMITS.responseBytes)
+  assert.ok(tight.next_cursor, 'more results remain')
+  assert.equal(tight.results.length, k - 1, 'the hit that would crowd out the cursor moves to the next page')
+  const rest = await wd.k.knowledge_search({ query: 'grpbb', limit: LIMITS.searchPage, cursor: tight.next_cursor })
+  assert.equal(new Set([...tight.results, ...rest.results].map(r => r.id)).size, Math.min(9, tight.results.length + rest.results.length))
+})
+
+test('review r1: snippet windows are linear in repeated matches', () => {
+  const body = 'q '.repeat(24000)
+  const t = process.hrtime.bigint()
+  const out = snippet(body, ['q'])
+  assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 500)
+  assert.ok(out.text.length <= LIMITS.snippetChars + 2)
+  // The best window still holds the most distinct words.
+  const mixed = `${'filler '.repeat(200)}alpha beta gamma ${'filler '.repeat(200)}alpha`
+  assert.match(snippet(mixed, ['alpha', 'beta', 'gamma']).text, /alpha beta gamma/)
+})
+
+test('review r1: a continuation keeps the expiry cutoff of its first page', async () => {
+  const wd = world()
+  await openSession(wd)
+  const a = await page(wd.k, 'x1', { title: 'Kayak kayak kayak', body: 'Kayak trip today.', valid_until: '2026-12-08' })
+  const b = await page(wd.k, 'x2', { title: 'Kayak gear', body: 'Paddles.' })
+  const c = await page(wd.k, 'x3', { title: 'Notes', body: 'Bring the kayak.' })
+  const p1 = await wd.k.knowledge_search({ query: 'kayak', limit: 1 })
+  assert.equal(p1.results[0].id, a.id)
+  wd.clock.t = Date.parse('2026-12-09T00:30:00Z') // past midnight UTC: a has expired, the receipt has not
+  const p2 = await wd.k.knowledge_search({ query: 'kayak', limit: 1, cursor: p1.next_cursor })
+  const p3 = await wd.k.knowledge_search({ query: 'kayak', limit: 1, cursor: p2.next_cursor })
+  assert.deepEqual([p2.results[0].id, p3.results[0].id], [b.id, c.id], 'nothing is skipped')
+  assert.equal(p3.next_cursor, null)
+  // A fresh search uses the new date.
+  assert.deepEqual((await wd.k.knowledge_search({ query: 'kayak' })).results.map(r => r.id).includes(a.id), false)
+})
+
+test('review r1: stop words are dropped before suffix folding', async () => {
+  assert.equal(stem('does'), 'doe')
+  assert.deepEqual(queryTerms('does lantern glow', 'all'), ['lantern', 'glow'])
+  assert.deepEqual(queryTerms('Does Was', 'all'), [stem('does'), stem('was')])
+  const wd = world()
+  await openSession(wd)
+  const rec = await page(wd.k, 's1', { title: 'Porch light', body: 'The lantern should glow all night.' })
+  await page(wd.k, 's2', { title: 'Other', body: 'A lantern in the shed.' })
+  const out = await wd.k.knowledge_search({ query: 'does lantern glow' })
+  assert.equal(out.relaxed, false)
+  assert.deepEqual(out.results.map(r => r.id), [rec.id])
+})
+
+test('review r1: status inspects the index read-only and never repairs it', async () => {
+  const wd = world()
+  await openSession(wd)
+  await remember(wd.k)
+  await wd.k.knowledge_search({ query: 'weekly review' })
+  assert.equal((await wd.k.knowledge_status({})).index.current, true)
+  // A damaged file stays exactly as it is after status.
+  removeIndex(wd.store)
+  const junk = 'not a database, just text that is long enough to be a header'
+  writeFileSync(join(wd.store, INDEX_FILE), junk)
+  const k = wd.tools()
+  const damaged = (await k.knowledge_status({})).index
+  assert.equal(damaged.readable, false)
+  assert.match(damaged.reason, /next search rebuilds it/)
+  assert.equal(readFileSync(join(wd.store, INDEX_FILE), 'utf8'), junk)
+  // An outdated schema is reported, not dropped.
+  removeIndex(wd.store)
+  const db = new DatabaseSync(join(wd.store, INDEX_FILE))
+  db.exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO meta VALUES ('schema', 'older'); CREATE TABLE keepme (x);")
+  db.close()
+  const outdated = (await wd.tools().knowledge_status({})).index
+  assert.equal(outdated.readable, false)
+  const after = new DatabaseSync(join(wd.store, INDEX_FILE), { readOnly: true })
+  assert.deepEqual(after.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all().map(r => r.name), ['keepme', 'meta'])
+  after.close()
+  // The next search repairs it.
+  const fixed = await wd.tools().knowledge_search({ query: 'weekly review' })
+  assert.equal(fixed.index.synced, 'rebuilt')
+  assert.equal(fixed.results.length, 1)
 })

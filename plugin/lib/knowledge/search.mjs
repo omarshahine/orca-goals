@@ -88,11 +88,20 @@ export const nameKey = text => words(text, { stemmed: false }).map(t => t.w).joi
 // the query has nothing else.
 const STOP = new Set('a an and are as at be been but by did do does for from had has have how i if in is it its me my of on or our so that the their them they this to us was we were what when where which who whom why will with you your'.split(' '))
 
+// The distinct-word limit holds for every mode, exact lookups included.
+export function checkQuery(query) {
+  const n = new Set(words(query).map(t => t.w)).size
+  if (n > LIMITS.queryTerms) throw new PolicyError(`query has ${n} distinct words; use at most ${LIMITS.queryTerms}`)
+}
+
 export function queryTerms(query, mode) {
-  const all = [...new Set(words(query).map(t => t.w))]
-  if (all.length > LIMITS.queryTerms) throw new PolicyError(`query has ${all.length} distinct words; use at most ${LIMITS.queryTerms}`)
+  checkQuery(query)
   if (mode === 'phrase') return words(query).map(t => t.w)
-  const kept = [...new Set(words(query).filter(t => !STOP.has(fold(t.w)) && !STOP.has(t.w)).map(t => t.w))]
+  // Stop words are matched on the folded word before suffix folding, so
+  // "does" is dropped rather than becoming a required "doe".
+  const folded = words(query, { stemmed: false })
+  const all = [...new Set(folded.map(t => stem(t.w)))]
+  const kept = [...new Set(folded.filter(t => !STOP.has(t.w)).map(t => stem(t.w)))]
   return kept.length ? kept : all
 }
 
@@ -234,14 +243,19 @@ export function reindex(ctx, idx) {
   })
 }
 
-// Index facts for knowledge_status: no content.
+// Index facts for knowledge_status: no content, and no repair. idx is a
+// read-only handle; a damaged or outdated index is reported as it is and
+// left for the next search or knowledge_reindex to rebuild.
 export function indexSummary(ctx, idx) {
   try {
     return ctx.db.snapshot(() => idx.snapshot(() => {
+      const tables = new Set(idx.all("SELECT name FROM sqlite_master WHERE type = 'table'").map(r => r.name))
+      const schema = tables.has('meta') ? metaValue(idx, 'schema') : null
+      if (schema !== INDEX_SCHEMA || !INDEX_NAMES.every(t => tables.has(t))) return { exists: true, readable: false, reason: 'the index has another schema or is incomplete; the next search rebuilds it' }
       const g = Number(metaValue(idx, 'generation'))
       return { exists: true, generation: g, current: g === generation(ctx.db) && Number(metaValue(idx, 'fences')) === excludedFences(ctx.db), records: Number(idx.get('SELECT COUNT(*) AS n FROM docs').n) }
     }))
-  } catch (err) { return { exists: true, readable: false, reason: err.message } }
+  } catch (err) { return { exists: true, readable: false, reason: `${String(err.message).slice(0, 200)}; the next search rebuilds it` } }
 }
 
 // --- Query -------------------------------------------------------------------
@@ -308,11 +322,18 @@ export function snippet(body, terms) {
   if (body.length <= max) return { text: body, offset: 0 }
   const want = new Set(terms)
   const hits = words(body).filter(t => want.has(t.w))
+  // One sliding window over the matches, with a count per word: linear in
+  // the number of matches, however often a word repeats.
   let best = { start: 0, score: 0 }
+  const counts = new Map()
+  let lo = 0
+  let hi = 0
   for (const h of hits) {
     const start = Math.max(0, h.start - 60)
-    const score = new Set(hits.filter(o => o.start >= start && o.end <= start + max).map(o => o.w)).size
-    if (score > best.score) best = { start, score }
+    while (lo < hi && hits[lo].start < start) { const w = hits[lo++].w; const n = counts.get(w) - 1; if (n) counts.set(w, n); else counts.delete(w) }
+    if (hi < lo) hi = lo
+    while (hi < hits.length && hits[hi].end <= start + max) { const w = hits[hi++].w; counts.set(w, (counts.get(w) || 0) + 1) }
+    if (counts.size > best.score) best = { start, score: counts.size }
   }
   let start = best.start
   // Start and end on word boundaries.
@@ -337,17 +358,19 @@ function firstPassage(ctx, rec, facts) {
   return { passage: null, passage_withheld: reason }
 }
 
-// Cursors bind the manifest generation, the query and the next position.
-function cursorFor(g, digest, offset) {
-  return Buffer.from(JSON.stringify({ g, q: digest, o: offset })).toString('base64url')
+// Cursors bind the manifest generation, the query, the expiry cutoff date
+// and the next position. A continuation reuses the first page's cutoff, so
+// a record expiring at midnight cannot shift the ranking under the cursor.
+function cursorFor(g, digest, day, offset) {
+  return Buffer.from(JSON.stringify({ g, q: digest, d: day, o: offset })).toString('base64url')
 }
 function readCursor(cursor, g, digest) {
   let c
   try { c = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) } catch { c = null }
-  if (!c || typeof c !== 'object' || Object.keys(c).sort().join() !== 'g,o,q' || !Number.isInteger(c.g) || !Number.isInteger(c.o) || c.o < 0 || typeof c.q !== 'string') throw new PolicyError('cursor is not one this search returned')
+  if (!c || typeof c !== 'object' || Object.keys(c).sort().join() !== 'd,g,o,q' || !Number.isInteger(c.g) || !Number.isInteger(c.o) || c.o < 0 || typeof c.q !== 'string' || typeof c.d !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(c.d)) throw new PolicyError('cursor is not one this search returned')
   if (c.q !== digest) throw new PolicyError('cursor belongs to a different query; search again without it')
   if (c.g !== g) throw new StoreError('the vault changed since this cursor was issued; search again without it', 'stale_cursor', { current_generation: g })
-  return c.o
+  return { offset: c.o, day: c.d }
 }
 
 const fit = out => Buffer.byteLength(JSON.stringify(out, null, 2)) <= LIMITS.responseBytes
@@ -355,12 +378,14 @@ const fit = out => Buffer.byteLength(JSON.stringify(out, null, 2)) <= LIMITS.res
 // knowledge_search. The index is synced to the state snapshot, candidates are
 // ranked, and each candidate is verified like a read before it is shown.
 export function search(ctx, idx, { args, facts, now, linkStatus }) {
+  checkQuery(args.query)
   return withIndex(ctx, idx, () => {
     const s = sync(ctx, idx)
     const g = generation(ctx.db)
-    const today = now.toISOString().slice(0, 10)
     const digest = digestOf({ query: args.query, mode: args.mode || 'all', kind: args.kind || null, entity_id: args.entity_id || null, memory_id: args.memory_id || null, include_expired: Boolean(args.include_expired) }).slice(0, 32)
-    const offset = args.cursor ? readCursor(args.cursor, g, digest) : 0
+    const resume = args.cursor ? readCursor(args.cursor, g, digest) : null
+    const offset = resume ? resume.offset : 0
+    const today = resume ? resume.day : now.toISOString().slice(0, 10)
     const limit = args.limit || LIMITS.searchDefault
     const c = candidates(idx, args, today)
     const terms = (args.mode || 'all') === 'exact' ? [] : queryTerms(args.query, args.mode || 'all')
@@ -397,6 +422,9 @@ export function search(ctx, idx, { args, facts, now, linkStatus }) {
         ...(check.warnings.length ? { warnings: check.warnings } : {}),
       }
       out.results.push(hit)
+      // The page must still fit once the continuation cursor is added, so
+      // the check includes the cursor this page would end with.
+      out.next_cursor = pos < c.list.length ? cursorFor(g, digest, today, pos) : null
       if (!fit(out)) {
         out.results.pop()
         if (!out.results.length) throw new StoreError(`search result ${cand.id} does not fit in one response; read it with knowledge_read`, 'too_large')
@@ -404,7 +432,9 @@ export function search(ctx, idx, { args, facts, now, linkStatus }) {
         break
       }
     }
-    if (pos < c.list.length) out.next_cursor = cursorFor(g, digest, pos)
+    // The final cursor never encodes more digits than the one checked above.
+    out.next_cursor = pos < c.list.length ? cursorFor(g, digest, today, pos) : null
+    if (!fit(out)) throw new StoreError('search page does not fit in one response', 'too_large')
     return out
   })
 }

@@ -19,6 +19,8 @@
 //   index()              -> Promise<db>, the search index (index.sqlite), opened
 //                           after the store and rebuilt when missing or damaged
 //   indexExists()        -> boolean, read-only check
+//   inspectIndex()       -> Promise<db | null>, a read-only handle on an existing
+//                           index for status (never repairs); caller closes it
 //   storageReady()       -> Promise, rejects when the SQLite adapter cannot load
 //   linkStatus(ids)      -> status of linked memory claims and relationship IDs
 //   secretCheck(text)    -> true when text looks like it holds a credential
@@ -76,7 +78,13 @@ export async function knowledgeStatus(host) {
     try { stats = store.summary(await host.store(), host.clock()) } catch (err) { stats = { readable: false, reason: err.message } }
     // Index facts from an existing index only; status never builds one.
     if (host.indexExists()) {
-      try { index = indexSummary(await host.store(), await host.index()) } catch (err) { index = { exists: true, readable: false, reason: String(err.message).slice(0, 300) } }
+      let idx = null
+      try {
+        idx = await host.inspectIndex()
+        index = idx ? indexSummary(await host.store(), idx) : index
+      } catch (err) {
+        index = { exists: true, readable: false, reason: `${String(err.message).slice(0, 200)}; the next search rebuilds it` }
+      } finally { try { idx?.close() } catch {} }
     }
   }
   const warnings = []

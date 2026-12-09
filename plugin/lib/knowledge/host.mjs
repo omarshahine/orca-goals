@@ -249,6 +249,14 @@ export const indexExists = home => inodeOf(indexFile(home)) !== null
 const NOT_A_DATABASE = new Set([11, 26])
 const damagedFile = err => err && (NOT_A_DATABASE.has(err.errcode) || NOT_A_DATABASE.has(err.errcode & 0xff) || /not a database|malformed/i.test(err.message || ''))
 
+// A read-only look at an existing index for knowledge_status: nothing is
+// created, rebuilt or removed. Returns null when there is no index file;
+// the caller closes the handle.
+export async function inspectIndex(home, env = process.env, { nodeVersion } = {}) {
+  if (!indexExists(home)) return null
+  return openDatabase(resolveWritable(home, `${STORE_REL}/${INDEX_FILE}`, env), { nodeVersion, readOnly: true, busyMs: 2000 })
+}
+
 // Open the disposable search index (index.sqlite in the store folder). A file
 // SQLite cannot read is removed and rebuilt: it holds only derived data. Any
 // other failure is an error, never an empty index. Returns { db, ino }.
@@ -351,6 +359,7 @@ export function orcaGoalsHost({ bot, home, env = process.env, session = {}, orca
     dbExists: () => dbExists(home),
     index,
     indexExists: () => indexExists(home),
+    inspectIndex: () => inspectIndex(home, env, { nodeVersion }),
     // Whether the SQLite adapter can load here, without creating anything.
     storageReady: () => loadSqlite(nodeVersion),
     linkStatus: linkStatusFor(home, env, clock),
