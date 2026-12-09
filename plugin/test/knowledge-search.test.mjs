@@ -2,14 +2,14 @@
 // the disposable index, and the first user test through knowledge_search
 // (docs/design/knowledge.md). All data is synthetic.
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { openIndex, openStore, orcaGoalsHost } from '../lib/knowledge/host.mjs'
 import { TOOL_NAMES, knowledgeTools } from '../lib/knowledge/index.mjs'
 import { LIMITS } from '../lib/knowledge/policy.mjs'
 import { DatabaseSync } from 'node:sqlite'
-import { INDEX_FILE, nameKey, queryTerms, search as storeSearch, snippet, stem } from '../lib/knowledge/search.mjs'
+import { INDEX_FILE, nameKey, queryTerms, ranked, search as storeSearch, snippet, stem } from '../lib/knowledge/search.mjs'
 import { BOT_ID, fakeOrca, fakeWorld } from './helpers.mjs'
 
 const CHAT = 'chat-open-0001'
@@ -536,4 +536,116 @@ test('review r2: an exact ID match never relaxes into unrelated any-word hits', 
   const out = await wd.k.knowledge_search({ query: a.id })
   assert.deepEqual(out.results.map(r => [r.id, r.match, r.field]), [[a.id, 'exact', 'id']])
   assert.equal(out.relaxed, false)
+})
+
+// Edit one page: a new bot revision with this body (and optional title).
+async function edit(k, request, rec, body, title) {
+  const cur = await k.knowledge_read({ id: rec.id })
+  const out = await k.knowledge_write({ request_id: request, records: [{ id: rec.id, expected_revision: cur.revision, expected_hash: cur.hash, kind: cur.kind, title: title || cur.title, body, evidence: cur.evidence.map(({ source_id, start_line, end_line }) => ({ source_id, start_line, end_line })) }] })
+  return { ...rec, ...out.records[0] }
+}
+const revisionFile = async (k, store, id, revision) => join(store, 'records', `${(await k.knowledge_read({ id, section: 'history' })).history.find(h => h.revision === revision).hash}.md`)
+
+test('review r3: a restored vault never trusts an index built from another branch', async () => {
+  const wd = world()
+  await openSession(wd)
+  const rec = await page(wd.k, 'rv', { title: 'Boat plan', body: 'Original wording.' })
+  await wd.k.knowledge_search({ query: 'boat' })
+  const backup = join(wd.w.root || wd.w.home, 'backup-store')
+  cpSync(wd.store, backup, { recursive: true, filter: src => !src.includes(INDEX_FILE) })
+  // Branch X edits the record and builds an index from it.
+  await edit(wd.k, 'rv-x', rec, 'Alpha wording only.')
+  assert.equal((await wd.k.knowledge_search({ query: 'alpha' })).results.length, 1)
+  const genX = (await wd.k.knowledge_status({})).store.generation
+  const savedIndex = join(wd.w.home, 'saved-index')
+  mkdirSync(savedIndex)
+  for (const f of readdirSync(wd.store).filter(f => f.startsWith(INDEX_FILE))) cpSync(join(wd.store, f), join(savedIndex, f))
+  // Branch Y: the backup restored, one different edit, the old index put back.
+  rmSync(wd.store, { recursive: true })
+  cpSync(backup, wd.store, { recursive: true })
+  const k = wd.tools()
+  await edit(k, 'rv-y', rec, 'Omega wording only.')
+  assert.equal((await k.knowledge_status({})).store.generation, genX, 'both branches reach the same generation')
+  for (const f of readdirSync(savedIndex)) cpSync(join(savedIndex, f), join(wd.store, f))
+  // Same vault identity too (an in-place restore): the state fingerprint alone forces the rebuild.
+  const ctx = await openStore(wd.w.home, wd.env)
+  const idx = (await openIndex(wd.w.home, wd.env)).db
+  ctx.vault = idx.get("SELECT value FROM meta WHERE key = 'vault'").value
+  const args = q => ({ args: { query: q }, facts: { provider: 'codex' }, now: new Date(wd.clock.t), linkStatus: () => ({ memory: {}, entity: {} }) })
+  const omega = storeSearch(ctx, idx, args('omega'))
+  assert.equal(omega.index.synced, 'rebuilt')
+  assert.deepEqual(omega.results.map(r => r.id), [rec.id])
+  assert.equal(storeSearch(ctx, idx, args('alpha')).results.length, 0)
+  // Through the tools, the other vault file alone forces it as well.
+  assert.deepEqual((await wd.tools().knowledge_search({ query: 'omega' })).results.map(r => r.id), [rec.id])
+  assert.equal((await wd.tools().knowledge_search({ query: 'alpha' })).results.length, 0)
+})
+
+test('review r3: earlier revisions keep their unchanged title', async () => {
+  const wd = world()
+  await openSession(wd)
+  const rec = await page(wd.k, 'hb', { title: 'Harbor', body: 'Boats leave on Friday.' })
+  await page(wd.k, 'hb2', { title: 'Notes', body: 'The harbor opens Friday.' })
+  await edit(wd.k, 'hb-e', rec, 'Boats leave on Thursday.')
+  const out = await wd.k.knowledge_search({ query: 'harbor friday' })
+  assert.equal(out.relaxed, false)
+  assert.ok(out.results.some(r => r.id === rec.id && r.match === 'superseded'))
+  // The unchanged title is still an exact current title, not a superseded one.
+  assert.deepEqual((await wd.k.knowledge_search({ query: 'Harbor', mode: 'exact' })).results.map(r => [r.id, r.match]), [[rec.id, 'exact']])
+})
+
+test('review r3: a missing earlier revision is reported and retried; cursors go stale when it returns', async () => {
+  const wd = world()
+  await openSession(wd)
+  const rec = await page(wd.k, 'mh', { title: 'Garden', body: 'Plant tulips in spring.' })
+  await edit(wd.k, 'mh-e', rec, 'Plant roses in spring.')
+  const file = await revisionFile(wd.k, wd.store, rec.id, 1)
+  const saved = readFileSync(file, 'utf8')
+  unlinkSync(file)
+  const first = await wd.k.knowledge_search({ query: 'tulips' })
+  assert.equal(first.results.length, 0)
+  assert.equal(first.index.unindexed, 1)
+  assert.deepEqual((await wd.k.knowledge_search({ query: 'roses' })).results.map(r => r.id), [rec.id], 'the current revision stays searchable')
+  const status = (await wd.k.knowledge_status({})).index
+  assert.equal(status.complete, false)
+  assert.equal(status.current, false)
+  assert.equal(status.pending, 1)
+  writeFileSync(file, saved)
+  assert.deepEqual((await wd.k.knowledge_search({ query: 'tulips' })).results.map(r => [r.id, r.match]), [[rec.id, 'superseded']])
+  const done = (await wd.k.knowledge_status({})).index
+  assert.equal(done.complete, true)
+  assert.equal(done.current, true)
+})
+
+test('review r3: a pending record coming back invalidates cursors', async () => {
+  const wd = world()
+  await openSession(wd)
+  const best = await page(wd.k, 'cp1', { title: 'Comet comet', body: 'Comet notes.' })
+  await page(wd.k, 'cp2', { title: 'Sky', body: 'A comet passed.' })
+  await page(wd.k, 'cp3', { title: 'Night', body: 'Look for the comet.' })
+  const dir = join(wd.store, 'records')
+  const file = join(dir, `${best.hash}.md`)
+  const saved = readFileSync(file, 'utf8')
+  unlinkSync(file)
+  const p1 = await wd.k.knowledge_search({ query: 'comet', limit: 1 })
+  assert.notEqual(p1.results[0].id, best.id)
+  assert.ok(p1.next_cursor)
+  writeFileSync(file, saved)
+  await assert.rejects(() => wd.k.knowledge_search({ query: 'comet', limit: 1, cursor: p1.next_cursor }), err => err.code === 'stale_cursor' && /first page/.test(err.message))
+  assert.equal((await wd.k.knowledge_search({ query: 'comet', limit: 1 })).results[0].id, best.id)
+})
+
+test('review r3: earlier-revision matches are deduplicated before the record cap', async () => {
+  const wd = world()
+  await openSession(wd)
+  let busy = await page(wd.k, 'dd1', { title: 'Busy', body: 'zephyr zephyr zephyr v0' })
+  for (let i = 1; i <= 20; i++) busy = await edit(wd.k, `dd1-${i}`, busy, i < 20 ? `zephyr zephyr zephyr v${i}` : 'calm now')
+  let quiet = await page(wd.k, 'dd2', { title: 'Quiet', body: `zephyr ${'filler words here '.repeat(40)}` })
+  quiet = await edit(wd.k, 'dd2-e', quiet, 'calm as well')
+  await wd.k.knowledge_search({ query: 'calm' })
+  const idx = (await openIndex(wd.w.home, wd.env)).db
+  const found = ranked(idx, 'prior', '"zephyr"', { where: '', params: [] }, 2)
+  assert.deepEqual(found.map(r => r.id), [busy.id, quiet.id], 'twenty revisions of one record do not crowd out the other')
+  const all = await wd.k.knowledge_search({ query: 'zephyr' })
+  assert.deepEqual(new Set(all.results.map(r => r.id)), new Set([busy.id, quiet.id]))
 })

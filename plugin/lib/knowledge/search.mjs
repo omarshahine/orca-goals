@@ -29,6 +29,7 @@
 // or SQL syntax from the caller reaches the engine.
 //
 // Pure domain code: no imports outside lib/knowledge and Node built-ins.
+import { createHash, randomUUID } from 'node:crypto'
 import { LIMITS, PolicyError } from './policy.mjs'
 import { AUTHORITY, StoreError, bodyOf, checkSource, digestOf, excludedHit, generation, inspect, passage, passageKeys, recordPath, textKeys, toRecord, verified } from './store.mjs'
 
@@ -136,6 +137,9 @@ export function prepareIndex(idx) {
     idx.run("INSERT INTO meta (key, value) VALUES ('schema', ?)", INDEX_SCHEMA)
     idx.run("INSERT INTO meta (key, value) VALUES ('generation', '-1')")
     idx.run("INSERT INTO meta (key, value) VALUES ('fences', '-1')")
+    idx.run("INSERT INTO meta (key, value) VALUES ('vault', '')")
+    idx.run("INSERT INTO meta (key, value) VALUES ('state', '')")
+    idx.run("INSERT INTO meta (key, value) VALUES ('epoch', ?)", randomUUID())
   })
 }
 
@@ -164,15 +168,19 @@ function dropDoc(idx, n) {
 
 // Earlier revisions, one entry each, without anything that repeats wording
 // the owner excluded. A removed line leaves a boundary behind, so a phrase
-// cannot join the lines around it.
+// cannot join the lines around it. Each row keeps its whole title and
+// aliases, changed or not, so a query mixing an unchanged title with old
+// body wording still matches that revision. Unreadable revision files are
+// returned as missing, so the record stays pending for a retry.
 function olderRevisions(ctx, rec) {
   const out = []
+  const missing = []
   const clean = text => typeof text === 'string' && text.trim() && !excludedHit(ctx.db, textKeys(text))
   for (const h of rec.history.slice(0, -1)) {
     const f = inspect(ctx.io, recordPath(h.hash), { fresh: true })
-    if (!f.ok || f.hash !== h.hash) continue
-    const title = f.meta && clean(f.meta.title) && f.meta.title !== rec.title ? f.meta.title : null
-    const aliases = (Array.isArray(f.meta?.aliases) ? f.meta.aliases : []).filter(a => clean(a) && !(rec.aliases || []).includes(a))
+    if (!f.ok || f.hash !== h.hash) { missing.push(h.revision); continue }
+    const title = f.meta && clean(f.meta.title) ? f.meta.title : null
+    const aliases = (Array.isArray(f.meta?.aliases) ? f.meta.aliases : []).filter(a => clean(a))
     const segments = []
     let run = []
     for (const line of bodyOf(f.text).split('\n')) {
@@ -182,7 +190,7 @@ function olderRevisions(ctx, rec) {
     if (run.length) segments.push(run.join('\n'))
     if (title || aliases.length || segments.length) out.push({ title, aliases, segments })
   }
-  return out
+  return { revisions: out, missing }
 }
 
 function addDoc(ctx, idx, row) {
@@ -200,45 +208,82 @@ function addDoc(ctx, idx, row) {
   for (const a of rec.aliases || []) name(a, 'alias', 0)
   idx.run('INSERT INTO fts (rowid, title, aliases, body) VALUES (?, ?, ?, ?)', n, indexText(rec.title), joined(rec.aliases || []), indexText(body))
   // One full-text row per earlier revision, so a phrase never spans two.
-  for (const old of olderRevisions(ctx, rec)) {
-    if (old.title) name(old.title, 'title', 1)
-    for (const a of old.aliases) name(a, 'alias', 1)
+  // Exact-name rows mark only titles and aliases that changed.
+  const older = olderRevisions(ctx, rec)
+  for (const old of older.revisions) {
+    if (old.title && old.title !== rec.title) name(old.title, 'title', 1)
+    for (const a of old.aliases) if (!(rec.aliases || []).includes(a)) name(a, 'alias', 1)
     const p = Number(idx.run('INSERT INTO prior_docs (n) VALUES (?)', n).lastInsertRowid)
     idx.run('INSERT INTO prior (rowid, title, aliases, body) VALUES (?, ?, ?, ?)', p, old.title ? indexText(old.title) : '', joined(old.aliases), joined(old.segments))
   }
+  // The current revision stays searchable; the record stays pending until
+  // its whole history indexes.
+  if (older.missing.length) return { n, error: `earlier revision ${older.missing.join(', ')} is missing or damaged; its wording is not searchable yet` }
   return { n }
+}
+
+// What the index was built from: every record's status and current hash,
+// every fence, and the generation. Two vaults restored from one backup that
+// each made different commits differ here even with equal counters.
+export function stateFingerprint(db) {
+  const h = createHash('sha256')
+  h.update(`g:${generation(db)}\n`)
+  for (const r of db.all('SELECT id, status, hash FROM records ORDER BY id')) h.update(`r:${r.id}:${r.status}:${r.hash}\n`)
+  for (const f of db.all('SELECT text_key, kind FROM fences ORDER BY text_key')) h.update(`f:${f.text_key}:${f.kind}\n`)
+  return h.digest('hex')
 }
 
 // Bring the index to the generation of the state snapshot the caller holds.
 // Runs inside the caller's index write transaction. A full rebuild runs when
 // asked, when the index is new, or when the set of excluded fences changed
 // (an exclusion can fence wording inside other records and old revisions).
+//
+// The index is tied to the exact vault it was built from: the store's file
+// identity (ctx.vault, from the host) and a fingerprint of the state rows.
+// Another vault file (a restore or copy) or the same generation with other
+// contents rebuilds it; it is never trusted on counters alone.
 export function sync(ctx, idx, { full = false } = {}) {
   const g = generation(ctx.db)
   if (!Number.isInteger(g)) throw new StoreError('Knowledge state generation is damaged; nothing was indexed', 'state_unreadable')
   const fences = excludedFences(ctx.db)
+  const vault = String(ctx.vault || '')
+  const state = stateFingerprint(ctx.db)
   const indexedGen = Number(metaValue(idx, 'generation'))
   const indexedFences = Number(metaValue(idx, 'fences'))
-  // Records a build could not index stay pending: every search retries them
-  // and reports them until they index, even when nothing else changed.
-  const pending = Number(idx.get('SELECT COUNT(*) AS n FROM pending').n)
-  if (!full && indexedGen === g && indexedFences === fences && !pending) return { synced: 'none', errors: [] }
-  const rebuild = full || indexedGen < 0 || indexedFences !== fences
+  const sameVault = metaValue(idx, 'vault') === vault
+  // Records a build could not index fully stay pending: every search retries
+  // them and reports them until they index, even when nothing else changed.
+  const pending = idx.all('SELECT id FROM pending').map(r => r.id)
+  if (!full && sameVault && metaValue(idx, 'state') === state && !pending.length) return { synced: 'none', errors: [], epoch: metaValue(idx, 'epoch') }
+  // Moving forward from the indexed generation in the same vault is
+  // incremental; anything else (new index, other vault, same or older
+  // generation with other contents, changed fences) rebuilds.
+  const rebuild = full || !sameVault || indexedGen < 0 || indexedGen > g || indexedFences !== fences || (indexedGen === g && metaValue(idx, 'state') !== state)
   if (rebuild) clearIndex(idx)
   const current = new Map(ctx.db.all("SELECT * FROM records WHERE status = 'active'").map(r => [r.id, r]))
   const have = new Map(idx.all('SELECT n, id, hash FROM docs').map(d => [d.id, d]))
-  for (const [id, d] of have) if (current.get(id)?.hash !== d.hash) { dropDoc(idx, d.n); have.delete(id) }
+  const retry = new Set(pending)
+  let changed = rebuild
+  for (const [id, d] of have) {
+    if (current.get(id)?.hash !== d.hash || retry.has(id)) { dropDoc(idx, d.n); have.delete(id); changed = true }
+  }
   const errors = []
   for (const [id, row] of current) {
     if (have.has(id)) continue
     const out = addDoc(ctx, idx, row)
+    if (out.n) changed = true
     if (out.error) errors.push({ id, reason: out.error })
   }
   idx.run('DELETE FROM pending')
   for (const e of errors) idx.run('INSERT INTO pending (id, reason) VALUES (?, ?)', e.id, e.reason)
   setMeta(idx, 'generation', g)
   setMeta(idx, 'fences', fences)
-  return { synced: rebuild ? 'rebuilt' : 'incremental', errors }
+  setMeta(idx, 'vault', vault)
+  setMeta(idx, 'state', state)
+  // The epoch names the searchable contents: any change, a retried record
+  // coming back included, makes older cursors stale.
+  if (changed) setMeta(idx, 'epoch', randomUUID())
+  return { synced: rebuild ? 'rebuilt' : 'incremental', errors, epoch: metaValue(idx, 'epoch') }
 }
 
 // Index work as one unit: the state snapshot outside, the index write
@@ -280,7 +325,9 @@ export function indexSummary(ctx, idx) {
       const schema = tables.has('meta') ? metaValue(idx, 'schema') : null
       if (schema !== INDEX_SCHEMA || !INDEX_NAMES.every(t => tables.has(t))) return { exists: true, readable: false, reason: 'the index has another schema or is incomplete; the next search rebuilds it' }
       const g = Number(metaValue(idx, 'generation'))
-      return { exists: true, generation: g, current: g === generation(ctx.db) && Number(metaValue(idx, 'fences')) === excludedFences(ctx.db), records: Number(idx.get('SELECT COUNT(*) AS n FROM docs').n) }
+      const pending = Number(idx.get('SELECT COUNT(*) AS n FROM pending').n)
+      const built = metaValue(idx, 'vault') === String(ctx.vault || '') && metaValue(idx, 'state') === stateFingerprint(ctx.db)
+      return { exists: true, generation: g, current: built && pending === 0, complete: pending === 0, ...(pending ? { pending, note: 'Some records could not be indexed fully; each search retries them.' } : {}), ...(!built ? { note: 'The index was built from another state of the vault; the next search updates it.' } : {}), records: Number(idx.get('SELECT COUNT(*) AS n FROM docs').n) }
     }))
   } catch (err) { return { exists: true, readable: false, reason: `${String(err.message).slice(0, 200)}; the next search rebuilds it` } }
 }
@@ -297,13 +344,22 @@ function filters(args, today) {
   return { where: sql.length ? ` AND ${sql.join(' AND ')}` : '', params }
 }
 
-function ranked(idx, table, expr, f, cap) {
+export function ranked(idx, table, expr, f, cap) {
   if (table === 'fts') return idx.all(`SELECT d.n AS n, d.id AS id FROM fts JOIN docs d ON d.n = fts.rowid WHERE fts MATCH ?${f.where} ORDER BY bm25(fts, ${WEIGHTS.join(', ')}), d.id LIMIT ?`, expr, ...f.params, cap)
   // Earlier revisions: one row each, ranked, then one entry per record at
   // its best-ranked revision.
-  const rows = idx.all(`SELECT d.n AS n, d.id AS id FROM prior JOIN prior_docs p ON p.p = prior.rowid JOIN docs d ON d.n = p.n WHERE prior MATCH ?${f.where} ORDER BY bm25(prior, ${WEIGHTS.join(', ')}), d.id LIMIT ?`, expr, ...f.params, cap * 8)
+  // Rows are read in ranked chunks until cap distinct records are found or
+  // the matches run out, so frequently edited records cannot crowd out
+  // others before deduplication.
+  const chunk = cap * 4
   const seen = new Set()
-  return rows.filter(r => !seen.has(r.n) && seen.add(r.n)).slice(0, cap)
+  const out = []
+  for (let offset = 0; out.length < cap; offset += chunk) {
+    const rows = idx.all(`SELECT d.n AS n, d.id AS id FROM prior JOIN prior_docs p ON p.p = prior.rowid JOIN docs d ON d.n = p.n WHERE prior MATCH ?${f.where} ORDER BY bm25(prior, ${WEIGHTS.join(', ')}), d.id, p.p LIMIT ? OFFSET ?`, expr, ...f.params, chunk, offset)
+    for (const row of rows) if (!seen.has(row.n) && out.length < cap) { seen.add(row.n); out.push(row) }
+    if (rows.length < chunk) break
+  }
+  return out
 }
 
 // The ordered candidate list for one query: exact hits, then ranked current
@@ -394,18 +450,20 @@ function firstPassage(ctx, rec, facts) {
   return { passage: null, passage_withheld: reason }
 }
 
-// Cursors bind the manifest generation, the query, the expiry cutoff date
-// and the next position. A continuation reuses the first page's cutoff, so
-// a record expiring at midnight cannot shift the ranking under the cursor.
-function cursorFor(g, digest, day, offset) {
-  return Buffer.from(JSON.stringify({ g, q: digest, d: day, o: offset })).toString('base64url')
+// Cursors bind the manifest generation, the index epoch (the searchable
+// contents), the query, the expiry cutoff date and the next position. A
+// continuation reuses the first page's cutoff, so a record expiring at
+// midnight cannot shift the ranking under the cursor; any change to what is
+// searchable, a retried record coming back included, makes it stale.
+function cursorFor(g, epoch, digest, day, offset) {
+  return Buffer.from(JSON.stringify({ g, e: epoch, q: digest, d: day, o: offset })).toString('base64url')
 }
-function readCursor(cursor, g, digest) {
+function readCursor(cursor, g, epoch, digest) {
   let c
   try { c = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) } catch { c = null }
-  if (!c || typeof c !== 'object' || Object.keys(c).sort().join() !== 'd,g,o,q' || !Number.isInteger(c.g) || !Number.isInteger(c.o) || c.o < 0 || typeof c.q !== 'string' || typeof c.d !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(c.d)) throw new PolicyError('cursor is not one this search returned')
+  if (!c || typeof c !== 'object' || Object.keys(c).sort().join() !== 'd,e,g,o,q' || !Number.isInteger(c.g) || !Number.isInteger(c.o) || c.o < 0 || typeof c.e !== 'string' || typeof c.q !== 'string' || typeof c.d !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(c.d)) throw new PolicyError('cursor is not one this search returned')
   if (c.q !== digest) throw new PolicyError('cursor belongs to a different query; search again without it')
-  if (c.g !== g) throw new StoreError('the vault changed since this cursor was issued; search again without it', 'stale_cursor', { current_generation: g })
+  if (c.g !== g || c.e !== epoch) throw new StoreError('the searchable records changed since this cursor was issued; search again without it to start from the first page', 'stale_cursor', { current_generation: g })
   return { offset: c.o, day: c.d }
 }
 
@@ -419,7 +477,8 @@ export function search(ctx, idx, { args, facts, now, linkStatus }) {
     const s = sync(ctx, idx)
     const g = generation(ctx.db)
     const digest = digestOf({ query: args.query, mode: args.mode || 'all', kind: args.kind || null, entity_id: args.entity_id || null, memory_id: args.memory_id || null, include_expired: Boolean(args.include_expired) }).slice(0, 32)
-    const resume = args.cursor ? readCursor(args.cursor, g, digest) : null
+    const epoch = s.epoch
+    const resume = args.cursor ? readCursor(args.cursor, g, epoch, digest) : null
     const offset = resume ? resume.offset : 0
     const today = resume ? resume.day : now.toISOString().slice(0, 10)
     const limit = args.limit || LIMITS.searchDefault
@@ -460,7 +519,7 @@ export function search(ctx, idx, { args, facts, now, linkStatus }) {
       out.results.push(hit)
       // The page must still fit once the continuation cursor is added, so
       // the check includes the cursor this page would end with.
-      out.next_cursor = pos < c.list.length ? cursorFor(g, digest, today, pos) : null
+      out.next_cursor = pos < c.list.length ? cursorFor(g, epoch, digest, today, pos) : null
       if (!fit(out)) {
         out.results.pop()
         if (!out.results.length) throw new StoreError(`search result ${cand.id} does not fit in one response; read it with knowledge_read`, 'too_large')
@@ -469,7 +528,7 @@ export function search(ctx, idx, { args, facts, now, linkStatus }) {
       }
     }
     // The final cursor never encodes more digits than the one checked above.
-    out.next_cursor = pos < c.list.length ? cursorFor(g, digest, today, pos) : null
+    out.next_cursor = pos < c.list.length ? cursorFor(g, epoch, digest, today, pos) : null
     if (!fit(out)) throw new StoreError('search page does not fit in one response', 'too_large')
     return out
   })

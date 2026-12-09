@@ -223,7 +223,11 @@ export async function openStore(home, env = process.env, { busyMs, nodeVersion }
   try { size = lstatSync(file).size } catch {}
   if ((size === null || size === 0) && vaultHasFiles(io)) throw new StoreError('Knowledge state is missing or empty while the vault holds files; nothing was changed. Restore state.sqlite (with its -wal file) from a backup.', 'state_unreadable')
   const db = await openDatabase(dbPath(home, env), { ...(busyMs === undefined ? {} : { busyMs }), nodeVersion })
-  const ctx = { db, io }
+  // The vault's identity for the search index: this state.sqlite file's
+  // device and inode. A restored or copied vault is another file.
+  let vault = ''
+  try { const st = lstatSync(file); vault = `${st.dev}:${st.ino}` } catch {}
+  const ctx = { db, io, vault }
   try {
     prepare(db, io)
     collectGarbage(ctx)
