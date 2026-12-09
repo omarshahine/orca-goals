@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { constants, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -22,7 +22,7 @@ const files = [...new Set((paths.length ? paths : ['plugin/test/', 'scripts/test
 if (!files.length) throw new Error('No test files found.')
 
 // An isolated temp root catches this run's leaks without touching older runs.
-const root = mkdtempSync(join(tmpdir(), 'orca-goals-suite-'))
+const root = realpathSync(mkdtempSync(join(realpathSync(tmpdir()), 'orca-goals-suite-')))
 let interrupted
 let child
 let interruptError

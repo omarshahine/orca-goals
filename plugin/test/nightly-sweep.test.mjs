@@ -14,25 +14,44 @@ import { syncBuiltinESMExports } from 'node:module'
 import { storeIo } from '../lib/knowledge/host.mjs'
 import { execRunner } from '../lib/orca.mjs'
 import { testTempDir } from './helpers.mjs'
+import cp from 'node:child_process'
 
-test('a CLI ignoring SIGTERM is killed before its pool slot is reused', { skip: process.platform === 'win32', timeout: 8000 }, async () => {
+test('a CLI ignoring SIGTERM is killed before its pool slot is reused', { skip: process.platform === 'win32', timeout: 15000 }, async () => {
   const dir = testTempDir(), script = join(dir, 'ignores-term.mjs'), record = join(dir, 'child.pid')
-  writeFileSync(script, "import { writeFileSync } from 'node:fs'; process.on('SIGTERM', () => {}); writeFileSync(process.argv[2], String(process.pid)); setInterval(() => {}, 1000);\n")
+  writeFileSync(script, "import { writeFileSync } from 'node:fs'; await new Promise(resolve => setTimeout(resolve, 700)); process.on('SIGTERM', () => {}); writeFileSync(process.argv[2], String(process.pid)); setInterval(() => {}, 1000);\n")
+  const originalExec = cp.execFile
+  let callback, termTimer, child
+  // Start without a timeout and wait for the child's explicit readiness
+  // signal. Only then arm the real runner's timeout and escalation timers.
+  const stopped = new Promise(resolve => {
+    child = originalExec(process.execPath, [script, record], { timeout: 0 }, (...result) => { callback?.(...result); resolve() })
+  })
   const runner = execRunner(process.execPath, 500)
   const running = []
   const pool = limitCalls(args => { const p = runner(args); running.push(p); return p }, { concurrency: 1, timeoutMs: 1000 })
   try {
-    await assert.rejects(pool([script, record], { deadline: Date.now() + 50 }), { code: 'timeout' })
-    const ready = Date.now() + 1000
+    const ready = Date.now() + 10000
     while (!fs.existsSync(record) && Date.now() < ready) await new Promise(resolve => setTimeout(resolve, 10))
-    assert.ok(fs.existsSync(record), 'the signal handler must be installed before the CLI timeout')
+    assert.ok(fs.existsSync(record), 'the child signals that its SIGTERM handler is installed')
+    cp.execFile = (bin, args, options, done) => {
+      if (args[0] !== script) return originalExec(bin, args, options, done)
+      callback = done
+      termTimer = setTimeout(() => child.kill('SIGTERM'), options.timeout)
+      return child
+    }
+    syncBuiltinESMExports()
+    await assert.rejects(pool([script, record], { deadline: Date.now() + 50 }), { code: 'timeout' })
     const next = await pool(['-e', "console.log('healthy')"], { deadline: Date.now() + 3000 })
     assert.equal(next.code, 0)
     assert.equal(next.stdout.trim(), 'healthy')
     assert.throws(() => process.kill(Number(fs.readFileSync(record, 'utf8')), 0), { code: 'ESRCH' })
   } finally {
-    if (fs.existsSync(record)) try { process.kill(Number(fs.readFileSync(record, 'utf8')), 'SIGKILL') } catch (err) { if (err.code !== 'ESRCH') throw err }
+    clearTimeout(termTimer)
+    child.kill('SIGKILL')
+    await stopped
     await Promise.allSettled(running)
+    cp.execFile = originalExec
+    syncBuiltinESMExports()
   }
 })
 

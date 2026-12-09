@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 
@@ -25,6 +25,7 @@ export function groupAlive(pgid) {
 }
 
 export function retained(root) {
+  root = realpathSync(root)
   let live = false
   for (const name of readdirSync(root).filter(n => n.startsWith('.retained-workers-'))) {
     const path = join(root, name)
@@ -43,7 +44,7 @@ export function retained(root) {
 // the same fixtures if interrupted while the nested group is still alive.
 export function reserveRoots(root) {
   const parents = []
-  for (let path = root; ; path = dirname(path)) {
+  for (let path = realpathSync(root); ; path = dirname(path)) {
     parents.push(path)
     if (dirname(path) === path) break
   }

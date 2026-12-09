@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -55,6 +55,26 @@ test('a normal test exit that leaves a descendant retains the suite fixtures', {
 
 const runner = fileURLToPath(new URL('../run-tests.mjs', import.meta.url))
 const fixture = fileURLToPath(new URL('./fixtures/temp-run.mjs', import.meta.url))
+
+test('a nested runner reserves physical ancestors of a symlinked temp directory', { skip: process.platform === 'win32' }, async () => {
+  const { existing, sibling, env } = setup('pass')
+  const physical = join(existing, 'orca-goals-suite-physical'), temp = join(physical, 'fixtures'), alias = join(existing, 'temp-link')
+  mkdirSync(temp, { recursive: true })
+  symlinkSync(temp, alias, 'dir')
+  Object.assign(env, { TMPDIR: alias, TMP: alias, TEMP: alias })
+  const preload = join(sibling, 'physical-reservation.cjs'), record = join(sibling, 'physical-reservation.json')
+  writeFileSync(preload, `const fs = require('node:fs'), cp = require('node:child_process');
+const original = cp.spawn;
+cp.spawn = (bin, args, options) => {
+  fs.writeFileSync(${JSON.stringify(record)}, JSON.stringify({ protected: fs.readdirSync(${JSON.stringify(physical)}).some(n => n.startsWith('.retained-workers-')) }));
+  return original(bin, args, options);
+};
+require('node:module').syncBuiltinESMExports();
+`)
+  const child = spawn(process.execPath, ['--require', preload, runner, fixture], { env, stdio: 'ignore' })
+  assert.equal(await new Promise(resolve => child.once('close', resolve)), 0)
+  assert.equal(JSON.parse(readFileSync(record, 'utf8')).protected, true)
+})
 
 test('standalone cleanup works inside a directory named like a retained suite root', async () => {
   const parent = testTempDir('orca-goals-suite-debug-')
