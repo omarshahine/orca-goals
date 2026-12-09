@@ -2,7 +2,7 @@
 // the disposable index, and the first user test through knowledge_search
 // (docs/design/knowledge.md). All data is synthetic.
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { openIndex, openStore, orcaGoalsHost } from '../lib/knowledge/host.mjs'
@@ -452,4 +452,88 @@ test('review r1: status inspects the index read-only and never repairs it', asyn
   const fixed = await wd.tools().knowledge_search({ query: 'weekly review' })
   assert.equal(fixed.index.synced, 'rebuilt')
   assert.equal(fixed.results.length, 1)
+})
+
+test('review r2: a source title that repeats excluded wording is withheld from search and read', async () => {
+  const wd = world()
+  await openSession(wd)
+  const shared = 'Quarterly harbor plan'
+  const src = await wd.k.knowledge_ingest({ request_id: 'st-src', source: { kind: 'text', title: shared, text: 'Lantern notes for the dock.\n' } })
+  const keep = (await wd.k.knowledge_write({ request_id: 'st-keep', records: [{ kind: 'page', title: 'Dock lanterns', body: 'Lanterns go on the dock.', evidence: [{ source_id: src.source_id, start_line: 1, end_line: 1 }] }] })).records[0]
+  const other = await page(wd.k, 'st-other', { title: shared, body: 'Something else entirely.' })
+  assert.equal((await wd.k.knowledge_search({ query: 'dock lanterns' })).results[0].passage.source_title, shared)
+  await approved(wd, () => wd.k.knowledge_control({ item: ITEM, operation: 'exclude', target: other.id, expected_hash: other.hash }))
+  const out = await wd.k.knowledge_search({ query: 'dock lanterns' })
+  assert.equal(out.results[0].id, keep.id)
+  assert.equal(out.results[0].passage.text, 'Lantern notes for the dock.')
+  assert.match(out.results[0].passage.source_title_withheld, /excluded/)
+  assert.equal(JSON.stringify(out).includes(shared), false)
+  const ev = await wd.k.knowledge_read({ id: keep.id, section: 'evidence' })
+  assert.equal(ev.passages[0].text, 'Lantern notes for the dock.')
+  assert.equal(JSON.stringify(ev).includes(shared), false)
+})
+
+test('review r2: records a build could not index stay pending and are retried', async () => {
+  const wd = world()
+  await openSession(wd)
+  const { id } = await remember(wd.k)
+  const dir = join(wd.store, 'records')
+  const [name] = readdirSync(dir)
+  const saved = readFileSync(join(dir, name), 'utf8')
+  unlinkSync(join(dir, name))
+  const first = await wd.k.knowledge_search({ query: 'weekly review' })
+  assert.equal(first.results.length, 0)
+  assert.equal(first.index.unindexed, 1)
+  const again = await wd.k.knowledge_search({ query: 'weekly review' })
+  assert.equal(again.index.unindexed, 1, 'still reported while it cannot be indexed')
+  // Restoring the file changes no generation, yet the next search finds it.
+  writeFileSync(join(dir, name), saved)
+  const restored = await wd.k.knowledge_search({ query: 'weekly review' })
+  assert.deepEqual(restored.results.map(r => r.id), [id])
+  assert.equal(restored.index.unindexed, undefined)
+  assert.equal((await wd.k.knowledge_search({ query: 'weekly review' })).index.synced, 'none')
+})
+
+test('review r2: phrases never span two revisions or two aliases', async () => {
+  const wd = world()
+  await openSession(wd)
+  const src = await wd.k.knowledge_ingest({ request_id: 'ph-src', source: { kind: 'text', title: 'Fruit', text: 'Fruit list.\n' } })
+  const ev = [{ source_id: src.source_id, start_line: 1, end_line: 1 }]
+  let rec = (await wd.k.knowledge_write({ request_id: 'ph1', records: [{ kind: 'page', title: 'Fruit bowl', body: 'red apple', aliases: ['tall oak', 'pine forest'], evidence: ev }] })).records[0]
+  rec = (await wd.k.knowledge_write({ request_id: 'ph2', records: [{ id: rec.id, expected_revision: 1, expected_hash: rec.hash, kind: 'page', title: 'Fruit bowl', body: 'green pear', evidence: ev }] })).records[0]
+  rec = (await wd.k.knowledge_write({ request_id: 'ph3', records: [{ id: rec.id, expected_revision: 2, expected_hash: rec.hash, kind: 'page', title: 'Fruit bowl', body: 'blue plum', aliases: ['tall oak', 'pine forest'], evidence: ev }] })).records[0]
+  assert.equal((await wd.k.knowledge_search({ query: 'apple green', mode: 'phrase' })).results.length, 0)
+  assert.equal((await wd.k.knowledge_search({ query: 'pear blue', mode: 'phrase' })).results.length, 0)
+  const old = await wd.k.knowledge_search({ query: 'green pear', mode: 'phrase' })
+  assert.deepEqual(old.results.map(r => [r.id, r.match]), [[rec.id, 'superseded']])
+  assert.equal((await wd.k.knowledge_search({ query: 'oak pine', mode: 'phrase' })).results.length, 0)
+  assert.equal((await wd.k.knowledge_search({ query: 'pine forest', mode: 'phrase' })).results[0].id, rec.id)
+  assert.equal((await wd.k.knowledge_reindex({})).superseded, 1, 'superseded counts records, not revisions')
+})
+
+test('review r2: exact lookup keeps symbols distinct', async () => {
+  const wd = world()
+  await openSession(wd)
+  const c = await page(wd.k, 'sy1', { title: 'C', body: 'The C language.' })
+  const cpp = await page(wd.k, 'sy2', { title: 'C++', body: 'The C plus plus language.' })
+  const csharp = await page(wd.k, 'sy3', { title: 'C#', body: 'The C sharp language.' })
+  const check = await page(wd.k, 'sy4', { title: '✅', body: 'A checkmark title.' })
+  for (const [query, rec] of [['C++', cpp], ['c#', csharp], ['c', c], ['✅', check]]) {
+    const out = await wd.k.knowledge_search({ query, mode: 'exact' })
+    assert.deepEqual(out.results.map(r => r.id), [rec.id], query)
+    assert.equal(out.ambiguous, undefined, query)
+  }
+  assert.equal(nameKey('C++'), 'c++')
+  assert.equal(nameKey('  Café   Review '), 'cafe review')
+})
+
+test('review r2: an exact ID match never relaxes into unrelated any-word hits', async () => {
+  const wd = world()
+  await openSession(wd)
+  const a = await page(wd.k, 'id1', { title: 'Garage door', body: 'Oil the hinges.' })
+  const segment = a.id.split('-')[1]
+  await page(wd.k, 'id2', { title: 'Unrelated', body: `Ticket ${segment} is closed.` })
+  const out = await wd.k.knowledge_search({ query: a.id })
+  assert.deepEqual(out.results.map(r => [r.id, r.match, r.field]), [[a.id, 'exact', 'id']])
+  assert.equal(out.relaxed, false)
 })

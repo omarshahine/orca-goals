@@ -674,7 +674,7 @@ function readSnapshot(ctx, { args, facts, now, linkStatus }) {
     else if (src.exposure !== 'agent_readable') item = { ...locator, text: null, withheld: 'this source is local_only; its text never reaches a model' }
     else if (src.provider !== facts.provider) item = { ...locator, text: null, withheld: 'this source was captured for another provider; its text is withheld' }
     else if (excludedHit(db, passageKeys(got, e))) item = { ...locator, text: null, withheld: 'this passage repeats wording the owner excluded' }
-    else item = { ...locator, source_title: src.title, complete: Boolean(src.complete), captured_at: src.captured_at, text: passage(got.text, e.start_line, e.end_line) }
+    else item = { ...locator, ...(excludedHit(db, textKeys(src.title)) ? { source_title_withheld: 'it repeats wording the owner excluded' } : { source_title: src.title }), complete: Boolean(src.complete), captured_at: src.captured_at, text: passage(got.text, e.start_line, e.end_line) }
     const size = item.text ? item.text.length : 0
     if (out.passages.length && chars + size > limit) { out.next_offset = i; break }
     out.passages.push(item)

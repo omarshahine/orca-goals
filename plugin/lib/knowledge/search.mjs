@@ -32,22 +32,29 @@
 import { LIMITS, PolicyError } from './policy.mjs'
 import { AUTHORITY, StoreError, bodyOf, checkSource, digestOf, excludedHit, generation, inspect, passage, passageKeys, recordPath, textKeys, toRecord, verified } from './store.mjs'
 
-export const INDEX_SCHEMA = 'orca-goals.knowledge.index/1'
+export const INDEX_SCHEMA = 'orca-goals.knowledge.index/2'
 export const INDEX_FILE = 'index.sqlite'
 // Title, aliases, body.
 export const WEIGHTS = [8, 6, 1]
 
-const TOKENIZE = "tokenize='unicode61 remove_diacritics 2'"
+// '_' is a token character only so that BOUNDARY is one token. Query words
+// never contain it, so no query can match BOUNDARY, and no phrase can span
+// two aliases, two revisions or a removed line.
+const TOKENIZE = "tokenize='unicode61 remove_diacritics 2 tokenchars ''_'''"
+export const BOUNDARY = ' _b_ '
 const INDEX_TABLES = `
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
 CREATE TABLE docs (n INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, revision INTEGER NOT NULL, hash TEXT NOT NULL, kind TEXT NOT NULL, valid_until TEXT) STRICT;
 CREATE TABLE links (n INTEGER NOT NULL, kind TEXT NOT NULL, link TEXT NOT NULL, PRIMARY KEY (n, kind, link)) STRICT;
 CREATE INDEX links_link ON links (kind, link);
+CREATE TABLE prior_docs (p INTEGER PRIMARY KEY, n INTEGER NOT NULL) STRICT;
+CREATE INDEX prior_docs_n ON prior_docs (n);
+CREATE TABLE pending (id TEXT PRIMARY KEY, reason TEXT NOT NULL) STRICT;
 CREATE TABLE names (key TEXT NOT NULL, n INTEGER NOT NULL, field TEXT NOT NULL, superseded INTEGER NOT NULL, PRIMARY KEY (key, n, field, superseded)) STRICT;
 CREATE VIRTUAL TABLE fts USING fts5(title, aliases, body, ${TOKENIZE});
 CREATE VIRTUAL TABLE prior USING fts5(title, aliases, body, ${TOKENIZE});
 `
-const INDEX_NAMES = ['meta', 'docs', 'links', 'names', 'fts', 'prior']
+const INDEX_NAMES = ['meta', 'docs', 'links', 'names', 'prior_docs', 'pending', 'fts', 'prior']
 
 // --- Text folding ------------------------------------------------------------
 
@@ -82,7 +89,12 @@ export function words(text, { stemmed = true } = {}) {
 export const indexText = text => words(text).map(t => t.w).join(' ')
 // The exact-lookup key for a title, alias or query: folded words, no suffix
 // folding, single spaces.
-export const nameKey = text => words(text, { stemmed: false }).map(t => t.w).join(' ')
+// The exact-lookup key for a title, alias or query: case, accents and
+// spacing folded, every other character kept, so "C", "C#" and "C++" stay
+// distinct and a symbol-only title still has a key.
+export const nameKey = text => String(text).normalize('NFKD').replace(/\p{M}+/gu, '').toLowerCase().trim().replace(/\s+/g, ' ')
+// Segments joined with BOUNDARY, so phrases stay inside one segment.
+const joined = parts => parts.map(indexText).filter(Boolean).join(BOUNDARY)
 
 // Dropped from all/any queries (never from phrases or exact lookups) unless
 // the query has nothing else.
@@ -136,30 +148,39 @@ const excludedFences = db => Number(db.get("SELECT COUNT(*) AS n FROM fences WHE
 const allLinksActive = ({ memory_ids = [], entity_ids = [] }) => ({ memory: Object.fromEntries(memory_ids.map(id => [id, 'active'])), entity: Object.fromEntries(entity_ids.map(id => [id, 'active'])) })
 
 function clearIndex(idx) {
-  for (const t of ['docs', 'links', 'names']) idx.run(`DELETE FROM ${t}`)
+  for (const t of ['docs', 'links', 'names', 'prior_docs', 'pending']) idx.run(`DELETE FROM ${t}`)
   idx.run('DELETE FROM fts')
   idx.run('DELETE FROM prior')
 }
 
 function dropDoc(idx, n) {
   idx.run('DELETE FROM fts WHERE rowid = ?', n)
-  idx.run('DELETE FROM prior WHERE rowid = ?', n)
+  for (const { p } of idx.all('SELECT p FROM prior_docs WHERE n = ?', n)) idx.run('DELETE FROM prior WHERE rowid = ?', p)
+  idx.run('DELETE FROM prior_docs WHERE n = ?', n)
   idx.run('DELETE FROM links WHERE n = ?', n)
   idx.run('DELETE FROM names WHERE n = ?', n)
   idx.run('DELETE FROM docs WHERE n = ?', n)
 }
 
-// Lines, titles and aliases of earlier revisions, without anything that
-// repeats wording the owner excluded.
-function olderText(ctx, rec) {
-  const out = { titles: [], aliases: [], body: [] }
+// Earlier revisions, one entry each, without anything that repeats wording
+// the owner excluded. A removed line leaves a boundary behind, so a phrase
+// cannot join the lines around it.
+function olderRevisions(ctx, rec) {
+  const out = []
   const clean = text => typeof text === 'string' && text.trim() && !excludedHit(ctx.db, textKeys(text))
   for (const h of rec.history.slice(0, -1)) {
     const f = inspect(ctx.io, recordPath(h.hash), { fresh: true })
     if (!f.ok || f.hash !== h.hash) continue
-    if (f.meta && clean(f.meta.title) && f.meta.title !== rec.title) out.titles.push(f.meta.title)
-    for (const a of Array.isArray(f.meta?.aliases) ? f.meta.aliases : []) if (clean(a) && !(rec.aliases || []).includes(a)) out.aliases.push(a)
-    for (const line of bodyOf(f.text).split('\n')) if (clean(line)) out.body.push(line)
+    const title = f.meta && clean(f.meta.title) && f.meta.title !== rec.title ? f.meta.title : null
+    const aliases = (Array.isArray(f.meta?.aliases) ? f.meta.aliases : []).filter(a => clean(a) && !(rec.aliases || []).includes(a))
+    const segments = []
+    let run = []
+    for (const line of bodyOf(f.text).split('\n')) {
+      if (clean(line)) run.push(line)
+      else if (line.trim()) { if (run.length) segments.push(run.join('\n')); run = [] }
+    }
+    if (run.length) segments.push(run.join('\n'))
+    if (title || aliases.length || segments.length) out.push({ title, aliases, segments })
   }
   return out
 }
@@ -177,12 +198,13 @@ function addDoc(ctx, idx, row) {
   const name = (text, field, superseded) => { const key = nameKey(text); if (key) idx.run('INSERT OR IGNORE INTO names (key, n, field, superseded) VALUES (?, ?, ?, ?)', key, n, field, superseded) }
   name(rec.title, 'title', 0)
   for (const a of rec.aliases || []) name(a, 'alias', 0)
-  idx.run('INSERT INTO fts (rowid, title, aliases, body) VALUES (?, ?, ?, ?)', n, indexText(rec.title), indexText((rec.aliases || []).join('\n')), indexText(body))
-  const old = olderText(ctx, rec)
-  if (old.titles.length || old.aliases.length || old.body.length) {
-    for (const t of old.titles) name(t, 'title', 1)
+  idx.run('INSERT INTO fts (rowid, title, aliases, body) VALUES (?, ?, ?, ?)', n, indexText(rec.title), joined(rec.aliases || []), indexText(body))
+  // One full-text row per earlier revision, so a phrase never spans two.
+  for (const old of olderRevisions(ctx, rec)) {
+    if (old.title) name(old.title, 'title', 1)
     for (const a of old.aliases) name(a, 'alias', 1)
-    idx.run('INSERT INTO prior (rowid, title, aliases, body) VALUES (?, ?, ?, ?)', n, indexText(old.titles.join('\n')), indexText(old.aliases.join('\n')), indexText(old.body.join('\n')))
+    const p = Number(idx.run('INSERT INTO prior_docs (n) VALUES (?)', n).lastInsertRowid)
+    idx.run('INSERT INTO prior (rowid, title, aliases, body) VALUES (?, ?, ?, ?)', p, old.title ? indexText(old.title) : '', joined(old.aliases), joined(old.segments))
   }
   return { n }
 }
@@ -197,7 +219,10 @@ export function sync(ctx, idx, { full = false } = {}) {
   const fences = excludedFences(ctx.db)
   const indexedGen = Number(metaValue(idx, 'generation'))
   const indexedFences = Number(metaValue(idx, 'fences'))
-  if (!full && indexedGen === g && indexedFences === fences) return { synced: 'none', errors: [] }
+  // Records a build could not index stay pending: every search retries them
+  // and reports them until they index, even when nothing else changed.
+  const pending = Number(idx.get('SELECT COUNT(*) AS n FROM pending').n)
+  if (!full && indexedGen === g && indexedFences === fences && !pending) return { synced: 'none', errors: [] }
   const rebuild = full || indexedGen < 0 || indexedFences !== fences
   if (rebuild) clearIndex(idx)
   const current = new Map(ctx.db.all("SELECT * FROM records WHERE status = 'active'").map(r => [r.id, r]))
@@ -209,6 +234,8 @@ export function sync(ctx, idx, { full = false } = {}) {
     const out = addDoc(ctx, idx, row)
     if (out.error) errors.push({ id, reason: out.error })
   }
+  idx.run('DELETE FROM pending')
+  for (const e of errors) idx.run('INSERT INTO pending (id, reason) VALUES (?, ?)', e.id, e.reason)
   setMeta(idx, 'generation', g)
   setMeta(idx, 'fences', fences)
   return { synced: rebuild ? 'rebuilt' : 'incremental', errors }
@@ -236,7 +263,7 @@ export function reindex(ctx, idx) {
       manifest_generation: generation(ctx.db),
       indexed_generation: Number(metaValue(idx, 'generation')),
       records: Number(idx.get('SELECT COUNT(*) AS n FROM docs').n),
-      superseded: Number(idx.get('SELECT COUNT(*) AS n FROM prior').n),
+      superseded: Number(idx.get('SELECT COUNT(DISTINCT n) AS n FROM prior_docs').n),
       errors: out.errors.slice(0, 20),
       errors_total: out.errors.length,
     }
@@ -271,7 +298,12 @@ function filters(args, today) {
 }
 
 function ranked(idx, table, expr, f, cap) {
-  return idx.all(`SELECT d.n AS n, d.id AS id FROM ${table} JOIN docs d ON d.n = ${table}.rowid WHERE ${table} MATCH ?${f.where} ORDER BY bm25(${table}, ${WEIGHTS.join(', ')}), d.id LIMIT ?`, expr, ...f.params, cap)
+  if (table === 'fts') return idx.all(`SELECT d.n AS n, d.id AS id FROM fts JOIN docs d ON d.n = fts.rowid WHERE fts MATCH ?${f.where} ORDER BY bm25(fts, ${WEIGHTS.join(', ')}), d.id LIMIT ?`, expr, ...f.params, cap)
+  // Earlier revisions: one row each, ranked, then one entry per record at
+  // its best-ranked revision.
+  const rows = idx.all(`SELECT d.n AS n, d.id AS id FROM prior JOIN prior_docs p ON p.p = prior.rowid JOIN docs d ON d.n = p.n WHERE prior MATCH ?${f.where} ORDER BY bm25(prior, ${WEIGHTS.join(', ')}), d.id LIMIT ?`, expr, ...f.params, cap * 8)
+  const seen = new Set()
+  return rows.filter(r => !seen.has(r.n) && seen.add(r.n)).slice(0, cap)
 }
 
 // The ordered candidate list for one query: exact hits, then ranked current
@@ -303,7 +335,8 @@ function candidates(idx, args, today) {
       const strict = expression(terms, how)
       let current = ranked(idx, 'fts', strict, f, cap)
       let older = ranked(idx, 'prior', strict, f, cap)
-      if (how === 'all' && !current.length && !older.length && terms.length > 1) {
+      // Relax only when nothing matched at all, exact lookups included.
+      if (how === 'all' && !out.length && !current.length && !older.length && terms.length > 1) {
         const loose = expression(terms, 'any')
         current = ranked(idx, 'fts', loose, f, cap)
         older = ranked(idx, 'prior', loose, f, cap)
@@ -353,7 +386,10 @@ function firstPassage(ctx, rec, facts) {
     if (got.src.exposure !== 'agent_readable') { reason = 'the cited source is local_only; its text never reaches a model'; continue }
     if (got.src.provider !== facts.provider) { reason = 'the cited source was captured for another provider; its text is withheld'; continue }
     if (excludedHit(ctx.db, passageKeys(got, e))) { reason = 'the cited passage repeats wording the owner excluded'; continue }
-    return { passage: { ...locator, source_title: got.src.title, complete: Boolean(got.src.complete), text: passage(got.text, e.start_line, e.end_line) } }
+    // A source title can repeat wording excluded after capture; it is then
+    // left out while the checked passage stays.
+    const titleFenced = excludedHit(ctx.db, textKeys(got.src.title))
+    return { passage: { ...locator, ...(titleFenced ? { source_title_withheld: 'it repeats wording the owner excluded' } : { source_title: got.src.title }), complete: Boolean(got.src.complete), text: passage(got.text, e.start_line, e.end_line) } }
   }
   return { passage: null, passage_withheld: reason }
 }
