@@ -30,6 +30,7 @@ import { readState } from '../state.mjs'
 import { isLiveRun } from '../run-status.mjs'
 import { SESSION } from './policy.mjs'
 import { loadSqlite, openDatabase } from './sqlite.mjs'
+import { INDEX_FILE, prepareIndex } from './search.mjs'
 import { DB_FILE, StoreError, collectGarbage, prepare, receipts as storedReceipts, vaultHasFiles } from './store.mjs'
 import { validAutomations, validChats, validRunsPage } from './validate.mjs'
 
@@ -222,7 +223,11 @@ export async function openStore(home, env = process.env, { busyMs, nodeVersion }
   try { size = lstatSync(file).size } catch {}
   if ((size === null || size === 0) && vaultHasFiles(io)) throw new StoreError('Knowledge state is missing or empty while the vault holds files; nothing was changed. Restore state.sqlite (with its -wal file) from a backup.', 'state_unreadable')
   const db = await openDatabase(dbPath(home, env), { ...(busyMs === undefined ? {} : { busyMs }), nodeVersion })
-  const ctx = { db, io }
+  // The vault's identity for the search index: this state.sqlite file's
+  // device and inode. A restored or copied vault is another file.
+  let vault = ''
+  try { const st = lstatSync(file); vault = `${st.dev}:${st.ino}` } catch {}
+  const ctx = { db, io, vault }
   try {
     prepare(db, io)
     collectGarbage(ctx)
@@ -239,6 +244,47 @@ function dbPath(home, env) {
 }
 
 export const dbExists = home => existsSync(join(storePath(home), DB_FILE))
+
+const indexFile = home => join(storePath(home), INDEX_FILE)
+const inodeOf = path => { try { const st = lstatSync(path); return st.isFile() ? st.ino : null } catch { return null } }
+export const indexExists = home => inodeOf(indexFile(home)) !== null
+
+// SQLite result codes for a file that is not, or no longer, a database.
+const NOT_A_DATABASE = new Set([11, 26])
+const damagedFile = err => err && (NOT_A_DATABASE.has(err.errcode) || NOT_A_DATABASE.has(err.errcode & 0xff) || /not a database|malformed/i.test(err.message || ''))
+
+// A read-only look at an existing index for knowledge_status: nothing is
+// created, rebuilt or removed. Returns null when there is no index file;
+// the caller closes the handle.
+export async function inspectIndex(home, env = process.env, { nodeVersion } = {}) {
+  if (!indexExists(home)) return null
+  return openDatabase(resolveWritable(home, `${STORE_REL}/${INDEX_FILE}`, env), { nodeVersion, readOnly: true, busyMs: 2000 })
+}
+
+// Open the disposable search index (index.sqlite in the store folder). A file
+// SQLite cannot read is removed and rebuilt: it holds only derived data. Any
+// other failure is an error, never an empty index. Returns { db, ino }.
+export async function openIndex(home, env = process.env, { busyMs, nodeVersion } = {}) {
+  const io = storeIo(home, env)
+  const path = resolveWritable(home, `${STORE_REL}/${INDEX_FILE}`, env)
+  const opts = { ...(busyMs === undefined ? {} : { busyMs }), nodeVersion }
+  for (let attempt = 0; ; attempt++) {
+    let db = null
+    try {
+      db = await openDatabase(path, opts)
+      prepareIndex(db)
+      return { db, ino: inodeOf(path) }
+    } catch (err) {
+      try { db?.close() } catch {}
+      if (attempt === 0 && damagedFile(err)) {
+        for (const name of [INDEX_FILE, `${INDEX_FILE}-wal`, `${INDEX_FILE}-shm`]) { try { io.remove(name) } catch {} }
+        continue
+      }
+      if (err && (err.code === 'busy' || err.code === 'storage_unavailable')) throw err
+      throw new StoreError(`the Knowledge search index could not be opened (${err?.message || err}); the vault is unchanged`, 'index_unavailable')
+    }
+  }
+}
 
 // Status of linked memory-bank claims and relationship IDs, from the bot's
 // own state. active, superseded, merged, excluded, missing or unknown.
@@ -290,6 +336,37 @@ export function orcaGoalsHost({ bot, home, env = process.env, session = {}, orca
   // store folder and state.sqlite, so only content tools and an existing
   // store call it.
   const store = () => (opened ||= openStore(home, env, { nodeVersion }).catch(err => { opened = null; throw err }))
+  // The search index, opened after the store. When its file was deleted or
+  // replaced underneath this process, the old handle is closed and the index
+  // is opened (and rebuilt) again.
+  //
+  // Opening, reopening and resetting run one at a time, so concurrent calls
+  // never race to open the file or leak a handle.
+  let indexHandle = null
+  let indexQueue = Promise.resolve()
+  const serial = fn => {
+    const run = indexQueue.then(fn, fn)
+    indexQueue = run.catch(() => {})
+    return run
+  }
+  const closeIndex = () => { if (indexHandle) { try { indexHandle.db.close() } catch {} } indexHandle = null }
+  const index = () => serial(async () => {
+    await store()
+    if (indexHandle && indexHandle.ino !== null && indexHandle.ino === inodeOf(indexFile(home))) return indexHandle.db
+    closeIndex()
+    indexHandle = await openIndex(home, env, { nodeVersion })
+    return indexHandle.db
+  })
+  // A damaged index (SQLite reported it corrupt): close the handle, remove
+  // the file with its -wal and -shm, and open a fresh one. Derived data only.
+  const resetIndex = () => serial(async () => {
+    await store()
+    closeIndex()
+    const io = storeIo(home, env)
+    for (const name of [INDEX_FILE, `${INDEX_FILE}-wal`, `${INDEX_FILE}-shm`]) { try { io.remove(name) } catch {} }
+    indexHandle = await openIndex(home, env, { nodeVersion })
+    return indexHandle.db
+  })
   return {
     enabled() {
       if (enabled === undefined) enabled = knowledgeFlag(home)
@@ -301,6 +378,10 @@ export function orcaGoalsHost({ bot, home, env = process.env, session = {}, orca
     clock,
     store,
     dbExists: () => dbExists(home),
+    index,
+    resetIndex,
+    indexExists: () => indexExists(home),
+    inspectIndex: () => inspectIndex(home, env, { nodeVersion }),
     // Whether the SQLite adapter can load here, without creating anything.
     storageReady: () => loadSqlite(nodeVersion),
     linkStatus: linkStatusFor(home, env, clock),

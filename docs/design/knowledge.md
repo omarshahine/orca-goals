@@ -150,6 +150,21 @@ Differences from section 3, chosen for this milestone:
 
 Still open for Orca: a trusted conversation audience and the session model (M0, condition 3).
 
+### M2 search result (PR-C, 2026-12-08)
+
+PR-C adds `search.mjs`, `knowledge_search` and `knowledge_reindex` (version 1.2.14). It meets the first user test through search with synthetic data: remember a decision, later ask why in different words and get the record with its cited passage; a correction makes the old wording lead to the corrected record and never returns the old text; an exclusion removes the record from search (it is not even counted as withheld); retries do not duplicate; the index survives a restart and rebuilds after deletion. Tests: [`plugin/test/knowledge-search.test.mjs`](../../plugin/test/knowledge-search.test.mjs). The [architecture section](../design.md) describes the retrieval rules.
+
+Differences from section 3, chosen for this milestone:
+
+- **Suffix folding instead of a stemming tokenizer.** The index uses the `unicode61` tokenizer with diacritics removed. Text and queries go through a small built-in English suffix folding first (plurals, -ed, -ing, final e), applied identically on both sides. It keeps matching predictable and leaves the tokenizer name out of stored schema.
+- **Superseded wording.** Records have no separate superseded lifecycle yet, so earlier revisions (bot edits and owner-corrected wording) play that role: they are indexed apart from current text and only ever lead to the current revision.
+- **Exclusions before rank.** Fences change without changing the excluded-from records' hashes, so a change in the number of excluded fences rebuilds the whole index. Record bodies, titles, aliases, citations and earlier-revision lines that repeat excluded wording never enter it.
+- **Expiry filter.** Records past `valid_until` are left out by default; `include_expired` brings them back marked `expired`.
+- **Cursor scope.** A cursor binds the manifest generation and a digest of the query and filters. Any committed change, an owner receipt included, makes it stale.
+- **Index location and lifetime.** `index.sqlite` sits next to `state.sqlite` and is opened only for an enabled bot, after the store. A file replaced or deleted under a running server is detected by inode and reopened. Backups need not include it.
+
+Next: PR-D (HTTPS and upkeep acquisition).
+
 ### Campaign
 
 Copilot CLI workers implement these PRs in order. Each PR covers one review session and preserves prior interfaces. Exit tests use synthetic sources, then one enabled pilot bot. The campaign retains M0-M3.
@@ -158,7 +173,7 @@ Copilot CLI workers implement these PRs in order. Each PR covers one review sess
 
 2. **PR-B: local evidence vault (M1).** Depends on PR-A's go result. Add ingest/write/read/status/control tools, lazy durable storage, receipts, revisions, correction/exclusion fences, and links to memory-bank claim and person IDs. Exit tests cover retries, stale revisions, concurrent writers, interrupted publication, backup/restore, and exclusions across linked views. First user test: remember a decision, later ask why, and cite the original passage. Corrections replace the answer, exclusions suppress it, retries never duplicate it, and evidence survives restart.
 
-3. **PR-C: ranked local search (M2, first part).** Depends on PR-B. Add `knowledge_search`, FTS5 rank, exact lookup, snapshot cursors, and `knowledge_reindex` through the pinned adapter. Use the `sqlite.mjs` adapter from PR-B (Node 22.13+ for Knowledge) and add the disposable `index.sqlite`. Load SQLite only when Knowledge is on. Exit tests cover rank, Unicode, exclusions before rank, stale cursors, index rebuild without durable-state loss, and default-off startup without native-library load.
+3. **PR-C: ranked local search (M2, first part).** Done in 1.2.14; see the M2 search result above. Depends on PR-B. Add `knowledge_search`, FTS5 rank, exact lookup, snapshot cursors, and `knowledge_reindex` through the pinned adapter. Use the `sqlite.mjs` adapter from PR-B (Node 22.13+ for Knowledge) and add the disposable `index.sqlite`. Load SQLite only when Knowledge is on. Exit tests cover rank, Unicode, exclusions before rank, stale cursors, index rebuild without durable-state loss, and default-off startup without native-library load.
 
 4. **PR-D: HTTPS and upkeep acquisition (M2, remaining part).** Depends on PR-C. Add HTTPS inputs and approved acquisition through upkeep adapters, without another hourly collector. Exit tests cover DNS/redirect/private-address denial, response budgets, source-specific provider exposure, passage retention beyond 14 days, and independent receipts. Partial/truncated inputs stay explicit. A successful memory-bank phase never acknowledges failed Knowledge capture.
 

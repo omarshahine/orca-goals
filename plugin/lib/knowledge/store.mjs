@@ -50,7 +50,7 @@ export const recordPath = hash => `records/${hash}.md`
 const META_FIELDS = ['aliases', 'claim_kind', 'origin', 'entity_ids', 'memory_ids', 'event_date', 'valid_until']
 const today = now => now.toISOString().slice(0, 10)
 
-function passage(text, start, end) {
+export function passage(text, start, end) {
   return (text.endsWith('\n') ? text.slice(0, -1) : text).split('\n').slice(start - 1, end).join('\n')
 }
 
@@ -131,7 +131,7 @@ export function collectGarbage(ctx) {
   })
 }
 
-const generation = db => Number(db.get("SELECT value FROM meta WHERE key = 'generation'")?.value ?? NaN)
+export const generation = db => Number(db.get("SELECT value FROM meta WHERE key = 'generation'")?.value ?? NaN)
 function bump(db) {
   const next = generation(db) + 1
   if (!Number.isInteger(next)) throw new StoreError('Knowledge state generation is damaged; nothing was changed', 'state_unreadable')
@@ -195,7 +195,7 @@ function frontmatter(text) {
 
 // Verified facts about one vault file. Fresh reads always rehash; lists reuse
 // an earlier verification while size, mtime and inode are unchanged.
-function inspect(io, rel, { fresh }) {
+export function inspect(io, rel, { fresh }) {
   const st = io.stat ? io.stat(rel) : null
   const hit = fileCache.get(rel)
   if (!fresh && st && hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs && hit.ino === st.ino) return { ok: true, ...hit }
@@ -220,7 +220,7 @@ const lineKeysOf = text => (text.endsWith('\n') ? text.slice(0, -1) : text).spli
 const getSource = (db, id) => db.get('SELECT * FROM sources WHERE id = ?', id) || null
 
 // A record row as one object, or a thrown StoreError when its row is damaged.
-function toRecord(db, row) {
+export function toRecord(db, row) {
   let data, corrected, excluded
   try {
     data = JSON.parse(row.data)
@@ -245,7 +245,7 @@ function getRecord(db, id) {
 const metaView = m => m && { id: m.id, revision: m.revision, kind: m.kind, title: m.title, ...Object.fromEntries(META_FIELDS.filter(f => m[f] !== undefined).map(f => [f, m[f]])), evidence: m.evidence, author: m.author, correction: m.correction || null }
 const recordView = r => ({ id: r.id, revision: r.revision, kind: r.kind, title: r.title, ...Object.fromEntries(META_FIELDS.filter(f => r[f] !== undefined).map(f => [f, r[f]])), evidence: r.evidence, author: r.author, correction: r.author === 'owner' ? r.corrected || null : null })
 
-function checkSource(ctx, sourceId, { fresh }) {
+export function checkSource(ctx, sourceId, { fresh }) {
   const src = getSource(ctx.db, sourceId)
   if (!src) return { ok: false, reason: `source ${sourceId} is not in this bot's Knowledge` }
   const f = inspect(ctx.io, sourcePath(src.hash), { fresh })
@@ -265,7 +265,7 @@ function fileAgrees(ctx, rec, { fresh }) {
 }
 
 // Whether a record may be shown at all. Returns { ok, text?, reason?, warnings }.
-function verified(ctx, rec, linkStatus, { fresh = true } = {}) {
+export function verified(ctx, rec, linkStatus, { fresh = true } = {}) {
   const agree = fileAgrees(ctx, rec, { fresh })
   if (!agree.ok) return { ok: false, reason: `${agree.reason}; the record is withheld` }
   const warnings = []
@@ -307,7 +307,7 @@ function refuseFenced(db, key, where) {
 }
 
 // Whether any key matches an excluded fence.
-function excludedHit(db, keys) {
+export function excludedHit(db, keys) {
   const list = [...keys].filter(Boolean)
   for (let i = 0; i < list.length; i += 500) {
     const part = list.slice(i, i + 500)
@@ -317,17 +317,17 @@ function excludedHit(db, keys) {
 }
 
 // A cited passage's keys: its whole text when available, and each line.
-function passageKeys(got, e) {
+export function passageKeys(got, e) {
   const keys = (got.lineKeys || []).slice(e.start_line - 1, e.end_line).filter(Boolean)
   if (got.text) keys.push(...captureKeys(passage(got.text, e.start_line, e.end_line)))
   return keys
 }
 
-const textKeys = text => (typeof text === 'string' && text.trim() ? captureKeys(text) : new Set())
+export const textKeys = text => (typeof text === 'string' && text.trim() ? captureKeys(text) : new Set())
 
 // Every fence key a capture could carry: the whole text, each paragraph and
 // each line, so fenced owner wording cannot come back as a source.
-function captureKeys(text) {
+export function captureKeys(text) {
   const keys = new Set([textKey(text)])
   for (const part of text.split(/\n\s*\n/)) if (part.trim()) keys.add(textKey(part))
   for (const line of text.split('\n')) if (line.trim()) keys.add(textKey(line))
@@ -605,7 +605,7 @@ export function receipts(ctx, now) {
 // --- Reads -------------------------------------------------------------------
 
 export const HISTORY_PAGE = 100
-const bodyOf = text => text.slice(text.indexOf('\n---\n') + 5).replace(/\n$/, '')
+export const bodyOf = text => text.slice(text.indexOf('\n---\n') + 5).replace(/\n$/, '')
 const fit = out => Buffer.byteLength(JSON.stringify(out, null, 2)) <= LIMITS.responseBytes
 
 // knowledge_read: one section of one record, in bounded windows.
@@ -674,7 +674,7 @@ function readSnapshot(ctx, { args, facts, now, linkStatus }) {
     else if (src.exposure !== 'agent_readable') item = { ...locator, text: null, withheld: 'this source is local_only; its text never reaches a model' }
     else if (src.provider !== facts.provider) item = { ...locator, text: null, withheld: 'this source was captured for another provider; its text is withheld' }
     else if (excludedHit(db, passageKeys(got, e))) item = { ...locator, text: null, withheld: 'this passage repeats wording the owner excluded' }
-    else item = { ...locator, source_title: src.title, complete: Boolean(src.complete), captured_at: src.captured_at, text: passage(got.text, e.start_line, e.end_line) }
+    else item = { ...locator, ...(excludedHit(db, textKeys(src.title)) ? { source_title_withheld: 'it repeats wording the owner excluded' } : { source_title: src.title }), complete: Boolean(src.complete), captured_at: src.captured_at, text: passage(got.text, e.start_line, e.end_line) }
     const size = item.text ? item.text.length : 0
     if (out.passages.length && chars + size > limit) { out.next_offset = i; break }
     out.passages.push(item)

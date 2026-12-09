@@ -21,6 +21,12 @@ export const LIMITS = Object.freeze({
   receiptDays: 7,
   retryEntries: 5000,
   retryDays: 30,
+  queryChars: 500,
+  queryTerms: 32,
+  searchPage: 50,
+  searchDefault: 10,
+  searchCandidates: 500,
+  snippetChars: 280,
 })
 
 // Operations the authority policy knows. Only status returns no corpus content.
@@ -235,6 +241,23 @@ export function validateList(args) {
     limit: { type: 'integer', maxValue: LIMITS.listPage },
   }, 'input')
   return args ?? {}
+}
+
+// knowledge_search (PR-C): a literal query with optional scope and
+// lifecycle filters. The cursor is opaque and checked by the search itself.
+export const SEARCH_MODES = ['all', 'any', 'phrase', 'exact']
+export function validateSearch(args) {
+  strictObject(args, {
+    query: { type: 'string', max: LIMITS.queryChars, line: true, required: true },
+    mode: { type: 'enum', values: SEARCH_MODES },
+    kind: { type: 'enum', values: RECORD_KINDS },
+    entity_id: { type: 'string', pattern: LINK_ID },
+    memory_id: { type: 'string', pattern: LINK_ID },
+    include_expired: { type: 'boolean' },
+    limit: { type: 'integer', maxValue: LIMITS.searchPage },
+    cursor: { type: 'string', max: 512, pattern: /^[A-Za-z0-9_-]+$/ },
+  }, 'input')
+  return args
 }
 
 // knowledge_control. receipt asks the owner to open content access for this

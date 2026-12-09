@@ -463,7 +463,7 @@ test('long bodies read in bounded windows with an explicit continuation', async 
 test('status reports store counts and receipts; MCP guidance only for an enabled bot', async () => {
   const wd = world()
   const before = await wd.k.knowledge_status({})
-  assert.equal(before.milestone, 'M1')
+  assert.equal(before.milestone, 'M2')
   assert.deepEqual(before.tools, TOOL_NAMES)
   assert.equal(before.store.exists, false)
   assert.equal(existsSync(join(wd.w.home, 'mind/knowledge')), false)
