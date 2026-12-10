@@ -79,6 +79,21 @@ test('one changed record does not re-read unrelated record files when syncing se
   } finally { ctx.db.close(); idx.db.close() }
 })
 
+test('incremental search stats only cited sources', async () => {
+  const wd = world()
+  await openSession(wd)
+  await page(wd.k, 'cited', { title: 'Comet', body: 'Comet observation.' })
+  for (let i = 0; i < 30; i++) await wd.k.knowledge_ingest({ request_id: `uncited-${i}`, source: { kind: 'text', title: 'Unused', text: `Unused capture ${i}.` } })
+  await wd.k.knowledge_reindex({})
+  const ctx = await openStore(wd.w.home, wd.env), idx = await openIndex(wd.w.home, wd.env)
+  try {
+    const stats = [], original = ctx.io.stat
+    ctx.io.stat = name => { stats.push(name); return original(name) }
+    storeSearch(ctx, idx.db, { args: { query: 'comet' }, facts: { provider: 'codex' }, now: new Date(wd.clock.t), linkStatus: () => ({ memory: {}, entity: {} }) })
+    assert.ok(stats.filter(name => name.startsWith('sources/')).length <= 4, `source stats: ${stats.length}`)
+  } finally { ctx.db.close(); idx.db.close() }
+})
+
 const CHAT = 'chat-open-0001'
 const ITEM = 7
 const DECISION = [

@@ -33,7 +33,7 @@ import { createHash } from 'node:crypto'
 import { LIMITS, PolicyError } from './policy.mjs'
 import { AUTHORITY, StoreError, bodyOf, captureKeys, checkSource, digestOf, excludedHit, generation, inspect, passage, passageKeys, recordPath, textKeys, toRecord, verified } from './store.mjs'
 
-export const INDEX_SCHEMA = 'orca-goals.knowledge.index/3'
+export const INDEX_SCHEMA = 'orca-goals.knowledge.index/4'
 export const INDEX_FILE = 'index.sqlite'
 // Title, aliases, body.
 export const WEIGHTS = [8, 6, 1]
@@ -162,7 +162,7 @@ function clearIndex(idx) {
 // whole title and aliases, so a query mixing an unchanged title with old body
 // wording still matches. Unreadable revision files are returned as missing,
 // so the record stays pending.
-function olderRevisions(ctx, rec) {
+function olderRevisions(ctx, rec, sources) {
   const out = []
   const missing = []
   for (const h of rec.history.slice(0, -1)) {
@@ -178,6 +178,7 @@ function olderRevisions(ctx, rec) {
     // stays pending.
     let unverified = false
     for (const e of Array.isArray(f.meta?.evidence) ? f.meta.evidence : []) {
+      sources.add(e.source_id)
       const got = checkSource(ctx, e.source_id, { fresh: true })
       if (!got.ok || typeof got.text !== 'string' || got.src.hash !== e.source_hash) { unverified = true; break }
       for (const k of passageKeys(got, e)) keys.add(k)
@@ -205,7 +206,9 @@ function addDoc(ctx, idx, row) {
   idx.run('INSERT INTO fts (rowid, title, aliases, body) VALUES (?, ?, ?, ?)', n, indexText(rec.title), joined(rec.aliases || []), indexText(body))
   // One full-text row per earlier revision, so a phrase never spans two.
   // Exact-name rows mark only titles and aliases that changed.
-  const older = olderRevisions(ctx, rec)
+  const sources = new Set()
+  const older = olderRevisions(ctx, rec, sources)
+  setMeta(idx, `sources:${row.id}`, JSON.stringify([...sources]))
   for (const old of older.revisions) {
     if (old.title && old.title !== rec.title) name(old.title, 'title', 1)
     for (const a of old.aliases) if (!(rec.aliases || []).includes(a)) name(a, 'alias', 1)
@@ -231,10 +234,21 @@ export function stateFingerprint(db) {
   return h.digest('hex')
 }
 
-function fileFingerprint(ctx) {
+function sourceInputs(ctx, idx) {
+  const cited = new Set()
+  for (const row of ctx.db.all("SELECT id, data FROM records WHERE status = 'active' ORDER BY id")) {
+    try { for (const e of JSON.parse(row.data).evidence || []) cited.add(e.source_id) } catch {}
+    // Historical citations live in revision files. Remember those discovered
+    // while indexing so an unchanged search need not reopen every revision.
+    for (const id of JSON.parse(metaValue(idx, `sources:${row.id}`) || '[]')) cited.add(id)
+  }
+  return new Map(ctx.db.all('SELECT * FROM sources ORDER BY id').filter(r => cited.has(r.id)).map(r => [`source:${r.id}`, digestOf([r, ctx.io.stat?.(`sources/${r.hash}.txt`) || null])]))
+}
+
+function fileFingerprint(ctx, sources) {
   const h = createHash('sha256')
-  for (const r of ctx.db.all('SELECT v.hash FROM revisions v JOIN records r ON r.id = v.record_id WHERE v.revision < r.revision ORDER BY v.record_id, v.revision')) h.update(JSON.stringify([r.hash, ctx.io.stat?.(recordPath(r.hash)) || null]))
-  for (const r of ctx.db.all('SELECT hash FROM sources ORDER BY id')) h.update(JSON.stringify([r.hash, ctx.io.stat?.(`sources/${r.hash}.txt`) || null]))
+  for (const r of ctx.db.all("SELECT v.hash FROM revisions v JOIN records r ON r.id = v.record_id WHERE r.status = 'active' AND v.revision < r.revision ORDER BY v.record_id, v.revision")) h.update(JSON.stringify([r.hash, ctx.io.stat?.(recordPath(r.hash)) || null]))
+  for (const entry of sources) h.update(JSON.stringify(entry))
   return h.digest('hex')
 }
 
@@ -257,7 +271,8 @@ export function sync(ctx, idx, { full = false } = {}) {
   const g = generation(ctx.db)
   if (!Number.isInteger(g)) throw new StoreError('Knowledge state generation is damaged; nothing was indexed', 'state_unreadable')
   const built = `${String(ctx.vault || '')}|${stateFingerprint(ctx.db)}`
-  const files = fileFingerprint(ctx)
+  const sources = sourceInputs(ctx, idx)
+  const files = fileFingerprint(ctx, sources)
   const pendingBefore = Number(idx.get('SELECT COUNT(*) AS n FROM pending').n)
   if (!full && metaValue(idx, 'built') === built && metaValue(idx, 'files') === files && !pendingBefore) return { synced: 'none', errors: [], epoch: metaValue(idx, 'epoch') }
   const rows = ctx.db.all("SELECT * FROM records WHERE status = 'active' ORDER BY id")
@@ -267,7 +282,6 @@ export function sync(ctx, idx, { full = false } = {}) {
     histories.get(h.record_id).push(h)
   }
   const inputs = new Map(rows.map(r => [r.id, digestOf([r, (histories.get(r.id) || []).map(h => [h, ctx.io.stat?.(recordPath(h.hash)) || null])])]))
-  const sources = new Map(ctx.db.all('SELECT * FROM sources ORDER BY id').map(r => [`source:${r.id}`, digestOf([r, ctx.io.stat?.(`sources/${r.hash}.txt`) || null])]))
   const old = new Map(idx.all('SELECT id, hash FROM inputs').map(r => [r.id, r.hash]))
   const global = digestOf([ctx.vault || '', ctx.db.all('SELECT text_key, kind FROM fences ORDER BY text_key, kind')])
   const reset = full || metaValue(idx, 'global') !== global || [...old].some(([id, hash]) => id.startsWith('source:') && sources.get(id) !== hash)
@@ -285,13 +299,15 @@ export function sync(ctx, idx, { full = false } = {}) {
     if (out.error) errors.push({ id: row.id, reason: out.error })
   }
   idx.run('DELETE FROM inputs')
-  for (const [id, hash] of [...inputs, ...sources]) idx.run('INSERT INTO inputs (id, hash) VALUES (?, ?)', id, hash)
+  const indexedSources = sourceInputs(ctx, idx)
+  const indexedFiles = fileFingerprint(ctx, indexedSources)
+  for (const [id, hash] of [...inputs, ...indexedSources]) idx.run('INSERT INTO inputs (id, hash) VALUES (?, ?)', id, hash)
   idx.run('DELETE FROM pending')
   for (const e of errors) idx.run('INSERT INTO pending (id, reason) VALUES (?, ?)', e.id, e.reason)
-  const epoch = createHash('sha256').update(JSON.stringify([built, files, errors])).digest('hex').slice(0, 32)
+  const epoch = createHash('sha256').update(JSON.stringify([built, indexedFiles, errors])).digest('hex').slice(0, 32)
   setMeta(idx, 'generation', g)
   setMeta(idx, 'built', built)
-  setMeta(idx, 'files', files)
+  setMeta(idx, 'files', indexedFiles)
   setMeta(idx, 'epoch', epoch)
   setMeta(idx, 'global', global)
   return { synced: 'rebuilt', errors, epoch }
@@ -353,7 +369,7 @@ export function indexSummary(ctx, idx) {
       if (schema !== INDEX_SCHEMA || !INDEX_NAMES.every(t => tables.has(t))) return { exists: true, readable: false, reason: 'the index has another schema or is incomplete; the next search rebuilds it' }
       const g = Number(metaValue(idx, 'generation'))
       const pending = Number(idx.get('SELECT COUNT(*) AS n FROM pending').n)
-      const built = metaValue(idx, 'built') === `${String(ctx.vault || '')}|${stateFingerprint(ctx.db)}` && metaValue(idx, 'files') === fileFingerprint(ctx)
+      const built = metaValue(idx, 'built') === `${String(ctx.vault || '')}|${stateFingerprint(ctx.db)}` && metaValue(idx, 'files') === fileFingerprint(ctx, sourceInputs(ctx, idx))
       return { exists: true, generation: g, current: built && pending === 0, complete: pending === 0, ...(pending ? { pending, note: 'Some records could not be indexed fully; each search retries them.' } : {}), ...(!built ? { note: 'The index was built from another state of the vault; the next search updates it.' } : {}), records: Number(idx.get('SELECT COUNT(*) AS n FROM docs').n) }
     }))
   } catch (err) { return { exists: true, readable: false, reason: `${String(err.message).slice(0, 200)}; the next search rebuilds it` } }
