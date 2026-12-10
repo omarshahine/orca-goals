@@ -5,6 +5,7 @@ import { test } from 'node:test'
 import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { apply, plan } from '../lib/enroll.mjs'
+import { changeTopics } from '../lib/topics.mjs'
 import { claudeProjectDir } from '../lib/paths.mjs'
 import { parseDoc } from '../lib/frontmatter.mjs'
 import { runPrecheck } from '../lib/precheck.mjs'
@@ -129,6 +130,49 @@ test('the 1.2.16 update leaves an owner-edited STUDYING.md alone', async () => {
   const p = await upgrade(w)
   assert.equal(p.steps.some((s) => s.kind === 'refresh-studying'), false)
   assert.equal(readFileSync(join(w.home, 'goals/STUDYING.md'), 'utf8'), old)
+})
+
+const OLD_POLICY = 'Retrieval prompts stay in this file. Quizzing in chat happens only for a goal whose GOAL.md says `quiz: on`, and only the owner turns it on.'
+// The empty projection the old renderer wrote before any ledger existed.
+const OLD_EMPTY = `<!-- Written by orca-goals (study_write, topic_upsert). Learning topics are durable; use topic tools to edit. -->\n# Studying\n\nThe owner's learning state. ${OLD_POLICY}\n\nNo active learning goals.\n`
+const refreshes = async (w) => (await plan({ bot: w.bot, orca: w.orca, pluginRoot, nodePath: '/usr/local/bin/node' })).steps.some((s) => s.kind === 'refresh-studying')
+
+test('the 1.2.16 update refreshes the exact old ledgerless empty projection but not one with owner notes', async () => {
+  const w = world(); const path = join(w.home, 'goals/STUDYING.md')
+  mkdirSync(join(w.home, 'goals'), { recursive: true }); writeFileSync(path, OLD_EMPTY)
+  assert.equal(readState(w.home).learningTopics, undefined)
+  assert.equal(await refreshes(w), true)
+  await upgrade(w)
+  assert.doesNotMatch(readFileSync(path, 'utf8'), /quiz/i)
+  const edited = world(); const editedPath = join(edited.home, 'goals/STUDYING.md')
+  mkdirSync(join(edited.home, 'goals'), { recursive: true })
+  writeFileSync(editedPath, `${OLD_EMPTY}\nOwner note: start with actors next month.\n`)
+  await upgrade(edited)
+  assert.equal(readFileSync(editedPath, 'utf8'), `${OLD_EMPTY}\nOwner note: start with actors next month.\n`)
+})
+
+test('the refresh resumes when the legacy import committed but publication did not', async () => {
+  const w = world(); const path = join(w.home, 'goals/STUDYING.md')
+  mkdirSync(join(w.home, 'goals'), { recursive: true }); writeFileSync(path, OLD_EMPTY)
+  changeTopics(w.home, [], undefined, clock())
+  const ledger = readState(w.home).learningTopics
+  assert.ok(ledger.baselineHash); assert.equal(ledger.projection, undefined)
+  assert.equal(readFileSync(path, 'utf8'), OLD_EMPTY)
+  assert.equal(await refreshes(w), true)
+  await upgrade(w)
+  assert.doesNotMatch(readFileSync(path, 'utf8'), /quiz/i)
+  assert.equal(await refreshes(w), false)
+})
+
+test('a current projection that quotes the old quiz policy is not refreshed again', async () => {
+  const w = world()
+  await makeGoal(w)
+  w.runTools().study_write({ goals: [{ slug: 'learn-swift-concurrency', topics: [topic({ prompts: [`What did "${OLD_POLICY}" mean?`, 'When does an await suspend?'] })] }] })
+  const path = join(w.home, 'goals/STUDYING.md'); const md = readFileSync(path, 'utf8')
+  assert.ok(md.includes(OLD_POLICY))
+  assert.equal(await refreshes(w), false)
+  await upgrade(w)
+  assert.equal(readFileSync(path, 'utf8'), md)
 })
 
 test('AE3: a medium-confidence lead lands in LEADS.md and creates no goal and no item (R10, R11)', () => {
