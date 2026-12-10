@@ -318,7 +318,7 @@ What changes on the first update after upgrading to 1.2.14:
 
 What changes on the first update after upgrading to 1.2.16:
 
-- Quizzing is gone. Study no longer quizzes in chat. The update rewrites a generated `goals/STUDYING.md` without its quiz lines (mastery, next review and retrieval prompts stay); a copy you edited is left alone. A `quiz:` line left in a goal's `GOAL.md` is ignored and never rewritten, and a standing-goal setup interrupted before the update still finishes.
+- Quizzing is gone. Study no longer quizzes in chat. Old quiz lines in `goals/STUDYING.md` may remain until Study next updates the file; they do nothing. Mastery, next review and retrieval prompts stay. A `quiz:` line left in a goal's `GOAL.md` is ignored and never rewritten, and a standing-goal setup interrupted before the update still finishes.
 
 ### Moving from a development folder
 

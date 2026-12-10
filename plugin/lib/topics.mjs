@@ -262,25 +262,3 @@ export function publishLearning(home, env, now) {
  }
  throw new Error('learning topics kept changing during publication; retry')
 }
-// Before 1.2.16 STUDYING.md carried quiz lines. Enroll refreshes a projection
-// this plugin still owns; owner-edited or owner-adopted text is left alone.
-const STUDY_COMMENT = '<!-- Written by orca-goals (study_write, topic_upsert). Learning topics are durable; use topic tools to edit. -->'
-const LEGACY_POLICY = 'Retrieval prompts stay in this file. Quizzing in chat happens only for a goal whose GOAL.md says `quiz: on`, and only the owner turns it on.'
-const LEGACY_INTRO = new RegExp(`^The owner's learning state(?:, updated \\d{4}-\\d{2}-\\d{2})?\\. ${LEGACY_POLICY.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`)
-// The only form the old renderer wrote without a ledger: no learning goals.
-const LEGACY_EMPTY = [STUDY_COMMENT,'# Studying','',`The owner's learning state. ${LEGACY_POLICY}`,'','No active learning goals.',''].join('\n')
-const legacyHeader = text => { const l = text.split('\n',4); return l[0] === STUDY_COMMENT && l[1] === '# Studying' && l[2] === '' && LEGACY_INTRO.test(l[3] ?? '') }
-export function staleStudyingProjection(home, env) {
- const current = readText(join(home,rel),null)
- if (current === null || !legacyHeader(current)) return false
- const r = readState(home,env).learningTopics
- if (!r) return current === LEGACY_EMPTY
- const h = hash(current)
- if (!r.projection) return r.baselineHash === h
- return !r.projection.ownerBase && (r.projection.hash === h || r.projection.pending === h || !!r.projectionHashes?.includes(h))
-}
-export function refreshStudyingProjection(home, env, now) {
- if (!staleStudyingProjection(home, env)) return null
- if (!readState(home,env).learningTopics) changeTopics(home,[],env,now)
- return publishLearning(home,env,now)
-}
