@@ -30,7 +30,6 @@ import {
   type PanelContext
 } from 'orca'
 import {
-  formatDateTime,
   formatDateYmd,
   formatDecisionKind,
   formatDeliverySummary,
@@ -41,8 +40,9 @@ import {
   formatGoalStatus,
   formatJobName,
   formatJobRunSummary,
-  formatJobStatus,
   formatRelativeTime,
+  formatRunRecordStatus,
+  formatTimestampWithRelative,
   formatVersion,
   groupJobs
 } from './format'
@@ -467,6 +467,11 @@ async function showTask(bot: string, id: string): Promise<void> {
   const seq = (taskSeq.get(key) ?? 0) + 1
   taskSeq.set(key, seq)
   const latest = () => taskSeq.get(key) === seq
+  // Drop any cached detail snapshot before refreshing so stale runs, decisions
+  // or grants are never shown as current while loading or after a failed reload.
+  const clearedViews = { ...read(taskViews) }
+  delete clearedViews[key]
+  set(taskViews, clearedViews)
   set(taskLoading, { ...read(taskLoading), [key]: true })
   const clearedErrors = { ...read(taskErrors) }
   delete clearedErrors[key]
@@ -497,11 +502,15 @@ function JobDetailView({
   nowMs: number
   onRetry: () => void
 }) {
-  const nextLabel = formatExactNextRun(detail?.job?.nextRun ?? job.nextRun, nowMs)
-  const healthStatus = detail?.health?.status ?? job.health?.status ?? null
-  const healthReason = String(detail?.health?.reason ?? job.health?.reason ?? '').trim() || null
+  // Treat a loaded detail response as an authoritative snapshot; fall back to
+  // overview fields only before a detail response has loaded.
+  const activeJob = detail ? detail.job : job
+  const activeHealth = detail ? detail.health : job.health
+  const nextLabel = formatExactNextRun(activeJob?.nextRun ?? null, nowMs)
+  const healthStatus = activeHealth?.status ?? null
+  const healthReason = String(activeHealth?.reason ?? '').trim() || null
   const summaryItems = [
-    { label: 'Schedule', value: detail?.job?.schedule || job.schedule || 'Unavailable' },
+    { label: 'Schedule', value: activeJob?.schedule || 'Unavailable' },
     { label: 'Next run', value: nextLabel },
     { label: 'Status code', value: healthStatus || 'none', code: Boolean(healthStatus) },
   ]
@@ -532,8 +541,8 @@ function JobDetailView({
             {detail.history.length ? (
               <Stack gap="none">
                 {detail.history.map((r, i) => {
-                  const st = formatJobStatus(r.status)
-                  const when = r.at !== null ? (formatRelativeTime(r.at, nowMs) ?? String(r.at)) : 'Undated'
+                  const st = formatRunRecordStatus(r.status)
+                  const when = r.at !== null ? (formatTimestampWithRelative(r.at, nowMs) ?? String(r.at)) : 'Undated'
                   return (
                     <Text key={r.id || String(i)} size="xs" muted={!r.error} tone={r.error ? 'danger' : undefined}>
                       {`${when}: ${st.label}${r.status ? ` (${r.status})` : ''}${r.error ? `; ${r.error}` : ''}`}
@@ -674,7 +683,7 @@ function BotSection({ b, open, nowMs }: { b: BotView; open: boolean; nowMs: numb
 
   const runtimeItems = [
     ...(delivery ? [
-      { label: 'Daily messages', value: delivery.quotaLine },
+      { label: 'Ordinary posts', value: delivery.quotaLine },
       { label: 'Active hours', value: delivery.hoursLine },
     ] : []),
     ...(ver ? [
@@ -830,12 +839,12 @@ function RemoteBotSection({ b, host, open, nowMs }: { b: RemoteBot; host: string
             columns={[
               { key: 'name', label: 'Job' },
               { key: 'state', label: 'State', width: 'xs' },
-              { key: 'next', label: 'Next run', width: 'sm' },
+              { key: 'next', label: 'Next run', width: 'md' },
               { key: 'last', label: 'Last run', width: 'md' }
             ]}
             rows={b.jobs.map(j => {
-              const st = j.lastRun ? formatJobStatus(j.lastRun.status) : null
-              const lastWhen = j.lastRun?.at ? formatRelativeTime(j.lastRun.at, nowMs) : null
+              const st = j.lastRun ? formatRunRecordStatus(j.lastRun.status) : null
+              const lastWhen = j.lastRun?.at ? formatTimestampWithRelative(j.lastRun.at, nowMs) : null
               const lastText = j.lastRun
                 ? `${st!.label}${lastWhen ? `, ${lastWhen}` : ''}${j.lastRun.error ? `: ${j.lastRun.error}` : ''}`
                 : j.historyError
@@ -846,7 +855,7 @@ function RemoteBotSection({ b, host, open, nowMs }: { b: RemoteBot; host: string
                 cells: {
                   name: formatJobName({ name: j.name, ours: true }),
                   state: j.enabled ? 'On' : 'Off',
-                  next: j.enabled ? (j.nextRun ? (formatRelativeTime(j.nextRun, nowMs) ?? formatDateTime(j.nextRun)) : 'Unavailable') : 'Off',
+                  next: j.enabled ? formatExactNextRun(j.nextRun, nowMs) : 'Off',
                   last: lastText,
                 }
               }
@@ -857,7 +866,7 @@ function RemoteBotSection({ b, host, open, nowMs }: { b: RemoteBot; host: string
           <Collapsible
             key={`summary:${j.id}`}
             title={`Last ${formatJobName({ name: j.name, ours: true })} run`}
-            description={j.lastRun!.at ? (formatRelativeTime(j.lastRun!.at, nowMs) ?? formatDateTime(j.lastRun!.at)) : 'Undated'}
+            description={j.lastRun!.at ? (formatTimestampWithRelative(j.lastRun!.at, nowMs) ?? 'Undated') : 'Undated'}
             defaultOpen={false}
           >
             <Text>{j.lastRun!.summary!}</Text>
