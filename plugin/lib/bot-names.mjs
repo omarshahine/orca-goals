@@ -75,3 +75,12 @@ export function formatBotList(names) {
 export function botArgs(name) {
   return name.startsWith('-') ? [`--bot=${name}`] : ['--bot', name]
 }
+
+// The --bot selector for Orca's own CLI: the bot's ID from its bot.json,
+// never the configured name. Orca matches a name by its own rules (first
+// case-insensitive match), which may pick another bot than the home this
+// plugin resolved.
+export function orcaBotArgs(id) {
+  if (typeof id !== 'string' || !id) throw new Error('bot identity unavailable: bot.json has no id')
+  return botArgs(id)
+}

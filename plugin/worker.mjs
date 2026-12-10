@@ -13,7 +13,7 @@ import { createOrca } from './lib/orca.mjs'
 import { feedInteraction, feedPage } from './lib/feed.mjs'
 import { overview, statusFor } from './lib/overview.mjs'
 import { goalItems } from './lib/tools/goals.mjs'
-import { botHome, botsRoot } from './lib/paths.mjs'
+import { botHome, botsRoot, isHomeEntry } from './lib/paths.mjs'
 import { formatBotList, isBotName, parseBotList } from './lib/bot-names.mjs'
 import { readJson, readText } from './lib/files.mjs'
 import { botIdOf } from './lib/precheck.mjs'
@@ -41,7 +41,7 @@ export function enrolledBots(env = process.env) {
     if (err.code === 'ENOENT') return []
     throw err
   }
-  return entries.filter((e) => e.isDirectory()).flatMap((e) => {
+  return entries.filter((e) => isHomeEntry(botsRoot(env), e)).flatMap((e) => {
     const home = join(botsRoot(env), e.name)
     if (!existsSync(join(home, 'mind', 'VERSION'))) return []
     const name = readJson(join(home, 'bot.json'), {})?.name
@@ -75,6 +75,18 @@ async function readSettings(orca, env, strict = false) {
       orca.log(`settings.get failed: Bots setting: ${err.message}`)
       if (strict) throw err
       settings.bots = '@enrolled'
+    }
+  }
+  // So is a supplied Knowledge bots list that is not text or does not parse:
+  // an action never runs with an unreadable opt-in list.
+  if (!failed && settings.knowledgeBots !== undefined) {
+    try {
+      if (typeof settings.knowledgeBots !== 'string') throw new Error(`bad bot list: a ${Array.isArray(settings.knowledgeBots) ? 'list' : typeof settings.knowledgeBots}, not text`)
+      parseBotList(settings.knowledgeBots)
+    } catch (err) {
+      failed = true
+      orca.log(`settings.get failed: Knowledge bots setting: ${err.message}`)
+      if (strict) throw err
     }
   }
   // An unread or malformed settings reply is not an owner choice: leave knowledgeBots absent

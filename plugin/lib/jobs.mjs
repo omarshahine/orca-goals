@@ -3,7 +3,7 @@
 // chat is exactly the one reconcile would create.
 import { HOST, commandString, pathFor, resolveNode } from './platform.mjs'
 import { jobName } from './paths.mjs'
-import { botArgs } from './bot-names.mjs'
+import { botArgs, orcaBotArgs } from './bot-names.mjs'
 
 // Claude reading jobs use the cheaper model; judgment jobs use Opus.
 export const JOB_SETTINGS = {
@@ -184,8 +184,8 @@ export function recordLaunch(st, key, record, now = Date.now()) {
 // only way any of its jobs run again (KTD11).
 // --model and --effort only when the agent has a launch (launchFor); without
 // them the run uses the bot's own model.
-export function createArgs(bot, spec, { disabled = false } = {}) {
-  const args = ['automations', 'create', '--name', spec.name, '--bot', bot, '--trigger', spec.rrule, '--prompt', spec.prompt, '--precheck', spec.precheck, '--runs-in', 'new', '--results-to', 'none']
+export function createArgs(botId, spec, { disabled = false } = {}) {
+  const args = ['automations', 'create', '--name', spec.name, ...orcaBotArgs(botId), '--trigger', spec.rrule, '--prompt', spec.prompt, '--precheck', spec.precheck, '--runs-in', 'new', '--results-to', 'none']
   if (spec.model) args.push('--model', spec.model, ...(spec.effort ? ['--effort', spec.effort] : []))
   if (spec.item != null) args.push('--item', String(spec.item))
   if (disabled) args.push('--disabled')
@@ -253,12 +253,12 @@ export function reconcileJob({ bot, botId, automations, job, spec, applied = {},
     spec = { ...spec, model: foundLaunch.model, effort: foundLaunch.effort }
   }
   const settingsOf = launchRecord(spec)
-  if (found.length === 0) return [{ kind: 'create-automation', job, ...(job === CHECKIN_JOB ? { settingsKey: launchSettingsKey(job, spec.name) } : {}), spec: settingsOf, args: createArgs(bot, spec, { disabled: paused }) }]
+  if (found.length === 0) return [{ kind: 'create-automation', job, ...(job === CHECKIN_JOB ? { settingsKey: launchSettingsKey(job, spec.name) } : {}), spec: settingsOf, args: createArgs(botId, spec, { disabled: paused }) }]
   const a = found[0]
   const item = a.item ?? a.bot?.item ?? null
   if (spec.item != null && item !== spec.item) {
     steps.push({ kind: 'remove-automation', id: a.id, args: ['automations', 'remove', a.id] })
-    steps.push({ kind: 'create-automation', job, spec: settingsOf, args: createArgs(bot, spec, { disabled: paused }) })
+    steps.push({ kind: 'create-automation', job, spec: settingsOf, args: createArgs(botId, spec, { disabled: paused }) })
   } else {
     const args = []
     if (a.prompt !== spec.prompt) args.push('--prompt', spec.prompt)

@@ -38,7 +38,7 @@ function remoteCall(overrides = {}) {
       { id: 'a5', name: 'orca-goals: dream', enabled: true, bot: { botId: 'someone-else' } },
     ] },
     'automations runs': args => (args.includes('a1') ? { runs: [{ status: 'completed', finishedAt: 900, outputSnapshot: { content: `  ${'x'.repeat(2000)}  ` } }] } : { runs: [] }),
-    'bot item': args => (args.includes('Remotebot') ? { items: [{ number: 3, title: 'Example question' }, { title: 'no number' }] } : { items: [] }),
+    'bot item': args => (args.includes('r1') ? { items: [{ number: 3, title: 'Example question' }, { title: 'no number' }] } : { items: [] }),
     ...overrides,
   }
   const call = async args => {
@@ -109,16 +109,16 @@ test('worker: mind.hosts lists hosts; mind.remote refuses anything but a reachab
 
 test('items: Orca\'s per-status count is the total; without it a full page reads as 20+', async () => {
   const many = n => Array.from({ length: n }, (_, i) => ({ number: i + 1, title: `Item ${i + 1}` }))
-  let { call, calls } = remoteCall({ 'bot item': args => (args.includes('Remotebot') ? { items: many(21), counts: { needs_you: 34 } } : { items: [] }) })
+  let { call, calls } = remoteCall({ 'bot item': args => (args.includes('r1') ? { items: many(21), counts: { needs_you: 34 } } : { items: [] }) })
   let r = await readRemoteHost(call, { environment: 'example-server', name: 'Example Server' })
   let bot = r.bots.find(b => b.bot === 'Remotebot')
   assert.ok(calls.some(a => a[1] === 'item' && a.includes('--limit') && a[a.indexOf('--limit') + 1] === '21'))
   assert.deepEqual([bot.needsYou.length, bot.needsYouTotal, bot.needsYouMore], [20, 34, false])
-  ;({ call } = remoteCall({ 'bot item': args => (args.includes('Remotebot') ? { items: many(21) } : { items: [] }) }))
+  ;({ call } = remoteCall({ 'bot item': args => (args.includes('r1') ? { items: many(21) } : { items: [] }) }))
   r = await readRemoteHost(call, { environment: 'example-server', name: 'Example Server' })
   bot = r.bots.find(b => b.bot === 'Remotebot')
   assert.deepEqual([bot.needsYou.length, bot.needsYouTotal, bot.needsYouMore], [20, 20, true])
-  ;({ call } = remoteCall({ 'bot item': args => (args.includes('Remotebot') ? { items: many(20) } : { items: [] }) }))
+  ;({ call } = remoteCall({ 'bot item': args => (args.includes('r1') ? { items: many(20) } : { items: [] }) }))
   r = await readRemoteHost(call, { environment: 'example-server', name: 'Example Server' })
   bot = r.bots.find(b => b.bot === 'Remotebot')
   assert.deepEqual([bot.needsYou.length, bot.needsYouTotal, bot.needsYouMore], [20, 20, false])

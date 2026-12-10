@@ -4,6 +4,7 @@
 // Windows branch on a Mac with path.win32 and synthetic inputs.
 import fs, { accessSync, constants, existsSync, statSync } from 'node:fs'
 import path from 'node:path'
+import { orcaBotArgs } from './bot-names.mjs'
 
 // The host platform, read at call time. Tests set HOST.platform to 'win32'
 // to run the Windows branches on a Mac, and swap fsOps to inject the errors
@@ -219,10 +220,17 @@ export function retryTransient(fn, { platform = HOST.platform, tries = 6, delayM
   }
 }
 
+// The command a Dream run hands the bot to forget one native memory fact,
+// selecting the bot by its ID (orcaBotArgs).
+export function forgetArgs(fact, botId) {
+  return ['bot', 'memory', 'forget', '--fact', fact, ...orcaBotArgs(botId)]
+}
+
 // Reserve encoded-command headroom for a longer Windows plugin install path,
 // in addition to the terminating NUL.
-export function forgetFactIssue(fact, bot, node = process.execPath) {
+export function forgetFactIssue(fact, botId, node = process.execPath) {
+  if (typeof botId !== 'string' || !botId) return 'bot identity unavailable (bot.json has no id), so no forget command can select the bot'
   if (Buffer.byteLength(fact, 'utf8') > 4000) return 'fact exceeds 4000 UTF-8 bytes'
-  if (exactBotCommandLine(['bot', 'memory', 'forget', '--fact', fact, '--bot', bot], node, 'powershell').length + 4096 >= 32767) return 'fact exceeds the encoded Windows command-line limit (4096 characters reserved for install-path headroom)'
+  if (exactBotCommandLine(forgetArgs(fact, botId), node, 'powershell').length + 4096 >= 32767) return 'fact exceeds the encoded Windows command-line limit (4096 characters reserved for install-path headroom)'
   return null
 }

@@ -28,6 +28,16 @@ export function userCorePath(env = process.env) {
   return join(sharedRoot(env), 'USER-CORE.md')
 }
 
+// The bot ID in a home's bot.json, or null.
+export function botIdIn(home) {
+  try {
+    const id = JSON.parse(readFileSync(join(home, 'bot.json'), 'utf8'))?.id
+    return typeof id === 'string' && id ? id : null
+  } catch {
+    return null
+  }
+}
+
 function nameIn(home) {
   try {
     const name = JSON.parse(readFileSync(join(home, 'bot.json'), 'utf8'))?.name
@@ -55,7 +65,7 @@ export function botHome(botName, env = process.env) {
   // any bot.json.
   let entries = []
   try {
-    entries = readdirSync(root, { withFileTypes: true }).filter(e => e.isDirectory()).map(e => e.name).sort()
+    entries = readdirSync(root, { withFileTypes: true }).filter(e => isHomeEntry(root, e)).map(e => e.name).sort()
   } catch {}
   const derived = [...new Set([plain, botFolder(name)].filter(Boolean))]
   const first = [...new Set(derived.map(folder => entryFor(root, entries, folder)).filter(Boolean))]
@@ -76,6 +86,18 @@ export function botHome(botName, env = process.env) {
   const fallback = first[0] || derived[0]
   if (existsSync(join(root, fallback, 'bot.json'))) throw new Error(`no bot home for ${JSON.stringify(name)}: its folder ${fallback} belongs to another bot`)
   return join(root, fallback)
+}
+
+// A folder under the bots root, or a symlink or Windows junction to one: an
+// owner may keep a home elsewhere and link it in.
+export function isHomeEntry(root, entry) {
+  if (entry.isDirectory()) return true
+  if (!entry.isSymbolicLink()) return false
+  try {
+    return statSync(join(root, entry.name)).isDirectory()
+  } catch {
+    return false
+  }
 }
 
 // The listed spelling of a folder, so a case- or normalization-insensitive

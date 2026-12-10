@@ -9,7 +9,7 @@ import { HOST } from '../lib/platform.mjs'
 import { readState, writeState, emptyState } from '../lib/state.mjs'
 import { DREAM_SECTIONS } from '../lib/tools/dream.mjs'
 import { allTools } from '../lib/tools/index.mjs'
-import { fakeWorld } from './helpers.mjs'
+import { BOT_ID, fakeWorld } from './helpers.mjs'
 
 const at = (iso) => () => new Date(iso)
 // The bash command lines (macOS); windows.test.mjs covers PowerShell.
@@ -93,7 +93,7 @@ test('AE4: a stale MEMORY.md line becomes a forget command; MEMORY.md is unchang
   const before = readFileSync(join(home, 'MEMORY.md'), 'utf8')
   const r = onMac(() => t.run_report({ job: 'dream', status: 'ok', summary: 'Done.', forget: ["The owner likes tea, it's true"] }))
   assert.equal(readFileSync(join(home, 'MEMORY.md'), 'utf8'), before)
-  assert.deepEqual(r.forget, [`"\${ORCA_CLI_COMMAND:-orca}" bot memory forget --fact 'The owner likes tea, it'\\''s true' --bot Testbot`])
+  assert.deepEqual(r.forget, [`"\${ORCA_CLI_COMMAND:-orca}" bot memory forget --fact 'The owner likes tea, it'\\''s true' --bot ${BOT_ID}`])
   assert.match(r.forget_note, /not the owner/)
   const report = readFileSync(join(home, r.report), 'utf8')
   assert.match(report, /bot memory forget --fact/)

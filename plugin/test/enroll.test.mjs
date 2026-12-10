@@ -29,13 +29,13 @@ test('a dry plan changes nothing and lists the outside commands', async () => {
   assert.equal(orca.calls.length, 0)
   const cmds = outsideCommands(p, 'darwin')
   assert.equal(cmds.length, 8)
-  assert.match(cmds[0], /^orca automations create --name 'orca-goals: dream' --bot Testbot --trigger 'FREQ=DAILY;BYHOUR=4;BYMINUTE=0' .*--runs-in new --results-to none --model claude-opus-5-5 --effort high$/)
-  assert.match(cmds[1], /^orca automations create --name 'orca-goals: study' --bot Testbot --trigger 'FREQ=DAILY;BYHOUR=4;BYMINUTE=30' .*--job study' --runs-in new --results-to none --model claude-opus-5-5 --effort high$/)
-  assert.match(cmds[2], /^orca automations create --name 'orca-goals: skill-review' --bot Testbot --trigger 'FREQ=DAILY;BYHOUR=5;BYMINUTE=0' .*--precheck '.*--job skill-review' --runs-in new --results-to none --model claude-opus-5-5 --effort high$/)
+  assert.match(cmds[0], /^orca automations create --name 'orca-goals: dream' --bot 00000000-0000-4000-8000-000000000001 --trigger 'FREQ=DAILY;BYHOUR=4;BYMINUTE=0' .*--runs-in new --results-to none --model claude-opus-5-5 --effort high$/)
+  assert.match(cmds[1], /^orca automations create --name 'orca-goals: study' --bot 00000000-0000-4000-8000-000000000001 --trigger 'FREQ=DAILY;BYHOUR=4;BYMINUTE=30' .*--job study' --runs-in new --results-to none --model claude-opus-5-5 --effort high$/)
+  assert.match(cmds[2], /^orca automations create --name 'orca-goals: skill-review' --bot 00000000-0000-4000-8000-000000000001 --trigger 'FREQ=DAILY;BYHOUR=5;BYMINUTE=0' .*--precheck '.*--job skill-review' --runs-in new --results-to none --model claude-opus-5-5 --effort high$/)
   assert.match(cmds[3], /--name 'orca-goals: inbox-delivery'.*--trigger 'FREQ=DAILY;BYHOUR=8,16;BYMINUTE=5'/)
   // POSIX quoting of a Windows home path (a test on a Windows host) nests quotes.
-  if (process.platform !== 'win32') assert.match(cmds[7], /^orca bot tools add '\/usr\/local\/bin\/node .*mind\/bin\/mcp\.mjs --bot Testbot' --name orca-goals --bot Testbot$/)
-  else assert.match(cmds[7], /^orca bot tools add .*mcp\.mjs.* --bot Testbot' --name orca-goals --bot Testbot$/)
+  if (process.platform !== 'win32') assert.match(cmds[7], /^orca bot tools add '\/usr\/local\/bin\/node .*mind\/bin\/mcp\.mjs --bot Testbot' --name orca-goals --bot 00000000-0000-4000-8000-000000000001$/)
+  else assert.match(cmds[7], /^orca bot tools add .*mcp\.mjs.* --bot Testbot' --name orca-goals --bot 00000000-0000-4000-8000-000000000001$/)
 })
 
 test('enroll builds the layout, runtime, templates and proposals without touching R2 files (F1)', async () => {

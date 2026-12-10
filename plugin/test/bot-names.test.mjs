@@ -3,7 +3,7 @@
 // precheck and MCP command lines, and the shell scripts. All names are synthetic.
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -18,7 +18,7 @@ import { botHome } from '../lib/paths.mjs'
 import { parseFrontmatter, renderFrontmatter } from '../lib/tools/proposals.mjs'
 import { main as runNowScript } from '../scripts/run-now.mjs'
 import activate, { deactivate, enrolledBots } from '../worker.mjs'
-import { fakeHost, fakeOrca, fakeWorld, orcaSplit, testTempDir } from './helpers.mjs'
+import { BOT_ID, fakeHost, fakeOrca, fakeWorld, orcaSplit, SYMLINK_SKIP, testTempDir } from './helpers.mjs'
 
 const pluginRoot = join(dirname(fileURLToPath(import.meta.url)), '..')
 const posixOnly = { skip: process.platform === 'win32' ? 'POSIX shell' : false }
@@ -171,7 +171,7 @@ for (const [name, folder] of NAMES) {
     // Every orca call names the bot as one argv item.
     const creates = cli.calls.filter(a => a[0] === 'automations' && a[1] === 'create')
     assert.equal(creates.length, 7)
-    for (const args of [...creates, cli.calls.find(a => a[1] === 'tools' && a[2] === 'add')]) assert.equal(args[args.indexOf('--bot') + 1], name)
+    for (const args of [...creates, cli.calls.find(a => a[1] === 'tools' && a[2] === 'add')]) assert.equal(args[args.indexOf('--bot') + 1], BOT_ID)
     assert.equal(knowledgeFlag(w.home), true)
     assert.equal(parseFrontmatter(readFileSync(join(w.home, 'proposals/soul', readdirSync(join(w.home, 'proposals/soul'))[0]), 'utf8')).data.bot, name)
 
@@ -319,4 +319,98 @@ test('a proposal names its bot as a YAML string for every bot name', async () =>
     const dir = join(w.home, 'proposals/soul')
     assert.equal(yamlOf(readFileSync(join(dir, readdirSync(dir)[0]), 'utf8')).bot, name, name)
   }
+})
+
+test('Orca is always given the bot ID, so a name like --helper is never read as an option', posixOnly, async () => {
+  const name = '--helper'
+  const w = fakeWorld({ bot: name, folder: botFolder(name) })
+  const cli = fakeOrca()
+  const { host, handlers } = fakeHost({ bots: name, knowledgeBots: name })
+  activate(host, { cli, env: w.env })
+  deactivate()
+  assert.match(await handlers.reconcile(), /^--helper: \d+ steps/m)
+  assert.equal(cli.state.automations.length, 7)
+  const selected = cli.calls.filter(a => a.some(x => x.startsWith('--bot')))
+  assert.ok(selected.length >= 8)
+  // Every Orca selector is the ID from bot.json; the name never reaches
+  // Orca's argv as its own item, where a parser could take it as a flag.
+  for (const args of selected) {
+    assert.equal(args[args.indexOf('--bot') + 1], BOT_ID, args.join(' '))
+    assert.ok(!args.includes(name) && !args.some(x => x.startsWith('--bot=')), args.join(' '))
+  }
+  // The plugin's own scripts still take the name, as --bot=--helper.
+  const precheck = cli.state.automations.find(a => a.name === 'orca-goals: dream').precheck
+  assert.match(precheck.command ?? precheck, /--bot=--helper --job dream/)
+  assert.match(cli.state.tools.own[0].detail, /mcp\.mjs --bot=--helper$/)
+  assert.equal(parseArgs({ args: orcaSplit(precheck.command ?? precheck).slice(2), options: { bot: { type: 'string' }, job: { type: 'string' } } }).values.bot, name)
+  assert.match(await handlers.pause(), /^--helper: paused 7 automations/m)
+  const run = spawnSync('/bin/sh', ['-c', precheck.command ?? precheck], { env: { ...process.env, ...w.env, ORCA_GOALS_ORCA_BIN: '/nonexistent/orca' }, encoding: 'utf8' })
+  assert.equal(JSON.parse(run.stdout).reason, 'paused', run.stderr)
+  cli.calls.length = 0
+  assert.match(await handlers.unenroll(), /^--helper: removed:/m)
+  const rm = cli.calls.find(a => a[1] === 'tools' && a[2] === 'rm')
+  assert.equal(rm[rm.indexOf('--bot') + 1], BOT_ID)
+})
+
+test('a home without an ID in bot.json is never acted on by name', async () => {
+  const w = fakeWorld({ bot: 'Helper Bot', folder: 'helper-bot' })
+  writeFileSync(join(w.home, 'bot.json'), JSON.stringify({ name: 'Helper Bot', agent: 'claude' }))
+  const cli = fakeOrca()
+  const { host, handlers } = fakeHost({ bots: 'Helper Bot' })
+  activate(host, { cli, env: w.env })
+  deactivate()
+  assert.match(await handlers.reconcile(), /^Helper Bot: failed: /m)
+  assert.ok(!cli.calls.some(a => a.includes('Helper Bot') || a.some(x => x.startsWith('--bot'))))
+})
+
+test('a malformed Knowledge bots list fails the settings read: reconcile and unenroll write nothing', async () => {
+  const w = fakeWorld({ bot: 'Research Bot', folder: 'research-bot' })
+  const cli = fakeOrca()
+  const { host, handlers, requests } = fakeHost({ bots: 'Research Bot', knowledgeBots: '"Helper, Research Bot' })
+  activate(host, { cli, env: w.env })
+  deactivate()
+  const before = readdirSync(w.home).sort()
+  const flag = knowledgeFlag(w.home)
+  assert.match(await handlers.reconcile(), /^Settings unavailable \(bad bot list: .*\); nothing changed\.$/)
+  assert.match(await handlers.unenroll(), /^Settings unavailable \(bad bot list: .*\); nothing changed\.$/)
+  await assert.rejects(requests['mind.run']({ bot: 'Research Bot', job: 'dream' }), /bad bot list/)
+  assert.equal(cli.calls.length, 0)
+  assert.deepEqual(readdirSync(w.home).sort(), before)
+  assert.equal(knowledgeFlag(w.home), flag)
+  for (const bad of [['Research Bot'], 7]) {
+    const other = fakeHost({ bots: 'Research Bot', knowledgeBots: bad })
+    activate(other.host, { cli, env: w.env })
+    deactivate()
+    assert.match(await other.handlers.reconcile(), /^Settings unavailable \(bad bot list: .*\); nothing changed\.$/)
+    assert.equal(cli.calls.length, 0)
+  }
+})
+
+test('botHome follows a home linked into the bots root and still checks its bot.json', { skip: SYMLINK_SKIP }, () => {
+  const root = testTempDir()
+  const elsewhere = testTempDir()
+  const env = { ORCA_GOALS_BOTS_ROOT: root }
+  botDir(elsewhere, 'real-helper', { id: 'a', name: 'Helper' })
+  symlinkSync(join(elsewhere, 'real-helper'), join(root, 'helper'), 'junction')
+  assert.equal(botHome('Helper', env), join(root, 'helper'))
+  assert.equal(botHome('helper', env), join(root, 'helper'))
+  // A linked home that belongs to another bot is not handed out either.
+  botDir(elsewhere, 'real-other', { id: 'b', name: 'Other Bot' })
+  symlinkSync(join(elsewhere, 'real-other'), join(root, 'other-bot'), 'junction')
+  assert.throws(() => botHome('Other Bot!', env), /belongs to another bot/)
+  // A linked home found by its bot.json name, under another folder.
+  botDir(elsewhere, 'real-renamed', { id: 'c', name: 'Renamed Bot' })
+  symlinkSync(join(elsewhere, 'real-renamed'), join(root, 'first-name'), 'junction')
+  assert.equal(botHome('Renamed Bot', env), join(root, 'first-name'))
+  // The default selection sees an enrolled linked home.
+  mkdirSync(join(root, 'helper', 'mind'), { recursive: true })
+  writeFileSync(join(root, 'helper', 'mind', 'VERSION'), '1\n')
+  assert.deepEqual(enrolledBots(env), ['Helper'])
+})
+
+test('a forget command selects the bot by ID and is unavailable without one', async () => {
+  const { forgetArgs, forgetFactIssue } = await import('../lib/platform.mjs')
+  assert.deepEqual(forgetArgs('A fact.', BOT_ID), ['bot', 'memory', 'forget', '--fact', 'A fact.', '--bot', BOT_ID])
+  assert.equal(forgetFactIssue('A fact.', BOT_ID), null)
+  for (const id of [null, '', undefined]) assert.match(forgetFactIssue('A fact.', id), /bot identity unavailable/)
 })

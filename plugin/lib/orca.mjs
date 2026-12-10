@@ -2,6 +2,7 @@
 // The runner is injectable so tests never touch a real Orca.
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
+import { orcaBotArgs } from './bot-names.mjs'
 import { HOST, displayCommand, isShellScript, orcaCandidates, pathFor, shq } from './platform.mjs'
 
 export { shq }
@@ -112,8 +113,8 @@ export function createOrca(runner = execRunner(), { local = false } = {}) {
     },
     // all: also earlier Home Chats Orca closed when a new one started (hidden
     // by default). The digest reads them; an approval needs an open chat.
-    async botChats(bot, { all = false } = {}) {
-      return (await call(['bot', 'chats', '--bot', bot, ...(all ? ['--all'] : [])])).chats || []
+    async botChats(botId, { all = false } = {}) {
+      return (await call(['bot', 'chats', ...orcaBotArgs(botId), ...(all ? ['--all'] : [])])).chats || []
     },
     // Unnormalized responses for checks that must tell a malformed reply from
     // an empty one (lib/knowledge/validate.mjs).
@@ -123,11 +124,11 @@ export function createOrca(runner = execRunner(), { local = false } = {}) {
     async automationRunsPage(id, cursor = null, limit = 100) {
       return call(['automations', 'runs', '--id', id, '--limit', String(limit), ...(cursor ? ['--cursor', cursor] : [])])
     },
-    async botChatsRaw(bot) {
-      return call(['bot', 'chats', '--bot', bot])
+    async botChatsRaw(botId) {
+      return call(['bot', 'chats', ...orcaBotArgs(botId)])
     },
-    async botTools(bot) {
-      return call(['bot', 'tools', '--bot', bot])
+    async botTools(botId) {
+      return call(['bot', 'tools', ...orcaBotArgs(botId)])
     },
     async listAutomations() {
       const r = await call(['automations', 'list'])
@@ -167,8 +168,8 @@ export function createOrca(runner = execRunner(), { local = false } = {}) {
     async runAutomation(id) {
       return call(['automations', 'run', id])
     },
-    async addBotTool(bot, command, name) {
-      return call(['bot', 'tools', 'add', command, '--name', name, '--bot', bot])
+    async addBotTool(botId, command, name) {
+      return call(['bot', 'tools', 'add', command, '--name', name, ...orcaBotArgs(botId)])
     },
   }
 }

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { existsSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { fakeWorld, fakeSession, fakeOrca } from './helpers.mjs'
+import { BOT_ID, fakeWorld, fakeSession, fakeOrca } from './helpers.mjs'
 import { allTools } from '../lib/tools/index.mjs'
 import { readState, updateState } from '../lib/state.mjs'
 const clock = () => new Date('2026-12-06T10:00:00Z')
@@ -89,7 +89,7 @@ test('only a verified Orca owner chat bypasses the background draft cap',async()
  const w=fakeWorld(),orca=fakeOrca()
  for(let i=0;i<3;i++)Object.fromEntries(allTools({...w,clock}).map(t=>[t.name,t.handler])).skill_draft({...draft,name:`background-${i}`})
  const id='fixture-owner-session'
- writeFileSync(join(w.home,'bot.json'),JSON.stringify({name:w.bot,agent:'codex'}))
+ writeFileSync(join(w.home,'bot.json'),JSON.stringify({id:BOT_ID,name:w.bot,agent:'codex'}))
  const env={...w.env,ORCA_AGENT_SESSION_ID:id}
  const tools=()=>Object.fromEntries(allTools({...w,orca,env,clock}).map(t=>[t.name,t.handler]))
  await assert.rejects(tools().skill_draft({...draft,name:'unverified-request'}),/rolling/)
