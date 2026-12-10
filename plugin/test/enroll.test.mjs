@@ -473,7 +473,8 @@ test('duplicates found during apply block only that automation', async () => {
   orca.state.automations.push({ ...twin, id: 'auto-twin-1' }, { ...twin, id: 'auto-twin-2' })
   const err = await apply(p, { orca, pluginRoot }).then(() => null, e => e)
   assert.match(err.message, /1 enroll step failed: create-automation study: duplicate automations need reconciliation/)
-  assert.deepEqual(err.notRun, [])
+  // Study's schedule is not recorded, since Orca never took it.
+  assert.deepEqual(err.notRun, [{ kind: 'record-schedule', job: 'study', requestedSchedule: 'FREQ=DAILY;BYHOUR=4;BYMINUTE=30' }])
   assert.ok(orca.state.automations.some(a => a.name === 'orca-goals: dream'))
   assert.ok(orca.state.automations.some(a => a.name === 'orca-goals: inbox-delivery'))
   assert.ok(orca.state.tools.own.some(t => t.name === 'orca-goals'))

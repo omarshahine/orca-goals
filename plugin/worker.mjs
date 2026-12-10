@@ -4,7 +4,7 @@
 import { validSettings } from './lib/settings-reply.mjs'
 import { taskDetails } from './lib/task-details.mjs'
 import { LAUNCH_SETTING_KEYS } from './lib/jobs.mjs'
-import { existsSync, readdirSync } from 'node:fs'
+import { existsSync, readdirSync, realpathSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describeApply, knowledgeState, settingsFingerprint } from './lib/auto-apply.mjs'
@@ -104,6 +104,12 @@ async function readSettings(orca, env, strict = false) {
   return settings
 }
 
+// A home's physical path, so a symlinked or junction alias of a home is the
+// same home.
+function physical(path) {
+  try { return realpathSync(path) } catch { return path }
+}
+
 // Each Bots entry with the home it resolves to, once per home: "Helper,
 // helper" with one matching home is one bot. name is the name in bot.json,
 // so the spelling in Bots never changes the plan or installed commands; an
@@ -114,7 +120,7 @@ export function resolveBots(bots, env = process.env) {
   for (const bot of bots) {
     let home = null
     try { home = botHome(bot, env) } catch {}
-    const id = home === null ? `entry:${bot}` : `home:${home}`
+    const id = home === null ? `entry:${bot}` : `home:${physical(home)}`
     if (seen.has(id)) continue
     seen.add(id)
     let name = bot
@@ -348,11 +354,12 @@ export default function activate(orca, deps = {}) {
     let entries
     try { entries = readdirSync(botsRoot(env), { withFileTypes: true }) }
     catch { return }
-    const selected = new Set(homes)
+    // Compared as physical paths: an alias of a selected home is selected.
+    const selected = new Set(homes.map(physical))
     for (const e of entries) {
       if (!isHomeEntry(botsRoot(env), e)) continue
       const home = join(botsRoot(env), e.name)
-      if (selected.has(home) || !existsSync(join(home, 'mind/state'))) continue
+      if (selected.has(physical(home)) || !existsSync(join(home, 'mind/state'))) continue
       try {
         const state = readStateFields(home, env)
         if (!state.autoApplyHold && !legacyUnenrolled(home, state)) continue
@@ -534,7 +541,18 @@ export default function activate(orca, deps = {}) {
     for (const b of o.bots) {
       if (errors[b.bot]) b.mirrorError = errors[b.bot]
       if (runtimeErrors[b.bot]) b.runtimeError = runtimeErrors[b.bot]
-      if (!b.ok) continue
+      if (!b.ok) {
+        // A bot whose home does not resolve still shows its failed apply
+        // and when the automatic retry comes.
+        const failure = autoFailures[b.bot]
+        if (!settingsError && failure) {
+          b.settingsPending = true
+          b.applyError = failure.error ?? failure.held
+          const retry = retryAt(b.bot, settingsKey(settings))
+          if (retry !== null) b.applyRetryAt = retry
+        }
+        continue
+      }
       try {
         const home = botHome(b.bot, env)
         b.knowledge = knowledgeState(home)

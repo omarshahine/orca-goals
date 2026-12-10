@@ -182,7 +182,7 @@ function knowledgeBadge(state: BotView['knowledge']) {
 // applied yet, a settings read that failed, and the last automatic apply.
 function Setup({ o }: { o: Overview }) {
   const working = read(busy)
-  const waiting = o.bots.filter(b => b.ok && b.settingsPending && !b.applyHeld)
+  const waiting = o.bots.filter(b => b.settingsPending && !b.applyHeld)
   const last = o.lastApply && !o.lastApply.manual ? o.lastApply : null
   return (
     <Stack gap="xs">
@@ -728,7 +728,10 @@ function BotSection({ b, open, nowMs }: { b: BotView; open: boolean; nowMs: numb
     return (
       <Collapsible title={b.bot} description="not found" defaultOpen={open}>
         <Callout tone="warning" title={b.bot}>
-          {b.error ?? 'Not available'}
+          <Stack gap="xs">
+            <Text size="sm">{b.error ?? 'Not available'}</Text>
+            {b.settingsPending ? <Text size="sm">{waitingText([b], false, nowMs)}</Text> : null}
+          </Stack>
         </Callout>
       </Collapsible>
     )

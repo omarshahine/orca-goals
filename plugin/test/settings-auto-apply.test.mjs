@@ -3,7 +3,7 @@
 // once. Everything here is synthetic.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import activate, { deactivate } from '../worker.mjs'
 import { applyUnenroll, planUnenroll } from '../lib/enroll.mjs'
@@ -508,4 +508,108 @@ test('a held apply with unchanged settings clears the applied fingerprint and is
   assert.ok(job('dream'))
   view = await w.requests['mind.overview']({ refreshMirrors: false })
   assert.equal(view.bots[0].settingsPending, false)
+})
+
+test('a partial apply followed by reverting the setting is applied again, so Knowledge turns off', async (t) => {
+  t.after(deactivate)
+  const settings = { bots: '', knowledgeBots: '' }
+  const w = world(settings)
+  w.start()
+  settings.bots = w.bot
+  w.change()
+  assert.equal((await w.nextAuto()).ok, true)
+  assert.ok(!existsSync(flagFile(w.home)))
+  // Knowledge is written, then an Orca edit fails.
+  w.cli.state.failOn = (args) => args[0] === 'automations' && args[1] === 'edit'
+  settings.knowledgeBots = w.bot
+  settings.dreamTime = '03:00'
+  w.change()
+  let r = await w.nextAuto()
+  assert.equal(r.ok, false)
+  assert.match(readFileSync(flagFile(w.home), 'utf8'), /"enabled": true/)
+  // The owner reverts both settings; Orca works again.
+  w.cli.state.failOn = null
+  settings.knowledgeBots = ''
+  delete settings.dreamTime
+  w.change()
+  r = await w.nextAuto()
+  assert.equal(r.attempted, 1)
+  assert.equal(r.ok, true)
+  assert.match(readFileSync(flagFile(w.home), 'utf8'), /"enabled": false/)
+})
+
+test('a Dream or Study schedule set in Orca survives the upgrade and unrelated saves', async (t) => {
+  t.after(deactivate)
+  const settings = { bots: '', knowledgeBots: '' }
+  const w = world(settings)
+  w.start()
+  settings.bots = w.bot
+  w.change()
+  assert.equal((await w.nextAuto()).ok, true)
+  const job = (name) => w.cli.state.automations.find(a => a.name === `orca-goals: ${name}`)
+  const custom = 'FREQ=DAILY;BYHOUR=7;BYMINUTE=15'
+  job('dream').rrule = custom
+  job('study').rrule = custom
+  // State as an older version left it: no fingerprint, no schedule record.
+  updateState(w.home, (st) => {
+    const old = { ...st, jobSettings: { ...st.jobSettings } }
+    delete old.appliedSettings
+    for (const name of ['dream', 'study']) { const rec = { ...old.jobSettings[name] }; delete rec.requestedSchedule; old.jobSettings[name] = rec }
+    return old
+  }, w.env)
+  deactivate()
+  w.start()
+  w.change()
+  let r = await w.nextAuto()
+  assert.equal(r.attempted, 1)
+  assert.equal(job('dream').rrule, custom)
+  assert.equal(job('study').rrule, custom)
+  // An unrelated save keeps them too.
+  settings.knowledgeBots = w.bot
+  w.change()
+  r = await w.nextAuto()
+  assert.equal(r.attempted, 1)
+  assert.equal(job('dream').rrule, custom)
+  // Changing the Dream time setting applies it to Dream only.
+  settings.dreamTime = '03:00'
+  w.change()
+  await w.nextAuto()
+  assert.notEqual(job('dream').rrule, custom)
+  assert.match(job('dream').rrule, /BYHOUR=3;BYMINUTE=0/)
+  assert.equal(job('study').rrule, custom)
+})
+
+test('a symlinked alias of a held home does not release its hold', async (t) => {
+  t.after(deactivate)
+  const settings = { bots: '', knowledgeBots: '' }
+  const w = world(settings)
+  w.start()
+  settings.bots = w.bot
+  w.change()
+  await w.nextAuto()
+  await w.handlers.unenroll()
+  assert.ok(!enrolled(w.home))
+  symlinkSync(w.home, join(w.env.ORCA_GOALS_BOTS_ROOT, 'alias-of-testbot'))
+  w.change()
+  const r = await w.nextAuto()
+  assert.equal(r.attempted, 0)
+  assert.ok(!enrolled(w.home))
+  assert.ok(readState(w.home, w.env).autoApplyHold)
+})
+
+test('a bot whose home does not resolve shows its failed apply and retry time', async (t) => {
+  t.after(deactivate)
+  const settings = { bots: '', knowledgeBots: '' }
+  const w = world(settings)
+  w.start()
+  settings.bots = `${w.bot}, Ghostbot`
+  w.change()
+  const r = await w.nextAuto()
+  assert.equal(r.ok, false)
+  const view = await w.requests['mind.overview']({ refreshMirrors: false })
+  const ghost = view.bots.find(b => b.bot === 'Ghostbot')
+  assert.equal(ghost.ok, false)
+  assert.equal(ghost.settingsPending, true)
+  assert.match(ghost.applyError, /Ghostbot/)
+  assert.equal(typeof ghost.applyRetryAt, 'number')
 })

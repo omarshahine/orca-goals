@@ -256,7 +256,7 @@ A tag install moves to the newest release; a `--ref main` install moves to the n
 What existing installs keep:
 
 - Owner files, goals, portraits, reflections, proposals, approvals and grants.
-- Custom schedules, pause state and the MCP registration.
+- Custom schedules, pause state and the MCP registration. A Dream or Study schedule you set in Orca stays until you change **Dream time** or **Study time**; saving other settings leaves it alone.
 - Weekly Skill review, until you opt in to daily.
 - One delivery post per day, until you change it.
 - Model choices you set yourself. An old plain `sonnet` default moves to the per-job defaults, including on upkeep jobs older versions created without a launch record.
@@ -337,7 +337,7 @@ What changes on the first update after upgrading to 1.2.18:
 
 What changes on the first update after upgrading to 1.2.19:
 
-- Saving a setting applies it. You no longer need to run **Goals for Orca: Enroll or reconcile bots** after changing **Bots**, **Knowledge bots**, a schedule or a model. Each enrolled bot is reconciled once after the update, so settings saved but never applied take effect.
+- Saving a setting applies it. You no longer need to run **Goals for Orca: Enroll or reconcile bots** after changing **Bots**, **Knowledge bots**, a schedule or a model. Each enrolled bot is reconciled once after the update, so settings saved but never applied take effect. One exception: a Dream or Study schedule you set in Orca stays, and the Dream time or Study time setting applies the next time you change it.
 
 ### Moving from a development folder
 

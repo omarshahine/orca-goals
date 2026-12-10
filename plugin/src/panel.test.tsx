@@ -1028,6 +1028,16 @@ test('a bot waiting out a failed or held apply shows the retry time, not applyin
   assert.deepEqual(panel.errors, [])
 })
 
+test('a bot whose home does not resolve still shows its failed apply and retry', async () => {
+  const now = new Date('2026-12-09T16:00:00').getTime()
+  panelModule.setClockForTest(() => now)
+  const view = structuredClone(pendingBot)
+  view.bots.push({ bot: 'Ghostbot', ok: false, error: 'No bot home matches Ghostbot.', settingsPending: true, applyError: 'No bot home matches Ghostbot.', applyRetryAt: now + 5 * 60_000 } as any)
+  panel = await mount(panelModule, { host: mockHost({ requests: { 'mind.overview': () => view } }) })
+  assert.ok(panel.find({ type: 'Callout', label: 'Settings saved, not applied yet', text: /Ghostbot: Last try failed: No bot home matches Ghostbot\. Automatic retry in about 5 min/ }))
+  assert.deepEqual(panel.errors, [])
+})
+
 test('expanding a report-only job keeps its report as the run evidence', async () => {
   const now = new Date('2026-12-09T16:00:00').getTime()
   panelModule.setClockForTest(() => now)
