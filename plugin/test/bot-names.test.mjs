@@ -178,7 +178,7 @@ for (const [name, folder] of NAMES) {
     // The MCP registration is the same argv Orca lists, so a second reconcile
     // changes no automation and no tool.
     const node = cli.state.automations[0].precheck.command ?? cli.state.automations[0].precheck
-    assert.equal(cli.state.tools.own[0].detail, [orcaSplit(node)[0], join(w.home, 'mind/bin/mcp.mjs'), '--bot', name].join(' '))
+    assert.equal(cli.state.tools.own[0].detail, [orcaSplit(node)[0], join(w.home, 'mind/bin/mcp.mjs'), '--bot', name, `--bot-id=${BOT_ID}`].join(' '))
     const again = await plan({ bot: name, orca: cli, pluginRoot, env: w.env, settings: { knowledgeBots: name } })
     assert.deepEqual(again.steps.filter(s => s.args).map(s => s.kind), [])
 
@@ -237,8 +237,8 @@ test('the delivery command the bot runs quotes the name for its shell', posixOnl
   const name = "Helper on Example's Desk"
   const w = fakeWorld({ bot: name, folder: 'helper-on-example-s-desk' })
   const { command } = deliveryCommand(w.home, name, { token: 'token-1' }, w.env)
-  const argv = spawnSync('/bin/sh', ['-c', `set -- ${command}; printf '%s\\n' "$@"`], { encoding: 'utf8' }).stdout.split('\n').slice(2, 6)
-  assert.deepEqual(argv, ['--bot', name, '--token', 'token-1'])
+  const argv = spawnSync('/bin/sh', ['-c', `set -- ${command}; printf '%s\\n' "$@"`], { encoding: 'utf8' }).stdout.split('\n').slice(2, 7)
+  assert.deepEqual(argv, ['--bot', name, `--bot-id=${BOT_ID}`, '--token', 'token-1'])
 })
 
 test('a name that starts with a hyphen cannot be read as an option by the scripts', () => {
@@ -260,7 +260,7 @@ test('PowerShell arguments keep every single-quote character as data', () => {
     HOST.platform = saved
   }
   assert.equal(delivery.shell, 'powershell')
-  assert.ok(delivery.command.includes("--bot 'Owner\u2019\u2019s Bot' --token token-1"), delivery.command)
+  assert.ok(delivery.command.includes(`--bot 'Owner\u2019\u2019s Bot' --bot-id=${BOT_ID} --token token-1`), delivery.command)
   // Where PowerShell is installed, a native program receives each name as
   // one argument: deliver.mjs here prints its argv.
   const names = [name, '@helper', 'a,b', '1e3', '-1', '$x', '`n', '--%', 'x;y', '(x)']
@@ -276,7 +276,7 @@ test('PowerShell arguments keep every single-quote character as data', () => {
     }
     const run = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-Command', line], { encoding: 'utf8' })
     if (run.error?.code === 'ENOENT') return
-    assert.deepEqual(JSON.parse(run.stdout), [...botArgs(bot), '--token', 'token-1'], `${bot}: ${line} ${run.stderr}`)
+    assert.deepEqual(JSON.parse(run.stdout), [...botArgs(bot), `--bot-id=${BOT_ID}`, '--token', 'token-1'], `${bot}: ${line} ${run.stderr}`)
   }
 })
 
@@ -340,9 +340,9 @@ test('Orca is always given the bot ID, so a name like --helper is never read as 
   }
   // The plugin's own scripts still take the name, as --bot=--helper.
   const precheck = cli.state.automations.find(a => a.name === 'orca-goals: dream').precheck
-  assert.match(precheck.command ?? precheck, /--bot=--helper --job dream/)
-  assert.match(cli.state.tools.own[0].detail, /mcp\.mjs --bot=--helper$/)
-  assert.equal(parseArgs({ args: orcaSplit(precheck.command ?? precheck).slice(2), options: { bot: { type: 'string' }, job: { type: 'string' } } }).values.bot, name)
+  assert.match(precheck.command ?? precheck, /--bot=--helper --bot-id=\S+ --job dream/)
+  assert.match(cli.state.tools.own[0].detail, /mcp\.mjs --bot=--helper --bot-id=\S+$/)
+  assert.equal(parseArgs({ args: orcaSplit(precheck.command ?? precheck).slice(2), options: { bot: { type: 'string' }, 'bot-id': { type: 'string' }, job: { type: 'string' } } }).values.bot, name)
   assert.match(await handlers.pause(), /^--helper: paused 7 automations/m)
   const run = spawnSync('/bin/sh', ['-c', precheck.command ?? precheck], { env: { ...process.env, ...w.env, ORCA_GOALS_ORCA_BIN: '/nonexistent/orca' }, encoding: 'utf8' })
   assert.equal(JSON.parse(run.stdout).reason, 'paused', run.stderr)
@@ -413,4 +413,76 @@ test('a forget command selects the bot by ID and is unavailable without one', as
   assert.deepEqual(forgetArgs('A fact.', BOT_ID), ['bot', 'memory', 'forget', '--fact', 'A fact.', '--bot', BOT_ID])
   assert.equal(forgetFactIssue('A fact.', BOT_ID), null)
   for (const id of [null, '', undefined]) assert.match(forgetFactIssue('A fact.', id), /bot identity unavailable/)
+})
+
+test('installed commands carry the bot ID and refuse to run once their name belongs to another bot', posixOnly, async () => {
+  const w = fakeWorld({ bot: 'Helper', folder: 'helper' })
+  const cli = fakeOrca()
+  const { host, handlers } = fakeHost({ bots: 'Helper' })
+  activate(host, { cli, env: w.env })
+  deactivate()
+  assert.match(await handlers.reconcile(), /^Helper: \d+ steps/m)
+  const precheck = cli.state.automations.find(a => a.name === 'orca-goals: dream').precheck
+  const line = precheck.command ?? precheck
+  const mcp = orcaSplit(cli.state.tools.own[0].detail)
+  assert.ok(line.includes(`--bot-id=${BOT_ID}`) && mcp.includes(`--bot-id=${BOT_ID}`))
+  // Rename the bot, then give its old name to another enrolled bot.
+  writeFileSync(join(w.home, 'bot.json'), JSON.stringify({ id: BOT_ID, name: 'Old Helper', agent: 'claude' }))
+  const other = botDir(dirname(w.home), 'helper-2', { id: 'other-id', name: 'Helper', agent: 'claude' })
+  mkdirSync(join(other, 'mind'), { recursive: true })
+  writeFileSync(join(other, 'mind', 'VERSION'), '1\n')
+  assert.equal(botHome('Helper', w.env), other)
+  const env = { ...process.env, ...w.env, ORCA_GOALS_ORCA_BIN: '/nonexistent/orca' }
+  const run = spawnSync('/bin/sh', ['-c', line], { env, encoding: 'utf8' })
+  assert.equal(run.status, 1)
+  assert.match(run.stderr, /not the one this command was written for/)
+  const server = spawnSync(mcp[0], mcp.slice(1), { env, encoding: 'utf8', input: '' })
+  assert.equal(server.status, 2)
+  assert.match(server.stderr, /not the one this command was written for/)
+  assert.deepEqual(readdirSync(other).sort(), ['bot.json', 'mind'])
+})
+
+test('reconcile rewrites a registration and prechecks written without the bot ID', async () => {
+  const w = fakeWorld({ bot: 'Helper', folder: 'helper' })
+  const cli = fakeOrca()
+  await apply(await plan({ bot: 'Helper', orca: cli, pluginRoot, env: w.env }), { orca: cli, pluginRoot, env: w.env })
+  const strip = s => s.replace(` --bot-id=${BOT_ID}`, '')
+  cli.state.tools.own[0].detail = strip(cli.state.tools.own[0].detail)
+  for (const a of cli.state.automations) {
+    if (typeof a.precheck === 'string') a.precheck = strip(a.precheck)
+    else a.precheck.command = strip(a.precheck.command)
+  }
+  const again = await plan({ bot: 'Helper', orca: cli, pluginRoot, env: w.env })
+  const kinds = again.steps.filter(s => s.args).map(s => s.kind)
+  assert.ok(kinds.includes('remove-mcp') && kinds.includes('add-mcp'), kinds.join(' '))
+  assert.equal(again.steps.filter(s => s.args?.includes('--precheck')).length, cli.state.automations.length)
+  for (const s of again.steps.filter(s => s.args?.includes('--precheck'))) assert.match(s.args[s.args.indexOf('--precheck') + 1], /--bot-id=/)
+})
+
+test('activation never refreshes an enrolled home whose bot.json has no ID', async () => {
+  const w = fakeWorld({ bot: 'Helper', folder: 'helper' })
+  writeFileSync(join(w.home, 'bot.json'), JSON.stringify({ name: 'Helper', agent: 'claude' }))
+  mkdirSync(join(w.home, 'mind'), { recursive: true })
+  writeFileSync(join(w.home, 'mind', 'VERSION'), 'old-runtime\n')
+  const before = readdirSync(join(w.home, 'mind')).sort()
+  const cli = fakeOrca()
+  const { host, handlers } = fakeHost({ bots: 'Helper' })
+  activate(host, { cli, env: w.env })
+  await handlers.reconcile().catch(() => {})
+  deactivate()
+  assert.equal(readFileSync(join(w.home, 'mind', 'VERSION'), 'utf8'), 'old-runtime\n')
+  assert.deepEqual(readdirSync(join(w.home, 'mind')).sort(), before)
+  assert.ok(!cli.calls.some(a => a.some(x => x.startsWith('--bot'))))
+})
+
+test('a Bots setting that is null or not text is a failed settings read', async () => {
+  for (const bots of [null, 7, ['Helper']]) {
+    const w = fakeWorld({ bot: 'Helper', folder: 'helper' })
+    const cli = fakeOrca()
+    const { host, handlers } = fakeHost({ bots })
+    activate(host, { cli, env: w.env })
+    deactivate()
+    assert.match(await handlers.reconcile(), /^Settings unavailable \(bad bot list: .*\); nothing changed\.$/, String(bots))
+    assert.equal(cli.calls.length, 0)
+  }
 })

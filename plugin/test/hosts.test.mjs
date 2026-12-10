@@ -384,3 +384,15 @@ test('a successful item answer without an items list reads as unavailable, not a
     assert.deepEqual(bot.needsYou, [])
   }
 })
+
+test('a remote bot row without an ID gets an unreadable inbox, never a name-based query', async () => {
+  const { call, calls } = remoteCall({ 'bot list': { bots: [{ id: 'r1', name: 'Remotebot' }, { name: 'remotebot' }] } })
+  const r = await readRemoteHost(call, { environment: 'example-server', name: 'Example Server' })
+  const noId = r.bots.find(b => b.bot === 'remotebot')
+  assert.match(noId.itemsError, /no ID/)
+  assert.deepEqual(noId.needsYou, [])
+  assert.deepEqual(r.bots.find(b => b.bot === 'Remotebot').needsYou, [{ number: 3, title: 'Example question' }])
+  const items = calls.filter(a => a[0] === 'bot' && a[1] === 'item')
+  assert.equal(items.length, 1)
+  assert.equal(items[0][items[0].indexOf('--bot') + 1], 'r1')
+})

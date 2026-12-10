@@ -34,8 +34,8 @@ test('a dry plan changes nothing and lists the outside commands', async () => {
   assert.match(cmds[2], /^orca automations create --name 'orca-goals: skill-review' --bot 00000000-0000-4000-8000-000000000001 --trigger 'FREQ=DAILY;BYHOUR=5;BYMINUTE=0' .*--precheck '.*--job skill-review' --runs-in new --results-to none --model claude-opus-5-5 --effort high$/)
   assert.match(cmds[3], /--name 'orca-goals: inbox-delivery'.*--trigger 'FREQ=DAILY;BYHOUR=8,16;BYMINUTE=5'/)
   // POSIX quoting of a Windows home path (a test on a Windows host) nests quotes.
-  if (process.platform !== 'win32') assert.match(cmds[7], /^orca bot tools add '\/usr\/local\/bin\/node .*mind\/bin\/mcp\.mjs --bot Testbot' --name orca-goals --bot 00000000-0000-4000-8000-000000000001$/)
-  else assert.match(cmds[7], /^orca bot tools add .*mcp\.mjs.* --bot Testbot' --name orca-goals --bot 00000000-0000-4000-8000-000000000001$/)
+  if (process.platform !== 'win32') assert.match(cmds[7], /^orca bot tools add '\/usr\/local\/bin\/node .*mind\/bin\/mcp\.mjs --bot Testbot --bot-id=00000000-0000-4000-8000-000000000001' --name orca-goals --bot 00000000-0000-4000-8000-000000000001$/)
+  else assert.match(cmds[7], /^orca bot tools add .*mcp\.mjs.* --bot Testbot --bot-id=00000000-0000-4000-8000-000000000001' --name orca-goals --bot 00000000-0000-4000-8000-000000000001$/)
 })
 
 test('enroll builds the layout, runtime, templates and proposals without touching R2 files (F1)', async () => {
@@ -56,8 +56,8 @@ test('enroll builds the layout, runtime, templates and proposals without touchin
   assert.equal(readdirSync(join(home, 'cron.d')).length, 7)
   assert.match(readFileSync(join(home, 'mind/jobs/skill-review.md'), 'utf8'), /You are Testbot/)
   const [a, b] = orca.state.automations
-  assert.equal(a.precheck, `/usr/local/bin/node ${join(home, 'mind/bin/precheck.mjs')} --bot Testbot --job dream`)
-  assert.equal(b.precheck, `/usr/local/bin/node ${join(home, 'mind/bin/precheck.mjs')} --bot Testbot --job study`)
+  assert.equal(a.precheck, `/usr/local/bin/node ${join(home, 'mind/bin/precheck.mjs')} --bot Testbot --bot-id=00000000-0000-4000-8000-000000000001 --job dream`)
+  assert.equal(b.precheck, `/usr/local/bin/node ${join(home, 'mind/bin/precheck.mjs')} --bot Testbot --bot-id=00000000-0000-4000-8000-000000000001 --job study`)
   assert.deepEqual([b.name, b.model, b.effort, b.bot.runsIn, b.bot.resultsTo], ['orca-goals: study', 'claude-opus-5-5', 'high', 'new', 'none'])
 })
 

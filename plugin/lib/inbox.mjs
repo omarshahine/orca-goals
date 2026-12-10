@@ -8,12 +8,12 @@ import { join } from 'node:path'
 import { itemAsk, itemEvents, ownerItemAnswer } from './approval.mjs'
 import { readJson, readText, writeInHome } from './files.mjs'
 import { GuardError, resolveWritable } from './guard.mjs'
-import { localDate } from './paths.mjs'
+import { botIdIn, localDate } from './paths.mjs'
 import { readState, updateState } from './state.mjs'
 import { parseDoc } from './frontmatter.mjs'
 import { pruneClosedGoalHealth } from './health.mjs'
 import { botShell, psq, shq } from './platform.mjs'
-import { botArgs, orcaBotArgs } from './bot-names.mjs'
+import { botArgs, botIdArgs, orcaBotArgs } from './bot-names.mjs'
 import { materialize, proposalStatus, proposalStatusFile } from './tools/proposals.mjs'
 
 const LEASE_MS = 5 * 60000
@@ -174,7 +174,7 @@ export function deliveryDue(home, env = process.env, now = new Date()) {
 
 export function deliveryCommand(home, bot, reservation, env = process.env) {
   const shell = botShell()
-  const argv = [readState(home, env).nodePath || process.execPath, join(home, 'mind/bin/deliver.mjs'), ...botArgs(bot), '--token', reservation.token]
+  const argv = [readState(home, env).nodePath || process.execPath, join(home, 'mind/bin/deliver.mjs'), ...botArgs(bot), ...botIdArgs(botIdIn(home)), '--token', reservation.token]
   return { shell, command: (shell === 'powershell' ? '& ' : '') + argv.map(shell === 'powershell' ? psq : shq).join(' ') }
 }
 

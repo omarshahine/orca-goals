@@ -38,6 +38,15 @@ export function botIdIn(home) {
   }
 }
 
+// The home an installed command acts on: the name's home, which must still
+// carry the bot ID the command was written for. A renamed bot whose old name
+// now belongs to another bot gets an error, never the other bot's home.
+export function boundBotHome(name, id, env = process.env) {
+  const home = botHome(name, env)
+  if (id !== undefined && botIdIn(home) !== id) throw new Error(`${name} now names a home whose bot.json ID is not the one this command was written for; reconcile bots to refresh it`)
+  return home
+}
+
 function nameIn(home) {
   try {
     const name = JSON.parse(readFileSync(join(home, 'bot.json'), 'utf8'))?.name

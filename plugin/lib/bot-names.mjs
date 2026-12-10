@@ -80,6 +80,12 @@ export function botArgs(name) {
 // never the configured name. Orca matches a name by its own rules (first
 // case-insensitive match), which may pick another bot than the home this
 // plugin resolved.
+// The bot ID an installed command (precheck, MCP server, delivery) was
+// written for, so it refuses to run once its name resolves to another home.
+export function botIdArgs(id) {
+  return typeof id === 'string' && id ? [`--bot-id=${id}`] : []
+}
+
 export function orcaBotArgs(id) {
   if (typeof id !== 'string' || !id) throw new Error('bot identity unavailable: bot.json has no id')
   return botArgs(id)

@@ -69,6 +69,7 @@ async function readSettings(orca, env, strict = false) {
   // strict read stops, a read-only one falls back to the enrolled bots.
   if (!failed) {
     try {
+      if (typeof settings.bots !== 'string') throw new Error(`bad bot list: ${settings.bots === null ? 'null' : Array.isArray(settings.bots) ? 'a list' : `a ${typeof settings.bots}`}, not text`)
       parseBotList(settings.bots)
     } catch (err) {
       failed = true

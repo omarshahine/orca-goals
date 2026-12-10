@@ -2,8 +2,8 @@
 // and the goal tools build the same spec, so a check-in job the bot creates in
 // chat is exactly the one reconcile would create.
 import { HOST, commandString, pathFor, resolveNode } from './platform.mjs'
-import { jobName } from './paths.mjs'
-import { botArgs, orcaBotArgs } from './bot-names.mjs'
+import { botIdIn, jobName } from './paths.mjs'
+import { botArgs, botIdArgs, orcaBotArgs } from './bot-names.mjs'
 
 // Claude reading jobs use the cheaper model; judgment jobs use Opus.
 export const JOB_SETTINGS = {
@@ -107,9 +107,9 @@ export function checkSchedule(s) {
 // as "C:\Program Files\nodejs\node.exe" and fail. A command that starts with a
 // quote is therefore prefixed with `call`, which runs the program and returns
 // its exit code, so the line never starts with a quote and works both ways.
-export function precheckCommand({ nodePath, home, bot, job, goal = null, platform = HOST.platform }) {
+export function precheckCommand({ nodePath, home, bot, job, goal = null, platform = HOST.platform, botId = botIdIn(home) }) {
   const script = pathFor(platform).join(home, 'mind', 'bin', 'precheck.mjs')
-  const line = commandString([nodePath, script, ...botArgs(bot), '--job', job, ...(goal ? ['--goal', goal] : [])], platform)
+  const line = commandString([nodePath, script, ...botArgs(bot), ...botIdArgs(botId), '--job', job, ...(goal ? ['--goal', goal] : [])], platform)
   return platform === 'win32' && line.startsWith('"') ? `call ${line}` : line
 }
 

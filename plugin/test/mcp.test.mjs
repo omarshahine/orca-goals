@@ -106,7 +106,7 @@ test('AE5: one message per day; the second one holds (R22)', () => {
   const first = onMac(() => t.run_report({ job: 'dream', status: 'ok', summary: 's', message }))
   assert.equal(first.message, 'send')
   assert.ok(first.command.includes('deliver.mjs'))
-  assert.match(first.command, /--bot Testbot --token /)
+  assert.match(first.command, /--bot Testbot --bot-id=00000000-0000-4000-8000-000000000001 --token /)
   const second = t.run_report({ job: 'dream', status: 'ok', summary: 's', message })
   assert.equal(second.message, 'hold')
   assert.equal(second.command, undefined)

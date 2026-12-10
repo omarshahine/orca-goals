@@ -7,9 +7,9 @@ import { atomicWriteAbs, botAgentOf, ensureDirIn, readJson, readText, removeInHo
 import { mirrorChanges, writeMirrors } from './mirror.mjs'
 import { CHECKIN_JOB, DEFAULTS, LAUNCH_SETTING_KEYS, launchRecord, SYSTEM_JOBS, WEEKDAYS, checkinName, checkinSpec, createArgs, findJob, jobSpec, launchFor, launchOf, launchSettingsKey, parseAgentModels, recordLaunch, reconcileJob, rrule, stableNode } from './jobs.mjs'
 import { commandLine } from './orca.mjs'
-import { botArgs, orcaBotArgs } from './bot-names.mjs'
+import { botArgs, botIdArgs, orcaBotArgs } from './bot-names.mjs'
 import { HOST, commandString, pathFor } from './platform.mjs'
-import { JOB_PREFIX, MCP_NAME, botHome, jobName, localDate, userCorePath } from './paths.mjs'
+import { JOB_PREFIX, MCP_NAME, botHome, botIdIn, jobName, localDate, userCorePath } from './paths.mjs'
 import { emptyState, readState, updateState, writeState } from './state.mjs'
 import { runCorrelationPath, pruneRunCorrelations, runInputs } from './health.mjs'
 import { runPrecheck } from './precheck.mjs'
@@ -64,6 +64,9 @@ export function reconcileRuntime({ bot, pluginRoot, env = process.env }) {
   const home = botHome(bot, env)
   const marker = join(home, 'mind/VERSION')
   if (!existsSync(marker)) return false
+  // An enrolled home without an ID is never refreshed: no write before the
+  // identity check.
+  if (!botIdOf(home)) throw new Error(`bot identity unavailable: ${bot}'s bot.json has no id`)
   const stamp = runtimeStamp(pluginRoot)
   if (readText(marker, '').trim() === stamp) return false
   installRuntime(home, bot, pluginRoot, env, stamp)
@@ -99,8 +102,8 @@ const CHECKIN_PREFIX = `${JOB_PREFIX} ${CHECKIN_JOB} `
 // splits that line itself (POSIX rules on a Mac, its literal Windows rules on
 // Windows, where a backslash is a plain character), so it is quoted per
 // platform.
-export function mcpArgv(nodePath, home, bot, platform = HOST.platform) {
-  return [nodePath, pathFor(platform).join(home, 'mind', 'bin', 'mcp.mjs'), ...botArgs(bot)]
+export function mcpArgv(nodePath, home, bot, platform = HOST.platform, botId = botIdIn(home)) {
+  return [nodePath, pathFor(platform).join(home, 'mind', 'bin', 'mcp.mjs'), ...botArgs(bot), ...botIdArgs(botId)]
 }
 
 export function mcpCommand(nodePath, home, bot, platform = HOST.platform) {
