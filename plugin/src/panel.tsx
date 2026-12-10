@@ -175,7 +175,6 @@ export function setup(ctx: PanelContext): void {
   const timer = setInterval(() => {
     if (visibility === null || read(visibility) === true) set(clockNow, nowClock())
   }, CLOCK_TICK_MS)
-  if (typeof timer === 'object' && timer && 'unref' in timer && typeof timer.unref === 'function') timer.unref()
   ctx.subscriptions.push({ dispose: () => clearInterval(timer) })
   ctx.subscriptions.push(plugin.on('mind.changed', () => void load(false)))
   void load(true)
@@ -536,10 +535,14 @@ function Jobs({ b, nowMs }: { b: BotView; nowMs: number }) {
           <Text size="xs" weight="semibold" muted>Background mind jobs</Text>
           {pluginJobs.map(j => {
             const run = j.lastRun ?? (j.key && Object.prototype.hasOwnProperty.call(runs, j.key) ? runs[j.key] : undefined)
-            const summary = formatJobRunSummary(j, run, nowMs)
             const key = `${b.bot}:${j.id}`
             const isOpen = own(openMap, key) === true
             const detail = own(detailsMap, key)
+            const snapshot = isOpen ? detail : undefined
+            const effectiveJob = snapshot
+              ? { ...j, ...snapshot.job, health: snapshot.health, historyError: snapshot.historyError ?? undefined }
+              : j
+            const summary = formatJobRunSummary(effectiveJob, snapshot ? null : run, nowMs)
             const loading = own(loadingMap, key) === true
             const error = own(errorMap, key)
             const showInlineReason = summary.reasonPreview && (summary.statusTone === 'warning' || summary.statusTone === 'danger')
@@ -548,8 +551,8 @@ function Jobs({ b, nowMs }: { b: BotView; nowMs: number }) {
                 <Stack gap="xs">
                   <Row justify="between" align="center" gap="xs">
                     <Row gap="xs" align="center" wrap>
-                      <Text size="sm" weight="medium">{formatJobName(j)}</Text>
-                      {!j.enabled ? <Badge tone="neutral">Off</Badge> : null}
+                      <Text size="sm" weight="medium">{formatJobName(effectiveJob)}</Text>
+                      {!effectiveJob.enabled ? <Badge tone="neutral">Off</Badge> : null}
                     </Row>
                     <Button
                       size="xs"

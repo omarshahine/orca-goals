@@ -728,10 +728,15 @@ test('loaded task detail is treated as an authoritative snapshot without mixing 
     }
   })
   panel = await mount(panelModule, { host })
+  assert.ok(panel.find({ type: 'Badge', text: 'Source error' }))
+  assert.ok(panel.find({ text: 'Old failure remediation.' }))
   const dreamBtn = panel.findAll({ type: 'Button', text: 'Details' }).find(b => typeof b.props.tooltip === 'string' && b.props.tooltip.includes('Status code: source_failure'))
   assert.ok(dreamBtn)
   await panel.press(dreamBtn)
-  // Expanded KeyValue/Health note reflects the authoritative detail response, not the stale overview failure or old nextRun.
+  // Both the expanded row badge/preview and detail view reflect the authoritative detail response, clearing the stale failure.
+  assert.ok(panel.find({ type: 'Badge', text: 'OK' }))
+  assert.ok(!panel.find({ type: 'Badge', text: 'Source error' }))
+  assert.ok(!panel.find({ text: /Old failure remediation\./ }))
   const detailKv = panel.find({ type: 'KeyValue', label: 'Dream details' })
   assert.ok(detailKv)
   assert.match(detailKv.text, /Unavailable/)

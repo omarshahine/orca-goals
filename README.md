@@ -349,7 +349,7 @@ Settings are ordered by importance with clear group prefixes (`Bots`, `Knowledge
 | General: Node.js path (`nodePath`) | Automatic | Absolute path to Node if detection fails |
 | Advanced (per-job): model and effort (`*Model`, `*Effort`) | `default` | One pair each for Dream, Study, Skill review, Ideas, Goal check-in, Memory upkeep, Relationships and Inbox delivery |
 
-Per-job `default` means the General Claude override if you set one, otherwise the job default in the table above (`claude-sonnet-5-5` or `claude-opus-5-5`). A per-job value you set wins. Clear both model values to use the bot's own model.
+Per-job `default` uses the General Claude override (ignoring legacy plain `sonnet` and `sonnet`/`medium` effort), otherwise the job default in the table above (`claude-sonnet-5-5` or `claude-opus-5-5`). An empty per-job value inherits the General model or effort as-is; clearing both model values uses the bot's own model and effort. An explicit per-job value wins.
 
 ## Troubleshooting
 
