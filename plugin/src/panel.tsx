@@ -698,7 +698,7 @@ function BotSection({ b, open, nowMs }: { b: BotView; open: boolean; nowMs: numb
         {!b.enrolled ? (
           <Callout tone="neutral" title="Not enrolled">
             {b.applyHeld
-              ? 'You unenrolled this bot, so it stays off until you change the Bots setting. Press Apply settings to enroll it again.'
+              ? 'You unenrolled this bot, so it stays off. Press Apply settings to enroll it again, or remove it from Bots, save, and add it back.'
               : `It enrolls automatically because it is in your Bots setting. Press Apply settings to do it now.${b.applyError ? ` Last try failed: ${b.applyError}` : ''}`}
           </Callout>
         ) : null}

@@ -387,6 +387,8 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
     s.applied = true
     done.push(s.kind)
   }
+  // An enrollment ends an unenrollment hold (see applyUnenroll).
+  if (readState(home, env).autoApplyHold) updateState(home, st => { const next = { ...st }; delete next.autoApplyHold; return next }, env)
   return done
 }
 
@@ -522,7 +524,11 @@ export async function applyUnenroll(p, { orca, env = process.env }) {
       }
       return upkeep
     }
-    return { ...state, memoryUpkeep: clearSeen(state.memoryUpkeep), memoryUpkeepError: null, relationshipUpkeep: clearSeen(state.relationshipUpkeep), relationshipUpkeepError: null, ideasUpkeep: clearSeen(state.ideasUpkeep), ideasUpkeepError: null }
+    // The hold keeps the worker's automatic apply from enrolling the bot
+    // again, however it was unenrolled (palette or headless script). It ends
+    // when the worker sees the bot leave the Bots selection, or on the next
+    // enrollment (Apply settings, or enroll.mjs --apply).
+    return { ...state, autoApplyHold: { at: new Date().toISOString() }, memoryUpkeep: clearSeen(state.memoryUpkeep), memoryUpkeepError: null, relationshipUpkeep: clearSeen(state.relationshipUpkeep), relationshipUpkeepError: null, ideasUpkeep: clearSeen(state.ideasUpkeep), ideasUpkeepError: null }
   }, env)
   return done
 }
