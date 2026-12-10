@@ -88,252 +88,48 @@
     "settings": [
       {
         "key": "bots",
-        "title": "Bots",
-        "description": "Comma-separated bot names on this host, as Orca shows them, or @enrolled to manage bots already enrolled. Spaces are fine; put a name that contains a comma in double quotes. Empty selects none.",
+        "title": "Bots: Managed bots",
+        "description": "Comma-separated bot names on this host, or @enrolled for already-enrolled bots. Empty selects none.",
         "type": "string",
         "default": "@enrolled",
         "maxLength": 400
       },
       {
-        "key": "model",
-        "title": "Background model",
-        "description": "Intentional global model override for Claude jobs whose per-job model is default or empty. The old plain sonnet value is ignored in default mode. Clear both model values to use the bot model. Other agents use Other agent models.",
-        "type": "string",
-        "default": "",
-        "maxLength": 80
-      },
-      {
-        "key": "effort",
-        "title": "Background effort",
-        "type": "string",
-        "default": "",
-        "enum": [
-          "",
-          "low",
-          "medium",
-          "high"
-        ],
-        "description": "Global effort override for Claude jobs whose per-job effort is default or empty. Legacy sonnet/medium is not an override in default mode. Empty uses the job default, or the bot effort when inheriting its model."
-      },
-      {
-        "key": "dreamModel",
-        "title": "Dream model",
-        "description": "Claude Dream model. `default` = claude-opus-5-5, high effort. Intentional Background overrides apply before this job default. Judgment jobs use Opus. Empty uses Background model; clear both to use the bot model.",
-        "type": "string",
-        "default": "default",
-        "maxLength": 80
-      },
-      {
-        "key": "dreamEffort",
-        "title": "Dream effort",
-        "description": "Claude Dream effort. `default` = high effort for claude-opus-5-5. Intentional Background overrides apply before this job default. Empty uses Background effort.",
-        "type": "string",
-        "default": "default",
-        "enum": [
-          "default",
-          "",
-          "low",
-          "medium",
-          "high"
-        ]
-      },
-      {
-        "key": "studyModel",
-        "title": "Study model",
-        "description": "Claude Study model. `default` = claude-opus-5-5, high effort. Intentional Background overrides apply before this job default. Judgment jobs use Opus. Empty uses Background model; clear both to use the bot model.",
-        "type": "string",
-        "default": "default",
-        "maxLength": 80
-      },
-      {
-        "key": "studyEffort",
-        "title": "Study effort",
-        "description": "Claude Study effort. `default` = high effort for claude-opus-5-5. Intentional Background overrides apply before this job default. Empty uses Background effort.",
-        "type": "string",
-        "default": "default",
-        "enum": [
-          "default",
-          "",
-          "low",
-          "medium",
-          "high"
-        ]
-      },
-      {
-        "key": "skillReviewModel",
-        "title": "Skill review model",
-        "description": "Claude Skill review model. `default` = claude-opus-5-5, high effort. Intentional Background overrides apply before this job default. Judgment jobs use Opus. Empty uses Background model; clear both to use the bot model.",
-        "type": "string",
-        "default": "default",
-        "maxLength": 80
-      },
-      {
-        "key": "skillReviewEffort",
-        "title": "Skill review effort",
-        "description": "Claude Skill review effort. `default` = high effort for claude-opus-5-5. Intentional Background overrides apply before this job default. Empty uses Background effort.",
-        "type": "string",
-        "default": "default",
-        "enum": [
-          "default",
-          "",
-          "low",
-          "medium",
-          "high"
-        ]
-      },
-      {
-        "key": "memoryUpkeepModel",
-        "title": "Memory upkeep model",
-        "description": "Claude Memory upkeep model. `default` = claude-sonnet-5-5, medium effort. Intentional Background overrides apply before this job default. Reading and delivery jobs use the cheaper Sonnet model. Empty uses Background model; clear both to use the bot model.",
-        "type": "string",
-        "default": "default",
-        "maxLength": 80
-      },
-      {
-        "key": "memoryUpkeepEffort",
-        "title": "Memory upkeep effort",
-        "description": "Claude Memory upkeep effort. `default` = medium effort for claude-sonnet-5-5. Intentional Background overrides apply before this job default. Empty uses Background effort.",
-        "type": "string",
-        "default": "default",
-        "enum": [
-          "default",
-          "",
-          "low",
-          "medium",
-          "high"
-        ]
-      },
-      {
-        "key": "relationshipsModel",
-        "title": "Relationships model",
-        "description": "Claude Relationships model. `default` = claude-sonnet-5-5, medium effort. Intentional Background overrides apply before this job default. Reading and delivery jobs use the cheaper Sonnet model. Empty uses Background model; clear both to use the bot model.",
-        "type": "string",
-        "default": "default",
-        "maxLength": 80
-      },
-      {
-        "key": "relationshipsEffort",
-        "title": "Relationships effort",
-        "description": "Claude Relationships effort. `default` = medium effort for claude-sonnet-5-5. Intentional Background overrides apply before this job default. Empty uses Background effort.",
-        "type": "string",
-        "default": "default",
-        "enum": [
-          "default",
-          "",
-          "low",
-          "medium",
-          "high"
-        ]
-      },
-      {
-        "key": "ideasModel",
-        "title": "Ideas model",
-        "description": "Claude Ideas model. `default` = claude-opus-5-5, high effort. Intentional Background overrides apply before this job default. Judgment jobs use Opus. Empty uses Background model; clear both to use the bot model.",
-        "type": "string",
-        "default": "default",
-        "maxLength": 80
-      },
-      {
-        "key": "ideasEffort",
-        "title": "Ideas effort",
-        "description": "Claude Ideas effort. `default` = high effort for claude-opus-5-5. Intentional Background overrides apply before this job default. Empty uses Background effort.",
-        "type": "string",
-        "default": "default",
-        "enum": [
-          "default",
-          "",
-          "low",
-          "medium",
-          "high"
-        ]
-      },
-      {
-        "key": "inboxDeliveryModel",
-        "title": "Inbox delivery model",
-        "description": "Claude Inbox delivery model. `default` = claude-sonnet-5-5, medium effort. Intentional Background overrides apply before this job default. Reading and delivery jobs use the cheaper Sonnet model. Empty uses Background model; clear both to use the bot model.",
-        "type": "string",
-        "default": "default",
-        "maxLength": 80
-      },
-      {
-        "key": "inboxDeliveryEffort",
-        "title": "Inbox delivery effort",
-        "description": "Claude Inbox delivery effort. `default` = medium effort for claude-sonnet-5-5. Intentional Background overrides apply before this job default. Empty uses Background effort.",
-        "type": "string",
-        "default": "default",
-        "enum": [
-          "default",
-          "",
-          "low",
-          "medium",
-          "high"
-        ]
-      },
-      {
-        "key": "goalCheckinModel",
-        "title": "Goal check-in model",
-        "description": "Claude Goal check-in model. `default` = claude-opus-5-5, high effort. Intentional Background overrides apply before this job default. Judgment jobs use Opus. Empty uses Background model; clear both to use the bot model.",
-        "type": "string",
-        "default": "default",
-        "maxLength": 80
-      },
-      {
-        "key": "goalCheckinEffort",
-        "title": "Goal check-in effort",
-        "description": "Claude Goal check-in effort. `default` = high effort for claude-opus-5-5. Intentional Background overrides apply before this job default. Empty uses Background effort.",
-        "type": "string",
-        "default": "default",
-        "enum": [
-          "default",
-          "",
-          "low",
-          "medium",
-          "high"
-        ]
-      },
-      {
-        "key": "agentModels",
-        "title": "Other agent models",
-        "description": "Model and effort for bots on other agents, as agent=model or agent=model:effort, comma-separated (copilot=gpt-6.1-sol:high). An agent not listed runs background jobs on the bot's own model.",
-        "type": "string",
-        "default": "",
-        "maxLength": 400
-      },
-      {
-        "key": "nodePath",
-        "title": "Node path",
-        "description": "Absolute path to the node that runs prechecks and the orca-goals MCP server. Empty finds one (Homebrew or Program Files, then PATH).",
+        "key": "knowledgeBots",
+        "title": "Knowledge: Enabled bots (preview)",
+        "description": "Comma-separated bot names that get the local Knowledge evidence vault. Empty keeps it off; reconcile after changing.",
         "type": "string",
         "default": "",
         "maxLength": 400
       },
       {
         "key": "dreamTime",
-        "title": "Dream time",
-        "description": "Daily Dream time, HH:MM in this host's time zone. Default 04:00, after Orca's own memory upkeep.",
+        "title": "Schedules: Dream time",
+        "description": "Daily Dream run time in HH:MM (host time zone). Default 04:00, after Orca memory upkeep.",
         "type": "string",
         "default": "04:00",
         "maxLength": 5
       },
       {
         "key": "studyTime",
-        "title": "Study time",
-        "description": "Daily Study time, HH:MM in this host's time zone. Default 04:30, after Dream.",
+        "title": "Schedules: Study time",
+        "description": "Daily Study run time in HH:MM (host time zone). Default 04:30, after Dream.",
         "type": "string",
         "default": "04:30",
         "maxLength": 5
       },
       {
-        "key": "skillReviewDaily",
-        "title": "Use daily Skill review on existing bots",
-        "description": "Explicitly migrate an existing weekly Skill review to daily at the configured time when reconciling. Off preserves weekly unless you choose Daily after a weekday setting. New enrollment is daily by default.",
-        "type": "boolean",
-        "default": false
+        "key": "skillReviewTime",
+        "title": "Schedules: Skill review time",
+        "description": "Skill review run time in HH:MM (host time zone). Default 05:00, after Dream.",
+        "type": "string",
+        "default": "05:00",
+        "maxLength": 5
       },
       {
         "key": "skillReviewDay",
-        "title": "Skill review frequency or weekday",
-        "description": "DAILY runs every day; MO through SU run weekly on that weekday. New bots default to DAILY. Existing weekly schedules stay weekly until the owner opts in to daily or changes this setting.",
+        "title": "Schedules: Skill review cadence",
+        "description": "DAILY runs every day; MO through SU run weekly on that weekday. Existing weekly bots stay weekly until changed.",
         "type": "string",
         "default": "DAILY",
         "enum": [
@@ -348,26 +144,230 @@
         ]
       },
       {
-        "key": "skillReviewTime",
-        "title": "Skill review time",
-        "description": "Skill review time, HH:MM in this host's time zone. Default 05:00, after the night's Dream.",
-        "type": "string",
-        "default": "05:00",
-        "maxLength": 5
+        "key": "skillReviewDaily",
+        "title": "Schedules: Migrate existing Skill review to daily",
+        "description": "Switch existing weekly Skill review bots to daily on the next reconcile. New bots are daily by default.",
+        "type": "boolean",
+        "default": false
       },
       {
-        "key": "knowledgeBots",
-        "title": "Knowledge bots (preview)",
-        "description": "Comma-separated bot names that get Knowledge, a local evidence vault, written like the Bots setting. Empty keeps it off for every bot. This preview adds only knowledge_status; run Enroll or reconcile bots after a change, and new bot sessions pick it up.",
+        "key": "model",
+        "title": "General: Default Claude model override",
+        "description": "Optional global Claude model override for jobs set to default or empty. Leave empty to use each job default.",
+        "type": "string",
+        "default": "",
+        "maxLength": 80
+      },
+      {
+        "key": "effort",
+        "title": "General: Default Claude effort override",
+        "description": "Optional global Claude effort override for jobs set to default or empty. Leave empty to use each job default.",
+        "type": "string",
+        "default": "",
+        "enum": [
+          "",
+          "low",
+          "medium",
+          "high"
+        ]
+      },
+      {
+        "key": "agentModels",
+        "title": "General: Other agent models",
+        "description": "Models for non-Claude bots as agent=model or agent=model:effort, comma-separated (for example copilot=gpt-6.1-sol:high).",
         "type": "string",
         "default": "",
         "maxLength": 400
+      },
+      {
+        "key": "nodePath",
+        "title": "General: Node.js path",
+        "description": "Absolute path to Node.js for prechecks and MCP tools. Leave empty to auto-detect.",
+        "type": "string",
+        "default": "",
+        "maxLength": 400
+      },
+      {
+        "key": "dreamModel",
+        "title": "Advanced (per-job): Dream model",
+        "description": "Claude model for Dream. Use default for claude-opus-5-5, or leave empty to inherit General override or bot model.",
+        "type": "string",
+        "default": "default",
+        "maxLength": 80
+      },
+      {
+        "key": "dreamEffort",
+        "title": "Advanced (per-job): Dream effort",
+        "description": "Claude effort for Dream. Use default for high, or leave empty to inherit General effort.",
+        "type": "string",
+        "default": "default",
+        "enum": [
+          "default",
+          "",
+          "low",
+          "medium",
+          "high"
+        ]
+      },
+      {
+        "key": "studyModel",
+        "title": "Advanced (per-job): Study model",
+        "description": "Claude model for Study. Use default for claude-opus-5-5, or leave empty to inherit General override or bot model.",
+        "type": "string",
+        "default": "default",
+        "maxLength": 80
+      },
+      {
+        "key": "studyEffort",
+        "title": "Advanced (per-job): Study effort",
+        "description": "Claude effort for Study. Use default for high, or leave empty to inherit General effort.",
+        "type": "string",
+        "default": "default",
+        "enum": [
+          "default",
+          "",
+          "low",
+          "medium",
+          "high"
+        ]
+      },
+      {
+        "key": "skillReviewModel",
+        "title": "Advanced (per-job): Skill review model",
+        "description": "Claude model for Skill review. Use default for claude-opus-5-5, or leave empty to inherit General override or bot model.",
+        "type": "string",
+        "default": "default",
+        "maxLength": 80
+      },
+      {
+        "key": "skillReviewEffort",
+        "title": "Advanced (per-job): Skill review effort",
+        "description": "Claude effort for Skill review. Use default for high, or leave empty to inherit General effort.",
+        "type": "string",
+        "default": "default",
+        "enum": [
+          "default",
+          "",
+          "low",
+          "medium",
+          "high"
+        ]
+      },
+      {
+        "key": "ideasModel",
+        "title": "Advanced (per-job): Ideas model",
+        "description": "Claude model for Ideas. Use default for claude-opus-5-5, or leave empty to inherit General override or bot model.",
+        "type": "string",
+        "default": "default",
+        "maxLength": 80
+      },
+      {
+        "key": "ideasEffort",
+        "title": "Advanced (per-job): Ideas effort",
+        "description": "Claude effort for Ideas. Use default for high, or leave empty to inherit General effort.",
+        "type": "string",
+        "default": "default",
+        "enum": [
+          "default",
+          "",
+          "low",
+          "medium",
+          "high"
+        ]
+      },
+      {
+        "key": "goalCheckinModel",
+        "title": "Advanced (per-job): Goal check-in model",
+        "description": "Claude model for Goal check-ins. Use default for claude-opus-5-5, or leave empty to inherit General override or bot model.",
+        "type": "string",
+        "default": "default",
+        "maxLength": 80
+      },
+      {
+        "key": "goalCheckinEffort",
+        "title": "Advanced (per-job): Goal check-in effort",
+        "description": "Claude effort for Goal check-ins. Use default for high, or leave empty to inherit General effort.",
+        "type": "string",
+        "default": "default",
+        "enum": [
+          "default",
+          "",
+          "low",
+          "medium",
+          "high"
+        ]
+      },
+      {
+        "key": "memoryUpkeepModel",
+        "title": "Advanced (per-job): Memory upkeep model",
+        "description": "Claude model for Memory upkeep. Use default for claude-sonnet-5-5, or leave empty to inherit General override or bot model.",
+        "type": "string",
+        "default": "default",
+        "maxLength": 80
+      },
+      {
+        "key": "memoryUpkeepEffort",
+        "title": "Advanced (per-job): Memory upkeep effort",
+        "description": "Claude effort for Memory upkeep. Use default for medium, or leave empty to inherit General effort.",
+        "type": "string",
+        "default": "default",
+        "enum": [
+          "default",
+          "",
+          "low",
+          "medium",
+          "high"
+        ]
+      },
+      {
+        "key": "relationshipsModel",
+        "title": "Advanced (per-job): Relationships model",
+        "description": "Claude model for Relationships. Use default for claude-sonnet-5-5, or leave empty to inherit General override or bot model.",
+        "type": "string",
+        "default": "default",
+        "maxLength": 80
+      },
+      {
+        "key": "relationshipsEffort",
+        "title": "Advanced (per-job): Relationships effort",
+        "description": "Claude effort for Relationships. Use default for medium, or leave empty to inherit General effort.",
+        "type": "string",
+        "default": "default",
+        "enum": [
+          "default",
+          "",
+          "low",
+          "medium",
+          "high"
+        ]
+      },
+      {
+        "key": "inboxDeliveryModel",
+        "title": "Advanced (per-job): Inbox delivery model",
+        "description": "Claude model for Inbox delivery. Use default for claude-sonnet-5-5, or leave empty to inherit General override or bot model.",
+        "type": "string",
+        "default": "default",
+        "maxLength": 80
+      },
+      {
+        "key": "inboxDeliveryEffort",
+        "title": "Advanced (per-job): Inbox delivery effort",
+        "description": "Claude effort for Inbox delivery. Use default for medium, or leave empty to inherit General effort.",
+        "type": "string",
+        "default": "default",
+        "enum": [
+          "default",
+          "",
+          "low",
+          "medium",
+          "high"
+        ]
       }
     ],
     "panels": [
       {
         "id": "mind",
-        "title": "Background mind on this host",
+        "title": "Background mind",
         "icon": "lightbulb",
         "entry": "plugin/src/panel.tsx",
         "ui": "components"

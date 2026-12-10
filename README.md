@@ -136,11 +136,13 @@ Approval gates cover goal setup, pause, stop, completion and retirement; action 
 
 ## Panel and Run now
 
-Open the **Background mind** panel from the status bar's **Mind** item or the palette. Its heading names the host it shows ("Bots on <host>"). It shows goals, learning state, pending decisions, the Feed and job health for the selected bots on that host.
+Open the **Background mind** panel from the status bar's **Mind** item or the palette. It shows one compact host line (or the **Host** picker when paired servers exist) with an info hint, plus waiting items, goals, grouped jobs, the Feed, delivery limits and runtime details for the selected host.
 
-- **Run now** buttons start Dream, Study and Skill review. The palette has the same three commands. Other jobs can be started from Orca's own automation Run now. Direct manual Dream, Study, Skill review and Memory upkeep collect fresh digest inputs when their job calls `run_context`.
+- **Run now** opens a compact picker for Dream, Study and Skill review. The palette has the same three commands. Other jobs can be started from Orca's own automation Run now. Direct manual Dream, Study, Skill review and Memory upkeep collect fresh digest inputs when their job calls `run_context`.
 - **Pause** and **Resume** stop or restart all of a bot's background jobs.
-- Task details show the schedule, the next run, up to 20 recent runs, health, delivery decisions and goal grants.
+- **Background mind jobs** are grouped separately from **Other automations** (collapsed by default). Each plugin job shows a plain status badge (such as OK, No change or Waiting on unread backlog), relative time, the raw status code in a tooltip and inline **Details** with its schedule, next run, up to 20 recent runs, delivery decisions and goal grants.
+- Waiting items and Feed cards show wrapping titles and short statuses; file paths stay inside each item's **Details** section.
+- **Delivery & runtime** holds the bot's daily proactive message limit, active hours and full runtime build hash; the bot status row shows the short version only.
 - If a bot's runtime is out of date, the panel says so. Run **Goals for Orca: Enroll or reconcile bots** to fix it.
 
 For headless use, run these from a checkout of the plugin on the bot's host:
@@ -339,22 +341,24 @@ The first command previews; `--apply` copies the saved settings. It never overwr
 
 ## Settings
 
+Settings are ordered by importance with clear group prefixes (`Bots`, `Knowledge`, `Schedules`, `General` and `Advanced (per-job)`). All existing setting keys and stored values stay unchanged.
+
 | Setting | Default | Purpose |
 | --- | --- | --- |
-| Bots | `@enrolled` | Bots already enrolled; list names to add more, or leave empty to select none |
-| Background model | Empty | Global override for Claude jobs left at `default` |
-| Background effort | Empty | Global effort override for Claude jobs left at `default` |
-| Per-job model and effort | `default` | One pair each for Dream, Study, Skill review, Memory upkeep, Relationships, Ideas, Inbox delivery and Goal check-ins |
-| Other agent models | Empty | `agent=model:effort` for non-Claude bots; otherwise the bot's own model |
-| Node path | Automatic | Absolute path to Node if detection fails |
-| Dream time | `04:00` | Daily |
-| Study time | `04:30` | Daily |
-| Use daily Skill review on existing bots | Off | Move existing weekly reviews to daily on reconcile |
-| Skill review frequency or weekday | `DAILY` | Daily, or a weekday `MO` to `SU` |
-| Skill review time | `05:00` | Daily or weekly time |
-| Knowledge bots (preview) | Empty | Bots that get Knowledge; see [Knowledge (preview)](#knowledge-preview) |
+| Bots: Managed bots (`bots`) | `@enrolled` | Bots already enrolled; list names to add more, or leave empty to select none |
+| Knowledge: Enabled bots (preview) (`knowledgeBots`) | Empty | Bots that get Knowledge; see [Knowledge (preview)](#knowledge-preview) |
+| Schedules: Dream time (`dreamTime`) | `04:00` | Daily |
+| Schedules: Study time (`studyTime`) | `04:30` | Daily |
+| Schedules: Skill review time (`skillReviewTime`) | `05:00` | Daily or weekly time |
+| Schedules: Skill review cadence (`skillReviewDay`) | `DAILY` | Daily, or a weekday `MO` to `SU` |
+| Schedules: Migrate existing Skill review to daily (`skillReviewDaily`) | Off | Move existing weekly reviews to daily on reconcile |
+| General: Default Claude model override (`model`) | Empty | Global override for Claude jobs left at `default` |
+| General: Default Claude effort override (`effort`) | Empty | Global effort override for Claude jobs left at `default` |
+| General: Other agent models (`agentModels`) | Empty | `agent=model:effort` for non-Claude bots; otherwise the bot's own model |
+| General: Node.js path (`nodePath`) | Automatic | Absolute path to Node if detection fails |
+| Advanced (per-job): model and effort (`*Model`, `*Effort`) | `default` | One pair each for Dream, Study, Skill review, Ideas, Goal check-in, Memory upkeep, Relationships and Inbox delivery |
 
-Per-job `default` means Background model and effort if you set them, otherwise the job default in the table above (`claude-sonnet-5-5` or `claude-opus-5-5`). A per-job value you set wins. Clear both model values to use the bot's own model.
+Per-job `default` means the General Claude override if you set one, otherwise the job default in the table above (`claude-sonnet-5-5` or `claude-opus-5-5`). A per-job value you set wins. Clear both model values to use the bot's own model.
 
 ## Troubleshooting
 
