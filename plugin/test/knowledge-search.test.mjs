@@ -9,7 +9,7 @@ import { openIndex, openStore, orcaGoalsHost } from '../lib/knowledge/host.mjs'
 import { TOOL_NAMES, knowledgeTools } from '../lib/knowledge/index.mjs'
 import { LIMITS } from '../lib/knowledge/policy.mjs'
 import { DatabaseSync } from 'node:sqlite'
-import { INDEX_FILE, nameKey, queryTerms, ranked, search as storeSearch, snippet, stateFingerprint, stem } from '../lib/knowledge/search.mjs'
+import { INDEX_FILE, nameKey, queryTerms, ranked, reindex, search as storeSearch, snippet, stateFingerprint, stem } from '../lib/knowledge/search.mjs'
 import { BOT_ID, fakeOrca, fakeWorld } from './helpers.mjs'
 
 test('a missing current file becomes pending after an unrelated write', async () => {
@@ -91,6 +91,60 @@ test('incremental search stats only cited sources', async () => {
     ctx.io.stat = name => { stats.push(name); return original(name) }
     storeSearch(ctx, idx.db, { args: { query: 'comet' }, facts: { provider: 'codex' }, now: new Date(wd.clock.t), linkStatus: () => ({ memory: {}, entity: {} }) })
     assert.ok(stats.filter(name => name.startsWith('sources/')).length <= 4, `source stats: ${stats.length}`)
+  } finally { ctx.db.close(); idx.db.close() }
+})
+
+for (const missing of ['revision', 'source']) test(`indexing refuses a historical ${missing} removed after verification`, async () => {
+  const wd = world()
+  await openSession(wd)
+  const first = await page(wd.k, 'old', { title: 'Old record', body: 'Historical quasar wording.' })
+  const source = await wd.k.knowledge_ingest({ request_id: 'new-source', source: { kind: 'text', title: 'New source', text: 'Current comet wording.' } })
+  await wd.k.knowledge_write({ request_id: 'new', records: [{ id: first.id, expected_revision: 1, expected_hash: first.hash, kind: 'page', title: 'Current record', body: 'Current comet wording.', evidence: [{ source_id: source.source_id, start_line: 1, end_line: 1 }] }] })
+  const ctx = await openStore(wd.w.home, wd.env), idx = await openIndex(wd.w.home, wd.env)
+  try {
+    const target = missing === 'revision' ? `records/${first.hash}.md` : `sources/${ctx.db.get('SELECT hash FROM sources WHERE id = ?', first.source_id).hash}.txt`
+    const read = ctx.io.read
+    let removed = false
+    ctx.io.read = name => {
+      const text = read(name)
+      if (name === target && !removed) { unlinkSync(join(wd.store, target)); removed = true }
+      return text
+    }
+    assert.throws(() => reindex(ctx, idx.db), /changed while indexing/)
+    assert.equal(removed, true)
+    ctx.io.read = read
+    const out = storeSearch(ctx, idx.db, { args: { query: 'quasar' }, facts: { provider: 'codex' }, now: new Date(wd.clock.t), linkStatus: () => ({ memory: {}, entity: {} }) })
+    assert.equal(out.results.length, 0)
+    assert.equal(out.index.unindexed, 1)
+  } finally { ctx.db.close(); idx.db.close() }
+})
+
+test('full reindex recovers malformed historical citation metadata', async () => {
+  const wd = world()
+  await openSession(wd)
+  const record = await page(wd.k, 'citation-cache', { title: 'Comet', body: 'Comet observation.' })
+  for (const value of ['{', '{}', 'null', '"text"', '[1]']) {
+    const idx = await openIndex(wd.w.home, wd.env)
+    try { idx.db.run('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', `sources:${record.id}`, value) }
+    finally { idx.db.close() }
+    assert.equal((await wd.k.knowledge_reindex({})).errors_total, 0)
+    assert.equal((await wd.k.knowledge_search({ query: 'comet' })).results.length, 1)
+  }
+})
+
+test('unchanged searches batch historical citation metadata queries', async () => {
+  const wd = world()
+  await openSession(wd)
+  for (let i = 0; i < 20; i++) await page(wd.k, `batch-${i}`, { title: `Comet ${i}`, body: 'Comet observation.' })
+  await wd.k.knowledge_reindex({})
+  const ctx = await openStore(wd.w.home, wd.env), idx = await openIndex(wd.w.home, wd.env)
+  try {
+    const get = idx.db.get
+    let lookups = 0
+    idx.db.get = (sql, ...params) => { if (sql.includes('meta') && String(params[0]).startsWith('sources:')) lookups++; return get(sql, ...params) }
+    const out = storeSearch(ctx, idx.db, { args: { query: 'comet' }, facts: { provider: 'codex' }, now: new Date(wd.clock.t), linkStatus: () => ({ memory: {}, entity: {} }) })
+    assert.ok(out.results.length)
+    assert.equal(lookups, 0)
   } finally { ctx.db.close(); idx.db.close() }
 })
 

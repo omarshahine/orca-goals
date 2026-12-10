@@ -236,11 +236,15 @@ export function stateFingerprint(db) {
 
 function sourceInputs(ctx, idx) {
   const cited = new Set()
+  const historical = new Map(idx.all("SELECT key, value FROM meta WHERE key LIKE 'sources:%'").map(r => [r.key.slice('sources:'.length), r.value]))
   for (const row of ctx.db.all("SELECT id, data FROM records WHERE status = 'active' ORDER BY id")) {
     try { for (const e of JSON.parse(row.data).evidence || []) cited.add(e.source_id) } catch {}
     // Historical citations live in revision files. Remember those discovered
     // while indexing so an unchanged search need not reopen every revision.
-    for (const id of JSON.parse(metaValue(idx, `sources:${row.id}`) || '[]')) cited.add(id)
+    let ids
+    try { ids = JSON.parse(historical.get(row.id) || '[]') } catch {}
+    if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string')) throw new StoreError('the search index has damaged citation metadata; rebuild it from the vault', 'index_unavailable', { corrupt: true })
+    for (const id of ids) cited.add(id)
   }
   return new Map(ctx.db.all('SELECT * FROM sources ORDER BY id').filter(r => cited.has(r.id)).map(r => [`source:${r.id}`, digestOf([r, ctx.io.stat?.(`sources/${r.hash}.txt`) || null])]))
 }
@@ -268,6 +272,20 @@ function fileFingerprint(ctx, sources) {
 // file that stays missing leaves cursors valid while the gap is reported;
 // the file coming back changes it and makes older cursors stale.
 export function sync(ctx, idx, { full = false } = {}) {
+  // A rebuild derives citation dependencies from the vault, never from a
+  // possibly damaged cache. This runs inside the index transaction.
+  if (full) idx.run("DELETE FROM meta WHERE key LIKE 'sources:%'")
+  const observed = new Map()
+  const io = ctx.io
+  let changed = false
+  const identity = st => JSON.stringify(st || null)
+  ctx = { ...ctx, io: { ...io, stat(name) {
+    const st = io.stat?.(name) || null
+    const value = identity(st)
+    if (observed.has(name) && observed.get(name) !== value) changed = true
+    else observed.set(name, value)
+    return st
+  } } }
   const g = generation(ctx.db)
   if (!Number.isInteger(g)) throw new StoreError('Knowledge state generation is damaged; nothing was indexed', 'state_unreadable')
   const built = `${String(ctx.vault || '')}|${stateFingerprint(ctx.db)}`
@@ -301,6 +319,11 @@ export function sync(ctx, idx, { full = false } = {}) {
   idx.run('DELETE FROM inputs')
   const indexedSources = sourceInputs(ctx, idx)
   const indexedFiles = fileFingerprint(ctx, indexedSources)
+  // Do not certify wording read before a file disappeared or changed. Check
+  // every observed identity, including newly discovered historical sources,
+  // before committing either the matches or their fingerprint.
+  for (const [name, value] of observed) if (identity(io.stat?.(name)) !== value) changed = true
+  if (changed) throw new StoreError('Knowledge files changed while indexing; retry the search', 'busy')
   for (const [id, hash] of [...inputs, ...indexedSources]) idx.run('INSERT INTO inputs (id, hash) VALUES (?, ?)', id, hash)
   idx.run('DELETE FROM pending')
   for (const e of errors) idx.run('INSERT INTO pending (id, reason) VALUES (?, ?)', e.id, e.reason)
