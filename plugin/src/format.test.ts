@@ -12,6 +12,8 @@ import {
   formatJobRunSummary,
   formatJobStatus,
   formatRelativeTime,
+  formatRunRecordStatus,
+  formatTimestampWithRelative,
   formatVersion,
   groupJobs,
 } from './format'
@@ -49,16 +51,20 @@ test('formatRelativeTime formats past, future and date-only stamps', () => {
   assert.equal(formatRelativeTime(null, now), null)
 })
 
-test('formatExactNextRun keeps exact timestamps and reports missing values as Unavailable', () => {
+test('formatExactNextRun and formatTimestampWithRelative keep exact timestamps alongside relative labels', () => {
   const now = new Date('2026-12-09T16:00:00').getTime()
   assert.equal(formatExactNextRun(null, now), 'Unavailable')
   assert.equal(formatExactNextRun('', now), 'Unavailable')
   assert.equal(formatExactNextRun('2026-12-09T18:00:00', now), '2026-12-09 18:00 (in 2 h)')
   assert.equal(formatExactNextRun('2026-12-09T16:00:40', now), '2026-12-09 16:00:40 (in <1 m)')
   assert.equal(formatExactNextRun('tomorrow morning', now), 'tomorrow morning')
+  assert.equal(formatTimestampWithRelative(now - 2 * 3_600_000, now), '2026-12-09 14:00 (2 h ago)')
+  assert.equal(formatTimestampWithRelative('2026-12-08', now), '2026-12-08 (1 d ago)')
+  assert.equal(formatTimestampWithRelative('2026-10-01', now), '2026-10-01')
+  assert.equal(formatTimestampWithRelative(null, now), null)
 })
 
-test('formatJobStatus maps raw codes to plain words and tones', () => {
+test('formatJobStatus and formatRunRecordStatus distinguish missing runs from unknown recorded status', () => {
   assert.deepEqual(formatJobStatus('ok'), { label: 'OK', tone: 'success', code: 'ok' })
   assert.deepEqual(formatJobStatus('completed'), { label: 'OK', tone: 'success', code: 'completed' })
   assert.deepEqual(formatJobStatus('no_change'), { label: 'No change', tone: 'neutral', code: 'no_change' })
@@ -69,6 +75,9 @@ test('formatJobStatus maps raw codes to plain words and tones', () => {
   assert.deepEqual(formatJobStatus('timeout'), { label: 'Timed out', tone: 'danger', code: 'timeout' })
   assert.deepEqual(formatJobStatus('custom_code'), { label: 'Custom code', tone: 'neutral', code: 'custom_code' })
   assert.deepEqual(formatJobStatus(null), { label: 'Not run yet', tone: 'neutral', code: '' })
+  assert.deepEqual(formatRunRecordStatus(null), { label: 'Unknown', tone: 'neutral', code: '' })
+  assert.deepEqual(formatRunRecordStatus(''), { label: 'Unknown', tone: 'neutral', code: '' })
+  assert.deepEqual(formatRunRecordStatus('completed'), { label: 'OK', tone: 'success', code: 'completed' })
 })
 
 test('formatJobName strips orca-goals prefix and preserves external names', () => {
@@ -124,36 +133,36 @@ test('formatJobRunSummary formats status, relative time, tooltip and bounds reas
   assert.equal(empty.relativeTime, null)
 })
 
-test('formatDeliverySummary produces plain English quota and hours', () => {
+test('formatDeliverySummary scopes quota and paused state to ordinary posts', () => {
   assert.deepEqual(
     formatDeliverySummary({ sent: 1, limit: 1, start: '08:00', end: '20:00', timezone: 'UTC' }),
     {
-      summary: '1 of 1 message today',
-      quotaLine: '1 of 1 proactive message sent today (this bot)',
+      summary: '1 of 1 ordinary post today',
+      quotaLine: '1 of 1 ordinary post sent today (excludes retirement questions and approvals)',
       hoursLine: '08:00 to 20:00 (UTC)',
     },
   )
   assert.deepEqual(
     formatDeliverySummary({ sent: 0, limit: 2, start: '08:00', end: '20:00', timezone: 'UTC' }),
     {
-      summary: '0 of 2 messages today',
-      quotaLine: '0 of 2 proactive messages sent today (this bot)',
+      summary: '0 of 2 ordinary posts today',
+      quotaLine: '0 of 2 ordinary posts sent today (excludes retirement questions and approvals)',
       hoursLine: '08:00 to 20:00 (UTC)',
     },
   )
   assert.deepEqual(
     formatDeliverySummary({ sent: 0, limit: 0, start: '08:00', end: '20:00', timezone: 'UTC' }),
     {
-      summary: 'Proactive messages paused',
-      quotaLine: '0 proactive messages sent today; daily limit is 0 (paused for this bot)',
+      summary: 'Ordinary posts paused',
+      quotaLine: '0 ordinary posts sent today; daily limit is 0 (retirement questions and approvals still work)',
       hoursLine: '08:00 to 20:00 (UTC)',
     },
   )
   assert.deepEqual(
     formatDeliverySummary({ sent: 1, limit: 0, start: '08:00', end: '20:00', timezone: 'UTC' }),
     {
-      summary: 'Proactive messages paused (1 sent today)',
-      quotaLine: '1 proactive message sent today; daily limit is 0 (paused for this bot)',
+      summary: 'Ordinary posts paused (1 sent today)',
+      quotaLine: '1 ordinary post sent today; daily limit is 0 (retirement questions and approvals still work)',
       hoursLine: '08:00 to 20:00 (UTC)',
     },
   )

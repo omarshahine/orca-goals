@@ -142,7 +142,7 @@ Open the **Background mind** panel from the status bar's **Mind** item or the pa
 - **Pause** and **Resume** stop or restart all of a bot's background jobs.
 - **Background mind jobs** are grouped separately from **Other automations** (collapsed by default). Each plugin job shows a plain status badge (such as OK, No change or Waiting on unread backlog), relative time, the raw status code in a tooltip and inline **Details** with its schedule, next run, up to 20 recent runs, delivery decisions and goal grants.
 - Waiting items and Feed cards show wrapping titles and short statuses; file paths stay inside each item's **Details** section.
-- **Delivery & runtime** holds the bot's daily proactive message limit, active hours and full runtime build hash; the bot status row shows the short version only.
+- **Delivery & runtime** holds the bot's daily ordinary-post limit, active hours and full runtime build hash; the bot status row shows the short version only.
 - If a bot's runtime is out of date, the panel says so. Run **Goals for Orca: Enroll or reconcile bots** to fix it.
 
 For headless use, run these from a checkout of the plugin on the bot's host:

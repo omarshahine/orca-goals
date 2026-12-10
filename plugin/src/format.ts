@@ -179,21 +179,32 @@ export function formatRelativeTime(at: number | string | null | undefined, nowMs
   return formatDateYmd(ms)
 }
 
-export function formatExactNextRun(nextRun: string | number | null | undefined, nowMs: number = Date.now()): string {
-  if (nextRun === null || nextRun === undefined) return 'Unavailable'
-  if (typeof nextRun === 'string') {
-    const trimmed = nextRun.trim()
-    if (!trimmed) return 'Unavailable'
+export function formatTimestampWithRelative(
+  at: number | string | null | undefined,
+  nowMs: number = Date.now(),
+): string | null {
+  if (at === null || at === undefined) return null
+  if (typeof at === 'string') {
+    const trimmed = at.trim()
+    if (!trimmed) return null
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+      const rel = formatRelativeTime(trimmed, nowMs)
+      return rel && rel !== trimmed ? `${trimmed} (${rel})` : trimmed
+    }
     const ms = Date.parse(trimmed)
     if (!Number.isFinite(ms) || ms <= 0) return trimmed
     const exact = formatExactDateTime(ms)
     const rel = formatRelativeTime(ms, nowMs)
     return rel && rel !== formatDateYmd(ms) ? `${exact} (${rel})` : exact
   }
-  if (!Number.isFinite(nextRun) || nextRun <= 0) return 'Unavailable'
-  const exact = formatExactDateTime(nextRun)
-  const rel = formatRelativeTime(nextRun, nowMs)
-  return rel && rel !== formatDateYmd(nextRun) ? `${exact} (${rel})` : exact
+  if (!Number.isFinite(at) || at <= 0) return null
+  const exact = formatExactDateTime(at)
+  const rel = formatRelativeTime(at, nowMs)
+  return rel && rel !== formatDateYmd(at) ? `${exact} (${rel})` : exact
+}
+
+export function formatExactNextRun(nextRun: string | number | null | undefined, nowMs: number = Date.now()): string {
+  return formatTimestampWithRelative(nextRun, nowMs) ?? 'Unavailable'
 }
 
 export function formatJobStatus(code: string | null | undefined): FormattedStatus {
@@ -204,6 +215,12 @@ export function formatJobStatus(code: string | null | undefined): FormattedStatu
   if (mapped) return { label: mapped.label, tone: mapped.tone, code: raw }
   const fallback = capitalize(raw.replace(/[_-]+/g, ' '))
   return { label: fallback, tone: 'neutral', code: raw }
+}
+
+export function formatRunRecordStatus(code: string | null | undefined): FormattedStatus {
+  const raw = String(code ?? '').trim()
+  if (!raw) return { label: 'Unknown', tone: 'neutral', code: '' }
+  return formatJobStatus(raw)
 }
 
 function jobKeyOf(job: { name: string; key?: string | null; ours?: boolean }): string {
@@ -336,19 +353,19 @@ export function formatDeliverySummary(
   const hoursLine = `${delivery.start} to ${delivery.end} (${delivery.timezone})`
   if (delivery.limit === 0) {
     const sent = Math.max(0, delivery.sent)
-    const sentNoun = sent === 1 ? 'message' : 'messages'
+    const postNoun = sent === 1 ? 'post' : 'posts'
     return {
       summary: sent > 0
-        ? `Proactive messages paused (${sent} sent today)`
-        : 'Proactive messages paused',
-      quotaLine: `${sent} proactive ${sentNoun} sent today; daily limit is 0 (paused for this bot)`,
+        ? `Ordinary posts paused (${sent} sent today)`
+        : 'Ordinary posts paused',
+      quotaLine: `${sent} ordinary ${postNoun} sent today; daily limit is 0 (retirement questions and approvals still work)`,
       hoursLine,
     }
   }
-  const noun = delivery.limit === 1 ? 'message' : 'messages'
+  const noun = delivery.limit === 1 ? 'post' : 'posts'
   return {
-    summary: `${delivery.sent} of ${delivery.limit} ${noun} today`,
-    quotaLine: `${delivery.sent} of ${delivery.limit} proactive ${noun} sent today (this bot)`,
+    summary: `${delivery.sent} of ${delivery.limit} ordinary ${noun} today`,
+    quotaLine: `${delivery.sent} of ${delivery.limit} ordinary ${noun} sent today (excludes retirement questions and approvals)`,
     hoursLine,
   }
 }

@@ -53,7 +53,7 @@ test('shows short version on the bot badge and hides the 64-char hash in tooltip
   await panel.press(verBtn)
   assert.ok(panel.find({ type: 'KeyValue', label: 'Delivery and runtime' }))
   assert.ok(panel.find({ text: new RegExp(hash) }))
-  assert.ok(panel.find({ text: /1 of 1 proactive message sent today/ }))
+  assert.ok(panel.find({ text: /1 of 1 ordinary post sent today/ }))
   assert.ok(panel.find({ text: /08:00 to 20:00 \(UTC\)/ }))
   assert.deepEqual(panel.errors, [])
 })
@@ -690,16 +690,168 @@ test('expanded job details preserve full multiline health notes and exact next-r
   assert.deepEqual(panel.errors, [])
 })
 
-test('paused proactive delivery preserves today sent count instead of showing 0 of 0', async () => {
+test('paused ordinary delivery preserves today sent count and scopes wording to ordinary posts', async () => {
   const view = structuredClone(pendingBot)
   view.bots[0].ordinaryDelivery = { sent: 1, limit: 0, start: '08:00', end: '20:00', timezone: 'UTC' }
   const host = mockHost({ requests: { 'mind.overview': () => view } })
   panel = await mount(panelModule, { host })
   const section = panel.find({ type: 'Collapsible', label: 'Delivery & runtime' })
   assert.ok(section)
-  assert.equal(section.props.description, 'Proactive messages paused (1 sent today)')
+  assert.equal(section.props.description, 'Ordinary posts paused (1 sent today)')
   await panel.toggle(section)
-  assert.ok(panel.find({ text: /1 proactive message sent today; daily limit is 0/ }))
+  assert.ok(panel.find({ text: /1 ordinary post sent today; daily limit is 0 \(retirement questions and approvals still work\)/ }))
   assert.ok(!panel.find({ text: /0 of 0/ }))
+  assert.ok(!panel.find({ text: /Proactive messages paused/ }))
+  assert.deepEqual(panel.errors, [])
+})
+
+test('loaded task detail is treated as an authoritative snapshot without mixing stale overview fields', async () => {
+  const now = new Date('2026-12-09T16:00:00').getTime()
+  panelModule.setClockForTest(() => now)
+  const view = structuredClone(pendingBot)
+  view.bots[0].jobs![0].nextRun = '2026-12-09T18:00:00'
+  view.bots[0].jobs![0].health = { status: 'source_failure', finished: now - 3_600_000, reason: 'Old failure remediation.' }
+  const host = mockHost({
+    requests: {
+      'mind.overview': () => view,
+      'mind.task.details': () => ({
+        job: { ...view.bots[0].jobs![0], nextRun: null },
+        health: { status: 'ok' },
+        historyAvailable: true,
+        historyLabel: 'Newest available Orca runs (up to 20)',
+        historyError: null,
+        history: [],
+        decisions: [],
+        grants: [],
+        scope: 'This bot on this host.'
+      })
+    }
+  })
+  panel = await mount(panelModule, { host })
+  const dreamBtn = panel.findAll({ type: 'Button', text: 'Details' }).find(b => typeof b.props.tooltip === 'string' && b.props.tooltip.includes('Status code: source_failure'))
+  assert.ok(dreamBtn)
+  await panel.press(dreamBtn)
+  // Expanded KeyValue/Health note reflects the authoritative detail response, not the stale overview failure or old nextRun.
+  const detailKv = panel.find({ type: 'KeyValue', label: 'Dream details' })
+  assert.ok(detailKv)
+  assert.match(detailKv.text, /Unavailable/)
+  assert.ok(!detailKv.text.includes('2026-12-09 18:00'))
+  assert.ok(!panel.find({ text: 'Health note' }))
+  assert.deepEqual(panel.errors, [])
+})
+
+test('reopening job details clears stale cached data while refreshing and on reload failure', async () => {
+  let attempt = 0
+  let rejectSecond: ((err: Error) => void) | null = null
+  const host = mockHost({
+    requests: {
+      'mind.overview': () => pendingBot,
+      'mind.task.details': () => {
+        attempt++
+        if (attempt === 1) {
+          return {
+            job: pendingBot.bots[0].jobs![0],
+            health: { status: 'ok', reason: 'First snapshot.' },
+            historyAvailable: true,
+            historyLabel: 'Newest available Orca runs (up to 20)',
+            historyError: null,
+            history: [{ id: 'run-old', status: 'failed', at: new Date('2026-12-09T10:00:00').getTime(), finishedAt: null, error: 'Stale error from first read' }],
+            decisions: [{ id: 'd1', kind: 'repair', status: 'pending', item: 77 }],
+            grants: [],
+            scope: 'This bot on this host.'
+          }
+        }
+        if (attempt === 2) {
+          return new Promise((_, reject) => { rejectSecond = reject })
+        }
+        return {
+          job: pendingBot.bots[0].jobs![0],
+          health: { status: 'ok', reason: 'Fresh snapshot.' },
+          historyAvailable: true,
+          historyLabel: 'Newest available Orca runs (up to 20)',
+          historyError: null,
+          history: [{ id: 'run-new', status: 'completed', at: new Date('2026-12-09T14:00:00').getTime(), finishedAt: null, error: null }],
+          decisions: [],
+          grants: [],
+          scope: 'This bot on this host.'
+        }
+      }
+    }
+  })
+  panel = await mount(panelModule, { host })
+  const findDreamBtn = () => panel!.findAll({ type: 'Button', text: 'Details' }).find(b => typeof b.props.tooltip === 'string' && b.props.tooltip.includes('Status code: ok'))!
+  await panel.press(findDreamBtn())
+  assert.ok(panel.find({ text: /Stale error from first read/ }))
+  assert.ok(panel.find({ text: /Item 77/ }))
+  // Close and reopen: stale cached history/decisions must be cleared immediately while loading.
+  await panel.press({ type: 'Button', text: 'Hide' })
+  const reopen = panel.press(findDreamBtn())
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.ok(panel.find({ text: /Loading run history/ }))
+  assert.ok(!panel.find({ text: /Stale error from first read/ }))
+  assert.ok(!panel.find({ text: /Item 77/ }))
+  // Fail the reload: error + Retry show, and stale data remains absent.
+  rejectSecond!(new Error('reload timed out'))
+  await reopen
+  assert.ok(!panel.find({ text: /Loading run history/ }))
+  assert.ok(panel.find({ type: 'Callout', label: 'Could not load job details' }))
+  assert.ok(panel.find({ text: /reload timed out/ }))
+  assert.ok(!panel.find({ text: /Stale error from first read/ }))
+  assert.ok(!panel.find({ text: /Item 77/ }))
+  // Retry succeeds with fresh snapshot.
+  const retryBtn = panel.findAll({ type: 'Button', text: 'Retry' }).find(b => b.props.tooltip === 'Retry loading job details')!
+  await panel.press(retryBtn)
+  assert.ok(panel.find({ text: 'Fresh snapshot.' }))
+  assert.deepEqual(panel.errors, [])
+})
+
+test('preserves exact timestamps alongside relative labels in local history and paired-host jobs, and labels missing run status as Unknown', async () => {
+  const now = new Date('2026-12-09T16:00:00').getTime()
+  panelModule.setClockForTest(() => now)
+  const localRunAt = new Date('2026-12-09T14:15:00').getTime()
+  const remoteNext = new Date('2026-12-09T18:30:00').getTime()
+  const remoteLast = new Date('2026-12-09T13:45:00').getTime()
+  const remote = structuredClone(remoteHost)
+  remote.at = now
+  remote.bots[0].jobs[0].nextRun = remoteNext
+  remote.bots[0].jobs[0].lastRun = { status: 'completed', at: remoteLast, summary: null, error: null }
+  remote.bots[0].jobs[1].lastRun = { status: '', at: remoteLast, summary: 'Checked one chunk.', error: null }
+  const host = mockHost({
+    requests: {
+      'mind.overview': () => pendingBot,
+      'mind.hosts': () => pairedHosts,
+      'mind.remote': () => remote,
+      'mind.task.details': () => ({
+        job: pendingBot.bots[0].jobs![0],
+        health: { status: 'ok' },
+        historyAvailable: true,
+        historyLabel: 'Newest available Orca runs (up to 20)',
+        historyError: null,
+        history: [{ id: 'run-unknown', status: null, at: localRunAt, finishedAt: null, error: null }],
+        decisions: [],
+        grants: [],
+        scope: 'This bot on this host.'
+      })
+    }
+  })
+  panel = await mount(panelModule, { host })
+  const dreamBtn = panel.findAll({ type: 'Button', text: 'Details' }).find(b => typeof b.props.tooltip === 'string' && b.props.tooltip.includes('Status code: ok'))!
+  await panel.press(dreamBtn)
+  // Local history entry keeps exact HH:MM + relative time and renders null status as Unknown (not Not run yet).
+  const runRow = panel.find({ type: 'Text', text: /2026-12-09 14:15/ })
+  assert.ok(runRow)
+  assert.equal(runRow.text, '2026-12-09 14:15 (1 h ago): Unknown')
+  assert.ok(!panel.find({ type: 'Text', text: /2026-12-09 14:15.*Not run yet/ }))
+  // Paired-host table preserves exact timestamps alongside relative labels and renders blank status as Unknown.
+  await panel.select({ type: 'Select', label: 'Host' }, 'example-server')
+  const remoteTable = panel.find({ type: 'Table', label: 'Background mind jobs' })
+  assert.ok(remoteTable)
+  assert.match(remoteTable.text, /2026-12-09 18:30 \(in 3 h\)/)
+  assert.match(remoteTable.text, /OK, 2026-12-09 13:45 \(2 h ago\)/)
+  assert.match(remoteTable.text, /Unknown, 2026-12-09 13:45 \(2 h ago\)/)
+  assert.ok(!remoteTable.text.includes('Not run yet'))
+  const summaryCollapsible = panel.find({ type: 'Collapsible', label: 'Last Relationships run' })
+  assert.ok(summaryCollapsible)
+  assert.equal(summaryCollapsible.props.description, '2026-12-09 13:45 (2 h ago)')
   assert.deepEqual(panel.errors, [])
 })
