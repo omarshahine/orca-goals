@@ -287,7 +287,7 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
       case 'soul-proposal': {
         const d = localDate(now)
         const t = readFileSync(join(pluginRoot, 'templates/soul-line-proposal.md'), 'utf8')
-        writeInHome(home, `proposals/soul/${d}-enroll-soul-line.md`, render(t, { BOT: bot, BOT_YAML: /^[\w.-]+$/.test(bot) ? bot : yamlScalar(bot), DATE: d, SOUL_LINE }), env)
+        writeInHome(home, `proposals/soul/${d}-enroll-soul-line.md`, render(t, { BOT: bot, BOT_YAML: yamlScalar(bot), DATE: d, SOUL_LINE }), env)
         break
       }
       case 'create-automation': {

@@ -56,12 +56,18 @@ export function knowledgeFlagState(home) {
 // The per-bot flag from the owner's knowledgeBots setting: a bot list
 // (lib/bot-names.mjs). An entry names the bot it resolves to by botHome's
 // rules: an exact name first, a case- or composition-folded one only when one
-// home has it. undefined means the setting was not supplied or is not a
-// string, so the recorded flag stays.
+// home has it. undefined means the setting was not supplied, is not a
+// string or does not parse, so the recorded flag stays.
 export function flagFromSetting(bot, value, env = process.env) {
   // The manifest declares a string. Anything else is unreadable, not a choice.
   if (typeof value !== 'string') return undefined
-  return parseBotList(value).some(name => namesBot(name, bot, env))
+  let names
+  try {
+    names = parseBotList(value)
+  } catch {
+    return undefined
+  }
+  return names.some(name => namesBot(name, bot, env))
 }
 
 export function knowledgeFlag(home) {

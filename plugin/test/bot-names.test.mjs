@@ -9,13 +9,13 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { botArgs, botFolder, formatBotList, parseBotList } from '../lib/bot-names.mjs'
-import { mcpArgv, mcpCommand, plan } from '../lib/enroll.mjs'
+import { apply, mcpArgv, mcpCommand, plan } from '../lib/enroll.mjs'
 import { deliveryCommand } from '../lib/inbox.mjs'
 import { precheckCommand } from '../lib/jobs.mjs'
 import { HOST, psq } from '../lib/platform.mjs'
 import { flagFromSetting, knowledgeFlag } from '../lib/knowledge/host.mjs'
 import { botHome } from '../lib/paths.mjs'
-import { parseFrontmatter } from '../lib/tools/proposals.mjs'
+import { parseFrontmatter, renderFrontmatter } from '../lib/tools/proposals.mjs'
 import { main as runNowScript } from '../scripts/run-now.mjs'
 import activate, { deactivate, enrolledBots } from '../worker.mjs'
 import { fakeHost, fakeOrca, fakeWorld, orcaSplit, testTempDir } from './helpers.mjs'
@@ -277,5 +277,46 @@ test('PowerShell arguments keep every single-quote character as data', () => {
     const run = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-Command', line], { encoding: 'utf8' })
     if (run.error?.code === 'ENOENT') return
     assert.deepEqual(JSON.parse(run.stdout), [...botArgs(bot), '--token', 'token-1'], `${bot}: ${line} ${run.stderr}`)
+  }
+})
+
+test('a broken bot list selects no bot, not even a fragment of a name', async () => {
+  for (const bad of ['"Helper, Research Bot', 'Plainbot, "Comma, Bot', '"Helper" Bot, Plainbot', 'Say "hi"']) {
+    assert.throws(() => parseBotList(bad), /bad bot list/, bad)
+    assert.equal(flagFromSetting('Research Bot', bad), undefined, bad)
+  }
+  for (const bad of [{ name: 'x' }, ['Research Bot'], 7, true]) assert.throws(() => parseBotList(bad), /bad bot list/, String(bad))
+  assert.deepEqual(parseBotList(undefined), [])
+  // A bot whose name is the fragment after the broken quote, and one whose
+  // name is what an object would coerce to: neither is acted on.
+  for (const [name, bots] of [['Research Bot', '"Helper, Research Bot'], ['[object Object]', { name: 'x' }]]) {
+    const w = fakeWorld({ bot: name, folder: botFolder(name) })
+    const cli = fakeOrca()
+    const { host, handlers, requests } = fakeHost({ bots, knowledgeBots: name })
+    activate(host, { cli, env: w.env })
+    deactivate()
+    assert.match(await handlers.reconcile(), /^Settings unavailable \(bad bot list: .*\); nothing changed\.$/)
+    assert.equal(cli.calls.length, 0)
+    await assert.rejects(requests['mind.run']({ bot: name, job: 'dream' }), /bad bot list/)
+  }
+})
+
+test('a proposal names its bot as a YAML string for every bot name', async () => {
+  // Ruby's YAML reader (Psych) stands in for any strict frontmatter reader.
+  const ruby = 's = STDIN.read; puts JSON.generate(YAML.respond_to?(:unsafe_load) ? YAML.unsafe_load(s) : YAML.load(s))'
+  if (spawnSync('ruby', ['-v']).error?.code === 'ENOENT') return
+  const yamlOf = text => {
+    const front = /^---\n([\s\S]*?)\n---/.exec(text)[1]
+    const run = spawnSync('ruby', ['-ryaml', '-rjson', '-e', ruby], { input: front, encoding: 'utf8' })
+    assert.equal(run.status, 0, `${front}\n${run.stderr}`)
+    return JSON.parse(run.stdout)
+  }
+  for (const name of ['-', '-1', '1', 'true', 'null', '@helper', "Owner's: Bot", 'Plainbot']) {
+    assert.equal(yamlOf(renderFrontmatter({ status: 'proposed', bot: name })).bot, name, name)
+    const w = fakeWorld({ bot: name, folder: botFolder(name) })
+    const cli = fakeOrca()
+    await apply(await plan({ bot: name, orca: cli, pluginRoot, env: w.env }), { orca: cli, pluginRoot, env: w.env })
+    const dir = join(w.home, 'proposals/soul')
+    assert.equal(yamlOf(readFileSync(join(dir, readdirSync(dir)[0]), 'utf8')).bot, name, name)
   }
 })

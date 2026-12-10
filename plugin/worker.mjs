@@ -65,6 +65,18 @@ async function readSettings(orca, env, strict = false) {
     if (strict) throw err
   }
   const settings = { bots: '@enrolled', ...DEFAULTS, ...s }
+  // A Bots value that is not text or does not parse is a failed read too: a
+  // strict read stops, a read-only one falls back to the enrolled bots.
+  if (!failed) {
+    try {
+      parseBotList(settings.bots)
+    } catch (err) {
+      failed = true
+      orca.log(`settings.get failed: Bots setting: ${err.message}`)
+      if (strict) throw err
+      settings.bots = '@enrolled'
+    }
+  }
   // An unread or malformed settings reply is not an owner choice: leave knowledgeBots absent
   // so reconcile keeps each bot's recorded Knowledge flag.
   if (failed) delete settings.knowledgeBots
