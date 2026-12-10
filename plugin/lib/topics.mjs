@@ -221,17 +221,16 @@ export function changeTopics(home, requests, env, now, { legacy = false, hooks =
  return changed
 }
 export function renderStudying(goals, entries, date) {
- const out = ['<!-- Written by orca-goals (study_write, topic_upsert). Learning topics are durable; use topic tools to edit. -->','# Studying','',`The owner's learning state, updated ${date}. Retrieval prompts stay in this file. Quizzing in chat happens only for a goal whose GOAL.md says \`quiz: on\`, and only the owner turns it on.`,'']
+ const out = ['<!-- Written by orca-goals (study_write, topic_upsert). Learning topics are durable; use topic tools to edit. -->','# Studying','',`The owner's learning state, updated ${date}. Retrieval prompts stay in this file.`,'']
  if(!goals.length) out.push('No active learning goals.','')
  for(const g of goals) {
-  out.push(`## ${g.title} (\`goals/${g.slug}\`)`,'',g.quiz === 'on' ? '- Quiz in chat: on (the owner turned it on in GOAL.md).' : '- Quiz in chat: off. Prompts stay in this file.','')
+  out.push(`## ${g.title} (\`goals/${g.slug}\`)`,'')
   for(const issue of g.topicIssues || []) out.push(`- Learning warning: ${issue}`)
   const topics = entries.get(g.slug) || []
   if(!topics.length) out.push('No topics yet.','')
   for(const t of topics) {
    out.push(`### ${t.topic}`,'',`- Topic id: ${t.id || slugify(t.topic)}; revision: ${t.revision || 1}`,`- Mastery: ${t.band}`,`- Last evidence: ${t.lastEvidence}`,`- Next review: ${t.nextReview}`)
    if(t.masteryWarning) out.push(`- Mastery assessment held: ${t.masteryWarning}`)
-   if(g.quiz === 'on') out.push(`- Quiz due: ${t.nextReview}`)
    if(t.prerequisites?.length) out.push(`- Prerequisites: ${t.prerequisites.join(', ')}`)
    for(const m of t.misconceptions || []) out.push(`- Misconception (${m.status}): ${m.text} ${m.evidence}${m.resolutionEvidence ? `; resolved: ${m.resolutionEvidence}` : ''}`)
    out.push('- Retrieval prompts:',...t.prompts.map((p,i)=>`  ${i+1}. ${p}`),'')

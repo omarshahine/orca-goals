@@ -102,9 +102,10 @@ test('R2 P2: the job templates read status, checkpoint and current state where t
   assert.doesNotMatch(study, /`status` is `active`/)
   assert.match(study, /`goal_search`/)
   assert.match(study, /STATUS\.md/)
-  // goal_search, which Study uses to find them, reports kind, quiz and status.
+  // goal_search, which Study uses to find them, reports kind and status, and no quiz flag.
   const found = w.run().goal_search({ query: 'learning' }).active
-  assert.deepEqual(found.map((g) => [g.slug, g.kind, g.status, g.quiz]), [[SLUG, 'learning', 'active', 'off']])
+  assert.deepEqual(found.map((g) => [g.slug, g.kind, g.status]), [[SLUG, 'learning', 'active']])
+  assert.ok(found.every((g) => !('quiz' in g)))
 })
 
 test('R2 P2: one report key for writing, parsing and the panel job row (failed check-in, slug with digits)', async () => {
