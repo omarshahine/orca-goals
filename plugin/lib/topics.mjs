@@ -262,3 +262,19 @@ export function publishLearning(home, env, now) {
  }
  throw new Error('learning topics kept changing during publication; retry')
 }
+// Before 1.2.16 STUDYING.md carried quiz lines. Enroll refreshes a projection
+// this plugin still owns; owner-edited or owner-adopted text is left alone.
+const LEGACY_QUIZ = /^- Quiz (?:in chat|due):|Quizzing in chat happens only/m
+export function staleStudyingProjection(home, env) {
+ const current = readText(join(home,rel),null)
+ if (current === null || !LEGACY_QUIZ.test(current)) return false
+ const r = readState(home,env).learningTopics
+ if (!r) return current.startsWith('<!-- Written by orca-goals')
+ const h = hash(current)
+ return !r.projection?.ownerBase && (r.projection?.hash === h || r.projection?.pending === h || !!r.projectionHashes?.includes(h))
+}
+export function refreshStudyingProjection(home, env, now) {
+ if (!staleStudyingProjection(home, env)) return null
+ if (!readState(home,env).learningTopics) changeTopics(home,[],env,now)
+ return publishLearning(home,env,now)
+}

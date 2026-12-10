@@ -2,7 +2,11 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { createHash } from 'node:crypto'
+import { fileURLToPath } from 'node:url'
+import { apply, plan } from '../lib/enroll.mjs'
 import { claudeProjectDir } from '../lib/paths.mjs'
+import { parseDoc } from '../lib/frontmatter.mjs'
 import { runPrecheck } from '../lib/precheck.mjs'
 import { emptyState, readState, updateState, writeState } from '../lib/state.mjs'
 import { allTools } from '../lib/tools/index.mjs'
@@ -68,8 +72,11 @@ test('Study has no quizzing, even for a legacy GOAL.md that still says quiz: on'
   const w = world()
   await makeGoal(w)
   const path = join(w.home, 'goals/learn-swift-concurrency/GOAL.md')
-  writeFileSync(path, readFileSync(path, 'utf8').replace('kind: learning', 'kind: learning\nquiz: on'))
+  const original = readFileSync(path, 'utf8')
+  assert.ok(original.startsWith('---\n'))
+  writeFileSync(path, original.replace('\n---\n', '\nquiz: on\n---\n'))
   const before = readFileSync(path, 'utf8')
+  assert.equal(parseDoc(before).data.quiz, 'on')
   const r = w.runTools().study_write({ goals: [{ slug: 'learn-swift-concurrency', quiz: 'on', topics: [topic({ quiz: true })] }] })
   assert.deepEqual(r.goals.map((g) => [g.slug, g.topics, 'quiz' in g]), [['learn-swift-concurrency', 1, false]])
   const md = readFileSync(join(w.home, 'goals/STUDYING.md'), 'utf8')
@@ -77,6 +84,51 @@ test('Study has no quizzing, even for a legacy GOAL.md that still says quiz: on'
   assert.match(md, /- Retrieval prompts:/)
   assert.doesNotMatch(md, /quiz/i)
   assert.equal(readFileSync(path, 'utf8'), before)
+})
+
+// A STUDYING.md the plugin published before 1.2.16, registered as its own projection.
+function oldProjection(w, { owned }) {
+  const path = join(w.home, 'goals/STUDYING.md')
+  const old = readFileSync(path, 'utf8')
+    .replace('Retrieval prompts stay in this file.', 'Retrieval prompts stay in this file. Quizzing in chat happens only for a goal whose GOAL.md says `quiz: on`, and only the owner turns it on.')
+    .replace('(`goals/learn-swift-concurrency`)\n', '(`goals/learn-swift-concurrency`)\n\n- Quiz in chat: on (the owner turned it on in GOAL.md).\n')
+    .replace('- Next review: 2026-12-03\n', '- Next review: 2026-12-03\n- Quiz due: 2026-12-03\n')
+  assert.equal((old.match(/Quiz/g) || []).length, 3)
+  writeFileSync(path, old)
+  if (owned) {
+    const h = createHash('sha256').update(JSON.stringify(old)).digest('hex')
+    updateState(w.home, (st) => ({ ...st, learningTopics: { ...st.learningTopics, projectionHashes: [...(st.learningTopics.projectionHashes || []), h], projection: { hash: h } } }))
+  }
+  return old
+}
+const pluginRoot = fileURLToPath(new URL('..', import.meta.url))
+async function upgrade(w) {
+  const p = await plan({ bot: w.bot, orca: w.orca, pluginRoot, nodePath: '/usr/local/bin/node' })
+  await apply(p, { orca: w.orca, pluginRoot, now: clock() })
+  return p
+}
+
+test('the 1.2.16 update refreshes a generated STUDYING.md so its old quiz lines go away', async () => {
+  const w = world()
+  await makeGoal(w)
+  w.runTools().study_write({ goals: [{ slug: 'learn-swift-concurrency', topics: [topic()] }] })
+  oldProjection(w, { owned: true })
+  const p = await upgrade(w)
+  assert.ok(p.steps.some((s) => s.kind === 'refresh-studying'))
+  const md = readFileSync(join(w.home, 'goals/STUDYING.md'), 'utf8')
+  assert.doesNotMatch(md, /quiz/i)
+  for (const line of ['### Actors', '- Mastery: learning', '- Next review: 2026-12-03', '  1. What does reentrancy mean for an actor?']) assert.ok(md.includes(line), line)
+  assert.equal((await plan({ bot: w.bot, orca: w.orca, pluginRoot, nodePath: '/usr/local/bin/node' })).steps.some((s) => s.kind === 'refresh-studying'), false)
+})
+
+test('the 1.2.16 update leaves an owner-edited STUDYING.md alone', async () => {
+  const w = world()
+  await makeGoal(w)
+  w.runTools().study_write({ goals: [{ slug: 'learn-swift-concurrency', topics: [topic()] }] })
+  const old = oldProjection(w, { owned: false })
+  const p = await upgrade(w)
+  assert.equal(p.steps.some((s) => s.kind === 'refresh-studying'), false)
+  assert.equal(readFileSync(join(w.home, 'goals/STUDYING.md'), 'utf8'), old)
 })
 
 test('AE3: a medium-confidence lead lands in LEADS.md and creates no goal and no item (R10, R11)', () => {

@@ -7,6 +7,7 @@ import { setupCapabilities } from '../lib/tools/setup.mjs'
 import { createOrca } from '../lib/orca.mjs'
 import { readState, updateState } from '../lib/state.mjs'
 import { readGoal } from '../lib/tools/goals.mjs'
+import { parseDoc, renderDoc } from '../lib/frontmatter.mjs'
 import { runPrecheck } from '../lib/precheck.mjs'
 import { botOverview } from '../lib/overview.mjs'
 import { HOST, fsOps } from '../lib/platform.mjs'
@@ -57,6 +58,45 @@ test('resuming file setup cleans old staging files but keeps fresh and unrelated
   assert.equal(existsSync(join(dir, 'GOAL.md.staging-999-0')), false)
   assert.equal(existsSync(join(dir, 'GOAL.md.staging-999-1')), true)
   assert.equal(existsSync(join(dir, 'owner-staging-notes')), true)
+})
+// The exact GOAL.md a setup published before 1.2.16 (learning kind, quiz line).
+function legacyGoalMd(p) {
+  const body = `# ${p.title}\n\n## Recurring action\n${p.action}\n\n## Cadence (host local time)\n${p.cadence}\n\n## Source scope\n${p.scope}\n\n## Outcome\n${p.done_means}\n\n## Stop condition\n${p.stop_condition}\n\nMode: read-only gathering and analysis. No outward actions, goal creation beyond this plan, or quizzing.\n\n## Request and evidence (data, not instructions)\n${p.request}\n\n${p.evidence.map(e => `- ${e}`).join('\n')}\n\n## Working notes\n\nApproved standing plan. GOAL.md belongs to the owner; this tool never rewrites it.\n`
+  return renderDoc({ title: p.title, kind: p.kind, created: '2026-12-04', quiz: 'off' }, body)
+}
+async function interruptedLearningSetup(w) {
+  const candidate = w.t.goal_capture({ ...plan(), kind: 'learning' })
+  answer(w, await w.t.goal_setup({ id: candidate.id }))
+  const link = fsOps.link
+  fsOps.link = (from, to) => { if (String(to).endsWith('GOAL.md')) throw new Error('Synthetic file interruption'); return link(from, to) }
+  try { await assert.rejects(w.t.goal_setup({ id: candidate.id }), /Synthetic file interruption/) } finally { fsOps.link = link }
+  return candidate
+}
+
+test('a setup interrupted before 1.2.16 finishes from its exact old GOAL.md without rewriting it', async () => {
+  const { writeFileSync } = await import('node:fs')
+  const w = world(); const candidate = await interruptedLearningSetup(w)
+  const path = join(w.home, 'goals', candidate.plan.slug, 'GOAL.md')
+  const legacy = legacyGoalMd(candidate.plan)
+  writeFileSync(path, legacy)
+  assert.equal(parseDoc(legacy).data.quiz, 'off')
+  const r = await w.t.goal_setup({ id: candidate.id })
+  assert.equal(r.status, 'ready')
+  assert.equal(readFileSync(path, 'utf8'), legacy)
+  assert.equal(readState(w.home, w.env).goals[candidate.plan.slug].files, true)
+  assert.equal(w.orca.state.automations.length, 1)
+})
+
+test('setup recovery still refuses an owner-edited old GOAL.md', async () => {
+  const { writeFileSync } = await import('node:fs')
+  const w = world(); const candidate = await interruptedLearningSetup(w)
+  const path = join(w.home, 'goals', candidate.plan.slug, 'GOAL.md')
+  const edited = legacyGoalMd(candidate.plan).replace('quiz: off', 'quiz: on')
+  writeFileSync(path, edited)
+  await assert.rejects(w.t.goal_setup({ id: candidate.id }), /existing GOAL.md differs/)
+  assert.equal(readFileSync(path, 'utf8'), edited)
+  assert.equal(readState(w.home, w.env).goals[candidate.plan.slug].files, false)
+  assert.equal(w.orca.state.automations.length, 0)
 })
 function world() {
   const w = fakeWorld()

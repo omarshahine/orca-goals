@@ -17,6 +17,7 @@ import { isLiveRun } from './run-status.mjs'
 import { flagFromSetting } from './knowledge/index.mjs'
 import { FLAG_FILE, knowledgeFlagState } from './knowledge/host.mjs'
 import { goalItems, listGoals } from './tools/goals.mjs'
+import { refreshStudyingProjection, staleStudyingProjection } from './topics.mjs'
 
 export { DEFAULTS, WEEKDAYS, createArgs, launchFor, launchOf, launchSettingsKey, parseAgentModels, rrule, stableNode }
 
@@ -184,6 +185,7 @@ export async function plan({ bot, orca, pluginRoot, nodePath = null, settings = 
   const state = readState(home, env)
   const modelWarning = await rejectedAgentModel({ home, agent, settings, orca, automations, botId, env })
   if (modelWarning) steps.push({ kind: 'model-warning', note: modelWarning })
+  if (staleStudyingProjection(home, env)) steps.push({ kind: 'refresh-studying' })
   if (!state.deliveryPolicy) steps.push({ kind: 'record-delivery-policy', limit: existsSync(join(home, 'mind/VERSION')) ? 1 : 2 })
   const applied = state.jobSettings || {}
   const paused = state.paused === true
@@ -283,6 +285,9 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
         break
       case 'state':
         if (!existsSync(join(home, 'mind/state'))) writeState(home, emptyState(), env)
+        break
+      case 'refresh-studying':
+        refreshStudyingProjection(home, env, now)
         break
       case 'soul-proposal': {
         const d = localDate(now)
