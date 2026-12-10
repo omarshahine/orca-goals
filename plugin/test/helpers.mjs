@@ -35,6 +35,22 @@ export function fakeWorld({ bot = 'Testbot', folder = bot.toLowerCase() } = {}) 
   return { root, env, home, bot }
 }
 
+// Orca 1.4.298's trigger check: an RRULE (HOURLY, DAILY or WEEKLY) takes one
+// BYHOUR and one BYMINUTE value and a BYDAY list; anything else must be a
+// preset name or a five-field cron expression.
+export function orcaTriggerError(trigger) {
+  const t = String(trigger ?? '').trim()
+  if (['hourly', 'daily', 'weekdays', 'weekly'].includes(t)) return null
+  if (t.includes('=')) {
+    const parts = Object.fromEntries(t.split(';').map(p => p.split('=')))
+    const one = (v, max) => v === undefined || (/^\d+$/.test(v) && Number(v) <= max)
+    const days = (parts.BYDAY || '').split(',').filter(Boolean)
+    const ok = ['HOURLY', 'DAILY', 'WEEKLY'].includes(parts.FREQ) && one(parts.BYHOUR, 23) && one(parts.BYMINUTE, 59) && (parts.FREQ !== 'WEEKLY' || (days.length && days.every(d => /^(SU|MO|TU|WE|TH|FR|SA)$/.test(d))))
+    return ok ? null : `Invalid automation trigger: ${t}.`
+  }
+  return t.split(/\s+/).length === 5 ? null : `Invalid automation trigger: ${t}.`
+}
+
 export function fakeOrca({ automations = [], chats = [], tools = { own: [] } } = {}) {
   let n = 0
   const calls = []
@@ -105,6 +121,8 @@ export function fakeOrca({ automations = [], chats = [], tools = { own: [] } } =
     },
     async call(args) {
       calls.push(args)
+      // A test sets state.failOn(args) to make chosen calls fail.
+      if (state.failOn?.(args)) throw new Error(`fake orca: failed ${args.slice(0, 3).join(' ')}`)
       if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
         return { items: Object.entries(state.itemLinks).filter(([, link]) => link === flag(args, '--link')).map(([number]) => ({ number: Number(number) })), nextCursor: null }
       }
@@ -126,6 +144,10 @@ export function fakeOrca({ automations = [], chats = [], tools = { own: [] } } =
         const e = api.comment(number, flag(args, '--ask'), { actor: { kind: 'bot', botId: BOT_ID }, at: new Date(state.now || Date.now()).toISOString() })
         e.data.ask = { context, questions }
         return { item: { number: Number(number) }, event: e }
+      }
+      if (args[0] === 'automations' && (args[1] === 'create' || args[1] === 'edit') && flag(args, '--trigger') !== undefined) {
+        const bad = orcaTriggerError(flag(args, '--trigger'))
+        if (bad) throw Object.assign(new Error(`invalid_argument: ${bad}`), { code: 'invalid_argument' })
       }
       if (args[0] === 'automations' && args[1] === 'create') {
         const a = {
