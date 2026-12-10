@@ -7,9 +7,9 @@ import { refreshGoalIdeas } from '../idea-lifecycle.mjs'
 // item of the same bot. The bot creates the item; these tools store the link.
 //
 // Who owns what:
-// - GOAL.md is the owner's file. goal_create writes it once (title, kind, quiz,
-//   outcome, working notes); after that only the owner edits it. `quiz: on` there
-//   is the only way to turn quizzing on (R30).
+// - GOAL.md is the owner's file. goal_create writes it once (title, kind,
+//   outcome, working notes); after that only the owner edits it. Unknown
+//   frontmatter lines (such as an old `quiz:` flag) are ignored, never rewritten.
 // - Everything a tool changes later (status, item, check-in schedule,
 //   checkpoint, current state, blocked) lives in the bot's versioned state
 //   (mind/state/, compare-and-swap, no lock), so two writers can never undo
@@ -131,7 +131,6 @@ export function listGoals(home, env = process.env) {
       kind,
       status,
       item,
-      quiz: kind === 'learning' && /^(on|true|yes)$/i.test(String(data.quiz ?? 'off')) ? 'on' : 'off',
       checkin: r && typeof r.checkin === 'string' ? r.checkin : null,
       checkpoint: r?.checkpoint ?? null,
       checkpointRevision: r?.checkpointRevision || 0,
@@ -431,7 +430,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       const all = listGoals(home, env)
       const matches = all.filter((g) => [...tokens(`${g.slug} ${g.title} ${g.outcome}`)].some((t) => want.has(t)))
       session.lastSearch = { query: q, tokens: want }
-      const brief = (g) => ({ slug: g.slug, title: g.title, kind: g.kind, status: g.status, item: g.item, quiz: g.quiz, parent: g.parent, completion: g.completion, muted: g.muted, openChildren: g.openChildren, flags: g.flags })
+      const brief = (g) => ({ slug: g.slug, title: g.title, kind: g.kind, status: g.status, item: g.item, parent: g.parent, completion: g.completion, muted: g.muted, openChildren: g.openChildren, flags: g.flags })
       return { matches: matches.map(brief), active: all.filter((g) => g.status === 'active').map(brief) }
     },
   }
@@ -484,7 +483,6 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       )
       for (const dir of GOAL_DIRS) ensureDirIn(home, `goals/${s}/${dir}`, env)
       const data = { title: t, kind, created: d }
-      if (kind === 'learning') data.quiz = 'off'
       const template = readText(join(home, 'mind/templates/GOAL.md')) || DEFAULT_GOAL_TEMPLATE
       const body = template.replace(/\{\{(\w+)\}\}/g, (m, k) => ({ TITLE: t, OUTCOME: o, DATE: d })[k] ?? m)
       createExclusiveInHome(home, `goals/${s}/GOAL.md`, renderDoc(data, body), env)

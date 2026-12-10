@@ -101,7 +101,7 @@ export function studyTools({ home, env = process.env, clock = () => new Date(), 
   const study_write = {
     name: 'study_write',
     description:
-      'Merge learning topics and refresh goals/STUDYING.md. Omitted topics survive; archive explicitly with topic_archive. Learning goals only. Per topic: band (new, learning, solid, mastered), last evidence with its source, next review date (YYYY-MM-DD, today or later) and two or three retrieval prompts. Quizzing follows each goal\'s quiz flag; you cannot turn it on.',
+      'Merge learning topics and refresh goals/STUDYING.md. Omitted topics survive; archive explicitly with topic_archive. Learning goals only. Per topic: band (new, learning, solid, mastered), last evidence with its source, next review date (YYYY-MM-DD, today or later) and two or three retrieval prompts.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -154,7 +154,7 @@ export function studyTools({ home, env = process.env, clock = () => new Date(), 
       }
       const changed=changeTopics(home,requests,env,clock(),{legacy:true,hooks:stateHooks})
       const published=publication(); const r=learningLedger(home,env)
-      return {...published,warnings:changed.filter(t=>t.warning).map(t=>`${t.slug} topic ${t.id}: ${t.warning}`),goals:active.map(g=>({slug:g.slug,quiz:g.quiz,topics:Object.values(r.goals[g.slug]?.topics || {}).filter(t=>t.status==='active').length}))}
+      return {...published,warnings:changed.filter(t=>t.warning).map(t=>`${t.slug} topic ${t.id}: ${t.warning}`),goals:active.map(g=>({slug:g.slug,topics:Object.values(r.goals[g.slug]?.topics || {}).filter(t=>t.status==='active').length}))}
     },
   }
   const topic_read = {
@@ -181,7 +181,7 @@ export function studyTools({ home, env = process.env, clock = () => new Date(), 
     handler:args=>{ const [result]=changeTopics(home,[args],env,clock(),{hooks:stateHooks}); return {...result,...publication()} },
   }
   const topic_archive = {
-    name:'topic_archive',description:'Explicitly archive a topic at its current revision, retaining all evidence, dates and misconceptions in history. Omission from study_write never archives it. Archival does not change owner goal files or quiz settings.',
+    name:'topic_archive',description:'Explicitly archive a topic at its current revision, retaining all evidence, dates and misconceptions in history. Omission from study_write never archives it. Archival does not change owner goal files.',
     inputSchema:{type:'object',properties:{slug:{type:'string'},id:{type:'string'},revision:{type:'integer',minimum:1},reason:{type:'string'}},required:['slug','id','revision','reason']},
     handler:args=>{ const [result]=changeTopics(home,[{...args,archive:true}],env,clock(),{hooks:stateHooks}); return {...result,...publication()} },
   }

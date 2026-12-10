@@ -266,14 +266,15 @@ test('capability discovery does not turn role-only chat reads or an unrecognized
   assert.equal((await setupCapabilities({ commandSchema: async () => { throw new Error('offline') } })).directChatApproval, false)
 })
 
-test('learning capture leaves quiz off, and host pause creates a disabled check-in', async () => {
+test('learning capture writes no quiz flag, and host pause creates a disabled check-in', async () => {
   const w = world()
   updateState(w.home, s => ({ ...s, paused: true }), w.env)
   const c = w.t.goal_capture({ ...plan(), kind: 'learning' })
   const request = await w.t.goal_setup({ id: c.id })
   answer(w, request)
   await w.t.goal_setup({ id: c.id })
-  assert.equal(readGoal(w.home, c.plan.slug, w.env).quiz, 'off')
+  assert.equal('quiz' in readGoal(w.home, c.plan.slug, w.env), false)
+  assert.doesNotMatch(readFileSync(join(w.home, 'goals', c.plan.slug, 'GOAL.md'), 'utf8'), /quiz/i)
   assert.equal(w.orca.state.automations[0].enabled, false)
 })
 

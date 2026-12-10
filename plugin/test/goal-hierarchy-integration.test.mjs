@@ -34,7 +34,7 @@ test('approved child creation is one level, separate authority, and preserves ow
  const path = join(w.home, 'goals/parent/GOAL.md'); const original = readFileSync(path, 'utf8')
  await create(w, 'child', 2, 'parent')
  const child = listGoals(w.home, w.env).find(g => g.slug === 'child')
- assert.equal(child.parent, 'parent'); assert.equal(child.quiz, 'off')
+ assert.equal(child.parent, 'parent'); assert.equal('quiz' in child, false)
  assert.equal(readState(w.home, w.env).goals.child.actionGrants, undefined)
  assert.equal(Object.values(readState(w.home, w.env).actionGrants).filter(g => g.slug === 'child').length, 0)
  await assert.rejects(w.t.goal_action_execute({ slug: 'child', grant_id: 'parentGrant' }), /no action grant for this goal/)

@@ -38,7 +38,7 @@ Source continuation: call research_source_read with next:true only after can_con
 ### What it writes
 
 - A cited `goals/<slug>/research.md` brief and next question, a cited progress note in `notes.md`, or an explicit no-change/blocked/deferred outcome with a receipt. It never advances action/check-in checkpoints.
-- Durable topic deltas plus `goals/STUDYING.md` for active learning goals. Research reading cannot establish owner mastery. Quiz delivery remains controlled by the owner's goal file.
+- Durable topic deltas plus `goals/STUDYING.md` for active learning goals. Research reading cannot establish owner mastery.
 - Inferred leads in `goals/LEADS.md`, including confidence, source evidence and confirm/reject conditions. A lead is not an approved standing goal.
 - Run health, coverage receipts and reports. Unread input stays backlog; blocked/unverified contracts and source warnings retain priority. Cleanup failures are retryable health notes.
 

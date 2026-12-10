@@ -97,8 +97,8 @@ test("a goal folder has GOAL.md, STATUS.md, files/, hidden_files/, notes.md and 
   await createSwift(w)
   for (const p of ['GOAL.md', 'STATUS.md', 'notes.md', 'files', 'hidden_files/pending', 'hidden_files/processed', 'crons']) assert.ok(existsSync(join(w.home, 'goals', SLUG, p)), p)
   const { data, body } = parseDoc(goalMd(w.home))
-  assert.deepEqual([data.title, data.kind, data.quiz], [swift.title, 'learning', 'off'])
-  assert.match(goalMd(w.home), /^quiz: off$/m)
+  assert.deepEqual([data.title, data.kind], [swift.title, 'learning'])
+  assert.doesNotMatch(goalMd(w.home), /quiz/i)
   for (const s of ['## Outcome', '## Working notes', '## Status']) assert.ok(body.includes(s), s)
   assert.deepEqual([record(w.home).status, record(w.home).item], ['active', 12])
   w.t.goal_search({ query: 'swift' })
@@ -170,16 +170,17 @@ test('a blocked run records the reason and next step and keeps the checkpoint', 
   assert.equal(record(w.home).blocked, undefined)
 })
 
-test("the tools never rewrite GOAL.md, so the owner's hand edits (quiz: on, notes) always stay", async () => {
+test("the tools never rewrite GOAL.md, so the owner's hand edits (notes, a legacy quiz line) always stay", async () => {
   const w = world()
   await createSwift(w, { item: 12 })
   const path = join(w.home, 'goals', SLUG, 'GOAL.md')
-  writeFileSync(path, goalMd(w.home).replace('quiz: off', 'quiz: on').replace('## Working notes\n', '## Working notes\n\n- the owner: focus on actors.\n'))
+  writeFileSync(path, goalMd(w.home).replace('kind: learning', 'kind: learning\nquiz: on').replace('## Working notes\n', '## Working notes\n\n- the owner: focus on actors.\n'))
   const before = createHash('sha256').update(readFileSync(path)).digest('hex')
   w.t.goal_checkin_advance({ slug: SLUG, status: 'advanced', checkpoint: 'cp', inputs: [] })
   w.t.goal_checkin_advance({ slug: SLUG, status: 'blocked', reason: 'r', next_step: 'n' })
   assert.equal(createHash('sha256').update(readFileSync(path)).digest('hex'), before)
-  assert.equal(listGoals(w.home)[0].quiz, 'on')
+  const [g] = listGoals(w.home)
+  assert.deepEqual([g.kind, g.status, 'quiz' in g], ['learning', 'active', false])
 })
 
 // P2 (round 1): a check-in that read the goal as open must not reopen it when

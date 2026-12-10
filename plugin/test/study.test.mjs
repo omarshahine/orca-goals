@@ -64,21 +64,19 @@ test('Studying covers learning goals only (KD4)', async () => {
   assert.ok(!md.includes('marathon'))
 })
 
-test('R30: quiz: off schedules no quiz; only a hand-set quiz: on does', async () => {
+test('Study has no quizzing, even for a legacy GOAL.md that still says quiz: on', async () => {
   const w = world()
   await makeGoal(w)
-  w.runTools().study_write({ goals: [{ slug: 'learn-swift-concurrency', topics: [topic()] }] })
-  let md = readFileSync(join(w.home, 'goals/STUDYING.md'), 'utf8')
-  assert.match(md, /Quiz in chat: off/)
-  assert.doesNotMatch(md, /Quiz due/)
-  const r = w.runTools().study_write({ goals: [{ slug: 'learn-swift-concurrency', quiz: 'on', topics: [topic({ quiz: true })] }] })
-  assert.equal(r.goals[0].quiz, 'off')
   const path = join(w.home, 'goals/learn-swift-concurrency/GOAL.md')
-  writeFileSync(path, readFileSync(path, 'utf8').replace('quiz: off', 'quiz: on'))
-  w.runTools().study_write({ goals: [{ slug: 'learn-swift-concurrency', topics: [topic()] }] })
-  md = readFileSync(join(w.home, 'goals/STUDYING.md'), 'utf8')
-  assert.match(md, /Quiz in chat: on/)
-  assert.match(md, /- Quiz due: 2026-12-03/)
+  writeFileSync(path, readFileSync(path, 'utf8').replace('kind: learning', 'kind: learning\nquiz: on'))
+  const before = readFileSync(path, 'utf8')
+  const r = w.runTools().study_write({ goals: [{ slug: 'learn-swift-concurrency', quiz: 'on', topics: [topic({ quiz: true })] }] })
+  assert.deepEqual(r.goals.map((g) => [g.slug, g.topics, 'quiz' in g]), [['learn-swift-concurrency', 1, false]])
+  const md = readFileSync(join(w.home, 'goals/STUDYING.md'), 'utf8')
+  assert.match(md, /- Next review: 2026-12-03/)
+  assert.match(md, /- Retrieval prompts:/)
+  assert.doesNotMatch(md, /quiz/i)
+  assert.equal(readFileSync(path, 'utf8'), before)
 })
 
 test('AE3: a medium-confidence lead lands in LEADS.md and creates no goal and no item (R10, R11)', () => {

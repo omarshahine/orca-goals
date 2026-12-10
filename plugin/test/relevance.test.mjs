@@ -23,7 +23,7 @@ function learning(w) {
  writeFileSync(join(w.home, 'goals/fixture/GOAL.md'), '---\ntitle: Fixture learning\nkind: learning\nquiz: off\n---\n## Outcome\nUnderstand fixtures.\n')
  writeFileSync(join(w.home, 'goals/STUDYING.md'), '# Studying\n\n## Fixture learning (`goals/fixture`)\n\n### Topic\n\n- Mastery: learning\n- Last evidence: A fixture [chat:fixture]\n- Next review: 2026-12-03\n- Retrieval prompts:\n  1. First?\n  2. Second?\n')
 }
-test('quiet due learning still runs without moving its overdue review or quiz flag', async () => {
+test('quiet due learning still runs without moving its overdue review or rewriting GOAL.md', async () => {
  const w = world(); learning(w)
  const r = await runPrecheck({ ...w, job: 'study', orca: fakeOrca(), now })
  assert.equal(r.run, true)
