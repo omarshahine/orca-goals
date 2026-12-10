@@ -139,6 +139,12 @@ export function formatDateTime(ms: number): string {
   return `${formatDateYmd(ms)} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`
 }
 
+export function formatExactDateTime(ms: number): string {
+  const d = new Date(ms)
+  const base = formatDateTime(ms)
+  return d.getSeconds() ? `${base}:${pad2(d.getSeconds())}` : base
+}
+
 export function formatRelativeTime(at: number | string | null | undefined, nowMs: number = Date.now()): string | null {
   if (at === null || at === undefined || at === '') return null
   if (typeof at === 'string') {
@@ -159,7 +165,8 @@ export function formatRelativeTime(at: number | string | null | undefined, nowMs
   const diff = nowMs - ms
   if (diff < 0) {
     const ahead = -diff
-    if (ahead < 60_000) return 'just now'
+    if (ahead < 1_000) return 'just now'
+    if (ahead < 60_000) return 'in <1 m'
     if (ahead < 3_600_000) return `in ${Math.max(1, Math.round(ahead / 60_000))} m`
     if (ahead < 86_400_000) return `in ${Math.max(1, Math.round(ahead / 3_600_000))} h`
     if (ahead < 30 * 86_400_000) return `in ${Math.max(1, Math.round(ahead / 86_400_000))} d`
@@ -170,6 +177,23 @@ export function formatRelativeTime(at: number | string | null | undefined, nowMs
   if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} h ago`
   if (diff < 30 * 86_400_000) return `${Math.floor(diff / 86_400_000)} d ago`
   return formatDateYmd(ms)
+}
+
+export function formatExactNextRun(nextRun: string | number | null | undefined, nowMs: number = Date.now()): string {
+  if (nextRun === null || nextRun === undefined) return 'Unavailable'
+  if (typeof nextRun === 'string') {
+    const trimmed = nextRun.trim()
+    if (!trimmed) return 'Unavailable'
+    const ms = Date.parse(trimmed)
+    if (!Number.isFinite(ms) || ms <= 0) return trimmed
+    const exact = formatExactDateTime(ms)
+    const rel = formatRelativeTime(ms, nowMs)
+    return rel && rel !== formatDateYmd(ms) ? `${exact} (${rel})` : exact
+  }
+  if (!Number.isFinite(nextRun) || nextRun <= 0) return 'Unavailable'
+  const exact = formatExactDateTime(nextRun)
+  const rel = formatRelativeTime(nextRun, nowMs)
+  return rel && rel !== formatDateYmd(nextRun) ? `${exact} (${rel})` : exact
 }
 
 export function formatJobStatus(code: string | null | undefined): FormattedStatus {
@@ -311,9 +335,13 @@ export function formatDeliverySummary(
   if (!delivery) return null
   const hoursLine = `${delivery.start} to ${delivery.end} (${delivery.timezone})`
   if (delivery.limit === 0) {
+    const sent = Math.max(0, delivery.sent)
+    const sentNoun = sent === 1 ? 'message' : 'messages'
     return {
-      summary: 'Proactive messages paused',
-      quotaLine: '0 of 0 daily proactive messages (paused for this bot)',
+      summary: sent > 0
+        ? `Proactive messages paused (${sent} sent today)`
+        : 'Proactive messages paused',
+      quotaLine: `${sent} proactive ${sentNoun} sent today; daily limit is 0 (paused for this bot)`,
       hoursLine,
     }
   }

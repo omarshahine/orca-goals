@@ -34,6 +34,7 @@ import {
   formatDateYmd,
   formatDecisionKind,
   formatDeliverySummary,
+  formatExactNextRun,
   formatFeedKind,
   formatFeedStatus,
   formatGoalItem,
@@ -43,19 +44,24 @@ import {
   formatJobStatus,
   formatRelativeTime,
   formatVersion,
-  groupJobs,
-  shortLine
+  groupJobs
 } from './format'
 import type { BotView, FeedCard, Goal, Hosts, Job, Overview, RemoteBot, RemoteHost, TaskDetail } from './protocol'
 
 const view = atom<Overview | null>(null)
 const failure = atom<string | null>(null)
 const busy = atom<string | null>(null)
-const notice = atom<string | null>(null)
+const notice = atom<{ text: string; tone: 'success' | 'danger' } | null>(null)
 let visibility: PanelContext['visible'] | null = null
+let clockProvider: () => number = () => Date.now()
+const clockNow = atom<number>(0)
+const CLOCK_TICK_MS = 30_000
 const feedViews = atom<Record<string, { cards: FeedCard[]; next_offset: number | null; retained: number }>>({})
 const feedFilters = atom<Record<string, string>>({})
 const taskViews = atom<Record<string, TaskDetail>>({})
+const taskLoading = atom<Record<string, boolean>>({})
+const taskErrors = atom<Record<string, string>>({})
+const taskSeq = new Map<string, number>()
 const feedDetails = atom<Record<string, boolean>>({})
 const awaitingDetails = atom<Record<string, boolean>>({})
 const jobDetailsOpen = atom<Record<string, boolean>>({})
@@ -74,6 +80,14 @@ const remoteLoading = atom<Record<string, boolean>>({})
 // The newest read per host: an older answer that arrives late is dropped.
 const remoteSeq = new Map<string, number>()
 
+export function setClockForTest(fn: (() => number) | null): void {
+  clockProvider = fn ?? (() => Date.now())
+}
+
+function nowClock(): number {
+  return clockProvider()
+}
+
 // Host and bot names are data: `constructor` or `toString` must never read
 // an inherited property of a keyed record.
 function own<T>(record: Record<string, T>, key: string): T | undefined {
@@ -84,14 +98,11 @@ function message(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
-function effectiveNow(at?: number): number {
-  return at && at > 0 ? at : Date.now()
-}
-
 async function load(refreshMirrors: boolean): Promise<void> {
   try {
     set(view, await plugin.request('mind.overview', { refreshMirrors }, { timeoutMs: 60000 }))
     set(failure, null)
+    set(clockNow, nowClock())
   } catch (err) {
     set(failure, message(err))
   }
@@ -100,9 +111,9 @@ async function load(refreshMirrors: boolean): Promise<void> {
 async function act(key: string, run: () => Promise<string>): Promise<void> {
   set(busy, key)
   try {
-    set(notice, await run())
+    set(notice, { text: await run(), tone: 'success' })
   } catch (err) {
-    set(notice, `Failed: ${message(err)}`)
+    set(notice, { text: `Failed: ${message(err)}`, tone: 'danger' })
   } finally {
     set(busy, null)
   }
@@ -200,6 +211,7 @@ async function loadRemote(environment: string): Promise<void> {
     const r = await plugin.request('mind.remote', { environment }, { timeoutMs: 120000 })
     if (!latest()) return
     set(remoteViews, { ...read(remoteViews), [environment]: r })
+    set(clockNow, nowClock())
     const failures = { ...read(remoteFailures) }
     delete failures[environment]
     set(remoteFailures, failures)
@@ -212,11 +224,18 @@ async function loadRemote(environment: string): Promise<void> {
 
 function chooseHost(value: string): void {
   set(hostChoice, value)
+  set(clockNow, nowClock())
   if (value !== LOCAL && !own(read(remoteViews), value)) void loadRemote(value)
 }
 
 export function setup(ctx: PanelContext): void {
   visibility = ctx.visible
+  set(clockNow, nowClock())
+  const timer = setInterval(() => {
+    if (visibility === null || read(visibility) === true) set(clockNow, nowClock())
+  }, CLOCK_TICK_MS)
+  if (typeof timer === 'object' && timer && 'unref' in timer && typeof timer.unref === 'function') timer.unref()
+  ctx.subscriptions.push({ dispose: () => clearInterval(timer) })
   ctx.subscriptions.push(plugin.on('mind.changed', () => void load(false)))
   void load(true)
   void loadHosts()
@@ -228,7 +247,7 @@ async function interact(bot: string, id: string, event: 'impression' | 'click' |
   try {
     await plugin.request('mind.feed.interact', { bot, id, event, visible })
   } catch (err) {
-    set(notice, `Feed feedback failed: ${message(err)}`)
+    set(notice, { text: `Feed feedback failed: ${message(err)}`, tone: 'danger' })
   }
 }
 
@@ -241,7 +260,7 @@ async function readFeed(bot: string, kind: string, offset = 0): Promise<void> {
       await plugin.request('mind.feed.interact', { bot, ids: page.cards.map(c => c.id), event: 'impression', visible: true })
     }
   } catch (err) {
-    set(notice, `Feed read failed: ${message(err)}`)
+    set(notice, { text: `Feed read failed: ${message(err)}`, tone: 'danger' })
   }
 }
 
@@ -444,27 +463,68 @@ function Goals({ b }: { b: BotView }) {
 }
 
 async function showTask(bot: string, id: string): Promise<void> {
+  const key = `${bot}:${id}`
+  const seq = (taskSeq.get(key) ?? 0) + 1
+  taskSeq.set(key, seq)
+  const latest = () => taskSeq.get(key) === seq
+  set(taskLoading, { ...read(taskLoading), [key]: true })
+  const clearedErrors = { ...read(taskErrors) }
+  delete clearedErrors[key]
+  set(taskErrors, clearedErrors)
   try {
-    set(taskViews, { ...read(taskViews), [`${bot}:${id}`]: await plugin.request('mind.task.details', { bot, id }) })
+    const detail = await plugin.request('mind.task.details', { bot, id })
+    if (!latest()) return
+    set(taskViews, { ...read(taskViews), [key]: detail })
   } catch (err) {
-    set(notice, `Job details failed: ${message(err)}`)
+    if (latest()) set(taskErrors, { ...read(taskErrors), [key]: message(err) })
+  } finally {
+    if (latest()) set(taskLoading, { ...read(taskLoading), [key]: false })
   }
 }
 
-function JobDetailView({ job, detail, nowMs }: { job: Job; detail?: TaskDetail; nowMs: number }) {
-  const nextLabel = job.nextRun ? (formatRelativeTime(job.nextRun, nowMs) ?? job.nextRun) : 'Not scheduled'
+function JobDetailView({
+  job,
+  detail,
+  loading,
+  error,
+  nowMs,
+  onRetry,
+}: {
+  job: Job
+  detail?: TaskDetail
+  loading: boolean
+  error?: string
+  nowMs: number
+  onRetry: () => void
+}) {
+  const nextLabel = formatExactNextRun(detail?.job?.nextRun ?? job.nextRun, nowMs)
   const healthStatus = detail?.health?.status ?? job.health?.status ?? null
-  const healthReason = shortLine(detail?.health?.reason ?? job.health?.reason, 240) || null
+  const healthReason = String(detail?.health?.reason ?? job.health?.reason ?? '').trim() || null
   const summaryItems = [
-    { label: 'Schedule', value: job.schedule || 'Unavailable' },
+    { label: 'Schedule', value: detail?.job?.schedule || job.schedule || 'Unavailable' },
     { label: 'Next run', value: nextLabel },
     { label: 'Status code', value: healthStatus || 'none', code: Boolean(healthStatus) },
-    ...(healthReason ? [{ label: 'Note', value: healthReason }] : []),
   ]
   return (
     <Box background="muted" padding="xs" radius="sm">
       <Stack gap="xs">
         <KeyValue label={`${formatJobName(job)} details`} items={summaryItems} />
+        {healthReason ? (
+          <Stack gap="none">
+            <Text size="xs" weight="medium">Health note</Text>
+            {healthReason.split(/\r?\n/).map((line, i) => (
+              <Text key={String(i)} size="xs">{line}</Text>
+            ))}
+          </Stack>
+        ) : null}
+        {error ? (
+          <Callout tone="danger" title="Could not load job details">
+            <Stack gap="xs">
+              <Text size="xs">{error}</Text>
+              <Row><Button size="xs" icon="refresh" tooltip="Retry loading job details" onPress={onRetry}>Retry</Button></Row>
+            </Stack>
+          </Callout>
+        ) : null}
         {detail ? (
           <Stack gap="xs">
             <Text muted size="xs">{detail.historyLabel}</Text>
@@ -481,9 +541,9 @@ function JobDetailView({ job, detail, nowMs }: { job: Job; detail?: TaskDetail; 
                   )
                 })}
               </Stack>
-            ) : (
+            ) : detail.historyAvailable && !detail.historyError ? (
               <Text muted size="xs">No recorded Orca runs.</Text>
-            )}
+            ) : null}
             <Text muted size="xs">
               {`Delivery decisions (latest 20): ${detail.decisions.map(d => `${formatDecisionKind(d.kind)}: ${formatFeedStatus(d.status).toLowerCase()}${d.item ? ` (Item ${d.item})` : ''}`).join('; ') || 'none'}`}
             </Text>
@@ -494,9 +554,9 @@ function JobDetailView({ job, detail, nowMs }: { job: Job; detail?: TaskDetail; 
             ) : null}
             <Text muted size="xs">{detail.scope}</Text>
           </Stack>
-        ) : (
+        ) : loading ? (
           <Text muted size="xs">Loading run history and local evidence...</Text>
-        )}
+        ) : null}
       </Stack>
     </Box>
   )
@@ -509,6 +569,8 @@ function Jobs({ b, nowMs }: { b: BotView; nowMs: number }) {
   const { pluginJobs, otherJobs } = groupJobs(jobs)
   const openMap = read(jobDetailsOpen)
   const detailsMap = read(taskViews)
+  const loadingMap = read(taskLoading)
+  const errorMap = read(taskErrors)
 
   const toggleJob = (jobId: string) => {
     const key = `${b.bot}:${jobId}`
@@ -528,6 +590,8 @@ function Jobs({ b, nowMs }: { b: BotView; nowMs: number }) {
             const key = `${b.bot}:${j.id}`
             const isOpen = own(openMap, key) === true
             const detail = own(detailsMap, key)
+            const loading = own(loadingMap, key) === true
+            const error = own(errorMap, key)
             const showInlineReason = summary.reasonPreview && (summary.statusTone === 'warning' || summary.statusTone === 'danger')
             return (
               <Box key={j.id} padding="xs" radius="sm" border>
@@ -551,7 +615,16 @@ function Jobs({ b, nowMs }: { b: BotView; nowMs: number }) {
                     {summary.relativeTime ? <Text muted size="xs">{summary.relativeTime}</Text> : null}
                   </Row>
                   {showInlineReason ? <Text muted size="xs">{summary.reasonPreview}</Text> : null}
-                  {isOpen ? <JobDetailView job={j} detail={detail} nowMs={nowMs} /> : null}
+                  {isOpen ? (
+                    <JobDetailView
+                      job={j}
+                      detail={detail}
+                      loading={loading}
+                      error={error}
+                      nowMs={nowMs}
+                      onRetry={() => void showTask(b.bot, j.id)}
+                    />
+                  ) : null}
                 </Stack>
               </Box>
             )
@@ -773,7 +846,7 @@ function RemoteBotSection({ b, host, open, nowMs }: { b: RemoteBot; host: string
                 cells: {
                   name: formatJobName({ name: j.name, ours: true }),
                   state: j.enabled ? 'On' : 'Off',
-                  next: j.enabled ? (j.nextRun ? (formatRelativeTime(j.nextRun, nowMs) ?? formatDateTime(j.nextRun)) : 'None') : 'Off',
+                  next: j.enabled ? (j.nextRun ? (formatRelativeTime(j.nextRun, nowMs) ?? formatDateTime(j.nextRun)) : 'Unavailable') : 'Off',
                   last: lastText,
                 }
               }
@@ -809,11 +882,10 @@ function RemoteBotSection({ b, host, open, nowMs }: { b: RemoteBot; host: string
   )
 }
 
-function RemotePanel({ environment, name }: { environment: string; name: string }) {
+function RemotePanel({ environment, name, nowMs }: { environment: string; name: string; nowMs: number }) {
   const r = own(read(remoteViews), environment)
   const err = own(read(remoteFailures), environment)
   const loading = own(read(remoteLoading), environment) === true
-  const nowMs = effectiveNow(r?.at)
   return (
     <Stack gap="sm">
       <Text muted size="xs">{`Read-only view from ${name}. Jobs and items come from Orca; bot files, Run now, and Pause stay on ${name}.`}</Text>
@@ -850,11 +922,13 @@ export default function Panel() {
   const hosts = read(hostList)
   const choice = read(hostChoice)
   const hintOpen = read(showHostHint)
+  void read(clockNow)
+  if (visibility !== null) void read(visibility)
+  const nowMs = nowClock()
   const remote = choice === LOCAL ? null : hosts?.paired.find(h => h.environment === choice) ?? null
   const localName = hosts?.local.name ?? 'this host'
   const hasPaired = Boolean(hosts && hosts.paired.length > 0)
   const hostHintFull = `The open chat may belong to a bot on another host. Orca does not tell plugins which chat is open, so this panel shows the host you pick${hasPaired ? ' above' : ''}, not the chat.`
-  const nowMs = effectiveNow(o?.at)
 
   return (
     <Stack gap="md">
@@ -901,13 +975,13 @@ export default function Panel() {
           </Stack>
         </Callout>
       ) : null}
-      {remote ? <RemotePanel environment={remote.environment} name={remote.name} /> : null}
+      {remote ? <RemotePanel environment={remote.environment} name={remote.name} nowMs={nowMs} /> : null}
       {!remote && err ? (
         <Callout tone="danger" title="Could not read the bots">
           {err}
         </Callout>
       ) : null}
-      {!remote && note ? <Callout tone={note.startsWith('Failed') ? 'danger' : 'success'}>{note}</Callout> : null}
+      {!remote && note ? <Callout tone={note.tone}>{note.text}</Callout> : null}
       {!remote && !o && !err ? <Spinner label="Reading bot homes" /> : null}
       {!remote && o ? <Setup o={o} /> : null}
       {!remote && o && !o.bots.some(b => b.enrolled) ? (

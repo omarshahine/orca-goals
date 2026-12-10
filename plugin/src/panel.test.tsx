@@ -5,7 +5,10 @@ import { emptyBot, pairedHosts, pausedBot, pendingBot, remoteHost, unhealthyBot 
 import * as panelModule from './panel'
 
 let panel: TestPanel | undefined
-afterEach(() => panel?.unmount())
+afterEach(() => {
+  panelModule.setClockForTest(null)
+  return panel?.unmount()
+})
 
 test('shows waiting items with wrapping titles, plain statuses and paths only inside details', async () => {
   const view = structuredClone(pendingBot)
@@ -65,6 +68,7 @@ test('unenrolled bots show enrollment guidance without an upgrade warning', asyn
 })
 
 test('health without a reason does not display undefined', async () => {
+  panelModule.setClockForTest(() => new Date('2026-12-01T10:00:00').getTime())
   const view = structuredClone(pendingBot)
   view.at = new Date('2026-12-01T10:00:00').getTime()
   view.bots[0].jobs![0].health = { status: 'ok' }
@@ -77,6 +81,7 @@ test('health without a reason does not display undefined', async () => {
 })
 
 test('job health retains relative time, puts full code in tooltip and bounds multiline report summaries', async () => {
+  panelModule.setClockForTest(() => new Date('2026-12-04T12:00:00').getTime())
   const view = structuredClone(pendingBot)
   view.at = new Date('2026-12-04T12:00:00').getTime()
   view.bots[0].jobs![0].health = {
@@ -98,6 +103,7 @@ test('job health retains relative time, puts full code in tooltip and bounds mul
 })
 
 test('job health uses its own completion time instead of an older report date', async () => {
+  panelModule.setClockForTest(() => new Date('2026-12-04T12:00:00').getTime())
   const view = structuredClone(pendingBot)
   view.at = new Date('2026-12-04T12:00:00').getTime()
   view.bots[0].jobs![0].health = { status: 'ok', reason: 'Updated.', finished: new Date('2026-12-04T10:00:00').getTime() }
@@ -611,4 +617,171 @@ test('renders cleanly in both light and dark themes with zero errors or warnings
     await panel.unmount()
     panel = undefined
   }
+})
+
+test('relative times recalculate against the current clock when returning to a cached paired host or reopening', async () => {
+  let now = new Date('2026-12-01T10:00:00Z').getTime()
+  panelModule.setClockForTest(() => now)
+  const localView = structuredClone(pendingBot)
+  localView.at = now
+  localView.bots[0].jobs![0].health = { status: 'ok', finished: now - 3_600_000 }
+  const remote = structuredClone(remoteHost)
+  remote.at = now
+  remote.bots[0].jobs[0].nextRun = now + 2 * 3_600_000
+  let remoteReads = 0
+  const host = mockHost({
+    requests: {
+      'mind.overview': () => localView,
+      'mind.hosts': () => pairedHosts,
+      'mind.remote': () => { remoteReads++; return remote }
+    }
+  })
+  panel = await mount(panelModule, { host })
+  assert.ok(panel.find({ text: '1 h ago' }))
+  await panel.select({ type: 'Select', label: 'Host' }, 'example-server')
+  assert.equal(remoteReads, 1)
+  assert.ok(panel.find({ text: /in 2 h/ }))
+  // Switch back to local, advance clock by 24h, return to the cached remote host without re-fetching.
+  await panel.select({ type: 'Select', label: 'Host' }, 'local')
+  now += 24 * 3_600_000
+  await panel.select({ type: 'Select', label: 'Host' }, 'example-server')
+  assert.equal(remoteReads, 1, 'uses cached remote view')
+  assert.ok(panel.find({ text: /22 h ago/ }))
+  assert.ok(!panel.find({ text: /in 2 h/ }))
+  // Hiding and showing the local panel refreshes local relative times against the current clock too.
+  await panel.select({ type: 'Select', label: 'Host' }, 'local')
+  await panel.setVisible(false)
+  now += 2 * 3_600_000
+  await panel.setVisible(true)
+  assert.ok(panel.find({ text: '1 d ago' }))
+  assert.deepEqual(panel.errors, [])
+})
+
+test('unavailable history does not claim there are no recorded runs, while available empty history does', async () => {
+  let available = false
+  const host = mockHost({
+    requests: {
+      'mind.overview': () => pendingBot,
+      'mind.task.details': () => ({
+        job: pendingBot.bots[0].jobs![0],
+        health: { status: 'ok' },
+        historyAvailable: available,
+        historyLabel: available ? 'Newest available Orca runs (up to 20)' : 'Orca history unavailable; local contract evidence only',
+        historyError: available ? null : 'History endpoint unavailable',
+        history: [],
+        decisions: [],
+        grants: [],
+        scope: 'This bot on this host.'
+      })
+    }
+  })
+  panel = await mount(panelModule, { host })
+  const dreamDetailBtn = panel.findAll({ type: 'Button', text: 'Details' }).find(b => typeof b.props.tooltip === 'string' && b.props.tooltip.includes('Status code: ok'))
+  assert.ok(dreamDetailBtn)
+  await panel.press(dreamDetailBtn)
+  assert.ok(panel.find({ text: /Orca history unavailable/ }))
+  assert.ok(!panel.find({ text: 'No recorded Orca runs.' }))
+  // Re-open with historyAvailable: true and empty runs.
+  available = true
+  await panel.press({ type: 'Button', text: 'Hide' })
+  await panel.press(panel.findAll({ type: 'Button', text: 'Details' }).find(b => typeof b.props.tooltip === 'string' && b.props.tooltip.includes('Status code: ok'))!)
+  assert.ok(panel.find({ text: 'No recorded Orca runs.' }))
+  assert.deepEqual(panel.errors, [])
+})
+
+test('job details failure clears loading state, shows inline error with retry, and succeeds on retry', async () => {
+  let fail = true
+  const host = mockHost({
+    requests: {
+      'mind.overview': () => pendingBot,
+      'mind.task.details': () => {
+        if (fail) throw new Error('worker timed out')
+        return {
+          job: pendingBot.bots[0].jobs![0],
+          health: { status: 'ok', reason: 'Recovered.' },
+          historyAvailable: true,
+          historyLabel: 'Newest available Orca runs (up to 20)',
+          historyError: null,
+          history: [],
+          decisions: [],
+          grants: [],
+          scope: 'This bot on this host.'
+        }
+      }
+    }
+  })
+  panel = await mount(panelModule, { host })
+  const dreamDetailBtn = panel.findAll({ type: 'Button', text: 'Details' }).find(b => typeof b.props.tooltip === 'string' && b.props.tooltip.includes('Status code: ok'))
+  assert.ok(dreamDetailBtn)
+  await panel.press(dreamDetailBtn)
+  assert.ok(!panel.find({ text: /Loading run history/ }))
+  const errCallout = panel.find({ type: 'Callout', label: 'Could not load job details' })
+  assert.ok(errCallout)
+  assert.equal(errCallout.props.tone, 'danger')
+  assert.ok(panel.find({ text: /worker timed out/ }))
+  assert.ok(!panel.findAll({ type: 'Callout' }).some(c => c.props.tone === 'success'))
+  fail = false
+  const retryBtn = panel.findAll({ type: 'Button', text: 'Retry' }).find(b => b.props.tooltip === 'Retry loading job details')
+  assert.ok(retryBtn)
+  await panel.press(retryBtn)
+  assert.ok(!panel.find({ type: 'Callout', label: 'Could not load job details' }))
+  assert.ok(panel.find({ text: 'Recovered.' }))
+  assert.deepEqual(panel.errors, [])
+})
+
+test('expanded job details preserve full multiline health notes and exact next-run timestamp', async () => {
+  const now = new Date('2026-12-09T16:00:00').getTime()
+  panelModule.setClockForTest(() => now)
+  const fullReason = 'First line error summary. ' + 'X'.repeat(260) + '\nSecond line remediation: run Enroll or reconcile bots.'
+  const view = structuredClone(pendingBot)
+  view.bots[0].jobs![0].nextRun = '2026-12-09T16:00:40'
+  view.bots[0].jobs![0].health = { status: 'source_failure', finished: now - 3_600_000, reason: fullReason }
+  view.bots[0].jobs![1].nextRun = null
+  const host = mockHost({
+    requests: {
+      'mind.overview': () => view,
+      'mind.task.details': (input: { id: string }) => ({
+        job: view.bots[0].jobs!.find(j => j.id === input.id)!,
+        health: input.id === 'auto-1' ? { status: 'source_failure', finished: now - 3_600_000, reason: fullReason } : null,
+        historyAvailable: true,
+        historyLabel: 'Newest available Orca runs (up to 20)',
+        historyError: null,
+        history: [],
+        decisions: [],
+        grants: [],
+        scope: 'This bot on this host.'
+      })
+    }
+  })
+  panel = await mount(panelModule, { host })
+  // Collapsed row keeps bounded preview without line 2.
+  assert.ok(!panel.find({ text: /Second line remediation/ }))
+  // Expanding Dream details shows full multiline reason and exact next-run timestamp (not "just now").
+  const dreamBtn = panel.findAll({ type: 'Button', text: 'Details' }).find(b => typeof b.props.tooltip === 'string' && b.props.tooltip.includes('Status code: source_failure'))
+  assert.ok(dreamBtn)
+  await panel.press(dreamBtn)
+  assert.ok(panel.find({ text: /Second line remediation: run Enroll or reconcile bots\./ }))
+  assert.ok(panel.find({ text: /2026-12-09 16:00:40 \(in <1 m\)/ }))
+  assert.ok(!panel.find({ text: /just now/ }))
+  // Missing nextRun says Unavailable rather than Not scheduled.
+  const studyBtn = panel.findAll({ type: 'Button', text: 'Details' }).find(b => typeof b.props.tooltip === 'string' && b.props.tooltip.includes('No runs recorded yet.'))
+  assert.ok(studyBtn)
+  await panel.press(studyBtn)
+  assert.ok(panel.find({ text: /Unavailable/ }))
+  assert.ok(!panel.find({ text: /Not scheduled/ }))
+  assert.deepEqual(panel.errors, [])
+})
+
+test('paused proactive delivery preserves today sent count instead of showing 0 of 0', async () => {
+  const view = structuredClone(pendingBot)
+  view.bots[0].ordinaryDelivery = { sent: 1, limit: 0, start: '08:00', end: '20:00', timezone: 'UTC' }
+  const host = mockHost({ requests: { 'mind.overview': () => view } })
+  panel = await mount(panelModule, { host })
+  const section = panel.find({ type: 'Collapsible', label: 'Delivery & runtime' })
+  assert.ok(section)
+  assert.equal(section.props.description, 'Proactive messages paused (1 sent today)')
+  await panel.toggle(section)
+  assert.ok(panel.find({ text: /1 proactive message sent today; daily limit is 0/ }))
+  assert.ok(!panel.find({ text: /0 of 0/ }))
+  assert.deepEqual(panel.errors, [])
 })
