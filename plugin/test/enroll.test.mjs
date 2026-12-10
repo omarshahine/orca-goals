@@ -497,5 +497,19 @@ test('a failed MCP removal keeps the old registration, and the rerun replaces it
   await enroll(bot, orca)
   const now = orca.state.tools.own.filter(t => t.name === 'orca-goals')
   assert.equal(now.length, 1)
-  assert.match(now[0].detail, /mind\/bin\/mcp\.mjs/)
+  assert.ok(now[0].detail.includes(join('mind', 'bin', 'mcp.mjs')))
+})
+
+test('retrying the same plan after a failed create refreshes the mirrors and launch requests', async () => {
+  const { home, bot } = fakeWorld()
+  const orca = fakeOrca()
+  orca.state.failOn = args => args[1] === 'create' && args.includes('orca-goals: inbox-delivery')
+  const p = await plan({ bot, orca, pluginRoot, nodePath: '/usr/local/bin/node' })
+  await assert.rejects(apply(p, { orca, pluginRoot }), /create-automation inbox-delivery/)
+  assert.equal(readState(home).jobLaunchRequests['inbox-delivery'], undefined)
+  orca.state.failOn = null
+  const done = await apply(p, { orca, pluginRoot })
+  assert.ok(done.includes('create-automation') && done.includes('mirrors') && done.includes('record-launch-requests'))
+  assert.ok(readState(home).jobLaunchRequests['inbox-delivery'])
+  assert.deepEqual((await plan({ bot, orca, pluginRoot, nodePath: '/usr/local/bin/node' })).steps, [])
 })

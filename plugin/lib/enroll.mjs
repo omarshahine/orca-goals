@@ -304,6 +304,9 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
     const notRun = p.steps.filter(s => !s.applied && !failed.some(f => f.step === s))
     const error = new Error(`${failed.length} enroll step${failed.length === 1 ? '' : 's'} failed: ${failed.map(f => `${label(f.step)}: ${f.error?.message || f.error}`).join('; ')}.${done.length ? ` Applied: ${done.join(', ')}.` : ''}${notRun.length ? ` Not run: ${notRun.map(label).join(', ')}.` : ''} Run Enroll or reconcile bots again to finish the setup.`)
     Object.assign(error, { done, failed, notRun })
+    // Retrying this plan reruns the bookkeeping that follows the automations,
+    // so the steps that then succeed get their mirrors and launch requests.
+    for (const s of p.steps) if (s.kind === 'mirrors' || s.kind === 'record-launch-requests') delete s.applied
     throw error
   }
   return done
