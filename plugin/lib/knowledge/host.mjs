@@ -21,10 +21,11 @@
 import { closeSync, constants, existsSync, fsyncSync, lstatSync, openSync, readFileSync, readdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { claudeSessionContext, defaultOrca, gate } from '../approval.mjs'
+import { parseBotList, sameBotName } from '../bot-names.mjs'
 import { botAgentOf, ensureDirIn, readJson, removeInHome, writeInHome } from '../files.mjs'
 import { resolveWritable } from '../guard.mjs'
 import { explainMemory } from '../memory.mjs'
-import { JOB_PREFIX } from '../paths.mjs'
+import { JOB_PREFIX, namesBot } from '../paths.mjs'
 import { redact } from '../privacy.mjs'
 import { readState } from '../state.mjs'
 import { isLiveRun } from '../run-status.mjs'
@@ -52,6 +53,23 @@ export function knowledgeFlagState(home) {
   return value.enabled ? 'on' : 'off'
 }
 
+// The per-bot flag from the owner's knowledgeBots setting: a bot list
+// (lib/bot-names.mjs). An entry names the bot it resolves to by botHome's
+// rules: an exact name first, a case- or composition-folded one only when one
+// home has it. undefined means the setting was not supplied, is not a
+// string or does not parse, so the recorded flag stays.
+export function flagFromSetting(bot, value, env = process.env) {
+  // The manifest declares a string. Anything else is unreadable, not a choice.
+  if (typeof value !== 'string') return undefined
+  let names
+  try {
+    names = parseBotList(value)
+  } catch {
+    return undefined
+  }
+  return names.some(name => namesBot(name, bot, env))
+}
+
 export function knowledgeFlag(home) {
   return knowledgeFlagState(home) === 'on'
 }
@@ -68,7 +86,7 @@ export function storePath(home) {
 
 export function launchFacts(bot, home) {
   const json = readJson(join(home, 'bot.json'), null)
-  const ok = json && typeof json.id === 'string' && json.id && typeof json.name === 'string' && json.name.toLowerCase() === String(bot).toLowerCase()
+  const ok = json && typeof json.id === 'string' && json.id && typeof json.name === 'string' && sameBotName(json.name, bot)
   return { bot, botId: ok ? json.id : null }
 }
 
@@ -101,14 +119,14 @@ export function deadlineFor(ms = SCAN_DEADLINE_MS) {
 // bot. The bound ID is always that Orca chat ID: a Claude transcript ID is a
 // separate fact that Orca does not map to a chat, so it only adds a check
 // (the transcript must exist and not be a background run), never the identity.
-export async function sessionFacts(home, env, { orca, bot, deadline = deadlineFor() }) {
+export async function sessionFacts(home, env, { orca, botId, deadline = deadlineFor() }) {
   const provider = providerOf(home)
   const source = provider === 'claude' ? 'orca-chat+claude-transcript' : 'orca-chat'
   const unbound = reason => ({ id: null, source, chat: false, background: false, reason })
   const sid = env.ORCA_AGENT_SESSION_ID
   if (typeof sid !== 'string' || !SESSION.test(sid)) return unbound('no Orca session id from the launch')
   let raw
-  try { raw = await deadline.timed(orca.botChatsRaw(bot)) } catch (err) { return unbound(err instanceof DeadlineError ? deadline.late : `could not read the bot's chats: ${brief(err)}`) }
+  try { raw = await deadline.timed(orca.botChatsRaw(botId)) } catch (err) { return unbound(err instanceof DeadlineError ? deadline.late : `could not read the bot's chats: ${brief(err)}`) }
   const chats = validChats(raw)
   if (!chats.ok) return unbound(`chat list unreadable: ${chats.reason}`)
   const chat = chats.value.find(c => c.id === sid)
@@ -433,7 +451,7 @@ export function orcaGoalsHost({ bot, home, env = process.env, session = {}, orca
       const orcaApi = getOrca()
       const deadline = deadlineFor(deadlineMs)
       const [sessionInfo, run] = await Promise.all([
-        cache.session || sessionFacts(home, env, { orca: orcaApi, bot, deadline }),
+        cache.session || sessionFacts(home, env, { orca: orcaApi, botId: launch.botId, deadline }),
         cache.run || runFacts(env, launch.botId, orcaApi, { deadline }),
       ])
       if (sessionInfo.id) cache.session = sessionInfo

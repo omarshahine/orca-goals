@@ -85,11 +85,11 @@ export async function orcaSessionContext(home, env = process.env, { orca = null,
   if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId)) {
     return { chat: false, reason: `no Orca session id reached this tool (the ${agent || 'bot'}'s agent started it without ORCA_AGENT_SESSION_ID); this tool works only in a chat with the owner` }
   }
-  const name = bot || readJson(join(home, 'bot.json'), {})?.name
-  if (typeof name !== 'string' || !name) return { sessionId, chat: false, reason: 'bot.json has no name' }
+  const id = readJson(join(home, 'bot.json'), {})?.id
+  if (typeof id !== 'string' || !id) return { sessionId, chat: false, reason: 'bot.json has no id' }
   let chats
   try {
-    chats = await (orca || defaultOrca(env)).botChats(name)
+    chats = await (orca || defaultOrca(env)).botChats(id)
   } catch (err) {
     return { sessionId, chat: false, reason: `could not read the bot's chats to check this session: ${err && err.message}` }
   }

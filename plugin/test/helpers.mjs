@@ -12,14 +12,16 @@ export { testTempDir } from './temp.mjs'
 export const BOT_ID = '00000000-0000-4000-8000-000000000001'
 export const OTHER_ID = '00000000-0000-4000-8000-000000000002'
 
-export function fakeWorld({ bot = 'Testbot' } = {}) {
+// folder: the home's folder name, as Orca names it (the lowercased name for a
+// plain name).
+export function fakeWorld({ bot = 'Testbot', folder = bot.toLowerCase() } = {}) {
   const root = testTempDir()
   const env = {
     ORCA_GOALS_BOTS_ROOT: join(root, 'bots'),
     ORCA_GOALS_SHARED_ROOT: join(root, 'shared'),
     ORCA_GOALS_CLAUDE_PROJECTS: join(root, 'claude-projects'),
   }
-  const home = join(env.ORCA_GOALS_BOTS_ROOT, bot.toLowerCase())
+  const home = join(env.ORCA_GOALS_BOTS_ROOT, folder)
   mkdirSync(join(home, 'skills', 'example'), { recursive: true })
   mkdirSync(join(home, 'memory'), { recursive: true })
   writeFileSync(join(home, 'bot.json'), JSON.stringify({ id: BOT_ID, name: bot, agent: 'claude' }))

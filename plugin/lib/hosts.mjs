@@ -6,6 +6,7 @@
 // bot homes on that server (dreams, leads, goals, proposals) are never read
 // from here: Orca offers no supported call for them, and files are not
 // scraped over ssh.
+import { orcaBotArgs } from './bot-names.mjs'
 
 export const JOB_PREFIX = 'orca-goals: '
 const SUMMARY_LIMIT = 1200
@@ -175,10 +176,13 @@ export async function readRemoteHost(call, host, { budgetMs = REMOTE_BUDGET_MS }
     const automationList = run(['automations', 'list', ...env])
     automationList.catch(() => {})
 
-    const items = views.map(async ({ view }) => {
+    const items = views.map(async ({ id, view }) => {
       try {
         // One extra row shows whether the list goes past what the panel shows.
-        const r = await run(['bot', 'item', 'list', '--bot', view.bot, '--status', 'needs-you', '--limit', String(ITEM_LIMIT + 1), ...env])
+        // Orca matches a name by its own rules, so a row without an ID has
+        // no inbox query that is sure to be this bot's.
+        if (typeof id !== 'string' || !id) throw new Error('the bot list gave no ID for this bot')
+        const r = await run(['bot', 'item', 'list', ...orcaBotArgs(id), '--status', 'needs-you', '--limit', String(ITEM_LIMIT + 1), ...env])
         // A success without an item list is an unreadable inbox, not an empty one.
         if (!Array.isArray(r?.items)) throw new Error('unexpected answer from orca bot item list: no items')
         const rows = r.items.filter(i => typeof i?.number === 'number').map(i => ({ number: i.number, title: text(i.title, 200) }))

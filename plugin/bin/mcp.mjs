@@ -6,18 +6,24 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { parseArgs } from 'node:util'
 import { createServer } from '../lib/mcp-protocol.mjs'
-import { botHome } from '../lib/paths.mjs'
+import { boundBotHome } from '../lib/paths.mjs'
 import { allTools } from '../lib/tools/index.mjs'
 import { readText } from '../lib/files.mjs'
 import { knowledgeFlag } from '../lib/knowledge/host.mjs'
 import { KNOWLEDGE_GUIDANCE } from '../lib/knowledge/index.mjs'
 
-const { values } = parseArgs({ options: { bot: { type: 'string' } } })
+const { values } = parseArgs({ options: { bot: { type: 'string' }, 'bot-id': { type: 'string' } } })
 if (!values.bot) {
   process.stderr.write('usage: mcp.mjs --bot <Name>\n')
   process.exit(2)
 }
-const home = botHome(values.bot)
+let home
+try {
+  home = boundBotHome(values.bot, values['bot-id'])
+} catch (err) {
+  process.stderr.write(`orca-goals: ${err.message}\n`)
+  process.exit(2)
+}
 if (!existsSync(join(home, 'bot.json')) || !existsSync(join(home, 'mind'))) {
   process.stderr.write(`orca-goals: ${values.bot} is not an enrolled bot home\n`)
   process.exit(2)

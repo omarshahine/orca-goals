@@ -55,7 +55,7 @@ test('unenrolled bots get enrollment guidance rather than an upgrade error', asy
 })
 
 test('parseBots keeps valid names only', () => {
-  assert.deepEqual(parseBots(' AlphaBot, BetaBot ,HelperBot,,../x'), ['AlphaBot', 'BetaBot', 'HelperBot'])
+  assert.deepEqual(parseBots(` AlphaBot, BetaBot ,HelperBot,,line\nbreak,${'x'.repeat(65)}`), ['AlphaBot', 'BetaBot', 'HelperBot'])
 })
 
 test('the worker registers its commands and panel requests and reconciles each bot', async () => {

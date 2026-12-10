@@ -5,14 +5,14 @@ import { pathToFileURL } from 'node:url'
 import { runNow } from '../lib/enroll.mjs'
 import { createOrca } from '../lib/orca.mjs'
 import { JOBS } from '../lib/precheck.mjs'
+import { checkBotName } from '../lib/bot-names.mjs'
 
-const BOT = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
 
 export async function main(args, { orca, env = process.env, output = console.log } = {}) {
   const { values } = parseArgs({ args, options: { bot: { type: 'string' }, job: { type: 'string' }, goal: { type: 'string' }, help: { type: 'boolean' } } })
   if (values.help) return output('usage: run-now.mjs --bot <Name> --job <job> [--goal <slug>]')
   if (!values.bot || !JOBS.includes(values.job)) throw new Error('--bot and a valid --job are required')
-  if (!BOT.test(values.bot)) throw new Error(`bad bot name: ${values.bot}`)
+  checkBotName(values.bot)
   if (values.job === 'goal-checkin' ? !/^[a-z0-9][a-z0-9-]{0,63}$/.test(values.goal || '') : values.goal) throw new Error('--goal is required only for goal-checkin')
   const warnings = []
   let automation

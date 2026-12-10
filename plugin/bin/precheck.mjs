@@ -9,7 +9,7 @@
 // prints a JSON summary on stdout. --since takes 30d, 48h or an ISO date.
 import { parseArgs } from 'node:util'
 import { createOrca, execRunner } from '../lib/orca.mjs'
-import { botHome } from '../lib/paths.mjs'
+import { boundBotHome } from '../lib/paths.mjs'
 import { log, parseSince, runPrecheck } from '../lib/precheck.mjs'
 import { recordPrecheck } from '../lib/health.mjs'
 
@@ -18,10 +18,10 @@ let watchdog = null
 let job = null
 let goal = null
 try {
-  const { values } = parseArgs({ options: { bot: { type: 'string' }, job: { type: 'string' }, goal: { type: 'string' }, backfill: { type: 'boolean' }, since: { type: 'string' } } })
+  const { values } = parseArgs({ options: { bot: { type: 'string' }, 'bot-id': { type: 'string' }, job: { type: 'string' }, goal: { type: 'string' }, backfill: { type: 'boolean' }, since: { type: 'string' } } })
   if (!values.bot || !values.job) throw new Error('usage: precheck.mjs --bot <Name> --job <job> [--backfill [--since 30d]]')
   if (values.since && !values.backfill) throw new Error('--since goes with --backfill')
-  home = botHome(values.bot)
+  home = boundBotHome(values.bot, values['bot-id'])
   job = values.job
   goal = values.goal
   if (!values.backfill) {
