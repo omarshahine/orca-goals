@@ -11,6 +11,7 @@ import { botArgs, botFolder, formatBotList, parseBotList } from '../lib/bot-name
 import { mcpArgv, mcpCommand, plan } from '../lib/enroll.mjs'
 import { deliveryCommand } from '../lib/inbox.mjs'
 import { precheckCommand } from '../lib/jobs.mjs'
+import { HOST, psq } from '../lib/platform.mjs'
 import { flagFromSetting, knowledgeFlag } from '../lib/knowledge/host.mjs'
 import { botHome } from '../lib/paths.mjs'
 import { parseFrontmatter } from '../lib/tools/proposals.mjs'
@@ -79,6 +80,39 @@ test('botHome finds a home by the name in its bot.json and never leaves the bots
   // No name is used as a path.
   for (const name of ['../x', '..', '/etc/passwd', 'a/../../b', 'C:\\x', '.']) assert.equal(dirname(botHome(name, env)), root, name)
   for (const bad of ['', ' padded ', 'line\nbreak', 'nul\0', 'x'.repeat(65), null, undefined, 7]) assert.throws(() => botHome(bad, env), /bad bot name/, String(bad))
+})
+
+test('botHome never hands back the home of a bot with another name', () => {
+  const root = testTempDir()
+  const env = { ORCA_GOALS_BOTS_ROOT: root }
+  botDir(root, 'helper-bot', { id: 'a', name: 'Helper Bot' })
+  // Same folder slug, no home of its own: fail rather than act on Helper Bot.
+  assert.throws(() => botHome('Helper Bot!', env), /belongs to another bot/)
+  assert.equal(botHome('Helper Bot', env), join(root, 'helper-bot'))
+  // An occupied folder without a readable name is not free either.
+  mkdirSync(join(root, 'odd-bot'))
+  writeFileSync(join(root, 'odd-bot', 'bot.json'), '{')
+  assert.throws(() => botHome('Odd Bot', env), /belongs to another bot/)
+})
+
+test('botHome prefers the exact name and rejects a folded name two homes share', () => {
+  const root = testTempDir()
+  const env = { ORCA_GOALS_BOTS_ROOT: root }
+  const nfc = 'Caf\u00e9'
+  const nfd = 'Cafe\u0301'
+  for (const [folder, name] of [['cafe', nfc], ['cafe-2', nfd]]) {
+    botDir(root, folder, { id: folder, name })
+    mkdirSync(join(root, folder, 'mind'))
+    writeFileSync(join(root, folder, 'mind', 'VERSION'), '1\n')
+  }
+  assert.equal(botHome(nfc, env), join(root, 'cafe'))
+  assert.equal(botHome(nfd, env), join(root, 'cafe-2'))
+  assert.throws(() => botHome('CAF\u00c9', env), /more than one bot home/)
+  assert.deepEqual(enrolledBots(env).sort(), [nfc, nfd].sort())
+  // With one home, a folded name still finds it.
+  const one = testTempDir()
+  botDir(one, 'cafe-2', { id: 'x', name: nfd })
+  assert.equal(botHome('CAF\u00c9', { ORCA_GOALS_BOTS_ROOT: one }), join(one, 'cafe-2'))
 })
 
 async function mcpInitialize(script, args, env) {
@@ -187,4 +221,25 @@ test('a name that starts with a hyphen cannot be read as an option by the script
   assert.deepEqual(botArgs('Bot With Spaces'), ['--bot', 'Bot With Spaces'])
   const argv = mcpArgv('/usr/bin/node', '/bots/x', '-x --job')
   assert.equal(parseArgs({ args: argv.slice(2), options: { bot: { type: 'string' } } }).values.bot, '-x --job')
+})
+
+test('PowerShell arguments keep every single-quote character as data', () => {
+  for (const q of ["'", '\u2018', '\u2019', '\u201a', '\u201b']) assert.equal(psq(`Owner${q}s Bot`), `'Owner${q}${q}s Bot'`)
+  const name = 'Owner\u2019s Bot'
+  const w = fakeWorld({ bot: name, folder: 'owner-s-bot' })
+  const saved = HOST.platform
+  HOST.platform = 'win32'
+  let delivery
+  try {
+    delivery = deliveryCommand(w.home, name, { token: 'token-1' }, w.env)
+  } finally {
+    HOST.platform = saved
+  }
+  assert.equal(delivery.shell, 'powershell')
+  assert.ok(delivery.command.includes("--bot 'Owner\u2019\u2019s Bot' --token token-1"), delivery.command)
+  // Where PowerShell is installed, its own parser reads the same argv.
+  const parse = '$a = [System.Management.Automation.Language.Parser]::ParseInput($env:CMD, [ref]$null, [ref]$null).EndBlock.Statements[0].PipelineElements[0].CommandElements; $a | ForEach-Object { if ($_ -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $_.Value } else { $_.Extent.Text } }'
+  const run = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-Command', parse], { env: { ...process.env, CMD: delivery.command }, encoding: 'utf8' })
+  if (run.error?.code === 'ENOENT') return
+  assert.deepEqual(run.stdout.trim().split(/\r?\n/).slice(2), ['--bot', name, '--token', 'token-1'], run.stderr)
 })

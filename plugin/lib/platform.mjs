@@ -159,13 +159,14 @@ export function botShell(platform = HOST.platform) {
   return platform === 'win32' ? 'powershell' : 'bash'
 }
 
-// PowerShell single quotes: literal, ' as ''. For a command the bot runs, a
-// double quote is replaced (keepQuotes false), because Windows PowerShell 5.1
+// PowerShell single quotes: literal. PowerShell reads ' and the typographic
+// quotes U+2018 to U+201B all as a single quote, so each is doubled. For a
+// command the bot runs, a double quote is replaced (keepQuotes false), because Windows PowerShell 5.1
 // drops it when passing arguments to a native program.
 export function psq(s, { keepQuotes = false } = {}) {
   let t = String(s).replace(/[\r\n]+/g, ' ')
   if (!keepQuotes) t = t.replace(/"/g, "'")
-  return /^[A-Za-z0-9_@+=:,./\\-]+$/.test(t) ? t : `'${t.replace(/'/g, "''")}'`
+  return /^[A-Za-z0-9_@+=:,./\\-]+$/.test(t) ? t : `'${t.replace(/['\u2018-\u201B]/g, '$&$&')}'`
 }
 
 // A command the bot runs itself, through Orca's own CLI when the session

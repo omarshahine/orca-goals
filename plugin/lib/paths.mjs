@@ -1,6 +1,6 @@
 // Paths for one bot home and for the shared orca-goals folder.
 // Every path here is absolute. Only botHome reads the disk (bot.json files).
-import { readFileSync, readdirSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, posix, resolve, win32 } from 'node:path'
 import { botFolder, checkBotName, plainBotFolder, sameBotName } from './bot-names.mjs'
@@ -42,23 +42,29 @@ function nameIn(home) {
 // bot.json. The folder Orca derives from the name is read first (for a plain
 // name that is the lowercased name, as before), then every other folder, so a
 // name with spaces, a renamed bot and a folder with a -2 suffix all resolve.
-// When no bot.json carries the name, the answer is where that home would be.
+// An exact name wins over one that differs only in case or Unicode
+// composition, and such a folded match counts only when one home has it.
+// When no bot.json carries the name, the answer is where that home would be,
+// unless another bot already lives there: then this throws rather than hand
+// back another bot's home (and its bot ID).
 export function botHome(botName, env = process.env) {
   const name = checkBotName(botName)
   const root = botsRoot(env)
   const plain = plainBotFolder(name)
   const first = [...new Set([plain, botFolder(name)].filter(Boolean))]
-  for (const folder of first) {
-    const known = nameIn(join(root, folder))
-    if (known !== null && sameBotName(known, name)) return join(root, folder)
-  }
-  let folders = []
+  let rest = []
   try {
-    folders = readdirSync(root, { withFileTypes: true }).filter(e => e.isDirectory() && !first.includes(e.name)).map(e => e.name).sort()
+    rest = readdirSync(root, { withFileTypes: true }).filter(e => e.isDirectory() && !first.includes(e.name)).map(e => e.name).sort()
   } catch {}
-  const named = folders.map(folder => ({ folder, known: nameIn(join(root, folder)) })).filter(x => x.known !== null && sameBotName(x.known, name))
-  const found = named.find(x => x.known === name) || named[0]
-  return join(root, found ? found.folder : first[0])
+  const homes = [...first, ...rest].map(folder => ({ folder, known: nameIn(join(root, folder)) })).filter(x => x.known !== null)
+  const exact = homes.find(x => x.known === name)
+  if (exact) return join(root, exact.folder)
+  const folded = homes.filter(x => sameBotName(x.known, name))
+  if (folded.length === 1) return join(root, folded[0].folder)
+  if (folded.length > 1) throw new Error(`bot name ${JSON.stringify(name)} matches more than one bot home (${folded.map(x => x.folder).join(', ')}); use the exact name from bot.json`)
+  const fallback = join(root, first[0])
+  if (existsSync(join(fallback, 'bot.json'))) throw new Error(`no bot home for ${JSON.stringify(name)}: its folder ${first[0]} belongs to another bot`)
+  return fallback
 }
 
 // Claude Code keeps a bot's sessions under ~/.claude/projects/<home with / and . as ->.
