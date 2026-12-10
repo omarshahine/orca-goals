@@ -9,7 +9,7 @@ import { openIndex, openStore, orcaGoalsHost } from '../lib/knowledge/host.mjs'
 import { TOOL_NAMES, knowledgeTools } from '../lib/knowledge/index.mjs'
 import { LIMITS } from '../lib/knowledge/policy.mjs'
 import { DatabaseSync } from 'node:sqlite'
-import { INDEX_FILE, nameKey, queryTerms, ranked, search as storeSearch, snippet, stateFingerprint, stem } from '../lib/knowledge/search.mjs'
+import { INDEX_FILE, nameKey, queryTerms, ranked, reindex, search as storeSearch, snippet, stateFingerprint, stem } from '../lib/knowledge/search.mjs'
 import { BOT_ID, fakeOrca, fakeWorld } from './helpers.mjs'
 
 test('a missing current file becomes pending after an unrelated write', async () => {
@@ -76,6 +76,131 @@ test('one changed record does not re-read unrelated record files when syncing se
     ctx.io.read = name => { if (name.startsWith('records/')) reads++; return original(name) }
     storeSearch(ctx, idx.db, { args: { query: 'arrival' }, facts: { provider: 'codex' }, now: new Date(wd.clock.t), linkStatus: () => ({ memory: {}, entity: {} }) })
     assert.ok(reads <= 2, `read ${reads} records for one changed record and one hit`)
+  } finally { ctx.db.close(); idx.db.close() }
+})
+
+test('replacing one citation does not reread unrelated records', async () => {
+  const wd = world()
+  await openSession(wd)
+  const unrelated = new Set()
+  for (let i = 0; i < 5; i++) {
+    const record = await page(wd.k, `unrelated-${i}`, { title: `Comet ${i}`, body: 'Comet observation.' })
+    unrelated.add(`records/${record.hash}.md`)
+  }
+  const first = await page(wd.k, 'citation-before', { title: 'Old record', body: 'Historical quasar wording.' })
+  await wd.k.knowledge_reindex({})
+  const source = await wd.k.knowledge_ingest({ request_id: 'citation-after', source: { kind: 'text', title: 'New source', text: 'Current arrival wording.' } })
+  await wd.k.knowledge_write({ request_id: 'replace-citation', records: [{ id: first.id, expected_revision: 1, expected_hash: first.hash, kind: 'page', title: 'Current record', body: 'Current arrival wording.', evidence: [{ source_id: source.source_id, start_line: 1, end_line: 1 }] }] })
+  const ctx = await openStore(wd.w.home, wd.env), idx = await openIndex(wd.w.home, wd.env)
+  try {
+    const read = ctx.io.read
+    let reads = 0
+    ctx.io.read = name => { if (unrelated.has(name)) reads++; return read(name) }
+    const args = { facts: { provider: 'codex' }, now: new Date(wd.clock.t), linkStatus: () => ({ memory: {}, entity: {} }) }
+    assert.equal(storeSearch(ctx, idx.db, { ...args, args: { query: 'arrival' } }).results.length, 1)
+    assert.equal(reads, 0)
+    assert.equal(storeSearch(ctx, idx.db, { ...args, args: { query: 'quasar' } }).results[0].match, 'superseded')
+  } finally { ctx.db.close(); idx.db.close() }
+})
+
+test('incremental search stats only cited sources', async () => {
+  const wd = world()
+  await openSession(wd)
+  await page(wd.k, 'cited', { title: 'Comet', body: 'Comet observation.' })
+  for (let i = 0; i < 30; i++) await wd.k.knowledge_ingest({ request_id: `uncited-${i}`, source: { kind: 'text', title: 'Unused', text: `Unused capture ${i}.` } })
+  await wd.k.knowledge_reindex({})
+  const ctx = await openStore(wd.w.home, wd.env), idx = await openIndex(wd.w.home, wd.env)
+  try {
+    const stats = [], original = ctx.io.stat
+    ctx.io.stat = name => { stats.push(name); return original(name) }
+    storeSearch(ctx, idx.db, { args: { query: 'comet' }, facts: { provider: 'codex' }, now: new Date(wd.clock.t), linkStatus: () => ({ memory: {}, entity: {} }) })
+    assert.ok(stats.filter(name => name.startsWith('sources/')).length <= 4, `source stats: ${stats.length}`)
+  } finally { ctx.db.close(); idx.db.close() }
+})
+
+test('an unchanged index invalidates a missing historical-only source', async () => {
+  const wd = world()
+  await openSession(wd)
+  const first = await page(wd.k, 'historical-only', { title: 'Old record', body: 'Historical quasar wording.' })
+  const source = await wd.k.knowledge_ingest({ request_id: 'current-only', source: { kind: 'text', title: 'Current source', text: 'Current comet wording.' } })
+  await wd.k.knowledge_write({ request_id: 'replace-history', records: [{ id: first.id, expected_revision: 1, expected_hash: first.hash, kind: 'page', title: 'Current record', body: 'Current comet wording.', evidence: [{ source_id: source.source_id, start_line: 1, end_line: 1 }] }] })
+  assert.equal((await wd.k.knowledge_search({ query: 'quasar' })).results[0].match, 'superseded')
+  const ctx = await openStore(wd.w.home, wd.env)
+  try {
+    const old = ctx.db.get('SELECT hash FROM sources WHERE id = ?', first.source_id)
+    unlinkSync(join(wd.store, 'sources', `${old.hash}.txt`))
+  } finally { ctx.db.close() }
+  const out = await wd.k.knowledge_search({ query: 'quasar' })
+  assert.equal(out.results.length, 0)
+  assert.equal(out.index.unindexed, 1)
+})
+
+for (const mode of ['pending', 'excluded']) test(`dropping ${mode} documents removes their citation cache`, async () => {
+  const wd = world()
+  await openSession(wd)
+  const record = await page(wd.k, 'retired', { title: 'Quasar', body: 'Quasar observation.' })
+  await wd.k.knowledge_search({ query: 'quasar' })
+  if (mode === 'pending') {
+    unlinkSync(join(wd.store, 'records', `${record.hash}.md`))
+    await page(wd.k, 'unrelated-cache', { title: 'Comet', body: 'Comet observation.' })
+  } else await approved(wd, () => wd.k.knowledge_control({ item: ITEM, operation: 'exclude', target: record.id, expected_hash: record.hash }))
+  assert.equal((await wd.k.knowledge_search({ query: 'quasar' })).results.length, 0)
+  const idx = await openIndex(wd.w.home, wd.env)
+  try { assert.equal(idx.db.get('SELECT value FROM meta WHERE key = ?', `sources:${record.id}`), undefined) }
+  finally { idx.db.close() }
+})
+
+for (const missing of ['revision', 'source']) test(`indexing refuses a historical ${missing} removed after verification`, async () => {
+  const wd = world()
+  await openSession(wd)
+  const first = await page(wd.k, 'old', { title: 'Old record', body: 'Historical quasar wording.' })
+  const source = await wd.k.knowledge_ingest({ request_id: 'new-source', source: { kind: 'text', title: 'New source', text: 'Current comet wording.' } })
+  await wd.k.knowledge_write({ request_id: 'new', records: [{ id: first.id, expected_revision: 1, expected_hash: first.hash, kind: 'page', title: 'Current record', body: 'Current comet wording.', evidence: [{ source_id: source.source_id, start_line: 1, end_line: 1 }] }] })
+  const ctx = await openStore(wd.w.home, wd.env), idx = await openIndex(wd.w.home, wd.env)
+  try {
+    const target = missing === 'revision' ? `records/${first.hash}.md` : `sources/${ctx.db.get('SELECT hash FROM sources WHERE id = ?', first.source_id).hash}.txt`
+    const read = ctx.io.read
+    let removed = false
+    ctx.io.read = name => {
+      const text = read(name)
+      if (name === target && !removed) { unlinkSync(join(wd.store, target)); removed = true }
+      return text
+    }
+    assert.throws(() => reindex(ctx, idx.db), /changed while indexing/)
+    assert.equal(removed, true)
+    ctx.io.read = read
+    const out = storeSearch(ctx, idx.db, { args: { query: 'quasar' }, facts: { provider: 'codex' }, now: new Date(wd.clock.t), linkStatus: () => ({ memory: {}, entity: {} }) })
+    assert.equal(out.results.length, 0)
+    assert.equal(out.index.unindexed, 1)
+  } finally { ctx.db.close(); idx.db.close() }
+})
+
+test('full reindex recovers malformed historical citation metadata', async () => {
+  const wd = world()
+  await openSession(wd)
+  const record = await page(wd.k, 'citation-cache', { title: 'Comet', body: 'Comet observation.' })
+  for (const value of ['{', '{}', 'null', '"text"', '[1]']) {
+    const idx = await openIndex(wd.w.home, wd.env)
+    try { idx.db.run('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', `sources:${record.id}`, value) }
+    finally { idx.db.close() }
+    assert.equal((await wd.k.knowledge_reindex({})).errors_total, 0)
+    assert.equal((await wd.k.knowledge_search({ query: 'comet' })).results.length, 1)
+  }
+})
+
+test('unchanged searches batch historical citation metadata queries', async () => {
+  const wd = world()
+  await openSession(wd)
+  for (let i = 0; i < 20; i++) await page(wd.k, `batch-${i}`, { title: `Comet ${i}`, body: 'Comet observation.' })
+  await wd.k.knowledge_reindex({})
+  const ctx = await openStore(wd.w.home, wd.env), idx = await openIndex(wd.w.home, wd.env)
+  try {
+    const get = idx.db.get
+    let lookups = 0
+    idx.db.get = (sql, ...params) => { if (sql.includes('meta') && String(params[0]).startsWith('sources:')) lookups++; return get(sql, ...params) }
+    const out = storeSearch(ctx, idx.db, { args: { query: 'comet' }, facts: { provider: 'codex' }, now: new Date(wd.clock.t), linkStatus: () => ({ memory: {}, entity: {} }) })
+    assert.ok(out.results.length)
+    assert.equal(lookups, 0)
   } finally { ctx.db.close(); idx.db.close() }
 })
 
