@@ -407,7 +407,7 @@ test('enrolling a Copilot bot: no Claude model, its agent recorded, and a moved 
     assert.equal(a.effort, undefined, a.name)
   }
   assert.deepEqual(readState(w.home).jobSettings.dream, { agent: 'copilot', model: null, effort: null })
-  assert.deepEqual(orca.state.tools.own.map((t) => t.detail), [`${process.execPath} ${path.join(w.home, 'mind', 'bin', 'mcp.mjs')} --bot ResearchBot`])
+  assert.deepEqual(orca.state.tools.own.map((t) => t.detail), [`${process.execPath} ${path.join(w.home, 'mind', 'bin', 'mcp.mjs')} --bot ResearchBot --bot-id=00000000-0000-4000-8000-000000000001`])
   // A second reconcile changes nothing in Orca.
   const again = await plan({ bot: 'ResearchBot', orca, pluginRoot, nodePath: process.execPath })
   assert.deepEqual(again.steps.filter((s) => s.args), [])
@@ -489,7 +489,7 @@ test('run_report on Windows returns a PowerShell delivery runner with a durable 
   assert.equal(r.shell, 'powershell')
   assert.match(r.command, /^& /)
   assert.ok(r.command.includes('deliver.mjs'))
-  assert.match(r.command, /--bot ResearchBot --token /)
+  assert.match(r.command, /--bot ResearchBot --bot-id=00000000-0000-4000-8000-000000000001 --token /)
   const entry = Object.values(readState(w.home).inbox)[0]
   const file = path.join(w.home, 'mind', 'inbox', `${entry.id}.md`)
   assert.ok(existsSync(file))

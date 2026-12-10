@@ -8,11 +8,12 @@ import { join } from 'node:path'
 import { itemAsk, itemEvents, ownerItemAnswer } from './approval.mjs'
 import { readJson, readText, writeInHome } from './files.mjs'
 import { GuardError, resolveWritable } from './guard.mjs'
-import { localDate } from './paths.mjs'
+import { botIdIn, localDate } from './paths.mjs'
 import { readState, updateState } from './state.mjs'
 import { parseDoc } from './frontmatter.mjs'
 import { pruneClosedGoalHealth } from './health.mjs'
 import { botShell, psq, shq } from './platform.mjs'
+import { botArgs, botIdArgs, orcaBotArgs } from './bot-names.mjs'
 import { materialize, proposalStatus, proposalStatusFile } from './tools/proposals.mjs'
 
 const LEASE_MS = 5 * 60000
@@ -173,7 +174,7 @@ export function deliveryDue(home, env = process.env, now = new Date()) {
 
 export function deliveryCommand(home, bot, reservation, env = process.env) {
   const shell = botShell()
-  const argv = [readState(home, env).nodePath || process.execPath, join(home, 'mind/bin/deliver.mjs'), '--bot', bot, '--token', reservation.token]
+  const argv = [readState(home, env).nodePath || process.execPath, join(home, 'mind/bin/deliver.mjs'), ...botArgs(bot), ...botIdArgs(botIdIn(home)), '--token', reservation.token]
   return { shell, command: (shell === 'powershell' ? '& ' : '') + argv.map(shell === 'powershell' ? psq : shq).join(' ') }
 }
 
@@ -411,7 +412,7 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
     const file = writeInHome(home, bodyPath(entry.deliveryKey || entry.batch?.ids[0] || entry.id), spec.context + '\n', env)
     let item = entry.item
     if (!item) {
-      const listed = await orca.call(['bot', 'item', 'list', '--bot', bot, '--all', '--link', file, '--limit', '100'])
+      const listed = await orca.call(['bot', 'item', 'list', ...orcaBotArgs(botId), '--all', '--link', file, '--limit', '100'])
       if (!Array.isArray(listed.items) || listed.nextCursor || listed.items.length > 1) throw new Error('could not uniquely recover the inbox item')
       item = listed.items[0]?.number ?? listed.items[0]?.id
       if (!item) {

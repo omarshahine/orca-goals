@@ -310,7 +310,7 @@ test('a check-in scheduled from chat uses the node enrollment recorded', async (
   await withApproval(() => t.goal_create(swift), w.orca, 12)
   await withApproval(() => t.goal_checkin_schedule({ slug: SLUG, schedule: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0' }), w.orca, 12, '2026-11-30T10:06:00')
   const created = w.orca.state.automations.find((a) => a.name === `orca-goals: goal-checkin ${SLUG}`)
-  assert.equal(created.precheck, `${custom} ${join(w.home, 'mind', 'bin', 'precheck.mjs')} --bot ${w.bot} --job goal-checkin --goal ${SLUG}`)
+  assert.equal(created.precheck, `${custom} ${join(w.home, 'mind', 'bin', 'precheck.mjs')} --bot ${w.bot} --bot-id=00000000-0000-4000-8000-000000000001 --job goal-checkin --goal ${SLUG}`)
   // Reconcile with the same node has nothing to change.
   const again = await plan({ bot: w.bot, orca: w.orca, pluginRoot, nodePath: custom })
   assert.deepEqual(again.steps.filter((s) => s.args), [])

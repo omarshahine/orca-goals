@@ -89,7 +89,7 @@
       {
         "key": "bots",
         "title": "Bots",
-        "description": "Comma-separated bot names on this host, or @enrolled to manage bots already enrolled. Empty selects none.",
+        "description": "Comma-separated bot names on this host, as Orca shows them, or @enrolled to manage bots already enrolled. Spaces are fine; put a name that contains a comma in double quotes. Empty selects none.",
         "type": "string",
         "default": "@enrolled",
         "maxLength": 400
@@ -358,7 +358,7 @@
       {
         "key": "knowledgeBots",
         "title": "Knowledge bots (preview)",
-        "description": "Comma-separated bot names that get Knowledge, a local evidence vault. Empty keeps it off for every bot. This preview adds only knowledge_status; run Enroll or reconcile bots after a change, and new bot sessions pick it up.",
+        "description": "Comma-separated bot names that get Knowledge, a local evidence vault, written like the Bots setting. Empty keeps it off for every bot. This preview adds only knowledge_status; run Enroll or reconcile bots after a change, and new bot sessions pick it up.",
         "type": "string",
         "default": "",
         "maxLength": 400

@@ -10,7 +10,7 @@ import { appendInHome, writeInHome } from '../lib/files.mjs'
 import { GuardError, resolveWritable } from '../lib/guard.mjs'
 import { log } from '../lib/precheck.mjs'
 import { readState } from '../lib/state.mjs'
-import { fakeOrca, fakeWorld, SYMLINK_SKIP, testTempDir } from './helpers.mjs'
+import { BOT_ID, fakeOrca, fakeWorld, SYMLINK_SKIP, testTempDir } from './helpers.mjs'
 
 const pluginRoot = fileURLToPath(new URL('..', import.meta.url))
 const memory = (home) => readFileSync(join(home, 'MEMORY.md'), 'utf8')
@@ -184,7 +184,7 @@ test('P3: unenroll removes automations, the MCP entry and the runtime, and keeps
   await enroll(bot, orca)
   writeInHome(home, 'dreams/alignment/latest.md', 'kept\n')
   const p = await planUnenroll({ bot, orca })
-  assert.deepEqual(outsideCommands(p), [...orca.state.automations.slice(1).map((a) => `orca automations remove ${a.id}`), 'orca bot tools rm orca-goals --bot Testbot'])
+  assert.deepEqual(outsideCommands(p), [...orca.state.automations.slice(1).map((a) => `orca automations remove ${a.id}`), `orca bot tools rm orca-goals --bot ${BOT_ID}`])
   assert.deepEqual(orca.state.automations.slice(1).map((a) => a.name), ['orca-goals: dream', 'orca-goals: study', 'orca-goals: skill-review', 'orca-goals: inbox-delivery', 'orca-goals: memory-upkeep', 'orca-goals: relationships', 'orca-goals: ideas'])
   await applyUnenroll(p, { orca })
   assert.deepEqual(orca.state.automations.map((a) => a.id), ['keep-1'])

@@ -15,7 +15,7 @@ import { collectWork, workEvidence } from '../lib/work.mjs'
 import { readSession } from '../lib/digest.mjs'
 import { reflectionHash, writeReflection } from '../lib/reflection.mjs'
 import { updateState, readState } from '../lib/state.mjs'
-import { fakeWorld, fakeOrca, fakeSession } from './helpers.mjs'
+import { BOT_ID, fakeWorld, fakeOrca, fakeSession } from './helpers.mjs'
 
 function world() {
   const w = fakeWorld(); const chat = fakeSession(w); const orca = fakeOrca(); orca.addItem(7)
@@ -140,7 +140,7 @@ test('memory-removal suggestions go back to the bot, deduplicated, and never bec
   const w = world(); const report = forget => w.tools().run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Reviewed a stale fact.', forget })
   const first = report(['A synthetic stale fact.', ' A synthetic stale fact. '])
   assert.equal(first.forget.length, 1)
-  assert.equal(first.forget[0], exactBotCommandLine(['bot', 'memory', 'forget', '--fact', 'A synthetic stale fact.', '--bot', w.bot]))
+  assert.equal(first.forget[0], exactBotCommandLine(['bot', 'memory', 'forget', '--fact', 'A synthetic stale fact.', '--bot', BOT_ID]))
   w.setTime('2026-12-06T10:00:00')
   assert.equal(report(['A materially different stale fact.']).forget.length, 1)
   assert.equal(Object.values(readState(w.home, w.env).inbox || {}).filter(e => e.kind === 'forget').length, 0)
@@ -458,7 +458,7 @@ test('Dream forget commands use the configured CLI and preserve exact shell argu
   const fact = 'A synthetic "fact" with apostrophe\'s, $HOME, `echo wrong` and spaces.'
   const result = w.tools().run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Synthetic review.', forget: [fact] })
   const args = JSON.parse(execFileSync('/bin/sh', ['-c', result.forget[0]], { env: { PATH: '', ORCA_CLI_COMMAND: cli }, encoding: 'utf8' }))
-  assert.deepEqual(args, ['bot', 'memory', 'forget', '--fact', fact, '--bot', w.bot])
+  assert.deepEqual(args, ['bot', 'memory', 'forget', '--fact', fact, '--bot', BOT_ID])
 })
 
 for (const job of ['memory-upkeep', 'study', 'goal-checkin', 'skill-review', 'inbox-delivery', 'relationships', 'ideas']) {
@@ -548,7 +548,7 @@ test('Windows forget transport preserves quotes, Unicode, newlines and shell met
   const preload = join(w.root, 'capture.cjs')
   writeFileSync(preload, `const fs = require('node:fs'); const exists = fs.existsSync; fs.existsSync = path => path === ${JSON.stringify(cli)} || exists(path); require('node:module').syncBuiltinESMExports(); require('node:child_process').spawnSync = (bin, args) => { process.stdout.write(JSON.stringify({ bin, args })); return { status: 0 }; };`)
   const fact = "The owner prefers \"tea\" and apostrophe's.\nUnicode: 茶; $HOME; backtick: `; slash: \\."
-  const expected = ['bot', 'memory', 'forget', '--fact', fact, '--bot', w.bot]
+  const expected = ['bot', 'memory', 'forget', '--fact', fact, '--bot', BOT_ID]
   const saved = HOST.platform
   let command
   try {
@@ -593,7 +593,7 @@ for (const extension of ['cmd', 'bat']) {
     assert.equal(expectedBin, native)
     const preload = join(w.root, 'capture-shim.cjs')
     writeFileSync(preload, `const fs = require('node:fs'); const exists = fs.existsSync; fs.existsSync = path => path === ${JSON.stringify(native)} || exists(path); require('node:module').syncBuiltinESMExports(); require('node:child_process').spawnSync = (bin, args) => { process.stdout.write(JSON.stringify({ bin, args })); return { status: 0 }; };`)
-    const args = ['bot', 'memory', 'forget', '--fact', 'The owner prefers "tea".\nSynthetic second line.', '--bot', w.bot]
+    const args = ['bot', 'memory', 'forget', '--fact', 'The owner prefers "tea".\nSynthetic second line.', '--bot', BOT_ID]
     const command = exactBotCommandLine(args, process.execPath, 'powershell')
     const tokens = command.match(/'(?:[^']|'')*'|[^\s]+/g).map(token => token.startsWith("'") ? token.slice(1, -1).replace(/''/g, "'") : token)
     const actual = JSON.parse(execFileSync(process.execPath, ['--require', preload, ...tokens.slice(2)], { env, encoding: 'utf8' }))
@@ -607,7 +607,7 @@ test('Dream bounds direct facts by UTF-8 bytes before generating commands', () =
   for (const fact of ['x'.repeat(4001), '茶'.repeat(1334)]) assert.throws(() => tools.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Review.', forget: [fact] }), /4000 UTF-8 bytes/)
   const result = tools.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Review.', forget: ['x'.repeat(4000)] })
   assert.equal(result.forget.length, 1)
-  assert.ok(exactBotCommandLine(['bot', 'memory', 'forget', '--fact', 'x'.repeat(4000), '--bot', w.bot], process.execPath, 'powershell').length < 32767)
+  assert.ok(exactBotCommandLine(['bot', 'memory', 'forget', '--fact', 'x'.repeat(4000), '--bot', BOT_ID], process.execPath, 'powershell').length < 32767)
 })
 
 test('Dream returns shell and readable exact facts with review acknowledgement timing', async () => {
@@ -664,7 +664,7 @@ test('queued multibyte facts share the direct Dream UTF-8 byte limit without tru
   assert.deepEqual((await dream.run_context({ job: 'dream' })).forget_suggestions, [accepted])
   const reviewed = dream.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Review.', forget: [accepted] })
   assert.deepEqual(reviewed.forget_facts, [accepted])
-  assert.equal(reviewed.forget[0], exactBotCommandLine(['bot', 'memory', 'forget', '--fact', accepted, '--bot', w.bot]))
+  assert.equal(reviewed.forget[0], exactBotCommandLine(['bot', 'memory', 'forget', '--fact', accepted, '--bot', BOT_ID]))
 })
 
 for (const status of ['failed', 'blocked']) test(`oversized ${status} Dream report preserves coverage and session read receipts`, () => {
@@ -687,7 +687,7 @@ for (const status of ['failed', 'blocked']) test(`oversized ${status} Dream repo
 
 test('JSON escape expansion is bounded before Dream report side effects', () => {
   const w = world(), tools = w.tools(), fact = '\u0001'.repeat(4000)
-  assert.ok(exactBotCommandLine(['bot', 'memory', 'forget', '--fact', fact, '--bot', w.bot], process.execPath, 'powershell').length >= 32767)
+  assert.ok(exactBotCommandLine(['bot', 'memory', 'forget', '--fact', fact, '--bot', BOT_ID], process.execPath, 'powershell').length >= 32767)
   const before = readState(w.home, w.env)
   assert.throws(() => tools.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Review.', forget: [fact] }), /encoded Windows command-line limit/)
   assert.deepEqual(readState(w.home, w.env), before)

@@ -200,7 +200,7 @@ export function humanInRun(chat, automation) {
 // so the watermark moves only past what was read.
 export async function collectFromOrca(
   orca,
-  bot,
+  botId,
   sinceMs,
   { limit = ORCA_READ_LIMIT, skip = null, chats = null, automations = [], deadline = Infinity, concurrency = ORCA_READ_CONCURRENCY, clock = Date.now, onProgress = null, fullText = false, fair = false, includeWorkOutcomes = false, includeOwnRuns = false, cachedSession = null } = {},
 ) {
@@ -215,7 +215,7 @@ export async function collectFromOrca(
   }
   // --all: a Home Chat Orca closed when a new one started still holds text
   // from before the night's run.
-  const list = chats || (await orca.botChats(bot, { all: true }))
+  const list = chats || (await orca.botChats(botId, { all: true }))
   const todo = []
   for (const c of list) {
     if (!c || typeof c.id !== 'string' || !CHAT_ID.test(c.id)) continue

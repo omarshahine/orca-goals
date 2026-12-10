@@ -2,7 +2,7 @@
 status: proposed
 kind: soul
 date: {{DATE}}
-bot: {{BOT}}
+bot: {{BOT_YAML}}
 source: orca-goals enrollment
 ---
 

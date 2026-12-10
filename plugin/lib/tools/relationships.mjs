@@ -26,7 +26,7 @@ export function relationshipTools({ bot, home, env = process.env, clock = () => 
    const launch = state.upkeepSettings ? null : [state.jobSettings?.relationships].find(x => x?.agent === agent) || null
    const spec = jobSpec('relationships', { bot, home, nodePath: state.nodePath || stableNode(state.upkeepSettings?.nodePath || '', { platform, env }), agent, launch, platform, settings: state.upkeepSettings || {} })
    updateState(home, s => ({ ...s, relationshipUpkeep: { ...s.relationshipUpkeep, creating: true } }), env)
-   await cli().call(createArgs(bot, spec, { disabled: state.paused }))
+   await cli().call(createArgs(botId, spec, { disabled: state.paused }))
   }
   updateState(home, s => ({ ...s, relationshipUpkeepError: null, relationshipUpkeep: { ...s.relationshipUpkeep, automationSeen: true, creating: false } }), env)
   return { enabled: operation === 'enable' }

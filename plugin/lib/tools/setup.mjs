@@ -5,6 +5,7 @@ import { existsSync, readdirSync, lstatSync } from 'node:fs'
 import { join } from 'node:path'
 import { defaultOrca, gate, requireChat } from '../approval.mjs'
 import { createAtomicExclusiveInHome, ensureDirIn, readJson, readText, removeInHome, writeInHome } from '../files.mjs'
+import { orcaBotArgs } from '../bot-names.mjs'
 import { renderDoc } from '../frontmatter.mjs'
 import { CHECKIN_JOB, checkSchedule, checkinName, checkinSpec, reconcileJob, stableNode } from '../jobs.mjs'
 import { localDate } from '../paths.mjs'
@@ -185,7 +186,7 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
           if (!r.approval) validateParent(home, readState(home, env), p.slug, p.parent || null)
           const link = writeInHome(home, `mind/setups/${id}.md`, outline(p), env)
           if (!r.item) {
-            const listed = await cli().call(['bot', 'item', 'list', '--bot', bot, '--all', '--link', link, '--limit', '100'])
+            const listed = await cli().call(['bot', 'item', 'list', ...orcaBotArgs(botId()), '--all', '--link', link, '--limit', '100'])
             if (!Array.isArray(listed.items) || listed.nextCursor || listed.items.length > 1) throw new Error('could not uniquely recover the setup item')
             let item = listed.items[0]?.number
             if (!item) item = (await cli().call(['bot', 'item', 'add', '--title', p.title, '--description-file', link, '--done-means', p.done_means, '--link', link])).item?.number

@@ -5,8 +5,8 @@ import { validationError } from '../validation.mjs'
 import { createHash, randomUUID } from 'node:crypto'
 import { readText, writeInHome } from '../files.mjs'
 import { resolveWritable } from '../guard.mjs'
-import { botShell, exactBotCommandLine, forgetFactIssue } from '../platform.mjs'
-import { localDate } from '../paths.mjs'
+import { botShell, exactBotCommandLine, forgetArgs, forgetFactIssue } from '../platform.mjs'
+import { botIdIn, localDate } from '../paths.mjs'
 import { REFLECTION_FRAMING, normalizeUserFraming, ownerReflectionLines, writeReflection } from '../reflection.mjs'
 import { reportBase, saveDayReport, pruneUpkeepReports } from '../reports.mjs'
 import { readState, updateState } from '../state.mjs'
@@ -176,7 +176,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       // Repeats ignore new removals; fresh reports validate before any cleanup.
       if (job === 'dream') for (const fact of Array.isArray(forget) ? forget : []) {
         if (typeof fact !== 'string' || !fact.trim()) continue
-        const reason = forgetFactIssue(fact, bot, state.nodePath || process.execPath)
+        const reason = forgetFactIssue(fact, botIdIn(home), state.nodePath || process.execPath)
         if (reason) throw validationError(`Dream memory ${reason}; omit oversized facts and review them separately before retrying the report`)
       }
       const binding = session.reportContracts?.get(key)
@@ -231,7 +231,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       // Memory-removal suggestions are the bot's own housekeeping, never an
       // owner decision. Only Dream may act; other jobs leave suggestions for it.
       seedLeadInbox(home, env, now)
-      const forgets = job === 'dream' ? forget.map(f => exactBotCommandLine(['bot', 'memory', 'forget', '--fact', f, '--bot', bot], state.nodePath || process.execPath)) : []
+      const forgets = job === 'dream' ? forget.map(f => exactBotCommandLine(forgetArgs(f, botIdIn(home)), state.nodePath || process.execPath)) : []
       let suggestionEntry = null
       if (message) {
         if (!MESSAGE_KINDS.includes(message.kind)) throw validationError(`message.kind must be one of ${MESSAGE_KINDS.join(', ')}`)
@@ -300,7 +300,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
               queuedForgets = []
               droppedForgets = []
               for (const [index, fact] of forget.entries()) {
-                const reason = forgetFactIssue(fact, bot, s.nodePath || process.execPath) || (!queued.some(existing => existing.trim() === fact.trim()) && queued.length >= 128 ? 'Dream suggestion queue is full' : null)
+                const reason = forgetFactIssue(fact, botIdIn(home), s.nodePath || process.execPath) || (!queued.some(existing => existing.trim() === fact.trim()) && queued.length >= 128 ? 'Dream suggestion queue is full' : null)
                 if (reason) { droppedForgets.push({ fact, index: index + 1, reason }); continue }
                 const existing = queued.find(candidate => candidate.trim() === fact.trim())
                 queuedForgets.push(existing ?? fact)

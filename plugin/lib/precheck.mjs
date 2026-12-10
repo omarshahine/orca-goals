@@ -170,7 +170,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   }
 
   // Activity in a Home Chat Orca has since closed counts too (--all).
-  const chats = await orca.botChats(bot, { all: true })
+  const chats = await orca.botChats(botId, { all: true })
   const activity = latestActivity(chats, automations)
   const watermark = state.watermarks[job] || 0
   // A Claude bot's chats are Claude Code transcripts on this machine; any
@@ -237,7 +237,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   const sessions =
     agent === 'claude'
       ? null
-      : await collectFromOrca(orca, bot, since, {
+      : await collectFromOrca(orca, botId, since, {
           skip: null,
           chats: backfill ? chats : chats.filter(c => state.coverage?.collections?.[job]?.[c.id] !== c.lastActivityAt),
           automations: ownAutomations,

@@ -3,19 +3,19 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
-import { atomicWriteAbs, botAgentOf, ensureDirIn, readJson, readText, removeInHome, writeInHome } from './files.mjs'
+import { atomicWriteAbs, botAgentOf, ensureDirIn, readJson, readText, removeInHome, writeInHome, yamlScalar } from './files.mjs'
 import { mirrorChanges, writeMirrors } from './mirror.mjs'
 import { CHECKIN_JOB, DEFAULTS, LAUNCH_SETTING_KEYS, launchRecord, SYSTEM_JOBS, WEEKDAYS, checkinName, checkinSpec, createArgs, findJob, jobSpec, launchFor, launchOf, launchSettingsKey, parseAgentModels, recordLaunch, reconcileJob, rrule, stableNode } from './jobs.mjs'
 import { commandLine } from './orca.mjs'
+import { botArgs, botIdArgs, orcaBotArgs } from './bot-names.mjs'
 import { HOST, commandString, pathFor } from './platform.mjs'
-import { JOB_PREFIX, MCP_NAME, botHome, jobName, localDate, userCorePath } from './paths.mjs'
+import { JOB_PREFIX, MCP_NAME, botHome, botIdIn, jobName, localDate, userCorePath } from './paths.mjs'
 import { emptyState, readState, updateState, writeState } from './state.mjs'
 import { runCorrelationPath, pruneRunCorrelations, runInputs } from './health.mjs'
 import { runPrecheck } from './precheck.mjs'
 import { modelHoldError, rejectedAgentModel, seedLaunchSince } from './model-health.mjs'
 import { isLiveRun } from './run-status.mjs'
-import { flagFromSetting } from './knowledge/index.mjs'
-import { FLAG_FILE, knowledgeFlagState } from './knowledge/host.mjs'
+import { FLAG_FILE, flagFromSetting, knowledgeFlagState } from './knowledge/host.mjs'
 import { goalItems, listGoals } from './tools/goals.mjs'
 
 export { DEFAULTS, WEEKDAYS, createArgs, launchFor, launchOf, launchSettingsKey, parseAgentModels, rrule, stableNode }
@@ -64,6 +64,9 @@ export function reconcileRuntime({ bot, pluginRoot, env = process.env }) {
   const home = botHome(bot, env)
   const marker = join(home, 'mind/VERSION')
   if (!existsSync(marker)) return false
+  // An enrolled home without an ID is never refreshed: no write before the
+  // identity check.
+  if (!botIdOf(home)) throw new Error(`bot identity unavailable: ${bot}'s bot.json has no id`)
   const stamp = runtimeStamp(pluginRoot)
   if (readText(marker, '').trim() === stamp) return false
   installRuntime(home, bot, pluginRoot, env, stamp)
@@ -99,8 +102,8 @@ const CHECKIN_PREFIX = `${JOB_PREFIX} ${CHECKIN_JOB} `
 // splits that line itself (POSIX rules on a Mac, its literal Windows rules on
 // Windows, where a backslash is a plain character), so it is quoted per
 // platform.
-export function mcpArgv(nodePath, home, bot, platform = HOST.platform) {
-  return [nodePath, pathFor(platform).join(home, 'mind', 'bin', 'mcp.mjs'), '--bot', bot]
+export function mcpArgv(nodePath, home, bot, platform = HOST.platform, botId = botIdIn(home)) {
+  return [nodePath, pathFor(platform).join(home, 'mind', 'bin', 'mcp.mjs'), ...botArgs(bot), ...botIdArgs(botId)]
 }
 
 export function mcpCommand(nodePath, home, bot, platform = HOST.platform) {
@@ -178,7 +181,7 @@ export async function plan({ bot, orca, pluginRoot, nodePath = null, settings = 
   const proposed = existsSync(join(home, 'proposals/soul')) && readdirSync(join(home, 'proposals/soul')).some((f) => f.endsWith('-enroll-soul-line.md'))
   if (!soul.includes('dreams/alignment/latest.md') && !proposed) steps.push({ kind: 'soul-proposal' })
 
-  const tools = (await orca.botTools(bot)) || {}
+  const tools = (await orca.botTools(botId)) || {}
   const agent = agentOf(home, tools)
   const automations = await orca.listAutomations()
   const state = readState(home, env)
@@ -193,7 +196,7 @@ export async function plan({ bot, orca, pluginRoot, nodePath = null, settings = 
   // Knowledge is off unless the owner lists this bot in knowledgeBots. The MCP
   // server reads the recorded flag at launch (lib/knowledge/host.mjs). An
   // absent setting (unread or not supplied) keeps the recorded flag.
-  const knowledge = flagFromSetting(bot, settings.knowledgeBots)
+  const knowledge = flagFromSetting(bot, settings.knowledgeBots, env)
   // An unreadable or malformed flag is rewritten, so an opt-out is never lost.
   const recorded = knowledgeFlagState(home)
   if (knowledge !== undefined && (recorded === 'unknown' || knowledge !== (recorded === 'on'))) steps.push({ kind: 'record-knowledge', enabled: knowledge })
@@ -230,11 +233,11 @@ export async function plan({ bot, orca, pluginRoot, nodePath = null, settings = 
   // The MCP registration: added once, and replaced when its command moved
   // (a new node after an upgrade, say). Orca lists the command as its
   // arguments joined by spaces.
-  const add = { kind: 'add-mcp', args: ['bot', 'tools', 'add', mcpCommand(node, home, bot, platform), '--name', MCP_NAME, '--bot', bot] }
+  const add = { kind: 'add-mcp', args: ['bot', 'tools', 'add', mcpCommand(node, home, bot, platform), '--name', MCP_NAME, ...orcaBotArgs(botId)] }
   const mine = (tools.own || []).find((t) => t.name === MCP_NAME)
   if (!mine) steps.push(add)
   else if (typeof mine.detail === 'string' && mine.detail !== mcpArgv(node, home, bot, platform).join(' ')) {
-    steps.push({ kind: 'remove-mcp', args: ['bot', 'tools', 'rm', MCP_NAME, '--bot', bot] }, add)
+    steps.push({ kind: 'remove-mcp', args: ['bot', 'tools', 'rm', MCP_NAME, ...orcaBotArgs(botId)] }, add)
   }
   const requests = Object.fromEntries([...SYSTEM_JOBS, ...upkeepJobs.map(([job]) => job), CHECKIN_JOB].map(job => [job, { agent, ...launchFor(agent, settings, job) }]))
   for (const goal of listGoals(home, env)) if (goal.status === 'active' && goal.item && goal.checkin) requests[launchSettingsKey(CHECKIN_JOB, checkinName(goal.slug))] = requests[CHECKIN_JOB]
@@ -287,7 +290,7 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
       case 'soul-proposal': {
         const d = localDate(now)
         const t = readFileSync(join(pluginRoot, 'templates/soul-line-proposal.md'), 'utf8')
-        writeInHome(home, `proposals/soul/${d}-enroll-soul-line.md`, render(t, { BOT: bot, DATE: d, SOUL_LINE }), env)
+        writeInHome(home, `proposals/soul/${d}-enroll-soul-line.md`, render(t, { BOT: bot, BOT_YAML: yamlScalar(bot), DATE: d, SOUL_LINE }), env)
         break
       }
       case 'create-automation': {
@@ -493,8 +496,8 @@ export async function planUnenroll({ bot, orca, env = process.env }) {
       steps.push({ kind: 'remove-automation', id: a.id, args: ['automations', 'remove', a.id] })
     }
   }
-  const tools = await orca.botTools(bot)
-  if ((tools.own || []).some((t) => t.name === MCP_NAME)) steps.push({ kind: 'remove-mcp', args: ['bot', 'tools', 'rm', MCP_NAME, '--bot', bot] })
+  const tools = await orca.botTools(botId)
+  if ((tools.own || []).some((t) => t.name === MCP_NAME)) steps.push({ kind: 'remove-mcp', args: ['bot', 'tools', 'rm', MCP_NAME, ...orcaBotArgs(botId)] })
   for (const rel of ['mind/bin', 'mind/lib', 'mind/templates', 'mind/VERSION']) if (existsSync(join(home, rel))) steps.push({ kind: 'remove-runtime', rel })
   if (existsSync(join(home, 'cron.d'))) steps.push({ kind: 'mirrors' })
   return { bot, botId, home, steps }
@@ -549,7 +552,7 @@ async function reconcileUpkeep(job, key, { bot, orca, settings = {}, env = proce
   if (warning) throw modelHoldError(warning)
   const spec = jobSpec(job, { bot, home, nodePath: state.nodePath || stableNode(settings.nodePath || '', { platform, env }), settings, agent: botAgentOf(home) || 'claude', platform })
   updateState(home, s => ({ ...s, [key]: { ...s[key], creating: true } }), env)
-  await orca.call(createArgs(bot, spec, { disabled: state.paused === true }))
+  await orca.call(createArgs(botId, spec, { disabled: state.paused === true }))
   // Record the launch so a later reconcile can tell it from an owner pin.
   updateState(home, s => ({ ...recordLaunch(s, job, { ...s.jobSettings?.[job], ...launchRecord(spec), ownerOverride: undefined }), [key]: { ...s[key], automationSeen: true, creating: false } }), env)
   return true
@@ -583,7 +586,7 @@ export async function reconcileLaunches({ bot, orca, settings = {}, env = proces
   const home = botHome(bot, env)
   if (!existsSync(join(home, 'mind/VERSION'))) return false
   const botId = botIdOf(home)
-  const agent = agentOf(home, await orca.botTools(bot))
+  const agent = agentOf(home, await orca.botTools(botId))
   const state = readState(home, env)
   const automations = await orca.listAutomations()
   seedLaunchSince({ home, automations, botId, env })

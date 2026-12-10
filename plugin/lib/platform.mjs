@@ -4,6 +4,7 @@
 // Windows branch on a Mac with path.win32 and synthetic inputs.
 import fs, { accessSync, constants, existsSync, statSync } from 'node:fs'
 import path from 'node:path'
+import { orcaBotArgs } from './bot-names.mjs'
 
 // The host platform, read at call time. Tests set HOST.platform to 'win32'
 // to run the Windows branches on a Mac, and swap fsOps to inject the errors
@@ -159,13 +160,17 @@ export function botShell(platform = HOST.platform) {
   return platform === 'win32' ? 'powershell' : 'bash'
 }
 
-// PowerShell single quotes: literal, ' as ''. For a command the bot runs, a
-// double quote is replaced (keepQuotes false), because Windows PowerShell 5.1
-// drops it when passing arguments to a native program.
+// PowerShell single quotes: literal. PowerShell reads ' and the typographic
+// quotes U+2018 to U+201B all as a single quote, so each is doubled. A word
+// stays bare only when PowerShell cannot read it as anything else: it starts
+// with a letter, _, ., / or \ or -, never @ (splatting), a digit (a number) or
+// another operator, and holds no comma (an array). For a command the bot runs,
+// a double quote is replaced (keepQuotes false), because Windows PowerShell
+// 5.1 drops it when passing arguments to a native program.
 export function psq(s, { keepQuotes = false } = {}) {
   let t = String(s).replace(/[\r\n]+/g, ' ')
   if (!keepQuotes) t = t.replace(/"/g, "'")
-  return /^[A-Za-z0-9_@+=:,./\\-]+$/.test(t) ? t : `'${t.replace(/'/g, "''")}'`
+  return /^(?!-\d)[A-Za-z_./\\-][A-Za-z0-9_@+=:./\\-]*$/.test(t) ? t : `'${t.replace(/['\u2018-\u201B]/g, '$&$&')}'`
 }
 
 // A command the bot runs itself, through Orca's own CLI when the session
@@ -215,10 +220,17 @@ export function retryTransient(fn, { platform = HOST.platform, tries = 6, delayM
   }
 }
 
+// The command a Dream run hands the bot to forget one native memory fact,
+// selecting the bot by its ID (orcaBotArgs).
+export function forgetArgs(fact, botId) {
+  return ['bot', 'memory', 'forget', '--fact', fact, ...orcaBotArgs(botId)]
+}
+
 // Reserve encoded-command headroom for a longer Windows plugin install path,
 // in addition to the terminating NUL.
-export function forgetFactIssue(fact, bot, node = process.execPath) {
+export function forgetFactIssue(fact, botId, node = process.execPath) {
+  if (typeof botId !== 'string' || !botId) return 'bot identity unavailable (bot.json has no id), so no forget command can select the bot'
   if (Buffer.byteLength(fact, 'utf8') > 4000) return 'fact exceeds 4000 UTF-8 bytes'
-  if (exactBotCommandLine(['bot', 'memory', 'forget', '--fact', fact, '--bot', bot], node, 'powershell').length + 4096 >= 32767) return 'fact exceeds the encoded Windows command-line limit (4096 characters reserved for install-path headroom)'
+  if (exactBotCommandLine(forgetArgs(fact, botId), node, 'powershell').length + 4096 >= 32767) return 'fact exceeds the encoded Windows command-line limit (4096 characters reserved for install-path headroom)'
   return null
 }

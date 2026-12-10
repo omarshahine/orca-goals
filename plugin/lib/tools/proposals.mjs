@@ -93,8 +93,10 @@ export function parseFrontmatter(text) {
   return { data, body: text.slice(m[0].length) }
 }
 
+// A bot name is always a quoted string: names such as - or -1 are not plain
+// YAML strings.
 export function renderFrontmatter(data) {
-  const lines = Object.entries(data).map(([k, v]) => `${k}: ${typeof v === 'string' && /^[\w./:@+-]*$/.test(v) && v !== '' ? v : yamlScalar(v)}`)
+  const lines = Object.entries(data).map(([k, v]) => `${k}: ${k !== 'bot' && typeof v === 'string' && /^[\w./:@+-]*$/.test(v) && v !== '' ? v : yamlScalar(v)}`)
   return `---\n${lines.join('\n')}\n---\n`
 }
 
