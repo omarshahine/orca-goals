@@ -7,17 +7,52 @@ import * as panelModule from './panel'
 let panel: TestPanel | undefined
 afterEach(() => panel?.unmount())
 
-test('shows a queued decision and labels a snoozed lead without hiding it', async () => {
+test('shows waiting items with wrapping titles, plain statuses and paths only inside details', async () => {
   const view = structuredClone(pendingBot)
   view.bots[0].leads![0].snoozed = true
   view.bots[0].leads![0].snoozeUntil = new Date('2026-12-11T08:00:00').getTime()
-  view.bots[0].decisions = [{ id: 'example', kind: 'repair', title: 'Review an interaction repair', status: 'delivered', item: 42, snoozeUntil: null }]
+  view.bots[0].decisions = [{ id: 'example-hash', kind: 'repair', title: 'Review an interaction repair', status: 'delivered', item: 42, snoozeUntil: null }]
   const host = mockHost({ requests: { 'mind.overview': () => view } })
   panel = await mount(panelModule, { host })
-  assert.ok(panel.find({ type: 'ListItem', label: 'Learning an example language' }))
-  assert.ok(panel.find({ text: /Snoozed until/ }))
-  assert.ok(panel.find({ type: 'ListItem', label: 'Review an interaction repair' }))
-  assert.ok(panel.find({ text: /Item #42/ }))
+  assert.ok(panel.find({ text: 'Learning an example language' }))
+  assert.ok(panel.find({ text: /snoozed until 2026-12-11/ }))
+  assert.ok(panel.find({ text: 'Review an interaction repair' }))
+  assert.ok(panel.find({ text: /Repair, delivered, Item 42/ }))
+  // File paths are kept out of the main rows until Details is opened.
+  assert.ok(!panel.find({ text: /goals\/LEADS\.md/ }))
+  assert.ok(!panel.find({ text: /mind\/inbox\/example-hash\.md/ }))
+  const leadDetailBtn = panel.findAll({ type: 'Button', text: 'Details' }).find(b => b.props.tooltip === 'File: goals/LEADS.md')
+  assert.ok(leadDetailBtn)
+  await panel.press(leadDetailBtn)
+  assert.ok(panel.find({ text: 'goals/LEADS.md' }))
+  const decisionDetailBtn = panel.findAll({ type: 'Button', text: 'Details' }).find(b => b.props.tooltip === 'File: mind/inbox/example-hash.md')
+  assert.ok(decisionDetailBtn)
+  await panel.press(decisionDetailBtn)
+  assert.ok(panel.find({ text: 'mind/inbox/example-hash.md' }))
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.refusals, [])
+})
+
+test('shows short version on the bot badge and hides the 64-char hash in tooltip and details', async () => {
+  const hash = 'a'.repeat(64)
+  const view = structuredClone(pendingBot)
+  view.bots[0].version = `1.2.16+${hash}`
+  view.bots[0].ordinaryDelivery = { sent: 1, limit: 1, start: '08:00', end: '20:00', timezone: 'UTC' }
+  const host = mockHost({ requests: { 'mind.overview': () => view } })
+  panel = await mount(panelModule, { host })
+  const verBtn = panel.find({ type: 'Button', text: 'v1.2.16' })
+  assert.ok(verBtn)
+  assert.equal(verBtn.props.tooltip, `Runtime v1.2.16+${hash}`)
+  // Neither the 64-char hash nor the old Ordinary sends jargon appears as visible text before opening details.
+  assert.ok(!panel.find({ type: 'KeyValue', label: 'Delivery and runtime' }))
+  assert.ok(!panel.find({ text: /Ordinary sends/ }))
+  assert.ok(panel.find({ type: 'Collapsible', label: 'Delivery & runtime' }))
+  await panel.press(verBtn)
+  assert.ok(panel.find({ type: 'KeyValue', label: 'Delivery and runtime' }))
+  assert.ok(panel.find({ text: new RegExp(hash) }))
+  assert.ok(panel.find({ text: /1 of 1 proactive message sent today/ }))
+  assert.ok(panel.find({ text: /08:00 to 20:00 \(UTC\)/ }))
+  assert.deepEqual(panel.errors, [])
 })
 
 test('unenrolled bots show enrollment guidance without an upgrade warning', async () => {
@@ -31,33 +66,47 @@ test('unenrolled bots show enrollment guidance without an upgrade warning', asyn
 
 test('health without a reason does not display undefined', async () => {
   const view = structuredClone(pendingBot)
+  view.at = new Date('2026-12-01T10:00:00').getTime()
   view.bots[0].jobs![0].health = { status: 'ok' }
   const host = mockHost({ requests: { 'mind.overview': () => view } })
   panel = await mount(panelModule, { host })
-  assert.ok(panel.find({ text: /ok 2026-11-29/ }))
+  assert.ok(panel.find({ type: 'Badge', text: 'OK' }))
+  assert.ok(panel.find({ text: '2 d ago' }))
   assert.ok(!panel.find({ text: /undefined/ }))
   assert.deepEqual(panel.errors, [])
 })
 
-test('job health retains the run date and bounds multiline report summaries', async () => {
+test('job health retains relative time, puts full code in tooltip and bounds multiline report summaries', async () => {
   const view = structuredClone(pendingBot)
-  view.bots[0].jobs![0].health = { status: 'ok', reason: 'Short outcome. ' + 'A'.repeat(200) + '\n' + 'Long detail. '.repeat(2000) + 'Hidden final detail.' }
+  view.at = new Date('2026-12-04T12:00:00').getTime()
+  view.bots[0].jobs![0].health = {
+    status: 'unread_backlog',
+    finished: new Date('2026-12-04T10:00:00').getTime(),
+    reason: 'Short outcome. ' + 'A'.repeat(200) + '\n' + 'Long detail. '.repeat(2000) + 'Hidden final detail.'
+  }
   const host = mockHost({ requests: { 'mind.overview': () => view } })
   panel = await mount(panelModule, { host })
-  assert.ok(panel.find({ text: /ok 2026-11-29: Short outcome\./ }))
+  assert.ok(panel.find({ type: 'Badge', text: 'Waiting on unread backlog' }))
+  assert.ok(panel.find({ text: '2 h ago' }))
+  assert.ok(panel.find({ text: /Short outcome\./ }))
   assert.ok(!panel.find({ text: /A{97}/ }))
   assert.ok(!panel.find({ text: /Hidden final detail\./ }))
   assert.ok(!panel.find({ text: /Long detail\. Long detail\. Long detail\./ }))
+  const dreamBtn = panel.findAll({ type: 'Button', text: 'Details' }).find(b => typeof b.props.tooltip === 'string' && b.props.tooltip.includes('Status code: unread_backlog'))
+  assert.ok(dreamBtn)
   assert.deepEqual(panel.errors, [])
 })
 
-test('job health uses its own completion date instead of an older report date', async () => {
+test('job health uses its own completion time instead of an older report date', async () => {
   const view = structuredClone(pendingBot)
+  view.at = new Date('2026-12-04T12:00:00').getTime()
   view.bots[0].jobs![0].health = { status: 'ok', reason: 'Updated.', finished: new Date('2026-12-04T10:00:00').getTime() }
   const host = mockHost({ requests: { 'mind.overview': () => view } })
   panel = await mount(panelModule, { host })
-  assert.ok(panel.find({ text: /ok 2026-12-04: Updated\./ }))
-  assert.ok(!panel.find({ text: /ok 2026-11-29/ }))
+  assert.ok(panel.find({ text: '2 h ago' }))
+  assert.ok(!panel.find({ text: '5 d ago' }))
+  const dreamBtn = panel.findAll({ type: 'Button', text: 'Details' }).find(b => typeof b.props.tooltip === 'string' && b.props.tooltip.includes('2026-12-04'))
+  assert.ok(dreamBtn)
   assert.deepEqual(panel.errors, [])
 })
 
@@ -67,21 +116,68 @@ test('shows actual runtime mismatch and incomplete run instead of an old success
   assert.ok(panel.find({ type: 'Callout', label: 'Runtime upgrade needed' }))
   assert.ok(panel.find({ type: 'Callout', label: 'Job model update needs attention' }))
   assert.ok(panel.find({ text: /Installed: 0.4.1. Plugin expects: 1.0.0\+example/ }))
-  assert.ok(panel.find({ text: /missing_report: Automation finished without run_report/ }))
+  assert.ok(panel.find({ type: 'Badge', text: 'Missing report' }))
+  assert.ok(panel.find({ text: /Automation finished without run_report/ }))
   assert.deepEqual(panel.errors, [])
 })
 
-test('shows what awaits the owner for a bot with a lead, a proposal and a goal without an item', async () => {
+test('groups plugin jobs separately from other automations and loads inline job details', async () => {
+  const detailCalls: unknown[] = []
+  const host = mockHost({
+    requests: {
+      'mind.overview': () => pendingBot,
+      'mind.task.details': (input: { bot: string; id: string }) => {
+        detailCalls.push(input)
+        return {
+          job: pendingBot.bots[0].jobs![0],
+          health: { status: 'ok', reason: 'Updated portrait.' },
+          historyAvailable: true,
+          historyLabel: 'Newest available Orca runs (up to 20)',
+          historyError: null,
+          history: [{ id: 'run-1', status: 'completed', at: Date.now() - 7_200_000, finishedAt: null, error: null }],
+          decisions: [],
+          grants: [],
+          scope: 'This bot on this host. Read-only details; no approval or action is granted.'
+        }
+      }
+    }
+  })
+  panel = await mount(panelModule, { host })
+  assert.ok(panel.find({ text: 'Background mind jobs' }))
+  assert.ok(panel.find({ text: 'Dream' }))
+  assert.ok(panel.find({ text: 'Skill review' }))
+  assert.ok(panel.find({ text: 'Goal check-in: learn-swift-6' }))
+  // No raw "Task details: orca-goals: ..." stack at the bottom.
+  assert.ok(!panel.find({ text: /^Task details:/ }))
+  // External automation is separated into its own collapsed section.
+  assert.ok(panel.find({ type: 'Collapsible', label: 'Other automations (1)' }))
+  assert.ok(!panel.find({ type: 'Table', label: 'Other automations' }))
+  await panel.toggle({ type: 'Collapsible', label: 'Other automations (1)' })
+  assert.ok(panel.find({ type: 'Table', label: 'Other automations' }))
+  assert.ok(panel.find({ text: /Weekly tidy/ }))
+  // Opening a job's Details loads mind.task.details inline.
+  const dreamDetailBtn = panel.findAll({ type: 'Button', text: 'Details' }).find(b => typeof b.props.tooltip === 'string' && b.props.tooltip.includes('Status code: ok'))
+  assert.ok(dreamDetailBtn)
+  await panel.press(dreamDetailBtn)
+  assert.deepEqual(detailCalls, [{ bot: 'Testbot', id: 'auto-1' }])
+  assert.ok(panel.find({ text: /Newest available Orca runs/ }))
+  assert.ok(panel.find({ text: /Updated portrait\./ }))
+  assert.deepEqual(panel.errors, [])
+})
+
+test('shows compact host line and info hint without repeating the host name', async () => {
   const host = mockHost({ requests: { 'mind.overview': () => pendingBot } })
   panel = await mount(panelModule, { host })
-  assert.ok(panel.find({ text: /3 awaiting/ }))
-  assert.ok(panel.find({ type: 'Heading', text: /^Bots on / }))
-  assert.ok(panel.find({ type: 'Badge', text: '3 awaiting on this host' }))
-  assert.ok(panel.find({ text: /The open chat may belong to a bot on another host/ }))
+  assert.ok(panel.find({ type: 'Heading', text: 'Background mind' }))
+  assert.ok(panel.find({ type: 'Badge', text: '3 awaiting' }))
+  assert.ok(panel.find({ text: /Host: this host\. Shows this host's bots, not the open chat\./ }))
   assert.ok(!panel.find({ type: 'Select', label: 'Host' }))
-  assert.ok(panel.find({ type: 'ListItem', label: 'Learning an example language' }))
-  assert.ok(panel.find({ type: 'ListItem', label: 'Skill: weekly-summary' }))
-  assert.ok(panel.find({ type: 'ListItem', label: 'Read more' }))
+  // Pressing the info icon toggles the full explanation callout.
+  const infoBtn = panel.find({ type: 'IconButton', label: 'About host selection' })
+  assert.ok(infoBtn)
+  assert.match(String(infoBtn.props.tooltip), /Orca does not tell plugins which chat is open/)
+  await panel.press(infoBtn)
+  assert.ok(panel.find({ type: 'Callout', label: 'Host selection' }))
   assert.deepEqual(panel.errors, [])
   assert.deepEqual(panel.refusals, [])
 })
@@ -89,8 +185,8 @@ test('shows what awaits the owner for a bot with a lead, a proposal and a goal w
 test('an empty host explains enrollment without implying the open chat is selected', async () => {
   const host = mockHost({ requests: { 'mind.overview': () => ({ bots: [], awaiting: 0, at: 0 }) } })
   panel = await mount(panelModule, { host })
-  assert.ok(panel.find({ type: 'EmptyState', label: 'No enrolled bots to show on this host' }))
-  assert.ok(panel.find({ type: 'Badge', text: '0 awaiting on this host' }))
+  assert.ok(panel.find({ type: 'EmptyState', label: 'No enrolled bots on this host' }))
+  assert.ok(panel.find({ type: 'Badge', text: '0 awaiting' }))
   assert.deepEqual(panel.errors, [])
   assert.deepEqual(panel.refusals, [])
 })
@@ -98,7 +194,7 @@ test('an empty host explains enrollment without implying the open chat is select
 test('configured but unenrolled bots show the host enrollment guidance and keep their section', async () => {
   const host = mockHost({ requests: { 'mind.overview': () => emptyBot } })
   panel = await mount(panelModule, { host })
-  assert.ok(panel.find({ type: 'EmptyState', label: 'No enrolled bots to show on this host' }))
+  assert.ok(panel.find({ type: 'EmptyState', label: 'No enrolled bots on this host' }))
   assert.ok(panel.find({ type: 'Collapsible', label: 'Testbot' }))
   assert.ok(panel.find({ type: 'Callout', label: 'Not enrolled' }))
   assert.deepEqual(panel.errors, [])
@@ -112,7 +208,7 @@ test('Resume on a paused bot asks the worker to resume it', async () => {
       'mind.overview': () => current,
       'mind.pause': (input: { bot: string; paused: boolean }) => {
         calls.push(input)
-        current = { ...pausedBot, bots: pausedBot.bots.map((b) => (b.bot === input.bot ? { ...b, paused: input.paused } : b)) }
+        current = { ...pausedBot, bots: pausedBot.bots.map(b => (b.bot === input.bot ? { ...b, paused: input.paused } : b)) }
         return { paused: input.paused, automations: 2 }
       }
     }
@@ -127,7 +223,7 @@ test('Resume on a paused bot asks the worker to resume it', async () => {
   assert.deepEqual(panel.errors, [])
 })
 
-test('Run Skill review now asks the worker to run that job', async () => {
+test('Run now menu opens Dream, Study and Skill review and runs the chosen job', async () => {
   const calls: unknown[] = []
   const host = mockHost({
     requests: {
@@ -139,16 +235,24 @@ test('Run Skill review now asks the worker to run that job', async () => {
     }
   })
   panel = await mount(panelModule, { host })
-  await panel.press({ role: 'button', text: 'Run Skill review now' })
+  // Only Run now and Pause appear at rest; job buttons open from Run now.
+  assert.ok(panel.find({ type: 'Button', text: 'Run now' }))
+  assert.ok(!panel.find({ type: 'Button', text: 'Skill review' }))
+  await panel.press({ type: 'Button', text: 'Run now' })
+  assert.ok(panel.find({ type: 'Button', text: 'Dream' }))
+  assert.ok(panel.find({ type: 'Button', text: 'Study' }))
+  assert.ok(panel.find({ type: 'Button', text: 'Skill review' }))
+  await panel.press({ type: 'Button', text: 'Skill review' })
   assert.deepEqual(calls, [{ bot: 'Testbot', job: 'skill-review' }])
   assert.ok(panel.find({ text: /Skill review started for Testbot/ }))
+  assert.ok(!panel.find({ type: 'Button', text: 'Skill review' }))
 })
 
-test('a goal check-in row shows its own last run, a failed one, for a slug with digits', async () => {
+test('a goal check-in row shows its own failed status alongside a healthy dream job', async () => {
   const host = mockHost({ requests: { 'mind.overview': () => pendingBot } })
   panel = await mount(panelModule, { host })
-  assert.ok(panel.find({ text: /failed 2026-11-30/ }))
-  assert.ok(panel.find({ text: /ok 2026-11-29/ }))
+  assert.ok(panel.find({ type: 'Badge', text: 'Failed' }))
+  assert.ok(panel.find({ type: 'Badge', text: 'OK' }))
   assert.deepEqual(panel.errors, [])
 })
 
@@ -161,15 +265,18 @@ test('missing delivery automation has actionable setup warning even with a curre
   assert.ok(panel.find({ text: /Run Enroll or reconcile bots to add/ }))
 })
 
-test('paused goals remain visible with their saved cadence rather than saying check-ins are on', async () => {
+test('goals table uses plain item labels and clear status wording', async () => {
   const view = structuredClone(pendingBot)
   view.bots[0].goals![0].status = 'paused'
   panel = await mount(panelModule, { host: mockHost({ requests: { 'mind.overview': () => view } }) })
-  assert.ok(panel.find({ text: /paused, cadence saved/ }))
   assert.ok(panel.find({ type: 'Table', label: 'Goals' }))
+  assert.ok(panel.find({ text: /Item 12/ }))
+  assert.ok(panel.find({ text: /Not linked/ }))
+  assert.ok(panel.find({ text: /Paused, schedule saved/ }))
+  assert.ok(!panel.find({ text: /#12/ }))
 })
 
-test('goal rows show hierarchy, remaining child work, completion and notification mute', async () => {
+test('goal rows show hierarchy, open child goals, completion and mute state', async () => {
   const view = structuredClone(pendingBot)
   view.bots[0].goals = [
     { slug: 'parent', title: 'Parent goal', kind: 'project', status: 'closed', item: '1', itemStatus: null, checkpoint: null, noItem: false, completion: { outcome: 'Delivered.', at: '2026-12-05' }, openChildren: [{ slug: 'child', title: 'Child goal', status: 'active' }] },
@@ -177,13 +284,12 @@ test('goal rows show hierarchy, remaining child work, completion and notificatio
   ]
   const host = mockHost({ requests: { 'mind.overview': () => view } })
   panel = await mount(panelModule, { host })
-  assert.ok(panel.find({ text: /remaining child work: Child goal \(active\)/ }))
+  assert.ok(panel.find({ text: /open child goals: Child goal \(active\)/ }))
   assert.ok(panel.find({ text: /Child goal \(child of parent\)/ }))
-  assert.ok(panel.find({ text: /completed/ }))
-  assert.ok(panel.find({ text: /active, check-ins on, notifications muted/ }))
+  assert.ok(panel.find({ text: /Completed/ }))
+  assert.ok(panel.find({ text: /Active, check-ins on, muted/ }))
   assert.deepEqual(panel.errors, [])
 })
-
 
 test('completed goals without unfinished children are collapsed and global leads stay independent', async () => {
   const view = structuredClone(pendingBot)
@@ -197,9 +303,9 @@ test('completed goals without unfinished children are collapsed and global leads
   assert.deepEqual(panel.errors, [])
 })
 
-test('rendering a Feed is not an impression; opening while visible records views, and clicks stay separate', async () => {
+test('rendering a Feed is not an impression; opening while visible records views, and paths stay in details', async () => {
   const view = structuredClone(pendingBot)
-  const page = { cards: [{ id: 'example-card', kind: 'idea', title: 'An example idea', text: 'Why now: cited example. Expected value: discussion.', at: view.at, status: 'pending' }], next_offset: null, retained: 1 }
+  const page = { cards: [{ id: 'example-card', kind: 'idea', title: 'An example idea', text: 'Why now: cited example. Expected value: discussion.', at: view.at, status: 'pending', path: 'mind/ideas/example-card.md' }], next_offset: null, retained: 1 }
   view.bots[0].feed = page
   const events: unknown[] = []
   const host = mockHost({ requests: {
@@ -216,7 +322,11 @@ test('rendering a Feed is not an impression; opening while visible records views
   await panel.toggle({ type: 'Collapsible', label: 'Feed' })
   await panel.toggle({ type: 'Collapsible', label: 'Feed' })
   assert.deepEqual(events, [{ bot: 'Testbot', ids: ['example-card'], event: 'impression', visible: true }])
-  await panel.press({ type: 'Button', text: 'Details' })
+  assert.ok(!panel.find({ text: 'mind/ideas/example-card.md' }))
+  const cardDetailBtn = panel.findAll({ type: 'Button', text: 'Details' }).find(b => b.props.tooltip === 'File: mind/ideas/example-card.md')
+  assert.ok(cardDetailBtn)
+  await panel.press(cardDetailBtn)
+  assert.ok(panel.find({ text: 'mind/ideas/example-card.md' }))
   await panel.press({ type: 'Button', text: 'Helpful' })
   assert.deepEqual(events.slice(1), [
     { bot: 'Testbot', id: 'example-card', event: 'click', visible: true },
@@ -231,18 +341,19 @@ test('rendering a Feed is not an impression; opening while visible records views
 test('Run now shows the history warning returned by the worker', async () => {
   const host = mockHost({ requests: { 'mind.overview': () => pendingBot, 'mind.run': () => ({ started: 'auto-2', warnings: ['In-flight runs could not be checked.'] }) } })
   panel = await mount(panelModule, { host })
-  await panel.press({ role: 'button', text: 'Run Skill review now' })
+  await panel.press({ type: 'Button', text: 'Run now' })
+  await panel.press({ type: 'Button', text: 'Skill review' })
   assert.ok(panel.find({ text: /In-flight runs could not be checked/ }))
 })
 
-test('names this computer and offers paired servers without reading them until picked', async () => {
+test('offers paired servers in one host picker without repeating the host name or reading them until picked', async () => {
   let remoteReads = 0
   const host = mockHost({ requests: { 'mind.overview': () => pendingBot, 'mind.hosts': () => pairedHosts, 'mind.remote': () => { remoteReads++; return remoteHost } } })
   panel = await mount(panelModule, { host })
-  assert.ok(panel.find({ type: 'Heading', text: 'Bots on Example Laptop' }))
-  assert.ok(panel.find({ type: 'Badge', text: '3 awaiting on Example Laptop' }))
+  assert.ok(panel.find({ type: 'Heading', text: 'Background mind' }))
+  assert.ok(panel.find({ type: 'Badge', text: '3 awaiting' }))
   assert.ok(panel.find({ type: 'Select', label: 'Host' }))
-  assert.ok(panel.find({ text: /pick above, not the chat/ }))
+  assert.ok(panel.find({ text: 'Shows the selected host, not the open chat.' }))
   assert.equal(remoteReads, 0)
   assert.deepEqual(panel.errors, [])
 })
@@ -251,16 +362,14 @@ test('a picked paired server shows its jobs and items read-only, and switching b
   const host = mockHost({ requests: { 'mind.overview': () => pendingBot, 'mind.hosts': () => pairedHosts, 'mind.remote': (input: { environment: string }) => { assert.equal(input.environment, 'example-server'); return remoteHost } } })
   panel = await mount(panelModule, { host })
   await panel.select({ type: 'Select', label: 'Host' }, 'example-server')
-  assert.ok(panel.find({ type: 'Heading', text: 'Bots on Example Server' }))
+  assert.ok(panel.find({ text: /Read-only view from Example Server/ }))
   assert.ok(panel.find({ type: 'ListItem', label: 'Review an example lead' }))
-  assert.ok(panel.find({ text: /Item #7/ }))
-  assert.ok(panel.find({ text: /no supported way to read them from here/ }))
+  assert.ok(panel.find({ text: /Item 7/ }))
   assert.ok(panel.find({ text: /Reviewed one example chunk/ }))
-  assert.ok(!panel.find({ type: 'Button', text: 'Run Dream now' }))
-  assert.ok(!panel.find({ type: 'ListItem', label: 'Learning an example language' }))
+  assert.ok(!panel.find({ type: 'Button', text: 'Run now' }))
+  assert.ok(!panel.find({ text: 'Learning an example language' }))
   await panel.select({ type: 'Select', label: 'Host' }, 'local')
-  assert.ok(panel.find({ type: 'Heading', text: 'Bots on Example Laptop' }))
-  assert.ok(panel.find({ type: 'ListItem', label: 'Learning an example language' }))
+  assert.ok(panel.find({ text: 'Learning an example language' }))
   assert.deepEqual(panel.errors, [])
 })
 
@@ -268,9 +377,8 @@ test('an unreadable paired server says so instead of showing this computer', asy
   const host = mockHost({ requests: { 'mind.overview': () => pendingBot, 'mind.hosts': () => pairedHosts, 'mind.remote': () => { throw new Error('Offline Server is not reachable') } } })
   panel = await mount(panelModule, { host })
   await panel.select({ type: 'Select', label: 'Host' }, 'offline-server')
-  assert.ok(panel.find({ type: 'Heading', text: 'Bots on Offline Server' }))
   assert.ok(panel.find({ type: 'Callout', label: 'Could not read Offline Server' }))
-  assert.ok(!panel.find({ type: 'ListItem', label: 'Learning an example language' }))
+  assert.ok(!panel.find({ text: 'Learning an example language' }))
 })
 
 test('an unreadable item list is shown as an error, never as nothing needing you', async () => {
@@ -307,8 +415,8 @@ test('a capped item list says it is partial: an exact total, or 20+ without one'
 test('a local Run now notice stays in the local view', async () => {
   const host = mockHost({ requests: { 'mind.overview': () => pendingBot, 'mind.hosts': () => pairedHosts, 'mind.remote': () => remoteHost, 'mind.run': () => ({ started: 'dream' }) } })
   panel = await mount(panelModule, { host })
-  assert.ok(panel.find({ type: 'Button', text: 'Run Dream now' }))
-  await panel.press({ type: 'Button', text: 'Run Dream now' })
+  await panel.press({ type: 'Button', text: 'Run now' })
+  await panel.press({ type: 'Button', text: 'Dream' })
   assert.ok(panel.find({ text: /Dream started for/ }))
   await panel.select({ type: 'Select', label: 'Host' }, 'example-server')
   assert.ok(!panel.find({ text: /Dream started for/ }))
@@ -360,7 +468,7 @@ test('paired servers named like object properties are read and shown', async () 
     panel = await mount(panelModule, { host })
     await panel.select({ type: 'Select', label: 'Host' }, environment)
     assert.equal(reads, 1, environment)
-    assert.ok(panel.find({ type: 'Heading', text: `Bots on Server ${environment}` }), environment)
+    assert.ok(panel.find({ text: new RegExp(`Read-only view from Server ${environment}`) }), environment)
     assert.ok(panel.find({ type: 'ListItem', label: 'Review an example lead' }), environment)
     assert.deepEqual(panel.errors, [], environment)
     panel.unmount()
@@ -384,7 +492,7 @@ test('a failed host discovery says so, keeps the last picker and can be retried'
   const host = mockHost({ requests: { 'mind.overview': () => pendingBot, 'mind.hosts': () => { if (fail) throw new Error('timeout: host discovery'); return pairedHosts } } })
   panel = await mount(panelModule, { host })
   assert.ok(panel.find({ type: 'Callout', label: 'Could not list paired hosts' }))
-  assert.ok(panel.find({ type: 'ListItem', label: 'Learning an example language' }), 'the local overview stays usable')
+  assert.ok(panel.find({ text: 'Learning an example language' }), 'the local overview stays usable')
   fail = false
   await panel.press({ type: 'Button', text: 'Retry' })
   assert.ok(!panel.find({ type: 'Callout', label: 'Could not list paired hosts' }))
@@ -408,4 +516,17 @@ test('twin paired servers have distinct picker labels and never claim no bots wh
   assert.ok(tree.includes('Twin (aaaaaaaa): bots not listed'))
   assert.ok(tree.includes('Twin (bbbbbbbb): bots not listed'))
   assert.ok(!tree.includes('Twin (aaaaaaaa): no bots'))
+})
+
+test('renders cleanly in both light and dark themes with zero errors or warnings', async () => {
+  for (const theme of ['light', 'dark'] as const) {
+    const host = mockHost({ requests: { 'mind.overview': () => pendingBot, 'mind.hosts': () => pairedHosts } })
+    panel = await mount(panelModule, { host, theme })
+    assert.ok(panel.find({ type: 'Heading', text: 'Background mind' }), theme)
+    assert.deepEqual(panel.errors, [], theme)
+    assert.deepEqual(panel.warnings, [], theme)
+    assert.deepEqual(panel.refusals, [], theme)
+    await panel.unmount()
+    panel = undefined
+  }
 })
