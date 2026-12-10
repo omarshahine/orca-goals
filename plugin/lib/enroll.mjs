@@ -267,12 +267,15 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
   // effort clear, a create after a failed remove, or a record of a schedule
   // Orca never took would each leave state that stops the rerun from retrying.
   const names = new Map((p.automations || []).map(a => [a.id, a.name]))
-  const targets = s => {
-    const t = []
-    if (s.id) t.push(`id:${s.id}`, ...(names.has(s.id) ? [`name:${names.get(s.id)}`] : []))
-    if (s.args?.[0] === 'automations' && s.args.includes('--name')) t.push(`name:${s.args[s.args.indexOf('--name') + 1]}`)
-    if (s.kind === 'record-skill-schedule') t.push(`name:${jobName('skill-review')}`)
-    return t
+  // A failed step blocks later steps on the same automation ID, and creates
+  // or records for its name; a removal of another same-named automation
+  // (a duplicate, say) still runs.
+  const failedTargets = s => [...(s.id ? [`id:${s.id}`] : []), ...(names.has(s.id) ? [`name:${names.get(s.id)}`] : []), ...dependsOn(s)]
+  const dependsOn = s => {
+    if (s.id) return [`id:${s.id}`]
+    if (s.args?.[0] === 'automations' && s.args.includes('--name')) return [`name:${s.args[s.args.indexOf('--name') + 1]}`]
+    if (s.kind === 'record-skill-schedule') return [`name:${jobName('skill-review')}`]
+    return []
   }
   const blocked = new Set()
   const automationFailed = () => failed.some(f => f.step.args?.[0] === 'automations')
@@ -281,14 +284,14 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
     if (stopped) continue
     // Re-adding the MCP tool after its removal failed would only fail again.
     if (s.kind === 'add-mcp' && failed.some(f => f.step.kind === 'remove-mcp')) continue
-    if (targets(s).some(t => blocked.has(t))) continue
+    if (dependsOn(s).some(t => blocked.has(t))) continue
     // Launch requests are recorded only once every automation took its launch.
     if (s.kind === 'record-launch-requests' && automationFailed()) continue
     try {
       await applyStep(s)
     } catch (err) {
       failed.push({ step: s, error: err })
-      for (const t of targets(s)) blocked.add(t)
+      for (const t of failedTargets(s)) blocked.add(t)
       // A failed Orca call changes no files, so the steps for other
       // automations still run. Any other failure (a file or state write,
       // including one after an Orca call succeeded) stops the apply, since

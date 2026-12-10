@@ -288,6 +288,8 @@ test('inbox delivery asks Orca for a trigger it accepts: one RRULE time for limi
   assert.equal(trigger({ ordinaryDeliveryLimit: 2 }), '5 8,16 * * *')
   // A list trigger an earlier version recorded is never requested again.
   assert.equal(trigger({ ordinaryDeliveryLimit: 2, ordinaryDeliveryTrigger: 'FREQ=DAILY;BYHOUR=8,16;BYMINUTE=5' }), '5 8,16 * * *')
+  // The recorded cadence wins over the allowance: both times stay.
+  assert.equal(trigger({ ordinaryDeliveryLimit: 1, ordinaryDeliveryTrigger: 'FREQ=DAILY;BYHOUR=8,16;BYMINUTE=5' }), '5 8,16 * * *')
   assert.equal(trigger({ ordinaryDeliveryLimit: 2, ordinaryDeliveryTrigger: 'FREQ=HOURLY;BYMINUTE=37' }), 'FREQ=HOURLY;BYMINUTE=37')
   // Every job the plugin installs, on every schedule setting, passes Orca's check.
   for (const settings of [{}, { ordinaryDeliveryLimit: 1 }, { ordinaryDeliveryLimit: 2 }, { skillReviewDay: 'DAILY' }, { skillReviewDay: 'WE', skillReviewTime: '06:15' }]) {
@@ -423,4 +425,33 @@ test('a state write that fails after Orca created a job stops the apply', async 
   assert.deepEqual(orca.state.automations.map(a => a.name), ['orca-goals: dream'])
   assert.ok(!orca.state.tools.own.length)
   assert.ok(err.notRun.some(s => s.kind === 'add-mcp'))
+})
+
+test('a missing delivery job recorded with the legacy twice-daily RRULE comes back twice daily, whatever the allowance', async () => {
+  const { home, bot } = fakeWorld()
+  const orca = fakeOrca()
+  await enroll(bot, orca)
+  updateState(home, s => ({ ...s, deliveryPolicy: { ...s.deliveryPolicy, limit: 1, trigger: 'FREQ=DAILY;BYHOUR=8,16;BYMINUTE=5' } }))
+  orca.state.automations = orca.state.automations.filter(a => a.name !== 'orca-goals: inbox-delivery')
+  await enroll(bot, orca)
+  assert.equal(orca.state.automations.find(a => a.name === 'orca-goals: inbox-delivery').rrule, '5 8,16 * * *')
+  assert.equal(readState(home).deliveryPolicy.trigger, '5 8,16 * * *')
+})
+
+test('a failed removal does not block removing another automation with the same name', async () => {
+  const { home, bot } = fakeWorld()
+  const orca = fakeOrca()
+  await enroll(bot, orca)
+  const first = orca.state.automations.find(a => a.name === 'orca-goals: memory-upkeep')
+  orca.state.automations.push({ ...structuredClone(first), id: 'auto-duplicate' })
+  updateState(home, s => ({ ...s, memoryUpkeep: { ...s.memoryUpkeep, enabled: false } }))
+  orca.state.failOn = args => args[1] === 'remove' && args[2] === first.id
+  const p = await plan({ bot, orca, pluginRoot, nodePath: '/usr/local/bin/node' })
+  assert.deepEqual(p.steps.filter(s => s.kind === 'remove-automation').map(s => s.id), [first.id, 'auto-duplicate'])
+  const err = await apply(p, { orca, pluginRoot }).then(() => null, e => e)
+  assert.match(err.message, /1 enroll step failed: remove-automation/)
+  assert.deepEqual(orca.state.automations.filter(a => a.name === 'orca-goals: memory-upkeep').map(a => a.id), [first.id])
+  orca.state.failOn = null
+  await enroll(bot, orca)
+  assert.equal(orca.state.automations.filter(a => a.name === 'orca-goals: memory-upkeep').length, 0)
 })
