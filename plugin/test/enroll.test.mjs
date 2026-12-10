@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import { apply, outsideCommands, plan, runNow, runtimeStamp, setPaused, SOUL_LINE } from '../lib/enroll.mjs'
 import { userCorePath } from '../lib/paths.mjs'
-import { readState } from '../lib/state.mjs'
+import { readState, updateState } from '../lib/state.mjs'
 import { fakeOrca, fakeWorld, orcaTriggerError, testTempDir } from './helpers.mjs'
 import { SYSTEM_JOBS, jobSpec } from '../lib/jobs.mjs'
 
@@ -339,7 +339,7 @@ test('a failed step mid-apply still runs the independent steps, names what faile
   assert.match(err.message, /1 enroll step failed: create-automation inbox-delivery: fake orca: failed automations create/)
   assert.match(err.message, /Run Enroll or reconcile bots again to finish the setup/)
   assert.deepEqual(err.failed.map(f => f.step.job), ['inbox-delivery'])
-  assert.deepEqual(err.notRun, [])
+  assert.deepEqual(err.notRun.map(s => s.kind), ['record-launch-requests'])
   assert.deepEqual(orca.state.automations.map(a => a.name).sort(), ['orca-goals: dream', 'orca-goals: ideas', 'orca-goals: memory-upkeep', 'orca-goals: relationships', 'orca-goals: skill-review', 'orca-goals: study'])
   assert.ok(orca.state.tools.own.some(t => t.name === 'orca-goals'))
   assert.equal(readState(home).deliveryPolicy.trigger, undefined)
@@ -363,4 +363,64 @@ test('a failed file step stops the apply and lists the steps that did not run', 
   assert.match(err.message, /job-template missing-template: ENOENT/)
   assert.ok(err.notRun.some(s => s.kind === 'create-automation'))
   assert.equal(orca.state.automations.length, 0)
+})
+
+test('a rejected skill-review time edit is not recorded, so the rerun retries it', async () => {
+  const { home, bot } = fakeWorld()
+  const orca = fakeOrca()
+  await enroll(bot, orca)
+  const skill = orca.state.automations.find(a => a.name === 'orca-goals: skill-review')
+  const settings = { skillReviewTime: '06:15', skillReviewDay: 'DAILY' }
+  orca.state.failOn = args => args[1] === 'edit' && args[2] === skill.id
+  const p = await plan({ bot, orca, pluginRoot, nodePath: '/usr/local/bin/node', settings })
+  assert.ok(p.steps.some(s => s.kind === 'record-skill-schedule'))
+  const err = await apply(p, { orca, pluginRoot }).then(() => null, e => e)
+  assert.match(err.message, /edit-automation skill-review: fake orca: failed/)
+  assert.ok(err.notRun.some(s => s.kind === 'record-skill-schedule'))
+  assert.notEqual(readState(home).jobSettings['skill-review'].requestedSchedule, 'FREQ=DAILY;BYHOUR=6;BYMINUTE=15')
+  orca.state.failOn = null
+  await apply(await plan({ bot, orca, pluginRoot, nodePath: '/usr/local/bin/node', settings }), { orca, pluginRoot })
+  assert.equal(orca.state.automations.find(a => a.id === skill.id).rrule, 'FREQ=DAILY;BYHOUR=6;BYMINUTE=15')
+  assert.equal(readState(home).jobSettings['skill-review'].requestedSchedule, 'FREQ=DAILY;BYHOUR=6;BYMINUTE=15')
+})
+
+test('a failed effort clear skips the model edit for that job only, and the rerun clears it', async () => {
+  const { home, bot } = fakeWorld()
+  writeFileSync(join(home, 'bot.json'), JSON.stringify({ id: '00000000-0000-4000-8000-000000000001', name: bot, agent: 'copilot' }))
+  const orca = fakeOrca({ tools: { agent: 'copilot', own: [] } })
+  const run = async (agentModels) => apply(await plan({ bot, orca, pluginRoot, nodePath: '/usr/local/bin/node', settings: { agentModels } }), { orca, pluginRoot })
+  await run('copilot=gpt-6.1-sol:high')
+  const dream = orca.state.automations.find(a => a.name === 'orca-goals: dream')
+  const study = orca.state.automations.find(a => a.name === 'orca-goals: study')
+  orca.state.failOn = args => args[1] === 'edit' && args[2] === dream.id && args.includes('--agent')
+  const err = await run('copilot=gpt-6.1-sol').then(() => null, e => e)
+  assert.match(err.message, /1 enroll step failed: edit-automation dream/)
+  assert.ok(!orca.calls.some(c => c[1] === 'edit' && c[2] === dream.id && c.includes('--model')))
+  assert.ok(err.notRun.some(s => s.id === dream.id && s.args.includes('--model')))
+  assert.ok(err.notRun.some(s => s.kind === 'record-launch-requests'))
+  assert.equal(orca.state.automations.find(a => a.id === dream.id).effort, 'high')
+  assert.equal(readState(home).jobSettings.dream.effort, 'high')
+  assert.deepEqual([orca.state.automations.find(a => a.id === study.id).effort, readState(home).jobSettings.study.effort], [null, null])
+  orca.state.failOn = null
+  await run('copilot=gpt-6.1-sol')
+  assert.deepEqual([orca.state.automations.find(a => a.id === dream.id).model, orca.state.automations.find(a => a.id === dream.id).effort], ['gpt-6.1-sol', null])
+  assert.deepEqual((await plan({ bot, orca, pluginRoot, nodePath: '/usr/local/bin/node', settings: { agentModels: 'copilot=gpt-6.1-sol' } })).steps.filter(s => s.args), [])
+})
+
+test('a state write that fails after Orca created a job stops the apply', async () => {
+  const { home, bot } = fakeWorld()
+  const orca = fakeOrca()
+  const call = orca.call
+  orca.call = async args => {
+    const result = await call(args)
+    // Break the state after Orca took the dream job, so the step's own write fails.
+    if (args[1] === 'create' && args.includes('orca-goals: dream')) updateState(home, s => ({ ...s, version: 99 }))
+    return result
+  }
+  const p = await plan({ bot, orca, pluginRoot, nodePath: '/usr/local/bin/node' })
+  const err = await apply(p, { orca, pluginRoot }).then(() => null, e => e)
+  assert.match(err.message, /1 enroll step failed: create-automation dream: unsupported orca-goals state schema 99/)
+  assert.deepEqual(orca.state.automations.map(a => a.name), ['orca-goals: dream'])
+  assert.ok(!orca.state.tools.own.length)
+  assert.ok(err.notRun.some(s => s.kind === 'add-mcp'))
 })

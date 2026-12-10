@@ -262,19 +262,38 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
   const done = []
   const failed = []
   let stopped = null
+  // The automations a step acts on, by id and name. A step whose automation
+  // already had a failed step does not run: a model edit after a failed
+  // effort clear, a create after a failed remove, or a record of a schedule
+  // Orca never took would each leave state that stops the rerun from retrying.
+  const names = new Map((p.automations || []).map(a => [a.id, a.name]))
+  const targets = s => {
+    const t = []
+    if (s.id) t.push(`id:${s.id}`, ...(names.has(s.id) ? [`name:${names.get(s.id)}`] : []))
+    if (s.args?.[0] === 'automations' && s.args.includes('--name')) t.push(`name:${s.args[s.args.indexOf('--name') + 1]}`)
+    if (s.kind === 'record-skill-schedule') t.push(`name:${jobName('skill-review')}`)
+    return t
+  }
+  const blocked = new Set()
+  const automationFailed = () => failed.some(f => f.step.args?.[0] === 'automations')
   for (const s of p.steps) {
     if (s.applied) continue
     if (stopped) continue
     // Re-adding the MCP tool after its removal failed would only fail again.
     if (s.kind === 'add-mcp' && failed.some(f => f.step.kind === 'remove-mcp')) continue
+    if (targets(s).some(t => blocked.has(t))) continue
+    // Launch requests are recorded only once every automation took its launch.
+    if (s.kind === 'record-launch-requests' && automationFailed()) continue
     try {
       await applyStep(s)
     } catch (err) {
       failed.push({ step: s, error: err })
-      // A failed Orca call leaves the files untouched, so the independent
-      // steps after it still run. A failed file write stops the apply, since
+      for (const t of targets(s)) blocked.add(t)
+      // A failed Orca call changes no files, so the steps for other
+      // automations still run. Any other failure (a file or state write,
+      // including one after an Orca call succeeded) stops the apply, since
       // later steps may read what it should have written.
-      if (!s.args) stopped = s
+      if (!(err instanceof OrcaStepError)) stopped = s
       continue
     }
     s.applied = true
@@ -288,6 +307,12 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
     throw error
   }
   return done
+
+  // Errors from Orca itself, as opposed to local writes.
+  async function viaOrca(fn) {
+    try { return await fn() } catch (err) { throw new OrcaStepError(err) }
+  }
+  function orcaCall(args) { return viaOrca(() => orca.call(args)) }
 
   async function applyStep(s) {
     switch (s.kind) {
@@ -323,7 +348,7 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
       }
       case 'create-automation': {
         const name = s.args[s.args.indexOf('--name') + 1]
-        const found = findJob(await orca.listAutomations(), p.botId, name)
+        const found = findJob(await viaOrca(() => orca.listAutomations()), p.botId, name)
         const key = { 'memory-upkeep': 'memoryUpkeep', relationships: 'relationshipUpkeep', ideas: 'ideasUpkeep' }[s.job]
         const upkeep = key && readState(home, env)[key]
         if (key && !found.length && (upkeep?.enabled === false || upkeep?.automationSeen && !upkeep?.creating)) {
@@ -335,7 +360,7 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
           const spec = { ...s.spec, name, rrule: value('--trigger'), prompt: value('--prompt'), precheck: value('--precheck'), item: value('--item') ? Number(value('--item')) : null }
           const steps = reconcileJob({ bot, botId: p.botId, automations: found, job: s.job, spec, applied: readState(home, env).jobSettings?.[s.settingsKey || s.job], paused: readState(home, env).paused, previousRequest: readState(home, env).jobLaunchRequests?.[s.settingsKey || s.job] ?? readState(home, env).jobLaunchRequests?.[s.job] })
           if (steps.some(step => step.kind === 'duplicate-automation')) throw new Error('duplicate automations need reconciliation')
-          for (const step of steps) if (step.args) await orca.call(step.args)
+          for (const step of steps) if (step.args) await orcaCall(step.args)
           const live = launchOf(found[0], readState(home, env).jobSettings?.[s.settingsKey || s.job])
           const reconciled = steps.findLast(step => step.spec)?.spec || { agent: live.agent || spec.agent || null, model: live.model, effort: live.effort }
           updateState(home, st => ({ ...recordLaunch(st, s.settingsKey || s.job, {...st.jobSettings?.[s.settingsKey || s.job],...reconciled}), jobLaunchRequests: { ...st.jobLaunchRequests, [s.settingsKey || s.job]: s.spec } }), env)
@@ -344,7 +369,7 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
           break
         }
         if (key) updateState(home, st => ({ ...st, [key]: { ...st[key], creating: true } }), env)
-        await orca.call(s.args)
+        await orcaCall(s.args)
         if (s.job === 'inbox-delivery') rememberDeliveryTrigger(home, s.args[s.args.indexOf('--trigger') + 1], env)
         if (key) updateState(home, st => ({ ...st, [key]: { ...st[key], automationSeen: true, creating: false } }), env)
         updateState(home, (st) => recordLaunch(st, s.settingsKey || s.job, {...st.jobSettings?.[s.settingsKey || s.job],...s.spec, ownerOverride: undefined}), env)
@@ -360,16 +385,16 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
         updateState(home, st => recordLaunch(st, s.settingsKey || s.job, { ...st.jobSettings?.[s.settingsKey || s.job], ...s.spec }), env)
         break
       case 'edit-automation':
-        await orca.call(s.args)
+        await orcaCall(s.args)
         if (s.job === 'inbox-delivery' && s.args.includes('--trigger')) rememberDeliveryTrigger(home, s.args[s.args.indexOf('--trigger') + 1], env)
         updateState(home, (st) => recordLaunch(st, s.settingsKey || s.job, {...st.jobSettings?.[s.settingsKey || s.job],...s.spec, ownerOverride: undefined}), env)
         break
       case 'add-mcp':
       case 'remove-mcp':
-        await orca.call(s.args)
+        await orcaCall(s.args)
         break
       case 'remove-automation':
-        if ((await orca.listAutomations()).some(a => a.id === s.args[2])) await orca.call(s.args)
+        if ((await viaOrca(() => orca.listAutomations())).some(a => a.id === s.args[2])) await orcaCall(s.args)
         break
       case 'record-memory-seen':
       case 'record-relationships-seen':
@@ -407,11 +432,18 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
       case 'bad-checkin':
         break
       case 'mirrors':
-        writeMirrors(home, p.botId, await orca.listAutomations(), { goalItems: goalItems(home, env), env })
+        writeMirrors(home, p.botId, await viaOrca(() => orca.listAutomations()), { goalItems: goalItems(home, env), env })
         break
       default:
         throw new Error(`unknown step ${s.kind}`)
     }
+  }
+}
+
+class OrcaStepError extends Error {
+  constructor(cause) {
+    super(cause?.message || String(cause), { cause })
+    this.code = cause?.code
   }
 }
 
