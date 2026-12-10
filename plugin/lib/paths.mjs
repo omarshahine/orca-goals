@@ -1,6 +1,6 @@
 // Paths for one bot home and for the shared orca-goals folder.
 // Every path here is absolute. Only botHome reads the disk (bot.json files).
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, posix, resolve, win32 } from 'node:path'
 import { botFolder, checkBotName, plainBotFolder, sameBotName } from './bot-names.mjs'
@@ -89,7 +89,10 @@ export function botHome(botName, env = process.env) {
   const homes = [...first, ...entries.filter(e => !first.includes(e))].filter(folder => known(folder) !== null)
   const exact = homes.find(folder => known(folder) === name)
   if (exact) return join(root, exact)
-  const folded = homes.filter(folder => sameBotName(known(folder), name))
+  // A symlink or junction to a home listed beside it is the same home, so
+  // ambiguity counts distinct physical homes, not folder names.
+  const physical = folder => { try { return realpathSync(join(root, folder)) } catch { return join(root, folder) } }
+  const folded = homes.filter(folder => sameBotName(known(folder), name)).filter((folder, i, all) => all.findIndex(other => physical(other) === physical(folder)) === i)
   if (folded.length === 1) return join(root, folded[0])
   if (folded.length > 1) throw new Error(`bot name ${JSON.stringify(name)} matches more than one bot home (${folded.join(', ')}); use the exact name from bot.json`)
   const fallback = first[0] || derived[0]

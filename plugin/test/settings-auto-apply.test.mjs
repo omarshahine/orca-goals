@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import activate, { deactivate } from '../worker.mjs'
 import { applyUnenroll, planUnenroll } from '../lib/enroll.mjs'
 import { readState, updateState } from '../lib/state.mjs'
+import { botHome } from '../lib/paths.mjs'
 import { OTHER_ID, fakeHost, fakeOrca, fakeWorld } from './helpers.mjs'
 
 const flagFile = (home) => join(home, 'mind', 'knowledge.json')
@@ -612,4 +613,86 @@ test('a bot whose home does not resolve shows its failed apply and retry time', 
   assert.equal(ghost.settingsPending, true)
   assert.match(ghost.applyError, /Ghostbot/)
   assert.equal(typeof ghost.applyRetryAt, 'number')
+})
+
+test('an unenrollment that fails partway still holds the bot', async (t) => {
+  t.after(deactivate)
+  const settings = { bots: '', knowledgeBots: '' }
+  const w = world(settings)
+  w.start()
+  settings.bots = w.bot
+  w.change()
+  await w.nextAuto()
+  const p = await planUnenroll({ bot: w.bot, orca: w.cli, env: w.env })
+  w.cli.state.failOn = (args) => args[0] === 'bot' && args[1] === 'tools' && args[2] === 'rm'
+  await assert.rejects(applyUnenroll(p, { orca: w.cli, env: w.env }))
+  assert.ok(readState(w.home, w.env).autoApplyHold)
+  w.cli.state.failOn = null
+  w.change()
+  const r = await w.nextAuto()
+  assert.equal(r.attempted, 0)
+  assert.ok(!w.cli.state.automations.some(a => a.name === 'orca-goals: dream'))
+})
+
+test('a selected name that turns ambiguous does not release its hold', async (t) => {
+  t.after(deactivate)
+  const settings = { bots: '', knowledgeBots: '' }
+  const w = world(settings)
+  w.start()
+  settings.bots = 'testbot'
+  w.change()
+  await w.nextAuto()
+  assert.ok(enrolled(w.home))
+  await w.handlers.unenroll()
+  assert.ok(readState(w.home, w.env).autoApplyHold)
+  // A second home whose name folds to the same spelling.
+  const twin = join(w.env.ORCA_GOALS_BOTS_ROOT, 'twinbot')
+  mkdirSync(join(twin, 'mind'), { recursive: true })
+  writeFileSync(join(twin, 'bot.json'), JSON.stringify({ id: OTHER_ID, name: 'TESTBOT' }))
+  w.change()
+  await w.nextAuto()
+  assert.ok(readState(w.home, w.env).autoApplyHold)
+})
+
+test('a symlink beside a home does not make its folded name ambiguous', () => {
+  const w = fakeWorld()
+  symlinkSync(w.home, join(w.env.ORCA_GOALS_BOTS_ROOT, 'zz-link'))
+  assert.equal(botHome('TESTBOT', w.env), w.home)
+})
+
+test('a home whose bot.json lost its id gets no retry bookkeeping', async (t) => {
+  t.after(deactivate)
+  const settings = { bots: '', knowledgeBots: '' }
+  const w = world(settings)
+  w.start()
+  settings.bots = w.bot
+  w.change()
+  await w.nextAuto()
+  const card = JSON.parse(readFileSync(join(w.home, 'bot.json'), 'utf8'))
+  delete card.id
+  writeFileSync(join(w.home, 'bot.json'), JSON.stringify(card))
+  settings.dreamTime = '03:00'
+  w.change()
+  const r = await w.nextAuto()
+  assert.equal(r.ok, false)
+  assert.equal(readState(w.home, w.env).autoApplySeen, undefined)
+})
+
+test('a one-time Dream schedule survives an unrelated save', async (t) => {
+  t.after(deactivate)
+  const settings = { bots: '', knowledgeBots: '' }
+  const w = world(settings)
+  w.start()
+  settings.bots = w.bot
+  w.change()
+  await w.nextAuto()
+  const dream = w.cli.state.automations.find(a => a.name === 'orca-goals: dream')
+  delete dream.rrule
+  dream.onceBy = '2026-12-24T04:00:00Z'
+  settings.knowledgeBots = w.bot
+  w.change()
+  const r = await w.nextAuto()
+  assert.equal(r.ok, true)
+  assert.equal(dream.rrule, undefined)
+  assert.equal(dream.onceBy, '2026-12-24T04:00:00Z')
 })

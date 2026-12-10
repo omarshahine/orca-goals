@@ -224,6 +224,9 @@ export async function plan({ bot, orca, pluginRoot, nodePath = null, settings = 
     // upgrade), the live schedule stays and the setting becomes the baseline.
     const keepTimedSchedule = (job === 'dream' || job === 'study') && (!applied[job]?.requestedSchedule || applied[job].requestedSchedule === requestedSchedule)
     const existing = (keepSkillSchedule || keepTimedSchedule || job === 'inbox-delivery' && !state.deliveryPolicy?.pendingTrigger || upkeepJobs.some(([name]) => name === job)) && findJob(automations, botId, spec.name)[0]
+    // A kept Dream or Study schedule may be one-time (onceBy, no RRULE):
+    // leave its trigger alone rather than replace it with a daily one.
+    if (keepTimedSchedule && existing && typeof existing.rrule !== 'string') spec.keepTrigger = true
     if (typeof existing?.rrule === 'string') {
       spec.rrule = existing.rrule
       if (job === 'inbox-delivery' && state.deliveryPolicy?.trigger !== existing.rrule) steps.push({ kind: 'record-delivery-trigger', trigger: existing.rrule })
@@ -600,6 +603,13 @@ export async function planUnenroll({ bot, orca, env = process.env }) {
 
 export async function applyUnenroll(p, { orca, env = process.env }) {
   const done = []
+  // The hold keeps the worker's automatic apply from enrolling the bot
+  // again, however it was unenrolled (palette or headless script). It is
+  // written before the first removal, so a cleanup that fails partway still
+  // holds the bot. It ends when the worker sees the bot leave the Bots
+  // selection, or on the next enrollment (Apply settings, or enroll.mjs
+  // --apply).
+  updateState(p.home, state => ({ ...state, autoApplyHold: { at: new Date().toISOString() } }), env)
   for (const s of p.steps) {
     if (s.kind === 'remove-automation' || s.kind === 'remove-mcp') await orca.call(s.args)
     else if (s.kind === 'remove-runtime') removeInHome(p.home, s.rel, env)
@@ -617,11 +627,7 @@ export async function applyUnenroll(p, { orca, env = process.env }) {
       }
       return upkeep
     }
-    // The hold keeps the worker's automatic apply from enrolling the bot
-    // again, however it was unenrolled (palette or headless script). It ends
-    // when the worker sees the bot leave the Bots selection, or on the next
-    // enrollment (Apply settings, or enroll.mjs --apply).
-    return { ...state, autoApplyHold: { at: new Date().toISOString() }, memoryUpkeep: clearSeen(state.memoryUpkeep), memoryUpkeepError: null, relationshipUpkeep: clearSeen(state.relationshipUpkeep), relationshipUpkeepError: null, ideasUpkeep: clearSeen(state.ideasUpkeep), ideasUpkeepError: null }
+    return { ...state, memoryUpkeep: clearSeen(state.memoryUpkeep), memoryUpkeepError: null, relationshipUpkeep: clearSeen(state.relationshipUpkeep), relationshipUpkeepError: null, ideasUpkeep: clearSeen(state.ideasUpkeep), ideasUpkeepError: null }
   }, env)
   return done
 }

@@ -269,7 +269,7 @@ export function reconcileJob({ bot, botId, automations, job, spec, applied = {},
     const args = []
     if (a.prompt !== spec.prompt) args.push('--prompt', spec.prompt)
     if (precheckOf(a) !== spec.precheck) args.push('--precheck', spec.precheck)
-    if (a.rrule !== spec.rrule) args.push('--trigger', spec.rrule)
+    if (!spec.keepTrigger && a.rrule !== spec.rrule) args.push('--trigger', spec.rrule)
     const cur = launchOf(a, applied)
     // A run pinned to another agent than the bot's (the bot moved from
     // Claude to Copilot, say) follows the bot again.

@@ -312,10 +312,13 @@ export default function activate(orca, deps = {}) {
     applyQueue = run.catch(() => {})
     return run
   }
-  async function reconcileBot({ bot, name }, settings, fingerprint) {
+  async function reconcileBot({ bot, name }, settings, fingerprint, started) {
     const home = botHome(name, env)
     const wasEnrolled = existsSync(join(home, 'mind/VERSION'))
     const p = await plan({ bot: name, orca: cli, pluginRoot, env, settings: settingsOf(settings) })
+    // The plan validated this bot's identity: from here a failure is an
+    // unfinished enrollment (see the caller's catch).
+    started?.()
     const done = await apply(p, { orca: cli, pluginRoot, env })
     delete runtimeErrors[bot]
     // A held model change (a rejected agentModels value) skipped some launch
@@ -394,13 +397,16 @@ export default function activate(orca, deps = {}) {
     }
     const resolved = resolveBots(parseBots(settings.bots), env)
     const selectionChanged = observe({ bots: resolved.map(x => x.bot) })
-    releaseHolds(resolved.map(x => x.home).filter(Boolean))
+    // An entry that does not resolve (an ambiguous name, say) may still mean
+    // a held bot, so no hold is released until every entry resolves.
+    if (resolved.every(x => x.home !== null)) releaseHolds(resolved.map(x => x.home))
     const key = settingsKey(settings)
     const lines = [], plain = []
     let attempted = 0, failed = 0
     for (const one of resolved) {
       const { bot } = one
       let fingerprint = null
+      let started = false
       try {
         if (!manual && retryAt(bot, key) !== null) continue
         if (one.home === null) botHome(bot, env)
@@ -416,7 +422,7 @@ export default function activate(orca, deps = {}) {
           if (existsSync(join(home, 'mind/VERSION')) && state.appliedSettings === fingerprint) continue
         }
         attempted++
-        const r = await reconcileBot(one, settings, fingerprint)
+        const r = await reconcileBot(one, settings, fingerprint, () => { started = true })
         if (r.held) autoFailures[bot] = { key, at: now(), held: r.held }
         else delete autoFailures[bot]
         lines.push(`${bot}: ${r.line}`)
@@ -427,7 +433,7 @@ export default function activate(orca, deps = {}) {
         autoFailures[bot] = { key, at: now(), error: err && err.message }
         // This version tried to enroll it: a missing runtime marker is now
         // an unfinished enrollment, not a legacy unenrollment.
-        try { if (one.home && existsSync(join(one.home, 'mind/state'))) updateState(one.home, st => ({ ...st, autoApplySeen: true }), env) } catch {}
+        try { if (started && one.home && existsSync(join(one.home, 'mind/state'))) updateState(one.home, st => ({ ...st, autoApplySeen: true }), env) } catch {}
         lines.push(`${bot}: failed: ${err && err.message}`)
         plain.push(`${bot}: could not apply: ${err && err.message}`)
         orca.log(`${bot}: ${err && err.stack}`)
