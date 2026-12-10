@@ -240,7 +240,10 @@ export default function activate(orca, deps = {}) {
     try { settings = await readSettings(orca, env, true) }
     catch { orca.log('activation: settings unavailable; launches not refreshed'); return }
     for (const bot of parseBots(settings.bots)) {
-      if (runtimeErrors[bot]) { errors++; continue }
+      // Bots may have changed since runtimeRefreshed: validate and refresh
+      // each one again (a no-op when current) before any write for it.
+      try { reconcileRuntime({ bot, pluginRoot, env }); delete runtimeErrors[bot] }
+      catch (err) { errors++; runtimeErrors[bot] = err.message; orca.log(`runtime ${bot}: ${err.message}`); continue }
       const errorsBefore = errors
       if (!existsSync(join(botHome(bot, env), 'mind/VERSION'))) continue
       const activationHistory = new Map()
@@ -486,12 +489,23 @@ export default function activate(orca, deps = {}) {
     if (autoTimer.unref) autoTimer.unref()
   }
 
+  // The startup apply stays pending while settings cannot be read: it
+  // retries with a doubling delay until the minute check takes over.
+  function startupApply(delay = autoDelayMs) {
+    void autoApply().then(r => {
+      if (stopped || !r || !r.error) return
+      const every = deps.autoApplyEveryMs ?? AUTO_APPLY_EVERY_MS
+      if (delay >= every) return
+      const t = setTimeout(() => { if (!stopped) startupApply(Math.max(delay, 1) * 2) }, delay)
+      if (t.unref) t.unref()
+    })
+  }
   const runtimeReady = runtimeRefreshed.then(ready => {
-    if (!ready) return
     // This run reads settings when it starts, so it covers any change saved
     // before now: a pending debounced check would only repeat it.
     if (autoTimer) { clearTimeout(autoTimer); autoTimer = null }
-    void autoApply()
+    startupApply()
+    if (!ready) return
     return exclusive(upkeep).catch(err => { orca.log(`activation: ${err && err.message}`) })
   })
 

@@ -170,6 +170,55 @@ test('activation applies saved settings before its per-bot upkeep', async (t) =>
   assert.equal(JSON.parse(readFileSync(flagFile(w.home), 'utf8')).enabled, true)
 })
 
+test('activation upkeep validates and refreshes bots added to Bots during the startup apply', async (t) => {
+  t.after(deactivate)
+  const settings = { bots: '', knowledgeBots: '' }
+  const w = world(settings)
+  settings.bots = w.bot
+  const homeOf = (folder, card) => {
+    const home = join(w.env.ORCA_GOALS_BOTS_ROOT, folder)
+    mkdirSync(join(home, 'mind'), { recursive: true })
+    writeFileSync(join(home, 'bot.json'), JSON.stringify(card))
+    writeFileSync(join(home, 'mind', 'VERSION'), 'old\n')
+    return home
+  }
+  const stale = homeOf('stalebot', { id: OTHER_ID, name: 'Stalebot', agent: 'claude' })
+  homeOf('nameless', { name: 'Nameless', agent: 'claude' })
+  const lines = []
+  const log = w.host.log
+  const upkept = new Promise((resolve) => {
+    w.host.log = (line) => { log(line); lines.push(String(line)); if (String(line).startsWith('activation: bots refreshed')) resolve(String(line)) }
+  })
+  // The startup apply has read Bots by the time it lists automations.
+  void w.listed().then(() => { settings.bots = `${w.bot}, Stalebot, Nameless` })
+  w.start()
+  const summary = await upkept
+  assert.equal(readFileSync(join(stale, 'mind', 'VERSION'), 'utf8'), readFileSync(join(w.home, 'mind', 'VERSION'), 'utf8'))
+  assert.ok(lines.some((l) => /^runtime Nameless: bot identity unavailable/.test(l)))
+  assert.match(summary, /errors=1/)
+})
+
+test('a settings read that fails at startup keeps the startup apply pending', async (t) => {
+  t.after(deactivate)
+  const settings = { bots: '', knowledgeBots: '' }
+  const w = world(settings)
+  settings.bots = w.bot
+  settings.knowledgeBots = w.bot
+  const call = w.host.host.call
+  let failing = true
+  w.host.host.call = async (method, params) => {
+    if (method === 'settings.get' && failing) throw new Error('host busy')
+    return call(method, params)
+  }
+  w.start()
+  const first = await w.nextAuto()
+  assert.equal(first.ok, false)
+  failing = false
+  const r = await w.nextAuto()
+  assert.equal(r.ok, true)
+  assert.equal(JSON.parse(readFileSync(flagFile(w.home), 'utf8')).enabled, true)
+})
+
 test('an unenrolled bot stays unenrolled until it leaves the Bots selection and comes back', async (t) => {
   t.after(deactivate)
   const settings = { bots: '', knowledgeBots: '' }
