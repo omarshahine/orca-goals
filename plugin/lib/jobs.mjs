@@ -227,7 +227,7 @@ export function reconcileJob({ bot, botId, automations, job, spec, applied = {},
   if (launchWarning) {
     // The bot-level warning carries the evidence once; a missing job only
     // says it waits for the hold to clear.
-    if (!found.length) return [{ kind: 'model-warning', job, reason: launchWarning, note: `${spec.name} is not created while launch updates are held; correct the agentModels setting (or let a run with that model dispatch), then run Enroll or reconcile bots.` }]
+    if (!found.length) return [{ kind: 'model-warning', job, reason: launchWarning, note: `${spec.name} is not created while launch updates are held; correct the agentModels setting (or let a run with that model dispatch), then press Apply settings in the Background mind panel.` }]
     spec = { ...spec, model: foundLaunch.model, effort: foundLaunch.effort }
     previousRequest = null
     applied = { ...applied, ownerOverride: true }

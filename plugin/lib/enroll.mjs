@@ -575,7 +575,7 @@ export async function reconcileDeliveryPreference({ bot, orca, env = process.env
   const trigger = readState(home, env).deliveryPolicy?.pendingTrigger
   if (!trigger) return
   const found = findJob(await orca.listAutomations(), botIdOf(home), jobName('inbox-delivery'))
-  if (!found.length) throw new Error('Delivery preferences saved; run Enroll or reconcile bots to restore the delivery job')
+  if (!found.length) throw new Error('Delivery preferences saved; press Apply settings in the Background mind panel to restore the delivery job')
   for (const job of found) if (job.rrule !== trigger) await orca.call(['automations', 'edit', job.id, '--trigger', trigger])
   rememberDeliveryTrigger(home, trigger, env)
 }

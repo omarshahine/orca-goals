@@ -121,6 +121,65 @@ const pause = (bot: string, paused: boolean) =>
     return `${bot} ${r.paused ? 'paused' : 'resumed'}: ${r.automations} automations ${r.paused ? 'disabled' : 'enabled'}.`
   })
 
+// Saving a setting applies it on its own; this runs the same apply now and
+// says what changed, or why it could not.
+const applySettings = () =>
+  act('apply', async () => {
+    const r = await plugin.request('mind.apply', undefined, { timeoutMs: 120000 })
+    if (!r.ok) throw new Error(r.summary.split('\n').join(' '))
+    return `Settings applied. ${r.summary.split('\n').join(' ')}`
+  })
+
+function knowledgeBadge(state: BotView['knowledge']) {
+  if (state === 'on') return <Badge tone="success">Knowledge on</Badge>
+  if (state === 'unknown') return <Badge tone="warning">Knowledge flag unreadable</Badge>
+  if (state === 'off' || state === 'missing') return <Badge tone="neutral">Knowledge off</Badge>
+  return null
+}
+
+// Setup at a glance: the Apply settings button, saved settings that are not
+// applied yet, a settings read that failed, and the last automatic apply.
+function Setup({ o }: { o: Overview }) {
+  const working = read(busy)
+  const waiting = o.bots.filter(b => b.ok && b.settingsPending && !b.applyHeld)
+  const last = o.lastApply && !o.lastApply.manual ? o.lastApply : null
+  return (
+    <Stack gap="xs">
+      <Row gap="xs" align="center" wrap>
+        <Button
+          size="sm"
+          variant={waiting.length ? 'solid' : 'outline'}
+          icon="check"
+          disabled={working !== null}
+          tooltip="Enroll the bots in your Bots setting, write Knowledge flags and update jobs now"
+          onPress={() => void applySettings()}
+        >
+          {working === 'apply' ? 'Applying…' : 'Apply settings'}
+        </Button>
+        <Text muted size="xs">Saving a setting applies it automatically. Use this to apply now and see what changed.</Text>
+      </Row>
+      {o.settingsError ? (
+        <Callout tone="danger" title="Settings could not be read">
+          {`${o.settingsError}. Nothing was applied. Fix the value in Settings, Goals for Orca, then save.`}
+        </Callout>
+      ) : null}
+      {!o.settingsError && waiting.length ? (
+        <Callout tone="warning" title="Settings saved, not applied yet">
+          {`${waiting.map(b => b.bot).join(', ')}: ${o.applying ? 'applying now.' : 'they apply automatically in a moment, or press Apply settings.'}${waiting.some(b => b.applyError) ? ` Last try failed: ${waiting.filter(b => b.applyError).map(b => `${b.bot}: ${b.applyError}`).join('; ')}` : ''}`}
+        </Callout>
+      ) : null}
+      {last ? (
+        <Callout tone={last.ok ? 'success' : 'danger'} title={last.ok ? 'Settings applied automatically' : 'Automatic apply failed'}>
+          <Stack gap="xs">
+            {last.summary.split('\n').map((line, i) => <Text key={i} size="sm">{line}</Text>)}
+            <Text muted size="xs"><RelativeTime at={last.at} /></Text>
+          </Stack>
+        </Callout>
+      ) : null}
+    </Stack>
+  )
+}
+
 async function loadHosts(): Promise<void> {
   // A failed discovery keeps the last host list and says so; the local
   // overview stays usable either way.
@@ -556,7 +615,9 @@ function BotSection({ b, open, nowMs }: { b: BotView; open: boolean; nowMs: numb
       <Stack gap="sm">
         {!b.enrolled ? (
           <Callout tone="neutral" title="Not enrolled">
-            Run "Goals for Orca: Enroll or reconcile bots" from the palette.
+            {b.applyHeld
+              ? 'You unenrolled this bot, so it stays off until you change the Bots setting. Press Apply settings to enroll it again.'
+              : `It enrolls automatically because it is in your Bots setting. Press Apply settings to do it now.${b.applyError ? ` Last try failed: ${b.applyError}` : ''}`}
           </Callout>
         ) : null}
         {b.mirrorError ? (
@@ -564,17 +625,19 @@ function BotSection({ b, open, nowMs }: { b: BotView; open: boolean; nowMs: numb
             {b.mirrorError}
           </Callout>
         ) : null}
-        {b.jobModelWarning ? <Callout tone="warning" title="Job model update needs attention">{b.jobModelWarning} Retry Enroll or reconcile bots.</Callout> : null}
-        {b.relationshipUpkeepWarning ? <Callout tone="warning" title="Relationship upkeep needs attention">{b.relationshipUpkeepWarning} Retry Enroll or reconcile bots. Other controls remain available.</Callout> : null}
-        {b.memoryUpkeepWarning ? <Callout tone="warning" title="Memory upkeep needs attention">{b.memoryUpkeepWarning} Retry Enroll or reconcile bots. Other controls remain available.</Callout> : null}
-        {b.deliveryJobMissing ? <Callout tone="warning" title="Decision delivery needs setup">Run Enroll or reconcile bots to add the daytime decision delivery job.</Callout> : null}
+        {b.jobModelWarning ? <Callout tone="warning" title="Job model update needs attention">{b.jobModelWarning} Press Apply settings to retry.</Callout> : null}
+        {b.relationshipUpkeepWarning ? <Callout tone="warning" title="Relationship upkeep needs attention">{b.relationshipUpkeepWarning} Press Apply settings to retry. Other controls remain available.</Callout> : null}
+        {b.memoryUpkeepWarning ? <Callout tone="warning" title="Memory upkeep needs attention">{b.memoryUpkeepWarning} Press Apply settings to retry. Other controls remain available.</Callout> : null}
+        {b.deliveryJobMissing ? <Callout tone="warning" title="Decision delivery needs setup">Press Apply settings to add the daytime decision delivery job.</Callout> : null}
         {b.enrolled && (b.runtimeCompatible === false || b.runtimeError) ? (
           <Callout tone="warning" title="Runtime upgrade needed">
-            {`Installed: ${b.version ?? 'missing'}. Plugin expects: ${b.expectedRuntime ?? 'unknown'}. ${b.runtimeError ?? ''} Run Enroll or reconcile bots before starting a job.`}
+            {`Installed: ${b.version ?? 'missing'}. Plugin expects: ${b.expectedRuntime ?? 'unknown'}. ${b.runtimeError ?? ''} Press Apply settings before starting a job.`}
           </Callout>
         ) : null}
         <Row gap="xs" wrap align="center">
-          {b.paused ? <Badge tone="warning">Paused</Badge> : <Badge tone="success">Running</Badge>}
+          {b.enrolled ? (b.paused ? <Badge tone="warning">Paused</Badge> : <Badge tone="success">Running</Badge>) : <Badge tone="neutral">Not enrolled</Badge>}
+          {knowledgeBadge(b.knowledge)}
+          {b.settingsPending && !b.applyHeld ? <Badge tone="warning">Settings not applied yet</Badge> : null}
           {b.messagedToday ? <Badge tone="neutral">Messaged today</Badge> : null}
           {ver ? (
             ver.hash ? (
@@ -846,11 +909,12 @@ export default function Panel() {
       ) : null}
       {!remote && note ? <Callout tone={note.startsWith('Failed') ? 'danger' : 'success'}>{note}</Callout> : null}
       {!remote && !o && !err ? <Spinner label="Reading bot homes" /> : null}
+      {!remote && o ? <Setup o={o} /> : null}
       {!remote && o && !o.bots.some(b => b.enrolled) ? (
         <EmptyState
           icon="bot"
           title={`No enrolled bots on ${localName}`}
-          description="Set your bot names in Goals for Orca settings, then run Enroll or reconcile bots."
+          description="Add your bot names in Settings, Goals for Orca, Bots (for example: Alpha, Beta). Saving applies them; there is nothing else to run."
         />
       ) : null}
       {!remote && o ? o.bots.map(b => <BotSection key={b.bot} b={b} open={o.bots.length === 1} nowMs={nowMs} />) : null}

@@ -262,7 +262,89 @@ test('missing delivery automation has actionable setup warning even with a curre
   view.bots[0].deliveryJobMissing = true
   panel = await mount(panelModule, { host: mockHost({ requests: { 'mind.overview': () => view } }) })
   assert.ok(panel.find({ type: 'Callout', label: 'Decision delivery needs setup' }))
-  assert.ok(panel.find({ text: /Run Enroll or reconcile bots to add/ }))
+  assert.ok(panel.find({ text: /Press Apply settings to add/ }))
+})
+
+test('each bot shows whether it is enrolled and whether Knowledge is on', async () => {
+  const view = structuredClone(pendingBot)
+  view.bots[0].knowledge = 'on'
+  view.bots.push({ ...structuredClone(emptyBot.bots[0]), bot: 'Otherbot', knowledge: 'missing' })
+  panel = await mount(panelModule, { host: mockHost({ requests: { 'mind.overview': () => view } }) })
+  assert.ok(panel.find({ type: 'Badge', text: 'Running' }))
+  assert.ok(panel.find({ type: 'Badge', text: 'Knowledge on' }))
+  assert.ok(panel.find({ type: 'Badge', text: 'Not enrolled' }))
+  assert.ok(panel.find({ type: 'Badge', text: 'Knowledge off' }))
+  assert.ok(panel.find({ text: /enrolls automatically because it is in your Bots setting/ }))
+  assert.ok(!panel.find({ type: 'Callout', label: 'Settings saved, not applied yet' }))
+  assert.deepEqual(panel.errors, [])
+})
+
+test('settings saved but not applied yet say so, and say when they are applying', async () => {
+  const view = structuredClone(pendingBot)
+  view.bots[0].settingsPending = true
+  view.bots[0].applyError = 'synthetic CLI failure'
+  panel = await mount(panelModule, { host: mockHost({ requests: { 'mind.overview': () => view } }) })
+  assert.ok(panel.find({ type: 'Callout', label: 'Settings saved, not applied yet' }))
+  assert.ok(panel.find({ text: /Testbot: they apply automatically in a moment, or press Apply settings\. Last try failed: Testbot: synthetic CLI failure/ }))
+  assert.ok(panel.find({ type: 'Badge', text: 'Settings not applied yet' }))
+  panel.unmount()
+  const applying = { ...structuredClone(view), applying: true }
+  panel = await mount(panelModule, { host: mockHost({ requests: { 'mind.overview': () => applying } }) })
+  assert.ok(panel.find({ text: /Testbot: applying now\./ }))
+  assert.deepEqual(panel.errors, [])
+})
+
+test('Apply settings runs the apply and shows what changed in plain words', async () => {
+  let calls = 0
+  let current = structuredClone(emptyBot)
+  current.bots[0].settingsPending = true
+  const host = mockHost({
+    requests: {
+      'mind.overview': () => current,
+      'mind.apply': () => {
+        calls++
+        current = structuredClone(pendingBot)
+        current.bots[0].knowledge = 'on'
+        return { ok: true, summary: 'Testbot: enrolled, Knowledge turned on, 7 jobs added.' }
+      }
+    }
+  })
+  panel = await mount(panelModule, { host })
+  await panel.press({ type: 'Button', text: 'Apply settings' })
+  assert.equal(calls, 1)
+  assert.ok(panel.find({ text: 'Settings applied. Testbot: enrolled, Knowledge turned on, 7 jobs added.' }))
+  assert.ok(panel.find({ type: 'Badge', text: 'Knowledge on' }))
+  assert.ok(!panel.find({ type: 'Callout', label: 'Settings saved, not applied yet' }))
+  assert.deepEqual(panel.errors, [])
+})
+
+test('a failed apply and an unreadable setting are shown as errors, not success', async () => {
+  const view = { ...structuredClone(pendingBot), settingsError: 'settings unavailable: bad bot list: a number, not text' }
+  const host = mockHost({
+    requests: {
+      'mind.overview': () => view,
+      'mind.apply': () => ({ ok: false, summary: 'Settings unavailable (bad bot list: a number, not text); nothing changed.' })
+    }
+  })
+  panel = await mount(panelModule, { host })
+  assert.ok(panel.find({ type: 'Callout', label: 'Settings could not be read' }))
+  assert.ok(panel.find({ text: /Nothing was applied/ }))
+  await panel.press({ type: 'Button', text: 'Apply settings' })
+  assert.ok(panel.find({ text: /^Failed: Settings unavailable .*nothing changed\.$/ }))
+  assert.deepEqual(panel.errors, [])
+})
+
+test('an automatic apply shows its result, and an unenrolled bot explains how to enroll it again', async () => {
+  const view = structuredClone(emptyBot)
+  view.bots[0].settingsPending = true
+  view.bots[0].applyHeld = true
+  view.lastApply = { ok: true, at: 1, manual: false, summary: 'Otherbot: Knowledge turned on.' }
+  panel = await mount(panelModule, { host: mockHost({ requests: { 'mind.overview': () => view } }) })
+  assert.ok(panel.find({ type: 'Callout', label: 'Settings applied automatically' }))
+  assert.ok(panel.find({ text: 'Otherbot: Knowledge turned on.' }))
+  assert.ok(panel.find({ text: /You unenrolled this bot/ }))
+  assert.ok(!panel.find({ type: 'Callout', label: 'Settings saved, not applied yet' }))
+  assert.deepEqual(panel.errors, [])
 })
 
 test('goals table uses plain item labels and clear status wording', async () => {

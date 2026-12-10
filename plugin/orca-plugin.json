@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "goals",
   "name": "Goals for Orca",
-  "version": "1.2.16",
+  "version": "1.2.17",
   "description": "Gives your Orca bots a background mind: cited memory, people pages, daily Ideas, nightly reflection and goal research, kept as plain files you can read, edit and approve.",
   "author": {
     "name": "Goals for Orca contributors"
@@ -89,7 +89,7 @@
       {
         "key": "bots",
         "title": "Bots: Managed bots",
-        "description": "Comma-separated bot names on this host, or @enrolled for already-enrolled bots. Empty selects none.",
+        "description": "Bot names on this host, as Orca shows them, separated by commas, for example: Alpha, Beta Bot. Saving applies it: new bots are enrolled and their jobs set up, no other step. Quote a name that contains a comma. @enrolled keeps the bots already enrolled; empty selects none.",
         "type": "string",
         "default": "@enrolled",
         "maxLength": 400
@@ -97,7 +97,7 @@
       {
         "key": "knowledgeBots",
         "title": "Knowledge: Enabled bots (preview)",
-        "description": "Comma-separated bot names that get the local Knowledge evidence vault. Empty keeps it off; reconcile after changing.",
+        "description": "Bots that get Knowledge, a local evidence vault, written like Bots, for example: Alpha, Beta Bot. Saving applies it, no other step; new bot sessions pick it up. Empty keeps it off.",
         "type": "string",
         "default": "",
         "maxLength": 400
@@ -146,7 +146,7 @@
       {
         "key": "skillReviewDaily",
         "title": "Schedules: Migrate existing Skill review to daily",
-        "description": "Switch existing weekly Skill review bots to daily on the next reconcile. New bots are daily by default.",
+        "description": "Switch existing weekly Skill review bots to daily; saving applies it. New bots are daily by default.",
         "type": "boolean",
         "default": false
       },

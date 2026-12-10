@@ -7,6 +7,7 @@ import { LAUNCH_SETTING_KEYS } from './lib/jobs.mjs'
 import { existsSync, readdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { describeApply, knowledgeState, settingsFingerprint } from './lib/auto-apply.mjs'
 import { DEFAULTS, apply, applyUnenroll, plan, planUnenroll, reconcileMemoryUpkeep, reconcileRelationshipUpkeep, reconcileIdeas, reconcileRuntime, reconcileLaunches, runtimeStamp, runNow, setPaused } from './lib/enroll.mjs'
 import { writeMirrors } from './lib/mirror.mjs'
 import { createOrca } from './lib/orca.mjs'
@@ -17,7 +18,7 @@ import { botHome, botsRoot, isHomeEntry } from './lib/paths.mjs'
 import { formatBotList, isBotName, parseBotList } from './lib/bot-names.mjs'
 import { readJson, readText } from './lib/files.mjs'
 import { botIdOf } from './lib/precheck.mjs'
-import { updateState } from './lib/state.mjs'
+import { readState, updateState } from './lib/state.mjs'
 import { repairProposals } from './lib/tools/proposals.mjs'
 import { jobHealth } from './lib/health.mjs'
 import { REMOTE_BUDGET_MS, hostsFrom, limitCalls, readRemoteHost } from './lib/hosts.mjs'
@@ -25,6 +26,12 @@ import { REMOTE_BUDGET_MS, hostsFrom, limitCalls, readRemoteHost } from './lib/h
 const pluginRoot = dirname(fileURLToPath(import.meta.url))
 export const RUN_JOBS = ['dream', 'study', 'skill-review']
 const STATUS_EVERY_MS = 15 * 60 * 1000
+// Saved settings apply themselves: a short pause after a change, a check
+// every minute for hosts without settings change events, and a ten-minute
+// wait before retrying a bot whose apply failed with the same settings.
+const AUTO_APPLY_DELAY_MS = 1500
+const AUTO_APPLY_EVERY_MS = 60 * 1000
+const AUTO_RETRY_MS = 10 * 60 * 1000
 
 // The Bots setting: comma-separated bot names (lib/bot-names.mjs).
 export function parseBots(value) {
@@ -93,6 +100,9 @@ async function readSettings(orca, env, strict = false) {
   // An unread or malformed settings reply is not an owner choice: leave knowledgeBots absent
   // so reconcile keeps each bot's recorded Knowledge flag.
   if (failed) delete settings.knowledgeBots
+  // The saved Bots text, before @enrolled is resolved: an unenroll hold lasts
+  // until it changes.
+  settings.botsSetting = settings.bots
   if (settings.bots === '@enrolled') settings.bots = formatBotList(enrolledBots(env))
   return settings
 }
@@ -229,9 +239,9 @@ export default function activate(orca, deps = {}) {
     orca.log(`activation: bots refreshed=${refreshed}, bots with launch changes=${launchesChanged}, errors=${errors}, model holds=${holds}; agentModels are provider-specific, verify IDs against the agent’s available models`)
   })()
   function requireRuntime(bot) {
-    if (!existsSync(join(botHome(bot, env), 'mind/VERSION'))) throw new Error(`${bot} is not enrolled; run Enroll or reconcile bots`)
-    if (runtimeErrors[bot]) throw new Error(`runtime upgrade incomplete: ${runtimeErrors[bot]}; run Enroll or reconcile bots`)
-    if (readText(join(botHome(bot, env), 'mind/VERSION'), '').trim() !== expectedRuntime) throw new Error('runtime is incompatible; run Enroll or reconcile bots')
+    if (!existsSync(join(botHome(bot, env), 'mind/VERSION'))) throw new Error(`${bot} is not enrolled; press Apply settings in the Background mind panel`)
+    if (runtimeErrors[bot]) throw new Error(`runtime upgrade incomplete: ${runtimeErrors[bot]}; press Apply settings in the Background mind panel`)
+    if (readText(join(botHome(bot, env), 'mind/VERSION'), '').trim() !== expectedRuntime) throw new Error('runtime is incompatible; press Apply settings in the Background mind panel')
   }
   const settingsOf = (s) => ({ ...Object.fromEntries(LAUNCH_SETTING_KEYS.map(key => [key, s[key]])), dreamTime: s.dreamTime, studyTime: s.studyTime, skillReviewDaily: s.skillReviewDaily, skillReviewDay: s.skillReviewDay, skillReviewTime: s.skillReviewTime, knowledgeBots: s.knowledgeBots })
 
@@ -247,27 +257,140 @@ export default function activate(orca, deps = {}) {
     }
   }
 
-  orca.commands.register('reconcile', () =>
-    eachBot(orca, async (bot, s) => {
-      await runtimeReady
-      const p = await plan({ bot, orca: cli, pluginRoot, env, settings: settingsOf(s) })
-      const done = await apply(p, { orca: cli, pluginRoot, env })
-      delete runtimeErrors[bot]
-      updateState(botHome(bot, env), s => ({ ...s, memoryUpkeepError: null, relationshipUpkeepError: null }), env)
-      orca.log(`reconcile: steps=${done.length}, launches changed=${p.steps.filter(launchStep).length}, errors=0`)
-      const notes = p.steps.filter((x) => x.note).map((x) => x.note)
-      return `${done.length} steps (${[...new Set(done)].join(', ')})${notes.length ? `; ${notes.join('; ')}` : ''}`
-    }, env),
-  )
+  // Applying settings: the palette command, the panel's Apply settings
+  // button and automatic runs all reconcile through one queue, so two
+  // reconciles never overlap. An automatic run only touches bots whose saved
+  // settings differ from what was last applied to them (lib/auto-apply.mjs).
+  const now = deps.now || (() => Date.now())
+  const autoDelayMs = deps.autoApplyDelayMs ?? AUTO_APPLY_DELAY_MS
+  const autoFailures = Object.create(null)
+  let applyQueue = Promise.resolve()
+  let applying = 0
+  let autoQueued = null
+  let autoTimer = null
+  let lastApply = null
+  let stopped = false
+  function exclusive(fn) {
+    const run = applyQueue.then(async () => {
+      applying++
+      try { return await fn() } finally { applying-- }
+    })
+    applyQueue = run.catch(() => {})
+    return run
+  }
+  async function reconcileBot(bot, settings, fingerprint) {
+    const home = botHome(bot, env)
+    const wasEnrolled = existsSync(join(home, 'mind/VERSION'))
+    const p = await plan({ bot, orca: cli, pluginRoot, env, settings: settingsOf(settings) })
+    const done = await apply(p, { orca: cli, pluginRoot, env })
+    delete runtimeErrors[bot]
+    updateState(home, s => {
+      const next = { ...s, memoryUpkeepError: null, relationshipUpkeepError: null, appliedSettings: fingerprint }
+      delete next.autoApplyHold
+      return next
+    }, env)
+    orca.log(`reconcile: steps=${done.length}, launches changed=${p.steps.filter(launchStep).length}, errors=0`)
+    const notes = p.steps.filter((x) => x.note).map((x) => x.note)
+    return {
+      line: `${done.length} steps (${[...new Set(done)].join(', ')})${notes.length ? `; ${notes.join('; ')}` : ''}`,
+      plain: describeApply(bot, p.steps, { wasEnrolled }),
+    }
+  }
+  // Manual runs reconcile every bot in Bots; automatic runs only the bots
+  // whose settings changed, never a bot the owner unenrolled, and retry a
+  // failed bot after AUTO_RETRY_MS unless its settings change again.
+  async function reconcileAll(manual) {
+    await runtimeReady
+    let settings
+    // Never act on guessed settings: an unreadable or malformed reply,
+    // Knowledge bots included, changes nothing.
+    try { settings = await readSettings(orca, env, true) }
+    catch (err) {
+      const error = `Settings unavailable (${err && err.message}); nothing changed.`
+      if (manual) lastApply = { ok: false, at: now(), manual, summary: error }
+      return { ok: false, error, lines: [], plain: [], attempted: 0 }
+    }
+    const lines = [], plain = []
+    let attempted = 0, failed = 0
+    for (const bot of parseBots(settings.bots)) {
+      let fingerprint = null
+      try {
+        const home = botHome(bot, env)
+        fingerprint = settingsFingerprint(bot, settings, { runtime: expectedRuntime, env })
+        if (!manual) {
+          const state = existsSync(join(home, 'mind/state')) ? readState(home, env) : {}
+          if (state.autoApplyHold && state.autoApplyHold.bots === settings.botsSetting) continue
+          if (existsSync(join(home, 'mind/VERSION')) && state.appliedSettings === fingerprint) continue
+          const failure = autoFailures[bot]
+          if (failure && failure.fingerprint === fingerprint && now() - failure.at < AUTO_RETRY_MS) continue
+        }
+        attempted++
+        const r = await reconcileBot(bot, settings, fingerprint)
+        delete autoFailures[bot]
+        lines.push(`${bot}: ${r.line}`)
+        plain.push(r.plain)
+      } catch (err) {
+        attempted++
+        failed++
+        autoFailures[bot] = { fingerprint, at: now(), error: err && err.message }
+        lines.push(`${bot}: failed: ${err && err.message}`)
+        plain.push(`${bot}: could not apply: ${err && err.message}`)
+        orca.log(`${bot}: ${err && err.stack}`)
+      }
+    }
+    if (attempted || manual) {
+      lastApply = { ok: failed === 0, at: now(), manual, summary: plain.join('\n') || 'No bots in the Bots setting.' }
+    }
+    if (attempted) {
+      orca.panels.post('mind.changed', { bot: '' })
+      void refreshStatus()
+    }
+    return { ok: failed === 0, lines, plain, attempted }
+  }
+  const applySettings = () => exclusive(() => reconcileAll(true))
+  // One queued automatic run covers every change saved before it starts.
+  function autoApply() {
+    if (stopped) return Promise.resolve(null)
+    if (autoQueued) return autoQueued
+    const run = exclusive(async () => {
+      autoQueued = null
+      if (stopped) return null
+      try { return await reconcileAll(false) }
+      catch (err) { orca.log(`auto-apply: ${err && err.message}`); return null }
+    })
+    autoQueued = run
+    run.then(result => deps.onAutoApply?.(result), () => {})
+    return run
+  }
+  // Settings changes arrive in bursts while the owner types; wait for a pause.
+  function scheduleApply(delay = autoDelayMs) {
+    if (stopped) return
+    if (autoTimer) clearTimeout(autoTimer)
+    autoTimer = setTimeout(() => { autoTimer = null; void autoApply() }, delay)
+    if (autoTimer.unref) autoTimer.unref()
+  }
+
+  orca.commands.register('reconcile', async () => {
+    const r = await applySettings()
+    return r.error || r.lines.join('\n') || 'No bots in the orca-goals Bots setting.'
+  })
+  orca.panels.handle('mind.apply', async () => {
+    const r = await applySettings()
+    return { ok: r.ok, summary: r.error || r.plain.join('\n') || 'No bots in the Bots setting. Add bot names in Settings, Goals for Orca, Bots.' }
+  })
   orca.commands.register('pause', () => eachBot(orca, async (bot) => `paused ${(await setPaused({ bot, orca: cli, env, paused: true })).length} automations`, env))
   orca.commands.register('resume', () => eachBot(orca, async (bot) => `resumed ${(await setPaused({ bot, orca: cli, env, paused: false })).length} automations`, env))
-  orca.commands.register('unenroll', () =>
-    eachBot(orca, async (bot) => {
+  // Unenrolling holds the bot: automatic runs leave it alone until the Bots
+  // setting changes or the owner presses Apply settings.
+  orca.commands.register('unenroll', () => exclusive(() =>
+    eachBot(orca, async (bot, settings) => {
       await runtimeReady
       const p = await planUnenroll({ bot, orca: cli, env })
-      return `removed: ${(await applyUnenroll(p, { orca: cli, env })).join(', ')}; the bot's own files are kept`
+      const removed = await applyUnenroll(p, { orca: cli, env })
+      updateState(botHome(bot, env), s => ({ ...s, autoApplyHold: { bots: settings.botsSetting } }), env)
+      return `removed: ${removed.join(', ')}; the bot's own files are kept. Remove it from the Bots setting, or press Apply settings to enroll it again`
     }, env),
-  )
+  ))
   for (const job of RUN_JOBS) orca.commands.register(`${job}-now`, () => eachBot(orca, async (bot) => {
     await runtimeReady
     requireRuntime(bot)
@@ -315,10 +438,30 @@ export default function activate(orca, deps = {}) {
       }
     }
     const o = overview(bots, { env, expectedRuntime })
+    // Setup state per bot: enrolled (from overview), Knowledge, and whether
+    // its saved settings are applied yet. A pending bot is applied shortly.
+    let pending = false
     for (const b of o.bots) {
       if (errors[b.bot]) b.mirrorError = errors[b.bot]
       if (runtimeErrors[b.bot]) b.runtimeError = runtimeErrors[b.bot]
+      if (!b.ok) continue
+      try {
+        const home = botHome(b.bot, env)
+        b.knowledge = knowledgeState(home)
+        const state = existsSync(join(home, 'mind/state')) ? readState(home, env) : {}
+        if (!settingsError) {
+          b.settingsPending = !b.enrolled || state.appliedSettings !== settingsFingerprint(b.bot, settings, { runtime: expectedRuntime, env })
+          b.applyHeld = Boolean(state.autoApplyHold && state.autoApplyHold.bots === settings.botsSetting)
+          if (b.settingsPending && !b.applyHeld) pending = true
+        }
+      } catch (err) { b.applyError = err.message }
+      const failure = autoFailures[b.bot]
+      if (failure && b.settingsPending) b.applyError = failure.error
     }
+    if (settingsError) o.settingsError = settingsError
+    if (pending && !autoTimer && !autoQueued) scheduleApply()
+    o.applying = applying > 0 || autoTimer !== null || autoQueued !== null
+    o.lastApply = lastApply
     await Promise.all(o.bots.flatMap(b => (b.jobs || []).map(async job => {
       let latest = null
       if (job.ours && cli.automationRuns) {
@@ -440,12 +583,29 @@ export default function activate(orca, deps = {}) {
   void refreshStatus()
   const timer = setInterval(() => void refreshStatus(), STATUS_EVERY_MS)
   if (timer.unref) timer.unref()
-  activeTimer = timer
+  // Apply saved settings: once activation's runtime refresh is done, when
+  // Orca reports a settings change (hosts that have the event), and on a
+  // short timer for hosts that do not. Each check reads settings and state
+  // files only; it reconciles a bot only when its settings changed.
+  void runtimeReady.then(() => scheduleApply())
+  const applyTimer = setInterval(() => scheduleApply(0), deps.autoApplyEveryMs ?? AUTO_APPLY_EVERY_MS)
+  if (applyTimer.unref) applyTimer.unref()
+  let settingsWatch = null
+  try { settingsWatch = orca.settings?.onDidChange?.(() => scheduleApply()) ?? null }
+  catch (err) { orca.log(`settings change events unavailable: ${err && err.message}`) }
+  activations.add(() => {
+    stopped = true
+    clearInterval(timer)
+    clearInterval(applyTimer)
+    if (autoTimer) clearTimeout(autoTimer)
+    autoTimer = null
+    try { settingsWatch?.dispose?.() } catch {}
+  })
 }
 
-let activeTimer = null
+const activations = new Set()
 
 export function deactivate() {
-  if (activeTimer) clearInterval(activeTimer)
-  activeTimer = null
+  for (const stop of activations) stop()
+  activations.clear()
 }
