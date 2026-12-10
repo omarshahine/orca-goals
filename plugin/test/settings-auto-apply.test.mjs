@@ -28,7 +28,12 @@ function world(settings, cliOptions) {
   const track = { maxActive: 0 }
   const events = []
   let onList = null
-  h.host.log = (line) => { if (String(line).startsWith('reconcile: ')) { reconciles++; events.push('reconcile-end') } }
+  let upkept
+  const upkeep = new Promise((resolve) => { upkept = resolve })
+  h.host.log = (line) => {
+    if (String(line).startsWith('reconcile: ')) { reconciles++; events.push('reconcile-end') }
+    if (String(line).startsWith('activation: bots refreshed')) upkept()
+  }
   const editAutomation = cli.editAutomation
   cli.editAutomation = async (...args) => { events.push('edit'); return editAutomation.apply(cli, args) }
   const listAutomations = cli.listAutomations
@@ -61,6 +66,8 @@ function world(settings, cliOptions) {
   const listed = () => new Promise((resolve) => { onList = () => { onList = null; resolve() } })
   return {
     ...w, ...h, cli, track, events, results, start, nextAuto, listed,
+    // Activation upkeep finished (it posts mind.changed when it does).
+    upkept: () => upkeep.then(() => new Promise((resolve) => setImmediate(resolve))),
     advance: (ms) => { clock += ms },
     change: () => listener?.(),
     get reconciles() { return reconciles },
@@ -139,6 +146,252 @@ test('bursts of changes and Apply settings never run two reconciles at once', as
 })
 
 const changedPosts = (w) => w.posts.filter((p) => p.event === 'mind.changed').length
+
+// Orca can stop a worker part way through activation (a plugin restart
+// straight after an install), and it does not start a stopped worker again
+// until a command or the panel needs it. Saved settings must apply before the
+// slow per-bot upkeep, so a stall there cannot keep Knowledge off.
+test('activation applies saved settings before its per-bot upkeep', async (t) => {
+  t.after(deactivate)
+  const settings = { bots: '', knowledgeBots: '' }
+  const w = world(settings)
+  settings.bots = w.bot
+  const log = w.host.log
+  const upkept = new Promise((resolve) => {
+    w.host.log = (line) => { log(line); if (String(line).startsWith('activation: bots refreshed')) resolve() }
+  })
+  w.start()
+  await w.nextAuto()
+  await upkept
+  assert.ok(enrolled(w.home))
+  deactivate()
+  w.host.log = log
+
+  settings.knowledgeBots = w.bot
+  const botTools = w.cli.botTools
+  let calls = 0
+  w.cli.botTools = async (...args) => (++calls === 1 ? botTools.apply(w.cli, args) : new Promise(() => {}))
+  w.start()
+  const r = await w.nextAuto()
+  assert.equal(r.ok, true)
+  assert.equal(JSON.parse(readFileSync(flagFile(w.home), 'utf8')).enabled, true)
+})
+
+test('activation upkeep validates and refreshes bots added to Bots during the startup apply', async (t) => {
+  t.after(deactivate)
+  const settings = { bots: '', knowledgeBots: '' }
+  const w = world(settings)
+  settings.bots = w.bot
+  const homeOf = (folder, card) => {
+    const home = join(w.env.ORCA_GOALS_BOTS_ROOT, folder)
+    mkdirSync(join(home, 'mind'), { recursive: true })
+    writeFileSync(join(home, 'bot.json'), JSON.stringify(card))
+    writeFileSync(join(home, 'mind', 'VERSION'), 'old\n')
+    return home
+  }
+  const stale = homeOf('stalebot', { id: OTHER_ID, name: 'Stalebot', agent: 'claude' })
+  homeOf('nameless', { name: 'Nameless', agent: 'claude' })
+  const lines = []
+  const log = w.host.log
+  const upkept = new Promise((resolve) => {
+    w.host.log = (line) => { log(line); lines.push(String(line)); if (String(line).startsWith('activation: bots refreshed')) resolve(String(line)) }
+  })
+  // The startup apply has read Bots by the time it lists automations.
+  void w.listed().then(() => { settings.bots = `${w.bot}, Stalebot, Nameless` })
+  w.start()
+  const summary = await upkept
+  assert.equal(readFileSync(join(stale, 'mind', 'VERSION'), 'utf8'), readFileSync(join(w.home, 'mind', 'VERSION'), 'utf8'))
+  assert.ok(lines.some((l) => /^runtime Nameless: bot identity unavailable/.test(l)))
+  assert.match(summary, /errors=1/)
+})
+
+test('a settings read that fails at startup keeps the startup apply pending', async (t) => {
+  t.after(deactivate)
+  const settings = { bots: '', knowledgeBots: '' }
+  const w = world(settings)
+  settings.bots = w.bot
+  settings.knowledgeBots = w.bot
+  const call = w.host.host.call
+  let failing = true
+  w.host.host.call = async (method, params) => {
+    if (method === 'settings.get' && failing) throw new Error('host busy')
+    return call(method, params)
+  }
+  w.start()
+  const first = await w.nextAuto()
+  assert.equal(first.ok, false)
+  failing = false
+  const r = await w.nextAuto()
+  assert.equal(r.ok, true)
+  assert.equal(JSON.parse(readFileSync(flagFile(w.home), 'utf8')).enabled, true)
+})
+
+// Startup with a settings reply that can fail on chosen calls, a CLI whose
+// botTools can be made to hang, and a promise for the upkeep summary line.
+function restart(w, settings, { failRead = () => false, hangBotToolsAfter = Infinity } = {}) {
+  const call = w.host.host.call
+  w.host.host.call = async (method, params) => {
+    if (method === 'settings.get' && failRead()) throw new Error('host busy')
+    return call(method, params)
+  }
+  const botTools = w.cli.botTools
+  let tools = 0
+  w.cli.botTools = async (...args) => (++tools > hangBotToolsAfter ? new Promise(() => {}) : botTools.apply(w.cli, args))
+  const log = w.host.log
+  let upkept = false
+  const upkeep = new Promise((resolve) => {
+    w.host.log = (line) => { log(line); if (String(line).startsWith('activation: bots refreshed')) { upkept = true; resolve() } }
+  })
+  return { upkeep, get upkept() { return upkept }, get botToolsCalls() { return tools } }
+}
+// Fails the first `times` settings reads made from code matching `where`.
+function failFrom(where, times = 1) {
+  let left = times
+  return () => left > 0 && where.test(new Error().stack) && left-- > 0
+}
+async function enrolledWorld() {
+  const settings = { bots: '', knowledgeBots: '' }
+  const w = world(settings)
+  settings.bots = w.bot
+  const first = restart(w, settings)
+  w.start()
+  await w.nextAuto()
+  await first.upkeep
+  deactivate()
+  return { w, settings }
+}
+
+test('activation upkeep still runs when settings recover after failed startup reads', async (t) => {
+  t.after(deactivate)
+  const { w, settings } = await enrolledWorld()
+  // The bot is applied already, so the recovered apply has nothing to do.
+  // The runtime refresh (run inside activate) and the startup apply fail.
+  const r = restart(w, settings, { failRead: failFrom(/\bat (activate|reconcileAll)\b/, 2) })
+  w.start()
+  assert.equal((await w.nextAuto()).ok, false)
+  assert.equal((await w.nextAuto()).attempted, 0)
+  await r.upkeep
+})
+
+test('activation upkeep waits behind the startup apply retry', async (t) => {
+  t.after(deactivate)
+  const { w, settings } = await enrolledWorld()
+  settings.knowledgeBots = w.bot
+  // The first apply read fails; upkeep would stall on its second botTools call.
+  restart(w, settings, { failRead: failFrom(/\breconcileAll\b/), hangBotToolsAfter: 1 })
+  w.start()
+  assert.equal((await w.nextAuto()).ok, false)
+  assert.equal((await w.nextAuto()).ok, true)
+  assert.equal(JSON.parse(readFileSync(flagFile(w.home), 'utf8')).enabled, true)
+})
+
+test('queued activation upkeep does not run after deactivation', async (t) => {
+  t.after(deactivate)
+  const settings = { bots: '', knowledgeBots: '' }
+  const w = world(settings)
+  settings.bots = w.bot
+  const r = restart(w, settings)
+  let calls = null
+  void w.listed().then(() => { deactivate(); calls = r.botToolsCalls })
+  w.start()
+  await new Promise((resolve) => setTimeout(resolve, 500))
+  assert.equal(r.botToolsCalls, calls)
+  assert.equal(r.upkept, false)
+})
+
+test('panel requests wait for activation upkeep after a successful startup apply', async (t) => {
+  t.after(deactivate)
+  const { w, settings } = await enrolledWorld()
+  const r = restart(w, settings)
+  let release
+  const held = new Promise((resolve) => { release = resolve })
+  t.after(() => release())
+  const botTools = w.cli.botTools
+  w.cli.botTools = async (...args) => { await held; return botTools.apply(w.cli, args) }
+  w.start()
+  assert.equal((await w.nextAuto()).attempted, 0)
+  let answered = false
+  const view = w.requests['mind.overview']({ refreshMirrors: false }).then((v) => { answered = true; return v })
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  assert.equal(answered, false)
+  release()
+  await view
+  assert.equal(r.upkept, true)
+})
+
+test('activation upkeep runs on the next apply after its own settings read fails', async (t) => {
+  t.after(deactivate)
+  const { w, settings } = await enrolledWorld()
+  // Only upkeep's first settings read fails.
+  let failed = false
+  const fromUpkeep = failFrom(/\bupkeep\b/)
+  const r = restart(w, settings, { failRead: () => fromUpkeep() && (failed = true) })
+  w.start()
+  assert.equal((await w.nextAuto()).ok, true)
+  await w.requests['mind.overview']({ refreshMirrors: false })
+  assert.equal(r.upkept, false)
+  assert.equal(failed, true)
+  w.change()
+  await w.nextAuto()
+  await r.upkeep
+})
+
+test('a setting saved during the startup apply runs before activation upkeep', async (t) => {
+  t.after(deactivate)
+  const { w, settings } = await enrolledWorld()
+  settings.dreamTime = '03:00'
+  // botTools: the startup apply's plan, then the saved change's plan; upkeep's call hangs.
+  restart(w, settings, { hangBotToolsAfter: 2 })
+  void w.listed().then(() => { settings.knowledgeBots = w.bot; w.change() })
+  w.start({ autoApplyDelayMs: 2000 })
+  assert.equal((await w.nextAuto()).ok, true)
+  assert.equal((await w.nextAuto()).ok, true)
+  assert.equal(JSON.parse(readFileSync(flagFile(w.home), 'utf8')).enabled, true)
+})
+
+test('an open panel refreshes when deferred activation upkeep finishes', async (t) => {
+  t.after(deactivate)
+  const { w, settings } = await enrolledWorld()
+  const r = restart(w, settings, { failRead: failFrom(/\bat (activate|reconcileAll)\b/, 2) })
+  const log = w.host.log
+  let before = null
+  w.host.log = (line) => { if (String(line).startsWith('activation: bots refreshed')) before = changedPosts(w); log(line) }
+  w.start()
+  await r.upkeep
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(changedPosts(w), before + 1)
+})
+
+test('deactivation releases requests waiting for activation upkeep', async (t) => {
+  t.after(deactivate)
+  const { w, settings } = await enrolledWorld()
+  restart(w, settings, { hangBotToolsAfter: 0 })
+  w.start()
+  assert.equal((await w.nextAuto()).attempted, 0)
+  const view = w.requests['mind.overview']({ refreshMirrors: false })
+  deactivate()
+  const settled = await Promise.race([view.then(() => true, () => true), new Promise((resolve) => setTimeout(() => resolve(false), 1000))])
+  assert.equal(settled, true)
+})
+
+test('deactivation cancels changes waiting for activation upkeep instead of running them', async (t) => {
+  t.after(deactivate)
+  const { w, settings } = await enrolledWorld()
+  restart(w, settings, { hangBotToolsAfter: 0 })
+  w.start()
+  assert.equal((await w.nextAuto()).attempted, 0)
+  let dispatched = 0
+  const run = w.cli.runAutomation
+  w.cli.runAutomation = async (...args) => { dispatched++; return run.apply(w.cli, args) }
+  const within = (p) => Promise.race([p.then(() => 'resolved', (err) => err.code), new Promise((resolve) => setTimeout(() => resolve('pending'), 1000))])
+  const job = w.requests['mind.run']({ bot: w.bot, job: 'dream' })
+  const apply = w.requests['mind.apply']()
+  deactivate()
+  assert.equal(await within(job), 'cancelled')
+  assert.equal(await within(apply), 'cancelled')
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  assert.equal(dispatched, 0)
+})
 
 test('an unenrolled bot stays unenrolled until it leaves the Bots selection and comes back', async (t) => {
   t.after(deactivate)
@@ -224,6 +477,7 @@ test('an open panel refreshes when the selection or a settings error changes, ev
   settings.bots = w.bot
   w.change()
   await w.nextAuto()
+  await w.upkept()
   let posts = changedPosts(w)
   settings.bots = ''
   w.change()
@@ -255,6 +509,7 @@ test('a failure before planning is retried only after the backoff or a settings 
   let r = await w.nextAuto()
   assert.equal(r.attempted, 1)
   assert.equal(r.ok, false)
+  await w.upkept()
   const posts = changedPosts(w)
   w.change()
   r = await w.nextAuto()

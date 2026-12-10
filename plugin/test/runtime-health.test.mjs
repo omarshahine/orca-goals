@@ -150,8 +150,7 @@ test('activation upgrades enrolled runtime and adds default memory upkeep withou
   writeFileSync(join(w.home, 'mind/VERSION'), '0.4.1')
   const { host, requests } = fakeHost({})
   const cli = fakeOrca()
-  activate(host, { cli, env: w.env })
-  deactivate()
+  activate(host, { cli, env: w.env, autoApply: false })
   const b = (await requests['mind.overview']({ refreshMirrors: false })).bots[0]
   assert.equal(b.runtimeCompatible, true)
   assert.equal(b.version, b.expectedRuntime)

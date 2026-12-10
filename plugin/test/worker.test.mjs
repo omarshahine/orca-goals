@@ -24,8 +24,7 @@ test('concurrent panel requests cap history reads across all job rows', async ()
   mkdirSync(join(w.home, 'mind'), { recursive: true })
   writeFileSync(join(w.home, 'mind/VERSION'), '0.4.1')
   const { host, requests } = fakeHost({ bots: w.bot })
-  activate(host, { cli, env: w.env })
-  deactivate()
+  activate(host, { cli, env: w.env, autoApply: false })
   const views = await Promise.all([requests['mind.overview']({}), requests['mind.overview']({})])
   assert.equal(count, 15)
   await requests['mind.overview']({})
@@ -122,7 +121,7 @@ test('an activation upkeep CLI failure warns without blocking panel controls', a
  const call = cli.call
  cli.call = async args => { if (args[1] === 'create' && args.includes('orca-goals: memory-upkeep')) throw new Error('Synthetic startup CLI failure'); return call(args) }
  const { host, requests } = fakeHost({ bots: w.bot })
- activate(host, { cli, env: w.env }); deactivate()
+ activate(host, { cli, env: w.env, autoApply: false })
  const view = (await requests['mind.overview']({ refreshMirrors: false })).bots[0]
  assert.equal(view.runtimeCompatible, true); assert.match(view.memoryUpkeepWarning, /Synthetic startup CLI failure/)
  assert.equal(readState(w.home, w.env).memoryUpkeepError.includes('startup CLI'), true)
@@ -140,7 +139,7 @@ test('a relationship setup failure warns independently and leaves panel controls
  const call = cli.call
  cli.call = async args => { if (args[1] === 'create' && args.includes('orca-goals: relationships')) throw new Error('Synthetic relationship startup failure'); return call(args) }
  const { host, requests } = fakeHost({ bots: w.bot }); const logs = []; host.log = text => logs.push(text)
- activate(host, { cli, env: w.env }); deactivate()
+ activate(host, { cli, env: w.env, autoApply: false })
  const view = (await requests['mind.overview']({ refreshMirrors: false })).bots[0]
  assert.ok(logs.some(text => text.includes('Synthetic relationship startup failure')))
  assert.equal(view.runtimeCompatible, true); assert.match(view.relationshipUpkeepWarning, /Synthetic relationship/)
@@ -160,7 +159,7 @@ test('Feed reads wait for activation runtime reconciliation', async () => {
   const list = cli.listAutomations
   cli.listAutomations = async () => { await pending; return list() }
   const { host, requests } = fakeHost({ bots: w.bot })
-  activate(host, { cli, env: w.env }); deactivate()
+  activate(host, { cli, env: w.env, autoApply: false })
   let finished = false
   const read = requests['mind.feed.read']({ bot: w.bot }).then(result => { finished = true; return result })
   await new Promise(resolve => setImmediate(resolve))
@@ -177,7 +176,7 @@ test('Task details handler enforces bot scope and exposes real history or explic
  let history = null
  cli.automationRuns = async () => history
  const { host, requests } = fakeHost({ bots: w.bot })
- activate(host, { cli, env: w.env }); deactivate()
+ activate(host, { cli, env: w.env, autoApply: false })
  await requests['mind.overview']({ refreshMirrors: true })
  const local = await requests['mind.task.details']({ bot: w.bot, id: 'detail-job' })
  assert.equal(local.historyAvailable, false); assert.deepEqual(local.history, [])
@@ -196,7 +195,7 @@ test('an upkeep automation-list failure is visible without disabling runtime con
  const w=fakeWorld();mkdirSync(join(w.home,'mind'),{recursive:true});writeFileSync(join(w.home,'mind/VERSION'),'fixture-runtime')
  const cli=fakeOrca(),list=cli.listAutomations;let calls=0
  cli.listAutomations=async()=>{if(++calls===2)throw new Error('Synthetic upkeep listing failure');return list()}
- const {host,requests}=fakeHost({bots:w.bot});activate(host,{cli,env:w.env});deactivate()
+ const {host,requests}=fakeHost({bots:w.bot});activate(host,{cli,env:w.env,autoApply:false})
  const view=(await requests['mind.overview']({refreshMirrors:false})).bots[0]
  assert.equal(view.runtimeCompatible,true);assert.match(view.memoryUpkeepWarning,/Synthetic upkeep listing failure/)
  await requests['mind.pause']({bot:w.bot})
@@ -207,7 +206,7 @@ test('a slow in-flight history remains shared beyond the former cache TTL', asyn
  let entered;const started=new Promise(resolve=>{entered=resolve});const releases=[];let calls=0
  cli.automationRuns=async id=>{if(id!=='slow')return [];calls++;entered();await new Promise(resolve=>releases.push(resolve));return []}
  mkdirSync(join(w.home,'mind'),{recursive:true});writeFileSync(join(w.home,'mind/VERSION'),'fixture')
- const {host,requests}=fakeHost({bots:w.bot});activate(host,{cli,env:w.env});deactivate()
+ const {host,requests}=fakeHost({bots:w.bot});activate(host,{cli,env:w.env,autoApply:false})
  const first=requests['mind.overview']({});await started
  const realNow=Date.now;const time=realNow();Date.now=()=>time+6000
  let second
@@ -220,7 +219,7 @@ for (const unavailable of ['unsupported', 'error']) test(`Run now exposes ${unav
  const cli = fakeOrca({ automations: [{ id: 'existing-dream', name: 'orca-goals: dream', bot: { botId: BOT_ID }, enabled: true }] })
  cli.automationRuns = async () => { if (unavailable === 'unsupported') return null; throw new Error('History unavailable') }
  const { host, requests, handlers } = fakeHost({ bots: w.bot })
- activate(host, { cli, env: w.env }); deactivate()
+ activate(host, { cli, env: w.env, autoApply: false })
  const result = await requests['mind.run']({ bot: w.bot, job: 'dream' })
  assert.equal(result.started, 'existing-dream'); assert.match(result.warnings.join(' '), /in-flight runs could not be checked/)
  assert.match(await handlers['dream-now'](), /started existing-dream; .*in-flight runs could not be checked/)

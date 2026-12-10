@@ -214,15 +214,35 @@ export default function activate(orca, deps = {}) {
   // updates plugin-owned files and adds default-on upkeep, preserving existing schedules and explicit off switches.
   // No prototype: a bot may be named constructor or __proto__.
   const runtimeErrors = Object.create(null)
-  const runtimeReady = (async () => {
+  // Activation has two parts. runtimeRefreshed refreshes each selected bot's
+  // runtime files (fast, files only). The launch and upkeep refresh (upkeep
+  // below) makes several orca CLI calls per bot, so it runs after saved
+  // settings are applied: a worker stopped part way through activation (orca
+  // plugin restart, say) has applied them already, and Orca may not start it
+  // again until a command or the panel asks. Handlers wait for runtimeReady,
+  // all of it; work in the apply queue waits for runtimeRefreshed only.
+  const runtimeRefreshed = (async () => {
+    orca.log(`worker started: ${expectedRuntime}`)
+    let settings
+    try { settings = await readSettings(orca, env, true) }
+    catch { orca.log('activation: settings unavailable; no bots refreshed'); return false } // Never guess the selected bots for an automatic write.
+    for (const bot of parseBots(settings.bots)) {
+      try { reconcileRuntime({ bot, pluginRoot, env }) }
+      catch (err) { runtimeErrors[bot] = err.message; orca.log(`runtime ${bot}: ${err.message}`) }
+    }
+    return true
+  })()
+  // Runs in the apply queue, so it never overlaps a reconcile, and reads
+  // settings there, so it never reapplies values older than the last apply.
+  async function upkeep() {
     let refreshed = 0, launchesChanged = 0, errors = 0, holds = 0
     let settings
     try { settings = await readSettings(orca, env, true) }
-    catch { orca.log('activation: settings unavailable; no bots refreshed'); return } // Never guess the selected bots for an automatic write.
+    catch { orca.log('activation: settings unavailable; launches not refreshed'); return false }
     for (const bot of parseBots(settings.bots)) {
-      try {
-        reconcileRuntime({ bot, pluginRoot, env })
-      }
+      // Bots may have changed since runtimeRefreshed: validate and refresh
+      // each one again (a no-op when current) before any write for it.
+      try { reconcileRuntime({ bot, pluginRoot, env }); delete runtimeErrors[bot] }
       catch (err) { errors++; runtimeErrors[bot] = err.message; orca.log(`runtime ${bot}: ${err.message}`); continue }
       const errorsBefore = errors
       if (!existsSync(join(botHome(bot, env), 'mind/VERSION'))) continue
@@ -271,7 +291,7 @@ export default function activate(orca, deps = {}) {
       if (errors === errorsBefore && !launchError && !upkeepError && !ideasError && !relationshipError) refreshed++
     }
     orca.log(`activation: bots refreshed=${refreshed}, bots with launch changes=${launchesChanged}, errors=${errors}, model holds=${holds}; agentModels are provider-specific, verify IDs against the agent’s available models`)
-  })()
+  }
   function requireRuntime(bot) {
     if (!existsSync(join(botHome(bot, env), 'mind/VERSION'))) throw new Error(`${bot} is not enrolled; press Apply settings in the Background mind panel`)
     if (runtimeErrors[bot]) throw new Error(`runtime upgrade incomplete: ${runtimeErrors[bot]}; press Apply settings in the Background mind panel`)
@@ -304,13 +324,23 @@ export default function activate(orca, deps = {}) {
   let autoTimer = null
   let lastApply = null
   let stopped = false
+  const stoppedError = () => Object.assign(new Error('Goals for Orca stopped; the request was cancelled'), { code: 'cancelled' })
+  // Requests still waiting their turn when the worker stops are cancelled
+  // (a stalled call ahead of them may never finish); they never run later.
+  const queued = new Set()
   function exclusive(fn) {
+    const entry = { cancelled: false }
+    const cancelled = new Promise((resolve, reject) => { entry.cancel = () => { entry.cancelled = true; reject(stoppedError()) } })
+    cancelled.catch(() => {})
+    queued.add(entry)
     const run = applyQueue.then(async () => {
+      queued.delete(entry)
+      if (entry.cancelled) throw stoppedError()
       applying++
       try { return await fn() } finally { applying-- }
     })
     applyQueue = run.catch(() => {})
-    return run
+    return Promise.race([run, cancelled])
   }
   async function reconcileBot({ bot, name }, settings, fingerprint, started) {
     const home = botHome(name, env)
@@ -384,7 +414,7 @@ export default function activate(orca, deps = {}) {
   // whose settings changed, never a held (unenrolled) bot, and retry a
   // failed bot after AUTO_RETRY_MS unless the settings change again.
   async function reconcileAll(manual) {
-    await runtimeReady
+    await runtimeRefreshed
     let settings
     // Never act on guessed settings: an unreadable or malformed reply,
     // Knowledge bots included, changes nothing.
@@ -456,18 +486,76 @@ export default function activate(orca, deps = {}) {
       if (stopped) return null
       try { return await reconcileAll(false) }
       catch (err) { orca.log(`auto-apply: ${err && err.message}`); return null }
-    })
+    }).catch(() => null)
     autoQueued = run
-    run.then(result => deps.onAutoApply?.(result), () => {})
+    run.then(result => {
+      // Activation upkeep waits for the first automatic run that read
+      // settings, so a stalled upkeep call never delays saved settings.
+      if (result && !result.error) queueUpkeep()
+      if (!stopped) deps.onAutoApply?.(result)
+    }, () => {})
     return run
   }
   // Settings changes arrive in bursts while the owner types; wait for a pause.
   function scheduleApply(delay = autoDelayMs) {
-    if (stopped) return
+    if (stopped || deps.autoApply === false) return
     if (autoTimer) clearTimeout(autoTimer)
     autoTimer = setTimeout(() => { autoTimer = null; void autoApply() }, delay)
     if (autoTimer.unref) autoTimer.unref()
   }
+
+  // Handlers wait for runtimeReady: activation upkeep finished, or the
+  // startup apply could not read settings (they must not hang on retries).
+  // Deactivation releases it too, so no request waits forever; a request
+  // that changes anything and was still waiting is cancelled (whenReady).
+  let markReady
+  let ready = false
+  const runtimeReady = new Promise(resolve => { markReady = resolve }).then(() => { ready = true })
+  const readyWaiters = new Set()
+  async function whenReady() {
+    if (ready) return
+    const waiter = { cancelled: false }
+    readyWaiters.add(waiter)
+    try { await runtimeReady } finally { readyWaiters.delete(waiter) }
+    if (waiter.cancelled) throw stoppedError()
+  }
+  let upkeepQueued = false
+  function queueUpkeep() {
+    if (upkeepQueued) return
+    upkeepQueued = true
+    // A settings save waiting out its debounce runs before upkeep, not behind it.
+    if (autoTimer && deps.autoApply !== false) { clearTimeout(autoTimer); autoTimer = null; void autoApply() }
+    // A failed settings read leaves upkeep for the next successful apply.
+    exclusive(async () => {
+      if (stopped) return
+      if ((await upkeep()) === false) { upkeepQueued = false; return }
+      // Upkeep may add jobs or warnings an open panel already loaded without.
+      if (!stopped) orca.panels.post('mind.changed', { bot: '' })
+    })
+      .catch(err => { orca.log(`activation: ${err && err.message}`) })
+      .finally(markReady)
+  }
+  // The startup apply stays pending while settings cannot be read: it
+  // retries with a doubling delay until the minute check takes over.
+  function startupApply(delay = autoDelayMs) {
+    void autoApply().then(r => {
+      // After a successful read, queued upkeep releases handlers when done.
+      if (r && !r.error) return
+      markReady()
+      if (stopped) return
+      const every = deps.autoApplyEveryMs ?? AUTO_APPLY_EVERY_MS
+      if (delay >= every) return
+      const t = setTimeout(() => { if (!stopped) startupApply(Math.max(delay, 1) * 2) }, delay)
+      if (t.unref) t.unref()
+    })
+  }
+  void runtimeRefreshed.then(() => {
+    // This run reads settings when it starts, so it covers any change saved
+    // before now: a pending debounced check would only repeat it.
+    if (autoTimer) { clearTimeout(autoTimer); autoTimer = null }
+    if (deps.autoApply === false) return queueUpkeep() // Tests of the upkeep pass alone.
+    startupApply()
+  })
 
   orca.commands.register('reconcile', async () => {
     const r = await applySettings()
@@ -486,14 +574,14 @@ export default function activate(orca, deps = {}) {
   // Apply settings.
   orca.commands.register('unenroll', () => exclusive(() =>
     eachBot(orca, async (bot) => {
-      await runtimeReady
+      await runtimeRefreshed
       const p = await planUnenroll({ bot, orca: cli, env })
       const removed = await applyUnenroll(p, { orca: cli, env })
       return `removed: ${removed.join(', ')}; the bot's own files are kept. Remove it from the Bots setting; to enroll it again, press Apply settings or remove it from Bots, save, and add it back`
     }, env),
   ))
   for (const job of RUN_JOBS) orca.commands.register(`${job}-now`, () => eachBot(orca, async (bot) => {
-    await runtimeReady
+    await whenReady()
     requireRuntime(bot)
     historyCache.clear()
     const warnings = []
@@ -674,13 +762,13 @@ export default function activate(orca, deps = {}) {
 
   orca.panels.handle('mind.feed.read', async input => { await runtimeReady; const bot = await settingsBot(orca, input?.bot, env, false); requireRuntime(bot); return feedPage(botHome(bot, env), input, env) })
   orca.panels.handle('mind.feed.interact', async input => {
-    await runtimeReady
+    await whenReady()
     const bot = await settingsBot(orca, input?.bot, env)
     requireRuntime(bot)
     return feedInteraction(botHome(bot, env), input, env)
   })
   orca.panels.handle('mind.run', async (input) => {
-    await runtimeReady
+    await whenReady()
     const bot = await settingsBot(orca, input && input.bot, env)
     const job = input && input.job
     if (!RUN_JOBS.includes(job)) throw Object.assign(new Error(`unknown job: ${job}`), { code: 'bad_job' })
@@ -708,11 +796,11 @@ export default function activate(orca, deps = {}) {
   void refreshStatus()
   const timer = setInterval(() => void refreshStatus(), STATUS_EVERY_MS)
   if (timer.unref) timer.unref()
-  // Apply saved settings: once activation's runtime refresh is done, when
-  // Orca reports a settings change (hosts that have the event), and on a
-  // short timer for hosts that do not. Each check reads settings and state
-  // files only; it reconciles a bot only when its settings changed.
-  void runtimeReady.then(() => scheduleApply())
+  // Apply saved settings: straight after activation's runtime refresh and
+  // before its upkeep (runtimeReady above), when Orca reports a settings
+  // change (hosts that have the event), and on a short timer for hosts that
+  // do not. Each check reads settings and state files only; it reconciles a
+  // bot only when its settings changed.
   const applyTimer = setInterval(() => scheduleApply(0), deps.autoApplyEveryMs ?? AUTO_APPLY_EVERY_MS)
   if (applyTimer.unref) applyTimer.unref()
   let settingsWatch = null
@@ -720,6 +808,10 @@ export default function activate(orca, deps = {}) {
   catch (err) { orca.log(`settings change events unavailable: ${err && err.message}`) }
   activations.add(() => {
     stopped = true
+    markReady()
+    for (const waiter of readyWaiters) waiter.cancelled = true
+    for (const entry of queued) entry.cancel()
+    queued.clear()
     clearInterval(timer)
     clearInterval(applyTimer)
     if (autoTimer) clearTimeout(autoTimer)

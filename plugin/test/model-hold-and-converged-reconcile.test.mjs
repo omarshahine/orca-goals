@@ -202,7 +202,7 @@ test('activation logs a held model update as a warning, not an error (N1)', asyn
   const logs = [], warnings = []
   const { host, requests } = fakeHost({ bots: w.bot, ...settings })
   host.log = line => logs.push(line)
-  activate(host, { cli: w.orca, env: w.env, warn: line => warnings.push(line) }); deactivate()
+  activate(host, { cli: w.orca, env: w.env, warn: line => warnings.push(line), autoApply: false })
   await requests['mind.overview']({})
   assert.ok(warnings.some(line => /Job model update held: .*rejected-model/.test(line)), warnings.join('\n'))
   assert.ok(!logs.some(line => line.includes('Job model update failed')))
@@ -363,14 +363,14 @@ test('activation counts failed bots as errors only, and reconcile counts launch 
   const list = w.orca.listAutomations
   let fail = true
   w.orca.listAutomations = async () => { if (fail) { fail = false; throw new Error('synthetic list failure') } return list() }
-  activate(host, { cli: w.orca, env: w.env, warn: () => {} }); deactivate()
+  activate(host, { cli: w.orca, env: w.env, warn: () => {}, autoApply: false })
   await requests['mind.overview']({})
   assert.match(logs.find(line => line.startsWith('activation:')), /bots refreshed=0, .*errors=1/)
   // A prompt-only edit is not a launch change.
   byName(w, 'dream').prompt = 'Owner prompt'
   ;({ host, handlers, requests } = fakeHost({ bots: w.bot }))
   host.log = line => logs.push(line)
-  activate(host, { cli: w.orca, env: w.env, warn: () => {} }); deactivate()
+  activate(host, { cli: w.orca, env: w.env, warn: () => {}, autoApply: false })
   await requests['mind.overview']({})
   await handlers.reconcile()
   assert.match(logs.findLast(line => line.startsWith('reconcile:')), /launches changed=0/)

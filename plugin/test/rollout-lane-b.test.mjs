@@ -57,7 +57,7 @@ test('dispatch failures persist health and show provider errors without precheck
   assert.equal(jobHealth(w.home, 'memory-upkeep', { status: 'dispatch_failed', startedAt: 2000, error, precheckResult: { stdout: JSON.stringify({ precheck: { id: 'attempt' } }) } }, w.env).status, 'failed_run')
   w.orca.automationRuns = async () => [{ status: 'dispatch_failed', createdAt: 2000, error }]
   const { host, requests } = fakeHost({ bots: w.bot, agentModels: 'copilot=custom-model' })
-  activate(host, { cli: w.orca, env: w.env }); deactivate()
+  activate(host, { cli: w.orca, env: w.env, autoApply: false })
   const view = await requests['mind.overview']({})
   for (const job of view.bots[0].jobs.filter(j => j.ours)) {
     assert.equal(job.health.status, 'failed_run')
@@ -137,7 +137,7 @@ test('activation and reconcile each log one summary and warn that agent model ID
   const w = await enrolled()
   const logs = [], { host, handlers, requests } = fakeHost({ bots: w.bot })
   host.log = line => logs.push(line)
-  activate(host, { cli: w.orca, env: w.env }); deactivate()
+  activate(host, { cli: w.orca, env: w.env, autoApply: false })
   await requests['mind.overview']({})
   assert.equal(logs.filter(line => line.startsWith('activation:')).length, 1)
   assert.match(logs.find(line => line.startsWith('activation:')), /agentModels.*available models/)

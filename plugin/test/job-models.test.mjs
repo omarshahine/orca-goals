@@ -99,7 +99,7 @@ test('activation migrates old defaults without changing owner schedules, prompts
   cli.state.automations[1].model = 'owner-choice'
   cli.state.automations.push({ id: 'unrelated', name: 'Other job', model: 'sonnet', bot: { botId: BOT_ID } })
   const { host, requests } = fakeHost({ bots: w.bot })
-  activate(host, { cli, env: w.env }); deactivate()
+  activate(host, { cli, env: w.env, autoApply: false })
   await requests['mind.overview']({})
   assert.deepEqual([a.model, a.effort, a.rrule, a.prompt, a.enabled], ['claude-opus-5-5', 'high', 'FREQ=DAILY;BYHOUR=13;BYMINUTE=0', 'Owner prompt', false])
   assert.equal(cli.state.automations[1].model, 'owner-choice')
@@ -113,7 +113,7 @@ test('activation launch failures are visible without blocking unrelated run cont
   const list = cli.listAutomations; let fail = true
   cli.listAutomations = async () => { if (fail) { fail = false; throw new Error('Synthetic launch failure') } return list() }
   const { host, requests } = fakeHost({ bots: w.bot })
-  activate(host, { cli, env: w.env }); deactivate()
+  activate(host, { cli, env: w.env, autoApply: false })
   const view = (await requests['mind.overview']({})).bots[0]
   assert.match(view.jobModelWarning, /Synthetic launch failure/)
   assert.equal((await requests['mind.run']({ bot: w.bot, job: 'dream' })).started, cli.state.automations[0].id)
@@ -137,7 +137,7 @@ test('activation with host-materialized defaults keeps saved global overrides on
   cli.state.automations = cli.state.automations.filter(a => a.name !== 'orca-goals: relationships')
   updateState(w.home, s => ({ ...s, relationshipUpkeep: {} }), w.env)
   const { host, requests } = fakeHost({ ...DEFAULTS, bots: w.bot, model: 'owner-global', effort: 'low' })
-  activate(host, { cli, env: w.env }); deactivate()
+  activate(host, { cli, env: w.env, autoApply: false })
   await requests['mind.overview']({})
   const created = cli.state.automations.find(a => a.name === 'orca-goals: relationships')
   assert.deepEqual([created.model, created.effort], ['owner-global', 'low'])
@@ -153,7 +153,7 @@ test('Codex and Copilot activation and reconcile preserve owner pins until agent
     cli.state.automations[0].effort = 'low'
     cli.state.automations[1].model = 'sonnet'
     const { host, requests } = fakeHost({ ...DEFAULTS, bots: w.bot })
-    activate(host, { cli, env: w.env }); deactivate()
+    activate(host, { cli, env: w.env, autoApply: false })
     await requests['mind.overview']({})
     await enroll(w, cli)
     assert.deepEqual([cli.state.automations[0].model, cli.state.automations[0].effort], ['owner-pin', 'low'])
