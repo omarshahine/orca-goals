@@ -424,11 +424,16 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
         // A job whose automation step failed or did not run keeps its old
         // request, so the rerun still sees the change; a job that took its
         // launch records the new one, so the rerun keeps a direct owner edit.
-        const pending = new Set(p.steps.filter(t => t.job && t.args?.[0] === 'automations' && !t.applied).flatMap(t => [t.job, t.settingsKey].filter(Boolean)))
+        // A goal check-in keeps its own effective request (its key, else the
+        // shared check-in one), and the shared default still advances for the
+        // check-ins scheduled from chat.
+        const pending = new Map(p.steps.filter(t => t.job && t.args?.[0] === 'automations' && !t.applied).map(t => [t.settingsKey || t.job, t.job]))
         updateState(home, st => {
           const requests = { ...s.requests }
-          for (const key of pending) {
-            if (st.jobLaunchRequests && Object.hasOwn(st.jobLaunchRequests, key)) requests[key] = st.jobLaunchRequests[key]
+          const old = st.jobLaunchRequests || {}
+          for (const [key, job] of pending) {
+            const previous = Object.hasOwn(old, key) ? old[key] : old[job]
+            if (previous !== undefined) requests[key] = previous
             else delete requests[key]
           }
           return { ...st, jobLaunchRequests: requests, jobModelWarning: s.warning || null }

@@ -513,3 +513,27 @@ test('retrying the same plan after a failed create refreshes the mirrors and lau
   assert.ok(readState(home).jobLaunchRequests['inbox-delivery'])
   assert.deepEqual((await plan({ bot, orca, pluginRoot, nodePath: '/usr/local/bin/node' })).steps, [])
 })
+
+test('a failed goal check-in edit keeps its own launch request, and the shared check-in default advances', async () => {
+  const { home, bot } = fakeWorld()
+  const orca = fakeOrca()
+  for (const [slug, item] of [['alpha', 11], ['beta', 12]]) {
+    cpSync(join(pluginRoot, 'templates/GOAL.md'), join(home, 'goals', slug, 'GOAL.md'), { recursive: true })
+    updateState(home, s => ({ ...s, goals: { ...s.goals, [slug]: { status: 'active', item, checkin: 'FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=0' } } }))
+  }
+  const run = async agentModels => apply(await plan({ bot, orca, pluginRoot, nodePath: '/usr/local/bin/node', settings: { agentModels } }), { orca, pluginRoot })
+  await run('claude=sonnet:low')
+  const alpha = orca.state.automations.find(a => a.name === 'orca-goals: goal-checkin alpha')
+  assert.ok(alpha && orca.state.automations.some(a => a.name === 'orca-goals: goal-checkin beta'))
+  const before = readState(home).jobLaunchRequests
+  orca.state.failOn = args => args[1] === 'edit' && args[2] === alpha.id
+  await assert.rejects(run('claude=haiku:low'), /edit-automation goal-checkin/)
+  const requests = readState(home).jobLaunchRequests
+  assert.equal(requests['goal-checkin'].model, 'haiku')
+  assert.equal(requests['goal-checkin beta'].model, 'haiku')
+  assert.deepEqual(requests['goal-checkin alpha'], before['goal-checkin alpha'] ?? before['goal-checkin'])
+  assert.equal(requests['goal-checkin alpha'].model, 'sonnet')
+  orca.state.failOn = null
+  await run('claude=haiku:low')
+  assert.equal(orca.state.automations.find(a => a.id === alpha.id).model, 'haiku')
+})
