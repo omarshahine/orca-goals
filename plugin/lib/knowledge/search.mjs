@@ -150,6 +150,7 @@ const setMeta = (idx, key, value) => idx.run('INSERT INTO meta (key, value) VALU
 const allLinksActive = ({ memory_ids = [], entity_ids = [] }) => ({ memory: Object.fromEntries(memory_ids.map(id => [id, 'active'])), entity: Object.fromEntries(entity_ids.map(id => [id, 'active'])) })
 
 function clearIndex(idx) {
+  idx.run("DELETE FROM meta WHERE key LIKE 'sources:%'")
   for (const t of ['docs', 'links', 'names', 'prior_docs', 'pending', 'inputs']) idx.run(`DELETE FROM ${t}`)
   idx.run('DELETE FROM fts')
   idx.run('DELETE FROM prior')
@@ -337,6 +338,7 @@ export function sync(ctx, idx, { full = false } = {}) {
 }
 
 function removeDoc(idx, id) {
+  idx.run('DELETE FROM meta WHERE key = ?', `sources:${id}`)
   const doc = idx.get('SELECT n FROM docs WHERE id = ?', id)
   if (doc) {
     for (const p of idx.all('SELECT p FROM prior_docs WHERE n = ?', doc.n)) idx.run('DELETE FROM prior WHERE rowid = ?', p.p)

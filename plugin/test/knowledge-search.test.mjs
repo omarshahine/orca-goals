@@ -94,6 +94,38 @@ test('incremental search stats only cited sources', async () => {
   } finally { ctx.db.close(); idx.db.close() }
 })
 
+test('an unchanged index invalidates a missing historical-only source', async () => {
+  const wd = world()
+  await openSession(wd)
+  const first = await page(wd.k, 'historical-only', { title: 'Old record', body: 'Historical quasar wording.' })
+  const source = await wd.k.knowledge_ingest({ request_id: 'current-only', source: { kind: 'text', title: 'Current source', text: 'Current comet wording.' } })
+  await wd.k.knowledge_write({ request_id: 'replace-history', records: [{ id: first.id, expected_revision: 1, expected_hash: first.hash, kind: 'page', title: 'Current record', body: 'Current comet wording.', evidence: [{ source_id: source.source_id, start_line: 1, end_line: 1 }] }] })
+  assert.equal((await wd.k.knowledge_search({ query: 'quasar' })).results[0].match, 'superseded')
+  const ctx = await openStore(wd.w.home, wd.env)
+  try {
+    const old = ctx.db.get('SELECT hash FROM sources WHERE id = ?', first.source_id)
+    unlinkSync(join(wd.store, 'sources', `${old.hash}.txt`))
+  } finally { ctx.db.close() }
+  const out = await wd.k.knowledge_search({ query: 'quasar' })
+  assert.equal(out.results.length, 0)
+  assert.equal(out.index.unindexed, 1)
+})
+
+for (const mode of ['pending', 'excluded']) test(`dropping ${mode} documents removes their citation cache`, async () => {
+  const wd = world()
+  await openSession(wd)
+  const record = await page(wd.k, 'retired', { title: 'Quasar', body: 'Quasar observation.' })
+  await wd.k.knowledge_search({ query: 'quasar' })
+  if (mode === 'pending') {
+    unlinkSync(join(wd.store, 'records', `${record.hash}.md`))
+    await page(wd.k, 'unrelated-cache', { title: 'Comet', body: 'Comet observation.' })
+  } else await approved(wd, () => wd.k.knowledge_control({ item: ITEM, operation: 'exclude', target: record.id, expected_hash: record.hash }))
+  assert.equal((await wd.k.knowledge_search({ query: 'quasar' })).results.length, 0)
+  const idx = await openIndex(wd.w.home, wd.env)
+  try { assert.equal(idx.db.get('SELECT value FROM meta WHERE key = ?', `sources:${record.id}`), undefined) }
+  finally { idx.db.close() }
+})
+
 for (const missing of ['revision', 'source']) test(`indexing refuses a historical ${missing} removed after verification`, async () => {
   const wd = world()
   await openSession(wd)
