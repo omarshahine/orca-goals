@@ -140,6 +140,36 @@ test('bursts of changes and Apply settings never run two reconciles at once', as
 
 const changedPosts = (w) => w.posts.filter((p) => p.event === 'mind.changed').length
 
+// Orca can stop a worker part way through activation (a plugin restart
+// straight after an install), and it does not start a stopped worker again
+// until a command or the panel needs it. Saved settings must apply before the
+// slow per-bot upkeep, so a stall there cannot keep Knowledge off.
+test('activation applies saved settings before its per-bot upkeep', async (t) => {
+  t.after(deactivate)
+  const settings = { bots: '', knowledgeBots: '' }
+  const w = world(settings)
+  settings.bots = w.bot
+  const log = w.host.log
+  const upkept = new Promise((resolve) => {
+    w.host.log = (line) => { log(line); if (String(line).startsWith('activation: bots refreshed')) resolve() }
+  })
+  w.start()
+  await w.nextAuto()
+  await upkept
+  assert.ok(enrolled(w.home))
+  deactivate()
+  w.host.log = log
+
+  settings.knowledgeBots = w.bot
+  const botTools = w.cli.botTools
+  let calls = 0
+  w.cli.botTools = async (...args) => (++calls === 1 ? botTools.apply(w.cli, args) : new Promise(() => {}))
+  w.start()
+  const r = await w.nextAuto()
+  assert.equal(r.ok, true)
+  assert.equal(JSON.parse(readFileSync(flagFile(w.home), 'utf8')).enabled, true)
+})
+
 test('an unenrolled bot stays unenrolled until it leaves the Bots selection and comes back', async (t) => {
   t.after(deactivate)
   const settings = { bots: '', knowledgeBots: '' }
