@@ -986,19 +986,22 @@ test('an overview refresh reloads open job details, and a late reply from before
   assert.ok(!panel.find({ type: 'Badge', text: 'Off' }))
   // Pausing refreshes the overview: the cached enabled snapshot is dropped
   // and the open details reload.
+  // Wait for state, not for a fixed number of ticks: the harness schedules
+  // renders differently from plain node.
+  const settle = async (ready: () => boolean) => {
+    for (let i = 0; i < 200 && !ready(); i++) await new Promise(resolve => setTimeout(resolve, 1))
+    assert.ok(ready())
+  }
   const pauseAction = panel.press({ role: 'button', text: 'Pause' })
-  await new Promise(resolve => setTimeout(resolve, 0))
-  assert.equal(detailCalls, 2)
-  assert.ok(panel.find({ type: 'Badge', text: 'Off' }))
+  await settle(() => detailCalls === 2 && !!panel.find({ type: 'Badge', text: 'Off' }))
   current = structuredClone(current)
   current.bots[0].jobs![0].health = { status: 'failed_run', finished: now - 600_000, reason: 'Fresh failure after refresh.' }
   const refresh = panel.press({ type: 'IconButton', label: 'Refresh' })
-  await new Promise(resolve => setTimeout(resolve, 0))
-  assert.equal(detailCalls, 3)
+  await settle(() => detailCalls === 3)
   resolveStale!(detail('Stale reply from before the refresh.', { ...current.bots[0].jobs![0], enabled: true }))
   await refresh
   await pauseAction
-  await new Promise(resolve => setTimeout(resolve, 0))
+  await settle(() => !!panel.find({ text: 'Fresh failure after refresh.' }))
   assert.ok(panel.find({ type: 'Badge', text: 'Failed' }))
   assert.ok(panel.find({ type: 'Badge', text: 'Off' }))
   assert.ok(panel.find({ text: 'Fresh failure after refresh.' }))
@@ -1022,5 +1025,44 @@ test('a bot waiting out a failed or held apply shows the retry time, not applyin
   view.bots[0].applyError = 'synthetic CLI failure'
   panel = await mount(panelModule, { host: mockHost({ requests: { 'mind.overview': () => view } }) })
   assert.ok(panel.find({ text: /Testbot: Last try failed: synthetic CLI failure Automatic retry in about 7 min/ }))
+  assert.deepEqual(panel.errors, [])
+})
+
+test('expanding a report-only job keeps its report as the run evidence', async () => {
+  const now = new Date('2026-12-09T16:00:00').getTime()
+  panelModule.setClockForTest(() => now)
+  const view = structuredClone(pendingBot)
+  view.bots[0].jobs![0] = {
+    ...view.bots[0].jobs![0],
+    health: null,
+    lastRun: { date: '2026-12-07', status: 'ok', file: 'mind/reports/2026-12-07-dream.md' }
+  }
+  view.bots[0].jobs = [view.bots[0].jobs![0]]
+  const host = mockHost({
+    requests: {
+      'mind.overview': () => view,
+      'mind.task.details': () => ({
+        job: { ...view.bots[0].jobs![0], lastRun: undefined },
+        health: null,
+        historyAvailable: false,
+        historyLabel: 'Orca history unavailable; local contract evidence only',
+        historyError: null,
+        history: [],
+        decisions: [],
+        grants: [],
+        scope: 'This bot on this host.'
+      })
+    }
+  })
+  panel = await mount(panelModule, { host })
+  const dreamBtn = panel.findAll({ type: 'Button', text: 'Details' }).find(b => typeof b.props.tooltip === 'string' && b.props.tooltip.includes('report only'))!
+  assert.ok(dreamBtn)
+  await panel.press(dreamBtn)
+  assert.ok(panel.find({ type: 'Button', text: 'Hide' }))
+  assert.ok(panel.find({ type: 'Badge', text: 'OK' }))
+  assert.ok(!panel.find({ type: 'Badge', text: 'Not run yet' }))
+  const dreamKv = panel.find({ type: 'KeyValue', label: 'Dream details' })
+  assert.ok(dreamKv)
+  assert.match(dreamKv.text, /ok \(2026-12-07, report only\)/)
   assert.deepEqual(panel.errors, [])
 })

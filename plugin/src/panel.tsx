@@ -47,7 +47,7 @@ import {
   groupJobs,
   waitingText
 } from './format'
-import type { BotView, FeedCard, Goal, Hosts, Job, Overview, RemoteBot, RemoteHost, TaskDetail } from './protocol'
+import type { BotView, FeedCard, Goal, Hosts, Job, LastRunRef, Overview, RemoteBot, RemoteHost, TaskDetail } from './protocol'
 
 const view = atom<Overview | null>(null)
 const failure = atom<string | null>(null)
@@ -520,6 +520,7 @@ async function showTask(bot: string, id: string): Promise<void> {
 function JobDetailView({
   job,
   detail,
+  reportRun,
   loading,
   error,
   nowMs,
@@ -527,6 +528,7 @@ function JobDetailView({
 }: {
   job: Job
   detail?: TaskDetail
+  reportRun?: LastRunRef | null
   loading: boolean
   error?: string
   nowMs: number
@@ -539,15 +541,23 @@ function JobDetailView({
   const nextLabel = formatExactNextRun(activeJob?.nextRun ?? null, nowMs)
   const healthStatus = activeHealth?.status ?? null
   const healthReason = String(activeHealth?.reason ?? '').trim() || null
+  const latestHistory = detail && !detail.health && detail.history.length ? detail.history[0] : null
+  const statusCodeItem = healthStatus
+    ? { label: 'Status code', value: healthStatus, code: true }
+    : latestHistory
+      ? { label: 'Status code', value: `${latestHistory.status || 'unknown'} (Orca history)` }
+      : reportRun
+        ? { label: 'Status code', value: `${reportRun.status} (${reportRun.date}, report only)` }
+        : { label: 'Status code', value: 'none' }
   const summaryItems = [
     { label: 'Schedule', value: activeJob?.schedule || 'Unavailable' },
     { label: 'Next run', value: nextLabel },
-    { label: 'Status code', value: healthStatus || 'none', code: Boolean(healthStatus) },
+    statusCodeItem,
   ]
   return (
     <Box background="muted" padding="xs" radius="sm">
       <Stack gap="xs">
-        <KeyValue label={`${formatJobName(job)} details`} items={summaryItems} />
+        <KeyValue label={`${formatJobName(activeJob)} details`} items={summaryItems} />
         {healthReason ? (
           <Stack gap="none">
             <Text size="xs" weight="medium">Health note</Text>
@@ -646,7 +656,11 @@ function Jobs({ b, nowMs }: { b: BotView; nowMs: number }) {
             const effectiveJob = snapshot
               ? { ...j, ...snapshot.job, health: snapshot.health, historyError: snapshot.historyError ?? undefined }
               : j
-            const summary = formatJobRunSummary(effectiveJob, snapshot ? null : run, nowMs)
+            // A detail snapshot without health or Orca history keeps the
+            // local report as the run evidence.
+            const latestHistory = snapshot && !snapshot.health && snapshot.history.length ? snapshot.history[0] : null
+            const fallbackRun = snapshot ? (snapshot.health || latestHistory ? null : run) : run
+            const summary = formatJobRunSummary(effectiveJob, fallbackRun, nowMs, latestHistory)
             const loading = own(loadingMap, key) === true
             const error = own(errorMap, key)
             const showInlineReason = summary.reasonPreview && (summary.statusTone === 'warning' || summary.statusTone === 'danger')
@@ -676,6 +690,7 @@ function Jobs({ b, nowMs }: { b: BotView; nowMs: number }) {
                     <JobDetailView
                       job={j}
                       detail={detail}
+                      reportRun={fallbackRun}
                       loading={loading}
                       error={error}
                       nowMs={nowMs}

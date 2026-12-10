@@ -128,6 +128,27 @@ test('formatJobRunSummary formats status, relative time, tooltip and bounds reas
   assert.equal(reportOnly.relativeTime, '2 d ago')
   assert.match(reportOnly.tooltip, /report only/)
 
+  const fromHistory = formatJobRunSummary(
+    { ours: true, health: null },
+    null,
+    now,
+    { status: 'failed', at: now - 3_600_000, error: 'Model rejected' },
+  )
+  assert.equal(fromHistory.statusLabel, 'Failed')
+  assert.equal(fromHistory.statusTone, 'danger')
+  assert.equal(fromHistory.relativeTime, '1 h ago')
+  assert.equal(fromHistory.reasonPreview, 'Model rejected')
+  assert.match(fromHistory.tooltip, /Orca history/)
+
+  const unknownHistory = formatJobRunSummary(
+    { ours: true, health: null },
+    null,
+    now,
+    { status: null, at: now - 3_600_000, error: null },
+  )
+  assert.equal(unknownHistory.statusLabel, 'Unknown')
+  assert.match(unknownHistory.tooltip, /Status code: unknown.*Orca history/)
+
   const empty = formatJobRunSummary({ ours: true }, null, now)
   assert.equal(empty.statusLabel, 'Not run yet')
   assert.equal(empty.relativeTime, null)

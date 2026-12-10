@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 
 import { join } from 'node:path'
 import activate, { deactivate } from '../worker.mjs'
 import { applyUnenroll, planUnenroll } from '../lib/enroll.mjs'
-import { readState } from '../lib/state.mjs'
+import { readState, updateState } from '../lib/state.mjs'
 import { OTHER_ID, fakeHost, fakeOrca, fakeWorld } from './helpers.mjs'
 
 const flagFile = (home) => join(home, 'mind', 'knowledge.json')
@@ -392,4 +392,120 @@ test('the overview does not say applying while a failed bot waits out its backof
   assert.equal(view.bots[0].settingsPending, true)
   assert.equal(typeof view.bots[0].applyRetryAt, 'number')
   assert.equal(view.applying, false)
+})
+
+test('a bot unenrolled before automatic apply existed is not enrolled again on upgrade', async (t) => {
+  t.after(deactivate)
+  const settings = { bots: '', knowledgeBots: '' }
+  const w = world(settings)
+  w.start()
+  settings.bots = w.bot
+  w.change()
+  await w.nextAuto()
+  assert.ok(enrolled(w.home))
+  // An unenrollment from an older version: the runtime marker is gone and
+  // the state has no hold, applied settings or sign of this version.
+  await applyUnenroll(await planUnenroll({ bot: w.bot, orca: w.cli, env: w.env }), { orca: w.cli, env: w.env })
+  updateState(w.home, (st) => { const old = { ...st }; delete old.autoApplyHold; delete old.appliedSettings; delete old.autoApplySeen; return old }, w.env)
+  deactivate()
+  const before = w.reconciles
+  w.start()
+  let view = await w.requests['mind.overview']({ refreshMirrors: false })
+  assert.equal(view.bots[0].applyHeld, true)
+  w.change()
+  let r = await w.nextAuto()
+  assert.equal(r.attempted, 0)
+  assert.equal(w.reconciles, before)
+  assert.ok(!enrolled(w.home))
+  // It ends like any hold: leave the selection, come back, and it enrolls.
+  settings.bots = ''
+  w.change()
+  await w.nextAuto()
+  settings.bots = w.bot
+  w.change()
+  r = await w.nextAuto()
+  assert.equal(r.attempted, 1)
+  assert.ok(enrolled(w.home))
+})
+
+test('two Bots entries for one home reconcile once, under the name in bot.json', async (t) => {
+  t.after(deactivate)
+  const settings = { bots: '', knowledgeBots: '' }
+  const w = world(settings)
+  w.start()
+  settings.bots = `${w.bot.toLowerCase()}, ${w.bot}`
+  w.change()
+  let r = await w.nextAuto()
+  assert.equal(r.ok, true)
+  assert.equal(r.attempted, 1)
+  assert.equal(w.reconciles, 1)
+  // The fingerprint does not depend on the spelling: nothing to do next time.
+  w.change()
+  r = await w.nextAuto()
+  assert.equal(r.attempted, 0)
+  // Nor does respelling the entry.
+  settings.bots = w.bot
+  w.change()
+  r = await w.nextAuto()
+  assert.equal(r.attempted, 0)
+  settings.bots = `${w.bot.toLowerCase()}, ${w.bot}`
+  const view = await w.requests['mind.overview']({ refreshMirrors: false })
+  assert.equal(view.bots.length, 1)
+  assert.equal(view.bots[0].settingsPending, false)
+})
+
+test('an invalid entry in Knowledge bots leaves the Knowledge flag as it was', async (t) => {
+  t.after(deactivate)
+  const settings = { bots: '', knowledgeBots: '' }
+  const w = world(settings)
+  w.start()
+  settings.bots = w.bot
+  settings.knowledgeBots = w.bot
+  w.change()
+  assert.equal((await w.nextAuto()).ok, true)
+  const flag = readFileSync(flagFile(w.home), 'utf8')
+  assert.match(flag, /true/)
+  const before = w.reconciles
+  settings.knowledgeBots = `Bell\u0007Bot`
+  w.change()
+  const r = await w.nextAuto()
+  assert.equal(r.ok, false)
+  assert.match(r.error, /not a bot name.*nothing changed/)
+  assert.equal(w.reconciles, before)
+  assert.equal(readFileSync(flagFile(w.home), 'utf8'), flag)
+})
+
+test('a held apply with unchanged settings clears the applied fingerprint and is retried', async (t) => {
+  t.after(deactivate)
+  const settings = { bots: '', knowledgeBots: '', agentModels: 'copilot=selected-model' }
+  const w = world(settings, { tools: { agent: 'copilot', own: [] } })
+  const card = JSON.parse(readFileSync(join(w.home, 'bot.json'), 'utf8'))
+  writeFileSync(join(w.home, 'bot.json'), JSON.stringify({ ...card, agent: 'copilot' }))
+  w.start()
+  settings.bots = w.bot
+  w.change()
+  assert.equal((await w.nextAuto()).ok, true)
+  assert.ok(readState(w.home, w.env).appliedSettings)
+  const job = (name) => w.cli.state.automations.find(a => a.name === `orca-goals: ${name}`)
+  const later = Date.now() + 10_000
+  const failing = job('ideas').id
+  let success = []
+  w.cli.automationRuns = async (id) => id === failing ? [{ status: 'dispatch_failed', startedAt: later + 1000, error: 'Invalid modelId selected-model' }] : success
+  // A job went missing; Apply settings holds its creation under the rejected model.
+  w.cli.state.automations = w.cli.state.automations.filter(a => a.id !== job('dream').id)
+  const manual = await w.requests['mind.apply']()
+  assert.equal(manual.ok, true)
+  assert.equal(readState(w.home, w.env).appliedSettings, undefined)
+  let view = await w.requests['mind.overview']({ refreshMirrors: false })
+  assert.equal(view.bots[0].settingsPending, true)
+  assert.match(view.bots[0].applyWaiting, /held/)
+  // Once a run with the model dispatches, the retry creates the job.
+  success = [{ status: 'completed', startedAt: later + 2000 }]
+  w.advance(11 * 60 * 1000)
+  w.change()
+  const r = await w.nextAuto()
+  assert.equal(r.attempted, 1)
+  assert.ok(job('dream'))
+  view = await w.requests['mind.overview']({ refreshMirrors: false })
+  assert.equal(view.bots[0].settingsPending, false)
 })

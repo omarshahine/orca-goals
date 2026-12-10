@@ -104,6 +104,37 @@ async function readSettings(orca, env, strict = false) {
   return settings
 }
 
+// Each Bots entry with the home it resolves to, once per home: "Helper,
+// helper" with one matching home is one bot. name is the name in bot.json,
+// so the spelling in Bots never changes the plan or installed commands; an
+// entry that resolves to no home is kept (with home null) to report its error.
+export function resolveBots(bots, env = process.env) {
+  const seen = new Set()
+  const out = []
+  for (const bot of bots) {
+    let home = null
+    try { home = botHome(bot, env) } catch {}
+    const id = home === null ? `entry:${bot}` : `home:${home}`
+    if (seen.has(id)) continue
+    seen.add(id)
+    let name = bot
+    if (home !== null) {
+      const own = readJson(join(home, 'bot.json'), null)?.name
+      try { if (isBotName(own) && own !== bot && botHome(own, env) === home) name = own } catch {}
+    }
+    out.push({ bot, home, name })
+  }
+  return out
+}
+
+// Unenrolling before automatic apply existed removed mind/VERSION but wrote
+// no hold. A home with state but no runtime marker and no applied settings,
+// that this version has not seen outside the selection or tried to enroll
+// (autoApplySeen), is one of those: automatic runs leave it alone too.
+function legacyUnenrolled(home, state) {
+  return existsSync(join(home, 'mind/state')) && !existsSync(join(home, 'mind/VERSION')) && !state.appliedSettings && !state.autoApplySeen
+}
+
 // Run fn for each enrolled bot; one bot's failure never stops the others.
 async function eachBot(orca, fn, env) {
   // Commands write, so they never act on guessed defaults: an unreadable or
@@ -112,7 +143,7 @@ async function eachBot(orca, fn, env) {
   try { settings = await readSettings(orca, env, true) }
   catch (err) { return `Settings unavailable (${err && err.message}); nothing changed.` }
   const lines = []
-  for (const bot of parseBots(settings.bots)) {
+  for (const { bot } of resolveBots(parseBots(settings.bots), env)) {
     try {
       lines.push(`${bot}: ${await fn(bot, settings)}`)
     } catch (err) {
@@ -275,17 +306,23 @@ export default function activate(orca, deps = {}) {
     applyQueue = run.catch(() => {})
     return run
   }
-  async function reconcileBot(bot, settings, fingerprint) {
-    const home = botHome(bot, env)
+  async function reconcileBot({ bot, name }, settings, fingerprint) {
+    const home = botHome(name, env)
     const wasEnrolled = existsSync(join(home, 'mind/VERSION'))
-    const p = await plan({ bot, orca: cli, pluginRoot, env, settings: settingsOf(settings) })
+    const p = await plan({ bot: name, orca: cli, pluginRoot, env, settings: settingsOf(settings) })
     const done = await apply(p, { orca: cli, pluginRoot, env })
     delete runtimeErrors[bot]
     // A held model change (a rejected agentModels value) skipped some launch
     // updates, so these settings are not fully applied yet: leave the
-    // fingerprint unrecorded and let the caller retry after the backoff.
+    // fingerprint unrecorded (clearing an earlier one, which may match these
+    // same settings) and let the caller retry after the backoff.
     const held = p.steps.filter(x => x.kind === 'model-warning').map(x => x.note)
-    updateState(home, s => ({ ...s, memoryUpkeepError: null, relationshipUpkeepError: null, ...(held.length ? {} : { appliedSettings: fingerprint }) }), env)
+    updateState(home, s => {
+      const next = { ...s, memoryUpkeepError: null, relationshipUpkeepError: null }
+      if (held.length) delete next.appliedSettings
+      else next.appliedSettings = fingerprint
+      return next
+    }, env)
     orca.log(`reconcile: steps=${done.length}, launches changed=${p.steps.filter(launchStep).length}, errors=0`)
     const notes = p.steps.filter((x) => x.note).map((x) => x.note)
     return {
@@ -303,24 +340,23 @@ export default function activate(orca, deps = {}) {
     observed = next
     return true
   }
-  // An unenrollment hold (lib/enroll.mjs applyUnenroll) ends once the bot
-  // is seen outside the Bots selection, so removing it and adding it back
-  // enrolls it again. Only homes that hold one are read.
-  function releaseHolds(bots) {
+  // An unenrollment hold (lib/enroll.mjs applyUnenroll, or a legacy
+  // unenrollment) ends once the bot is seen outside the Bots selection, so
+  // removing it and adding it back enrolls it again. Only homes with state
+  // are read.
+  function releaseHolds(homes) {
     let entries
     try { entries = readdirSync(botsRoot(env), { withFileTypes: true }) }
     catch { return }
-    const selected = new Set()
-    for (const bot of bots) {
-      try { selected.add(botHome(bot, env)) } catch {}
-    }
+    const selected = new Set(homes)
     for (const e of entries) {
       if (!isHomeEntry(botsRoot(env), e)) continue
       const home = join(botsRoot(env), e.name)
       if (selected.has(home) || !existsSync(join(home, 'mind/state'))) continue
       try {
-        if (!readStateFields(home, env).autoApplyHold) continue
-        updateState(home, st => { const next = { ...st }; delete next.autoApplyHold; return next }, env)
+        const state = readStateFields(home, env)
+        if (!state.autoApplyHold && !legacyUnenrolled(home, state)) continue
+        updateState(home, st => { const next = { ...st, autoApplySeen: true }; delete next.autoApplyHold; return next }, env)
       } catch (err) { orca.log(`auto-apply: could not release a hold in ${e.name}: ${err && err.message}`) }
     }
   }
@@ -349,25 +385,31 @@ export default function activate(orca, deps = {}) {
       if (observe({ error: err && err.message })) orca.panels.post('mind.changed', { bot: '' })
       return { ok: false, error, lines: [], plain: [], attempted: 0 }
     }
-    const bots = parseBots(settings.bots)
-    const selectionChanged = observe({ bots })
-    releaseHolds(bots)
+    const resolved = resolveBots(parseBots(settings.bots), env)
+    const selectionChanged = observe({ bots: resolved.map(x => x.bot) })
+    releaseHolds(resolved.map(x => x.home).filter(Boolean))
     const key = settingsKey(settings)
     const lines = [], plain = []
     let attempted = 0, failed = 0
-    for (const bot of bots) {
+    for (const one of resolved) {
+      const { bot } = one
       let fingerprint = null
       try {
         if (!manual && retryAt(bot, key) !== null) continue
-        const home = botHome(bot, env)
-        fingerprint = settingsFingerprint(bot, settings, { runtime: expectedRuntime, env })
+        if (one.home === null) botHome(bot, env)
+        const home = one.home
+        fingerprint = settingsFingerprint(one.name, settings, { runtime: expectedRuntime, env })
         if (!manual) {
           const state = existsSync(join(home, 'mind/state')) ? readStateFields(home, env) : {}
           if (state.autoApplyHold) continue
+          if (legacyUnenrolled(home, state)) {
+            updateState(home, st => ({ ...st, autoApplyHold: { at: new Date(now()).toISOString(), legacy: true } }), env)
+            continue
+          }
           if (existsSync(join(home, 'mind/VERSION')) && state.appliedSettings === fingerprint) continue
         }
         attempted++
-        const r = await reconcileBot(bot, settings, fingerprint)
+        const r = await reconcileBot(one, settings, fingerprint)
         if (r.held) autoFailures[bot] = { key, at: now(), held: r.held }
         else delete autoFailures[bot]
         lines.push(`${bot}: ${r.line}`)
@@ -376,6 +418,9 @@ export default function activate(orca, deps = {}) {
         attempted++
         failed++
         autoFailures[bot] = { key, at: now(), error: err && err.message }
+        // This version tried to enroll it: a missing runtime marker is now
+        // an unfinished enrollment, not a legacy unenrollment.
+        try { if (one.home && existsSync(join(one.home, 'mind/state'))) updateState(one.home, st => ({ ...st, autoApplySeen: true }), env) } catch {}
         lines.push(`${bot}: failed: ${err && err.message}`)
         plain.push(`${bot}: could not apply: ${err && err.message}`)
         orca.log(`${bot}: ${err && err.stack}`)
@@ -454,7 +499,9 @@ export default function activate(orca, deps = {}) {
     let settings, settingsError
     try { settings = await readSettings(orca, env, true) }
     catch (err) { settingsError = `settings unavailable: ${err.message}`; settings = { bots: formatBotList(enrolledBots(env)) } }
-    const bots = parseBots(settings.bots)
+    const resolved = resolveBots(parseBots(settings.bots), env)
+    const bots = resolved.map(x => x.bot)
+    const nameOf = new Map(resolved.map(x => [x.bot, x.name]))
     const errors = Object.create(null)
     if (settingsError) for (const b of bots) errors[b] = settingsError
     if (!settingsError && (!input || input.refreshMirrors !== false)) {
@@ -493,8 +540,8 @@ export default function activate(orca, deps = {}) {
         b.knowledge = knowledgeState(home)
         const state = existsSync(join(home, 'mind/state')) ? readStateFields(home, env) : {}
         if (!settingsError) {
-          b.settingsPending = !b.enrolled || state.appliedSettings !== settingsFingerprint(b.bot, settings, { runtime: expectedRuntime, env })
-          b.applyHeld = Boolean(state.autoApplyHold)
+          b.settingsPending = !b.enrolled || state.appliedSettings !== settingsFingerprint(nameOf.get(b.bot) ?? b.bot, settings, { runtime: expectedRuntime, env })
+          b.applyHeld = Boolean(state.autoApplyHold) || legacyUnenrolled(home, state)
           // A bot waiting out a failure's backoff is not applied now; the
           // panel shows when the automatic retry comes instead.
           const retry = b.settingsPending ? retryAt(b.bot, settingsKey(settings)) : null

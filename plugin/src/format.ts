@@ -25,6 +25,13 @@ export type FormattedJobRun = {
   historyError: string | null
 }
 
+export type HistoryRunRef = {
+  status: string | null
+  at: string | number | null
+  finishedAt?: string | number | null
+  error?: string | null
+}
+
 export type FormattedDelivery = {
   summary: string
   quotaLine: string
@@ -269,6 +276,7 @@ export function formatJobRunSummary(
   job: Pick<Job, 'ours' | 'health' | 'historyError'>,
   run?: LastRunRef | null,
   nowMs: number = Date.now(),
+  latestHistory?: HistoryRunRef | null,
 ): FormattedJobRun {
   const historyError = job.historyError ? shortLine(job.historyError) : null
   const historyNote = historyError ? `History unavailable: ${historyError}.` : ''
@@ -297,6 +305,32 @@ export function formatJobRunSummary(
       tooltip: parts.join('. '),
       reasonPreview,
       rawCode: status.code,
+      reportOnly: false,
+      historyError,
+    }
+  }
+
+  if (latestHistory) {
+    const status = formatRunRecordStatus(latestHistory.status)
+    const at = latestHistory.finishedAt ?? latestHistory.at
+    const relativeTime = formatRelativeTime(at, nowMs)
+    const stamp = at !== null && at !== undefined
+      ? (typeof at === 'number' && Number.isFinite(at) && at > 0 ? formatDateTime(at) : String(at).trim() || null)
+      : null
+    const reasonPreview = shortLine(latestHistory.error) || null
+    const codeText = status.code || 'unknown'
+    const parts = [
+      `Status code: ${codeText}${stamp ? ` (${stamp}, Orca history)` : ' (Orca history)'}`,
+      reasonPreview,
+      historyNote || null,
+    ].filter(Boolean)
+    return {
+      statusLabel: status.label,
+      statusTone: status.tone,
+      relativeTime,
+      tooltip: parts.join('. '),
+      reasonPreview,
+      rawCode: status.code || null,
       reportOnly: false,
       historyError,
     }

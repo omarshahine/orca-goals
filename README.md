@@ -261,7 +261,7 @@ What existing installs keep:
 - One delivery post per day, until you change it.
 - Model choices you set yourself. An old plain `sonnet` default moves to the per-job defaults, including on upkeep jobs older versions created without a launch record.
 - Saved plugin settings. Enrollment and reconcile read them and never write them; CLI flags apply to one run only.
-- A bot you unenrolled. Automatic apply leaves it alone until you remove it from **Bots**, save, and add it back, or press **Apply settings**.
+- A bot you unenrolled, in this version or an older one. Automatic apply leaves it alone until you remove it from **Bots**, save, and add it back, or press **Apply settings**.
 
 What upgrade adds:
 
