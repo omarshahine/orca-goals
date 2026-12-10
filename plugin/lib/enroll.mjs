@@ -193,7 +193,7 @@ export async function plan({ bot, orca, pluginRoot, nodePath = null, settings = 
   // Knowledge is off unless the owner lists this bot in knowledgeBots. The MCP
   // server reads the recorded flag at launch (lib/knowledge/host.mjs). An
   // absent setting (unread or not supplied) keeps the recorded flag.
-  const knowledge = flagFromSetting(bot, settings.knowledgeBots)
+  const knowledge = flagFromSetting(bot, settings.knowledgeBots, env)
   // An unreadable or malformed flag is rewritten, so an opt-out is never lost.
   const recorded = knowledgeFlagState(home)
   if (knowledge !== undefined && (recorded === 'unknown' || knowledge !== (recorded === 'on'))) steps.push({ kind: 'record-knowledge', enabled: knowledge })

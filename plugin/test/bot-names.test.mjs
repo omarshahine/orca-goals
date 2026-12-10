@@ -6,6 +6,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { botArgs, botFolder, formatBotList, parseBotList } from '../lib/bot-names.mjs'
 import { mcpArgv, mcpCommand, plan } from '../lib/enroll.mjs'
@@ -19,7 +20,7 @@ import { main as runNowScript } from '../scripts/run-now.mjs'
 import activate, { deactivate, enrolledBots } from '../worker.mjs'
 import { fakeHost, fakeOrca, fakeWorld, orcaSplit, testTempDir } from './helpers.mjs'
 
-const pluginRoot = join(dirname(new URL(import.meta.url).pathname), '..')
+const pluginRoot = join(dirname(fileURLToPath(import.meta.url)), '..')
 const posixOnly = { skip: process.platform === 'win32' ? 'POSIX shell' : false }
 
 // Each name with the folder Orca gives its home.
@@ -113,6 +114,29 @@ test('botHome prefers the exact name and rejects a folded name two homes share',
   const one = testTempDir()
   botDir(one, 'cafe-2', { id: 'x', name: nfd })
   assert.equal(botHome('CAF\u00c9', { ORCA_GOALS_BOTS_ROOT: one }), join(one, 'cafe-2'))
+  // Knowledge bots resolves each entry the same way: one exact spelling
+  // selects one twin, and a folded spelling both share selects neither.
+  assert.equal(flagFromSetting(nfc, nfc, env), true)
+  assert.equal(flagFromSetting(nfd, nfc, env), false)
+  assert.equal(flagFromSetting(nfd, `Plainbot, ${nfd}`, env), true)
+  assert.equal(flagFromSetting(nfc, `Plainbot, ${nfd}`, env), false)
+  assert.equal(flagFromSetting(nfc, 'CAF\u00c9', env), false)
+  assert.equal(flagFromSetting(nfd, 'CAF\u00c9', env), false)
+  assert.equal(flagFromSetting(nfd, 'CAF\u00c9', { ORCA_GOALS_BOTS_ROOT: one }), true)
+})
+
+test('botHome returns one home under the spelling the directory lists', () => {
+  const root = testTempDir()
+  const env = { ORCA_GOALS_BOTS_ROOT: root }
+  botDir(root, 'Helper', { id: 'a', name: 'Helper' })
+  botDir(root, 'other', { id: 'b', name: 'Other' })
+  mkdirSync(join(root, 'Helper', 'mind'))
+  writeFileSync(join(root, 'Helper', 'mind', 'VERSION'), '1\n')
+  // On a case-insensitive file system "helper" also reaches this folder; it
+  // is still one home, under its listed name.
+  assert.equal(botHome('Helper', env), join(root, 'Helper'))
+  assert.equal(botHome('HELPER', env), join(root, 'Helper'))
+  assert.deepEqual(enrolledBots(env), ['Helper'])
 })
 
 async function mcpInitialize(script, args, env) {
@@ -237,9 +261,21 @@ test('PowerShell arguments keep every single-quote character as data', () => {
   }
   assert.equal(delivery.shell, 'powershell')
   assert.ok(delivery.command.includes("--bot 'Owner\u2019\u2019s Bot' --token token-1"), delivery.command)
-  // Where PowerShell is installed, its own parser reads the same argv.
-  const parse = '$a = [System.Management.Automation.Language.Parser]::ParseInput($env:CMD, [ref]$null, [ref]$null).EndBlock.Statements[0].PipelineElements[0].CommandElements; $a | ForEach-Object { if ($_ -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $_.Value } else { $_.Extent.Text } }'
-  const run = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-Command', parse], { env: { ...process.env, CMD: delivery.command }, encoding: 'utf8' })
-  if (run.error?.code === 'ENOENT') return
-  assert.deepEqual(run.stdout.trim().split(/\r?\n/).slice(2), ['--bot', name, '--token', 'token-1'], run.stderr)
+  // Where PowerShell is installed, a native program receives each name as
+  // one argument: deliver.mjs here prints its argv.
+  const names = [name, '@helper', 'a,b', '1e3', '-1', '$x', '`n', '--%', 'x;y', '(x)']
+  mkdirSync(join(w.home, 'mind', 'bin'), { recursive: true })
+  writeFileSync(join(w.home, 'mind', 'bin', 'deliver.mjs'), 'console.log(JSON.stringify(process.argv.slice(2)))\n')
+  for (const bot of names) {
+    HOST.platform = 'win32'
+    let line
+    try {
+      line = deliveryCommand(w.home, bot, { token: 'token-1' }, w.env).command
+    } finally {
+      HOST.platform = saved
+    }
+    const run = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-Command', line], { encoding: 'utf8' })
+    if (run.error?.code === 'ENOENT') return
+    assert.deepEqual(JSON.parse(run.stdout), [...botArgs(bot), '--token', 'token-1'], `${bot}: ${line} ${run.stderr}`)
+  }
 })

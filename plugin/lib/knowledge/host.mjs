@@ -25,7 +25,7 @@ import { parseBotList, sameBotName } from '../bot-names.mjs'
 import { botAgentOf, ensureDirIn, readJson, removeInHome, writeInHome } from '../files.mjs'
 import { resolveWritable } from '../guard.mjs'
 import { explainMemory } from '../memory.mjs'
-import { JOB_PREFIX } from '../paths.mjs'
+import { JOB_PREFIX, namesBot } from '../paths.mjs'
 import { redact } from '../privacy.mjs'
 import { readState } from '../state.mjs'
 import { isLiveRun } from '../run-status.mjs'
@@ -54,12 +54,14 @@ export function knowledgeFlagState(home) {
 }
 
 // The per-bot flag from the owner's knowledgeBots setting: a bot list
-// (lib/bot-names.mjs), names compared without regard to case. undefined means
-// the setting was not supplied or is not a string, so the recorded flag stays.
-export function flagFromSetting(bot, value) {
+// (lib/bot-names.mjs). An entry names the bot it resolves to by botHome's
+// rules: an exact name first, a case- or composition-folded one only when one
+// home has it. undefined means the setting was not supplied or is not a
+// string, so the recorded flag stays.
+export function flagFromSetting(bot, value, env = process.env) {
   // The manifest declares a string. Anything else is unreadable, not a choice.
   if (typeof value !== 'string') return undefined
-  return parseBotList(value).some(name => sameBotName(name, bot))
+  return parseBotList(value).some(name => namesBot(name, bot, env))
 }
 
 export function knowledgeFlag(home) {

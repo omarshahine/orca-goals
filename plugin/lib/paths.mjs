@@ -1,6 +1,6 @@
 // Paths for one bot home and for the shared orca-goals folder.
 // Every path here is absolute. Only botHome reads the disk (bot.json files).
-import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, posix, resolve, win32 } from 'node:path'
 import { botFolder, checkBotName, plainBotFolder, sameBotName } from './bot-names.mjs'
@@ -51,20 +51,66 @@ export function botHome(botName, env = process.env) {
   const name = checkBotName(botName)
   const root = botsRoot(env)
   const plain = plainBotFolder(name)
-  const first = [...new Set([plain, botFolder(name)].filter(Boolean))]
-  let rest = []
+  // Folder names as the directory lists them, read once and without opening
+  // any bot.json.
+  let entries = []
   try {
-    rest = readdirSync(root, { withFileTypes: true }).filter(e => e.isDirectory() && !first.includes(e.name)).map(e => e.name).sort()
+    entries = readdirSync(root, { withFileTypes: true }).filter(e => e.isDirectory()).map(e => e.name).sort()
   } catch {}
-  const homes = [...first, ...rest].map(folder => ({ folder, known: nameIn(join(root, folder)) })).filter(x => x.known !== null)
-  const exact = homes.find(x => x.known === name)
-  if (exact) return join(root, exact.folder)
-  const folded = homes.filter(x => sameBotName(x.known, name))
-  if (folded.length === 1) return join(root, folded[0].folder)
-  if (folded.length > 1) throw new Error(`bot name ${JSON.stringify(name)} matches more than one bot home (${folded.map(x => x.folder).join(', ')}); use the exact name from bot.json`)
-  const fallback = join(root, first[0])
-  if (existsSync(join(fallback, 'bot.json'))) throw new Error(`no bot home for ${JSON.stringify(name)}: its folder ${first[0]} belongs to another bot`)
-  return fallback
+  const derived = [...new Set([plain, botFolder(name)].filter(Boolean))]
+  const first = [...new Set(derived.map(folder => entryFor(root, entries, folder)).filter(Boolean))]
+  const read = new Map()
+  const known = folder => {
+    if (!read.has(folder)) read.set(folder, nameIn(join(root, folder)))
+    return read.get(folder)
+  }
+  // The usual case: the derived folder holds this exact name.
+  const preferred = first.find(folder => known(folder) === name)
+  if (preferred) return join(root, preferred)
+  const homes = [...first, ...entries.filter(e => !first.includes(e))].filter(folder => known(folder) !== null)
+  const exact = homes.find(folder => known(folder) === name)
+  if (exact) return join(root, exact)
+  const folded = homes.filter(folder => sameBotName(known(folder), name))
+  if (folded.length === 1) return join(root, folded[0])
+  if (folded.length > 1) throw new Error(`bot name ${JSON.stringify(name)} matches more than one bot home (${folded.join(', ')}); use the exact name from bot.json`)
+  const fallback = first[0] || derived[0]
+  if (existsSync(join(root, fallback, 'bot.json'))) throw new Error(`no bot home for ${JSON.stringify(name)}: its folder ${fallback} belongs to another bot`)
+  return join(root, fallback)
+}
+
+// The listed spelling of a folder, so a case- or normalization-insensitive
+// file system (APFS, NTFS) does not show one home under two names. null when
+// the folder does not exist.
+function entryFor(root, entries, folder) {
+  if (entries.includes(folder)) return folder
+  let target
+  try {
+    target = statSync(join(root, folder))
+  } catch {
+    return null
+  }
+  const fold = s => s.normalize('NFC').toLowerCase()
+  return entries.find(e => {
+    if (fold(e) !== fold(folder)) return false
+    try {
+      const st = statSync(join(root, e))
+      return st.ino === target.ino && st.dev === target.dev
+    } catch {
+      return false
+    }
+  }) || null
+}
+
+// Whether a setting entry names this bot: the entry and the bot resolve to
+// the same home by botHome's rules. An unresolvable entry names no bot.
+export function namesBot(entry, bot, env = process.env) {
+  if (entry === bot) return true
+  if (!sameBotName(entry, bot)) return false
+  try {
+    return botHome(entry, env) === botHome(bot, env)
+  } catch {
+    return false
+  }
 }
 
 // Claude Code keeps a bot's sessions under ~/.claude/projects/<home with / and . as ->.
