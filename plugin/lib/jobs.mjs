@@ -113,6 +113,12 @@ export function precheckCommand({ nodePath, home, bot, job, goal = null, platfor
   return platform === 'win32' && line.startsWith('"') ? `call ${line}` : line
 }
 
+// Orca takes one hour and one minute in an RRULE (it rejects BYHOUR=8,16), so
+// twice a day is a cron expression. The RRULE list form is what earlier
+// plugin versions requested; a recorded one becomes the same cron schedule.
+export const TWICE_DAILY_DELIVERY = '5 8,16 * * *'
+const LEGACY_TWICE_DAILY = 'FREQ=DAILY;BYHOUR=8,16;BYMINUTE=5'
+
 const TRIGGERS = {
   ideas: () => rrule('07:00'),
   relationships: () => 'FREQ=HOURLY;BYMINUTE=30',
@@ -121,7 +127,7 @@ const TRIGGERS = {
   study: (s) => rrule(s.studyTime),
   // Daily at 05:00 for new enrollment; a named weekday remains supported.
   'skill-review': (s) => rrule(s.skillReviewTime, s.skillReviewDay === 'DAILY' ? null : s.skillReviewDay),
-  'inbox-delivery': s => s.ordinaryDeliveryTrigger || (s.ordinaryDeliveryLimit === 2 ? 'FREQ=DAILY;BYHOUR=8,16;BYMINUTE=5' : rrule('08:05')),
+  'inbox-delivery': s => s.ordinaryDeliveryTrigger === LEGACY_TWICE_DAILY ? TWICE_DAILY_DELIVERY : s.ordinaryDeliveryTrigger || (s.ordinaryDeliveryLimit === 2 ? TWICE_DAILY_DELIVERY : rrule('08:05')),
 }
 
 // agent is the bot's agent (claude, codex, copilot...). launch, when given,

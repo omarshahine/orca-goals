@@ -325,6 +325,11 @@ What changes on the first update after upgrading to 1.2.16:
 
 - Quizzing is gone. Study no longer quizzes in chat. Old quiz lines in `goals/STUDYING.md` may remain until Study next updates the file; they do nothing. Mastery, next review and retrieval prompts stay. A `quiz:` line left in a goal's `GOAL.md` is ignored and never rewritten, and a standing-goal setup interrupted before the update still finishes.
 
+What changes on the first update after upgrading to 1.2.18:
+
+- A bot enrolled for the first time now gets every job. Orca 1.4.298 rejected the twice-daily Inbox delivery schedule, so enrollment stopped after Dream, Study and Skill review. Inbox delivery now runs at 08:05 and 16:05 through a cron schedule (`5 8,16 * * *`). Run **Goals for Orca: Enroll or reconcile bots** once to finish a bot that was left half set up. Installed schedules stay as they are.
+- When one enrollment step fails, the others still run, and the message names each failed step. Run **Enroll or reconcile bots** again to finish.
+
 ### Moving from a development folder
 
 The plugin identity is now `omarshahine.goals`. If you loaded an older copy as a development folder (`local.orca-goals`), keep the bot homes as they are and run:

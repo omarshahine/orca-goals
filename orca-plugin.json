@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "goals",
   "name": "Goals for Orca",
-  "version": "1.2.16",
+  "version": "1.2.18",
   "description": "Gives your Orca bots a background mind: cited memory, people pages, daily Ideas, nightly reflection and goal research, kept as plain files you can read, edit and approve.",
   "author": {
     "name": "Goals for Orca contributors"
