@@ -10,7 +10,7 @@ import { commandLine } from './orca.mjs'
 import { botArgs, botIdArgs, orcaBotArgs } from './bot-names.mjs'
 import { HOST, commandString, pathFor } from './platform.mjs'
 import { JOB_PREFIX, MCP_NAME, botHome, botIdIn, jobName, localDate, userCorePath } from './paths.mjs'
-import { emptyState, readState, updateState, writeState } from './state.mjs'
+import { emptyState, readState, readStateFields, updateState, writeState } from './state.mjs'
 import { runCorrelationPath, pruneRunCorrelations, runInputs } from './health.mjs'
 import { runPrecheck } from './precheck.mjs'
 import { modelHoldError, rejectedAgentModel, seedLaunchSince } from './model-health.mjs'
@@ -219,13 +219,21 @@ export async function plan({ bot, orca, pluginRoot, nodePath = null, settings = 
       if (days) spec.rrule = requestedSchedule.replace('FREQ=DAILY;', `FREQ=WEEKLY;BYDAY=${days};`)
     }
     const keepSkillSchedule = job === 'skill-review' && !(explicitDaily && observedSkill?.rrule?.startsWith('FREQ=WEEKLY')) && (!applied[job]?.requestedSchedule || applied[job].requestedSchedule === requestedSchedule)
-    const existing = (keepSkillSchedule || job === 'inbox-delivery' && !state.deliveryPolicy?.pendingTrigger || upkeepJobs.some(([name]) => name === job)) && findJob(automations, botId, spec.name)[0]
+    // Dream and Study keep a schedule the owner set in Orca until their time
+    // setting changes from the one last applied. With no record yet (an
+    // upgrade), the live schedule stays and the setting becomes the baseline.
+    const keepTimedSchedule = (job === 'dream' || job === 'study') && (!applied[job]?.requestedSchedule || applied[job].requestedSchedule === requestedSchedule)
+    const existing = (keepSkillSchedule || keepTimedSchedule || job === 'inbox-delivery' && !state.deliveryPolicy?.pendingTrigger || upkeepJobs.some(([name]) => name === job)) && findJob(automations, botId, spec.name)[0]
+    // A kept Dream or Study schedule may be one-time (onceBy, no RRULE):
+    // leave its trigger alone rather than replace it with a daily one.
+    if (keepTimedSchedule && existing && typeof existing.rrule !== 'string') spec.keepTrigger = true
     if (typeof existing?.rrule === 'string') {
       spec.rrule = existing.rrule
       if (job === 'inbox-delivery' && state.deliveryPolicy?.trigger !== existing.rrule) steps.push({ kind: 'record-delivery-trigger', trigger: existing.rrule })
     }
     steps.push(...reconcileJob({ bot, botId, automations, job, spec, applied: applied[job], paused, previousRequest: state.jobLaunchRequests?.[job], launchWarning: modelWarning }))
     if (job === 'skill-review' && applied[job]?.requestedSchedule!==requestedSchedule) steps.push({ kind: 'record-skill-schedule', requestedSchedule })
+    if ((job === 'dream' || job === 'study') && applied[job]?.requestedSchedule !== requestedSchedule) steps.push({ kind: 'record-schedule', job, requestedSchedule })
   }
   for (const [job, key] of upkeepJobs) if (state[key]?.enabled === false) for (const a of findJob(automations, botId, jobName(job))) steps.push({ kind: 'remove-automation', id: a.id, args: ['automations', 'remove', a.id] })
   steps.push(...reconcileCheckins({ bot, botId, home, automations, nodePath: node, settings, applied: applied[CHECKIN_JOB], paused, env, agent, platform, previousRequest: state.jobLaunchRequests?.[CHECKIN_JOB], launchWarning: modelWarning }))
@@ -275,7 +283,14 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
     if (s.id) return [`id:${s.id}`]
     if (s.args?.[0] === 'automations' && s.args.includes('--name')) return [`name:${s.args[s.args.indexOf('--name') + 1]}`]
     if (s.kind === 'record-skill-schedule') return [`name:${jobName('skill-review')}`]
+    if (s.kind === 'record-schedule') return [`name:${jobName(s.job)}`]
     return []
+  }
+  // The worker's applied-settings fingerprint (worker.mjs) holds only after
+  // an apply that finished: clear it before the first write, so a partial
+  // apply followed by a revert of the setting is reconciled again.
+  if (p.steps.some(s => !s.applied) && existsSync(join(home, 'mind/state')) && readStateFields(home, env).appliedSettings !== undefined) {
+    updateState(home, st => { const next = { ...st }; delete next.appliedSettings; return next }, env)
   }
   const blocked = new Set()
   for (const s of p.steps) {
@@ -309,6 +324,8 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
     for (const s of p.steps) if (s.kind === 'mirrors' || s.kind === 'record-launch-requests') delete s.applied
     throw error
   }
+  // An enrollment ends an unenrollment hold (see applyUnenroll).
+  if (readState(home, env).autoApplyHold) updateState(home, st => { const next = { ...st }; delete next.autoApplyHold; return next }, env)
   return done
 
   // Errors from Orca itself, as opposed to local writes.
@@ -381,6 +398,9 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
       }
       case 'record-skill-schedule':
         updateState(home, st => ({ ...st, jobSettings: { ...st.jobSettings, 'skill-review': { ...st.jobSettings?.['skill-review'], requestedSchedule: s.requestedSchedule } } }), env)
+        break
+      case 'record-schedule':
+        updateState(home, st => ({ ...st, jobSettings: { ...st.jobSettings, [s.job]: { ...st.jobSettings?.[s.job], requestedSchedule: s.requestedSchedule } } }), env)
         break
       case 'record-delivery-trigger':
         rememberDeliveryTrigger(home, s.trigger, env)
@@ -583,6 +603,13 @@ export async function planUnenroll({ bot, orca, env = process.env }) {
 
 export async function applyUnenroll(p, { orca, env = process.env }) {
   const done = []
+  // The hold keeps the worker's automatic apply from enrolling the bot
+  // again, however it was unenrolled (palette or headless script). It is
+  // written before the first removal, so a cleanup that fails partway still
+  // holds the bot. It ends when the worker sees the bot leave the Bots
+  // selection, or on the next enrollment (Apply settings, or enroll.mjs
+  // --apply).
+  updateState(p.home, state => ({ ...state, autoApplyHold: { at: new Date().toISOString() } }), env)
   for (const s of p.steps) {
     if (s.kind === 'remove-automation' || s.kind === 'remove-mcp') await orca.call(s.args)
     else if (s.kind === 'remove-runtime') removeInHome(p.home, s.rel, env)
@@ -653,7 +680,7 @@ export async function reconcileDeliveryPreference({ bot, orca, env = process.env
   const trigger = readState(home, env).deliveryPolicy?.pendingTrigger
   if (!trigger) return
   const found = findJob(await orca.listAutomations(), botIdOf(home), jobName('inbox-delivery'))
-  if (!found.length) throw new Error('Delivery preferences saved; run Enroll or reconcile bots to restore the delivery job')
+  if (!found.length) throw new Error('Delivery preferences saved; press Apply settings in the Background mind panel to restore the delivery job')
   for (const job of found) if (job.rrule !== trigger) await orca.call(['automations', 'edit', job.id, '--trigger', trigger])
   rememberDeliveryTrigger(home, trigger, env)
 }

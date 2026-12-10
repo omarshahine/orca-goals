@@ -13,7 +13,7 @@ async function jobInvocation(cli,env,home,job,precheck) {
  const botId=readJson(join(home,'bot.json'),{})?.id
  try {
   const automation=(await cli.listAutomations()).find(a=>a.bot?.botId===botId && a.name===`orca-goals: ${job}`)
-  if (!automation) return {gap:'Connected-source collection skipped: matching automation is missing or renamed. Run Enroll or reconcile bots to restore the job, then retry.'}
+  if (!automation) return {gap:'Connected-source collection skipped: matching automation is missing or renamed. Press Apply settings in the Background mind panel to restore the job, then retry.'}
   const runs=await cli.automationRuns(automation.id)
   if (!Array.isArray(runs) || !runs.length) return {gap:'Connected-source collection skipped: Orca run history is unavailable or empty. Restore automation run-history access and retry on the next run.'}
   return runs.find(r=>{

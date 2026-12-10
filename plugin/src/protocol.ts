@@ -36,10 +36,22 @@ export type BotView = {
   lastRuns?: Record<string, LastRun>
   ordinaryDelivery?: { limit: number; sent: number; start: string; end: string; timezone: string }
   messagedToday?: boolean
+  /** The recorded Knowledge flag: missing means never turned on. */
+  knowledge?: 'on' | 'off' | 'missing' | 'unknown'
+  /** Saved settings differ from what was last applied to this bot. */
+  settingsPending?: boolean
+  /** Unenrolled by the owner: automatic applies skip it until it leaves Bots and comes back. */
+  applyHeld?: boolean
+  applyError?: string
+  /** A held model change that waits for a run with that model to dispatch. */
+  applyWaiting?: string
+  /** When the automatic retry after a failure or held model change comes (ms). */
+  applyRetryAt?: number
   awaiting: number
 }
+export type ApplyResult = { ok: boolean; at: number; manual: boolean; summary: string }
 export type TaskDetail = { job: Job; health: Job['health']; historyAvailable: boolean; historyLabel: string; historyError: string | null; history: { id: string | null; status: string | null; at: string | number | null; finishedAt: string | number | null; error: string | null }[]; decisions: { id: string; kind: string; status: string; item: number | null }[]; grants: { id: string; kind: string; repository: string; issues: number[]; account: string; expires_at: string; used: number; max_actions: number; revoked: string | null; item: number }[]; scope: string }
-export type Overview = { bots: BotView[]; awaiting: number; at: number }
+export type Overview = { bots: BotView[]; awaiting: number; at: number; settingsError?: string; applying?: boolean; lastApply?: ApplyResult | null }
 export type PairedHost = { environment: string; name: string; bots: string[]; botsUnknown?: boolean; reachable?: boolean; error?: string }
 export type Hosts = { local: { name: string; bots: string[] }; paired: PairedHost[] }
 export type RemoteJob = { id: string; name: string; enabled: boolean; nextRun: number | null; lastRun: { status: string; at: number | null; summary: string | null; error: string | null } | null; historyError?: string }
@@ -59,6 +71,8 @@ declare module 'orca' {
     'mind.feed.interact': { input: { bot: string; id?: string; ids?: string[]; event: 'impression' | 'click' | 'helpful' | 'unhelpful'; visible?: boolean }; output: { recorded: boolean } }
     'mind.feed.read': { input: { bot: string; kind?: string; offset?: number }; output: { cards: FeedCard[]; next_offset: number | null; retained: number } }
     'mind.run': { input: { bot: string; job: 'dream' | 'study' | 'skill-review' }; output: { started: string; warnings?: string[] } }
+    /** Applies the saved settings now: enrolls bots in Bots, writes Knowledge flags, updates jobs. */
+    'mind.apply': { output: { ok: boolean; summary: string } }
     /** Pauses or resumes a bot's background mind: disables or enables its orca-goals automations, never deletes them. */
     'mind.pause': { input: { bot: string; paused: boolean }; output: { paused: boolean; automations: number } }
   }

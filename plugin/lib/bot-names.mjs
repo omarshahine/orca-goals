@@ -45,10 +45,12 @@ export function botFolder(name) {
 // A bot list setting: names separated by commas. A name that holds a comma or
 // a double quote is written in double quotes, with "" for a quote inside:
 //   Helper Bot, "Bot, the second", Plainbot
-// Entries that are not bot names are dropped. A list that is not a string, or
-// whose quoting is broken (an unquoted entry holding a double quote, as from a
-// missing closing quote), throws: guessing could select a fragment of one
-// name as another bot. null and undefined are an empty list.
+// Empty entries (",,", a trailing comma) are skipped. A list that is not a
+// string, holds a nonempty entry that is not a bot name (a control
+// character, more than 64 characters), or whose quoting is broken (an
+// unquoted entry holding a double quote, as from a missing closing quote),
+// throws: guessing could select a fragment of one name as another bot, or
+// read a typo as removing a bot. null and undefined are an empty list.
 const ENTRY = /\s*(?:"((?:[^"]|"")*)"\s*(?=,|$)|([^,]*))(?:,|$)/y
 export function parseBotList(value) {
   if (value === null || value === undefined) return []
@@ -60,7 +62,9 @@ export function parseBotList(value) {
     if (!m) break
     if (m[2] !== undefined && m[2].includes('"')) throw new Error(`bad bot list: unbalanced double quote in ${JSON.stringify(m[2].trim())}; write a name that holds a comma or a quote as "Name, with ""quotes"""`)
     const name = (m[1] !== undefined ? m[1].replace(/""/g, '"') : m[2]).trim()
-    if (isBotName(name)) names.push(name)
+    if (name === '') continue
+    if (!isBotName(name)) throw new Error(`bad bot list: ${JSON.stringify(name.length > 70 ? `${name.slice(0, 64)}...` : name)} is not a bot name (at most ${MAX_BOT_NAME} characters, no control characters)`)
+    names.push(name)
   }
   return names
 }

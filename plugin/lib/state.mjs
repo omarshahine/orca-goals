@@ -120,7 +120,9 @@ function parse(text) {
 }
 
 // Newest readable state, the newest number on disk, and that file's exact text.
-export function readVersioned(home, env = process.env) {
+// With hydrate false the coverage ledger is left unread (coverageRef stays),
+// for callers that only need top-level fields.
+export function readVersioned(home, env = process.env, { hydrate = true } = {}) {
   for (let attempt = 0; attempt < MAX_TRIES; attempt++) {
     const vs = versions(home, env)
     if (vs.length === 0) return { state: emptyState(), version: 0, topText: null, id: null }
@@ -144,7 +146,7 @@ export function readVersioned(home, env = process.env) {
     const loaded = { ...emptyState(), ...(found ? found.state : {}) }
     loaded.version = 1
     let hydrated = null
-    if (loaded.coverageRef) {
+    if (loaded.coverageRef && hydrate) {
       try {
         hydrated = loadCoverage(home, loaded.coverageRef, env)
       } catch (err) {
@@ -234,6 +236,12 @@ function manifestRefs(home, root, env, into) {
 
 export function readState(home, env = process.env) {
   return readVersioned(home, env).state
+}
+
+// Top-level state fields without loading the coverage ledger: cheap enough
+// for a check that runs every minute. Never write this state back.
+export function readStateFields(home, env = process.env) {
+  return readVersioned(home, env, { hydrate: false }).state
 }
 
 // Write text to a new temp file in the state folder. The temp file is removed

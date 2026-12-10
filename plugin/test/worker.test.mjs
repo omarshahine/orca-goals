@@ -54,8 +54,10 @@ test('unenrolled bots get enrollment guidance rather than an upgrade error', asy
   await assert.rejects(requests['mind.run']({ bot: w.bot, job: 'dream' }), /not enrolled/)
 })
 
-test('parseBots keeps valid names only', () => {
-  assert.deepEqual(parseBots(` AlphaBot, BetaBot ,HelperBot,,line\nbreak,${'x'.repeat(65)}`), ['AlphaBot', 'BetaBot', 'HelperBot'])
+test('parseBots skips empty entries and rejects invalid ones', () => {
+  assert.deepEqual(parseBots(' AlphaBot, BetaBot ,HelperBot,,'), ['AlphaBot', 'BetaBot', 'HelperBot'])
+  assert.throws(() => parseBots('AlphaBot,line\nbreak'), /not a bot name/)
+  assert.throws(() => parseBots(`AlphaBot,${'x'.repeat(65)}`), /not a bot name/)
 })
 
 test('the worker registers its commands and panel requests and reconciles each bot', async () => {
@@ -65,7 +67,7 @@ test('the worker registers its commands and panel requests and reconciles each b
   activate(host, { cli })
   deactivate()
   assert.deepEqual(Object.keys(handlers).sort(), ['dream-now', 'pause', 'reconcile', 'refresh-status', 'resume', 'skill-review-now', 'study-now', 'unenroll'])
-  assert.deepEqual(Object.keys(requests).sort(), ['mind.feed.interact', 'mind.feed.read', 'mind.hosts', 'mind.overview', 'mind.pause', 'mind.remote', 'mind.run', 'mind.task.details'])
+  assert.deepEqual(Object.keys(requests).sort(), ['mind.apply', 'mind.feed.interact', 'mind.feed.read', 'mind.hosts', 'mind.overview', 'mind.pause', 'mind.remote', 'mind.run', 'mind.task.details'])
   const out = await handlers.reconcile()
   assert.match(out, /Testbot: \d+ steps/)
   assert.match(out, /Ghost: failed/)

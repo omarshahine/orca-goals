@@ -233,7 +233,7 @@ export function reconcileJob({ bot, botId, automations, job, spec, applied = {},
   if (launchWarning) {
     // The bot-level warning carries the evidence once; a missing job only
     // says it waits for the hold to clear.
-    if (!found.length) return [{ kind: 'model-warning', job, reason: launchWarning, note: `${spec.name} is not created while launch updates are held; correct the agentModels setting (or let a run with that model dispatch), then run Enroll or reconcile bots.` }]
+    if (!found.length) return [{ kind: 'model-warning', job, reason: launchWarning, note: `${spec.name} is not created while launch updates are held; correct the agentModels setting (or let a run with that model dispatch), then press Apply settings in the Background mind panel.` }]
     spec = { ...spec, model: foundLaunch.model, effort: foundLaunch.effort }
     previousRequest = null
     applied = { ...applied, ownerOverride: true }
@@ -269,7 +269,7 @@ export function reconcileJob({ bot, botId, automations, job, spec, applied = {},
     const args = []
     if (a.prompt !== spec.prompt) args.push('--prompt', spec.prompt)
     if (precheckOf(a) !== spec.precheck) args.push('--precheck', spec.precheck)
-    if (a.rrule !== spec.rrule) args.push('--trigger', spec.rrule)
+    if (!spec.keepTrigger && a.rrule !== spec.rrule) args.push('--trigger', spec.rrule)
     const cur = launchOf(a, applied)
     // A run pinned to another agent than the bot's (the bot moved from
     // Claude to Copilot, say) follows the bot again.

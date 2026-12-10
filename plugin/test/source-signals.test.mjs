@@ -492,7 +492,7 @@ test('a missing or renamed source automation returns a reconcile hint without ap
  const w=world();w.enable();await runPrecheck({...w,job:'memory-upkeep',now})
  const tools=Object.fromEntries(allTools({...w,env:{...w.env,ORCA_AGENT_SESSION_ID:'scheduled-session'},clock:()=>now}).map(t=>[t.name,t.handler]))
  const result=await tools.source_signal_collect({job:'memory-upkeep'})
- assert.equal(result.skipped,true);assert.match(result.warning,/missing or renamed.*reconcile/i);assert.equal(w.reads.length,0)
+ assert.equal(result.skipped,true);assert.match(result.warning,/missing or renamed.*Apply settings/i);assert.equal(w.reads.length,0)
  assert.equal(readState(w.home,w.env).sourceSignals.deferred['memory-upkeep'].precheckId,readState(w.home,w.env).health['memory-upkeep'].id)
 })
 

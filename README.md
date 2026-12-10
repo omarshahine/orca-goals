@@ -15,19 +15,20 @@ Your Orca bots forget what happened between chats. Goals for Orca gives them a b
 - **Skill proposals.** Repeated work becomes a proposed skill for you to review. Nothing is installed for you.
 - **A review panel.** One panel shows goals, learning state, decisions waiting for your answer, the Feed of Ideas and reflections, and job health.
 
-## Quick start
+## Setup
 
-1. Install it on each host that runs bots (Orca 1.4.283 or newer, Node.js 20.6 or newer):
+1. Install it on each host that runs bots (Orca 1.4.283 or newer, Node.js 20.6 or newer), then approve the request. The plugin runs a trusted worker on that host with your user account's access, so install it only from a source you trust. The only Orca capabilities it asks for are its own settings and desktop notifications.
 
    ```sh
    orca plugin install omarshahine/orca-goals
    ```
 
-2. Review the approval request. The plugin runs a trusted worker on that host with your user account's access, so install it only from a source you trust. The only Orca capabilities it asks for are its own settings and desktop notifications.
-3. In **Settings → Plugins → Goals for Orca**, set **Bots** to the bot names you want, separated by commas. Write each name as Orca shows it; spaces and apostrophes are fine.
-4. Run **Goals for Orca: Enroll or reconcile bots** from the command palette, then review the `SOUL.md` line it proposes.
-5. Run **Goals for Orca: Show or hide the background mind panel** and press **Run now** on Dream to see a first result.
-6. Tell a bot about a goal in chat. It previews the goal and asks you to approve it on an item.
+2. In **Settings → Plugins → Goals for Orca**, set **Bots** to the bots you want, as Orca shows their names, separated by commas: for example `Alpha, Beta Bot`. To turn on Knowledge too, list them in **Knowledge bots** the same way.
+3. That's it. Saving applies the settings within a few seconds: each bot is enrolled, its jobs are created and its Knowledge flag is written. Changing a schedule, model or bot list later applies the same way.
+
+Open the background mind panel (**Goals for Orca: Show or hide the background mind panel**) to check it worked. Each bot shows whether it is enrolled and whether Knowledge is on. If a saved setting is not applied yet or could not be applied, the panel says so and why. **Apply settings** in the panel applies them right away and says what changed; **Goals for Orca: Enroll or reconcile bots** in the command palette does the same. Neither is needed.
+
+Then review the `SOUL.md` line enrollment proposes, press **Run now** on Dream to see a first result, and tell a bot about a goal in chat. It previews the goal and asks you to approve it on an item.
 
 ## Privacy and safety
 
@@ -136,12 +137,15 @@ Approval gates cover goal setup, pause, stop, completion and retirement; action 
 
 ## Panel and Run now
 
-Open the **Background mind** panel from the status bar's **Mind** item or the palette. Its heading names the host it shows ("Bots on <host>"). It shows goals, learning state, pending decisions, the Feed and job health for the selected bots on that host.
+Open the **Background mind** panel from the status bar's **Mind** item or the palette. It shows one compact host line (or the **Host** picker when paired servers exist) with an info hint, plus waiting items, goals, grouped jobs, the Feed, delivery limits and runtime details for the selected host.
 
-- **Run now** buttons start Dream, Study and Skill review. The palette has the same three commands. Other jobs can be started from Orca's own automation Run now. Direct manual Dream, Study, Skill review and Memory upkeep collect fresh digest inputs when their job calls `run_context`.
+- **Run now** opens a compact picker for Dream, Study and Skill review. The palette has the same three commands. Other jobs can be started from Orca's own automation Run now. Direct manual Dream, Study, Skill review and Memory upkeep collect fresh digest inputs when their job calls `run_context`.
 - **Pause** and **Resume** stop or restart all of a bot's background jobs.
-- Task details show the schedule, the next run, up to 20 recent runs, health, delivery decisions and goal grants.
-- If a bot's runtime is out of date, the panel says so. Run **Goals for Orca: Enroll or reconcile bots** to fix it.
+- **Background mind jobs** are grouped separately from **Other automations** (collapsed by default). Each plugin job shows a plain status badge (such as OK, No change or Waiting on unread backlog), relative time, the raw status code in a tooltip and inline **Details** with its schedule, next run, up to 20 recent runs, delivery decisions and goal grants.
+- Waiting items and Feed cards show wrapping titles and short statuses; file paths stay inside each item's **Details** section.
+- **Delivery & runtime** holds the bot's daily ordinary-post limit, active hours and full runtime build hash; the bot status row shows the short version only.
+- Each bot shows whether it is enrolled and whether Knowledge is on. Saved settings apply on their own; the panel says when one is saved but not applied yet, or could not be read. **Apply settings** applies them now and says what changed.
+- If a bot's runtime is out of date, the panel says so. Press **Apply settings** to fix it.
 
 For headless use, run these from a checkout of the plugin on the bot's host:
 
@@ -204,7 +208,7 @@ Nightly quiet probes check for changes with at most 20 reads in 15 seconds. Unfi
 
 Knowledge is a local evidence vault for each bot: passages you choose to keep, cited records, revisions and owner corrections, kept beside native memory rather than replacing it. The [design](docs/design/knowledge.md) covers the full plan.
 
-Knowledge is off for every bot. To turn it on for one bot, add its name to **Knowledge bots**, then run **Goals for Orca: Enroll or reconcile bots**. If Orca cannot read the plugin settings, reconcile and the other commands change nothing and say so. Bots that are not listed see no change.
+Knowledge is off for every bot. To turn it on for one bot, add its name to **Knowledge bots** and save; the plugin writes the bot's flag within a few seconds and the panel shows **Knowledge on**. If Orca cannot read the plugin settings, or the value is malformed, nothing changes and the panel says so. Bots that are not listed see no change.
 
 An enabled bot gets these tools in new chats:
 
@@ -230,7 +234,7 @@ orca plugin install omarshahine/orca-goals
 
 This installs the newest release tag. To follow every merged change instead, add `--ref main`. Review the approval request: the plugin runs trusted code on that host.
 
-In plugin settings, set **Bots** to the bot names you want, then run **Goals for Orca: Enroll or reconcile bots**. Separate names with commas and write each one as Orca shows it, such as `Helper Bot, Example's Research Bot`. A name that contains a comma goes in double quotes (`"Bot, the second"`). **Knowledge bots** takes the same list. Enrollment copies the runtime and job templates into each bot's home, creates the jobs, registers the bot's `orca-goals` MCP tools and proposes a `SOUL.md` line for you to review. From a source checkout you can preview first:
+In plugin settings, set **Bots** to the bot names you want and save; the plugin enrolls them on its own (see [Setup](#setup)). Separate names with commas and write each one as Orca shows it, such as `Helper Bot, Example's Research Bot`. A name that contains a comma goes in double quotes (`"Bot, the second"`). **Knowledge bots** takes the same list. Enrollment copies the runtime and job templates into each bot's home, creates the jobs, registers the bot's `orca-goals` MCP tools and proposes a `SOUL.md` line for you to review. From a source checkout you can preview first:
 
 ```sh
 node plugin/scripts/enroll.mjs --bot ExampleBot
@@ -247,16 +251,17 @@ The script reads this profile’s saved plugin settings and shows a settings dif
 orca plugin update omarshahine.goals
 ```
 
-A tag install moves to the newest release; a `--ref main` install moves to the newest commit. When the plugin starts, it refreshes each enrolled bot's runtime and templates. The panel flags any bot whose refresh did not finish. Run **Goals for Orca: Enroll or reconcile bots** to finish it.
+A tag install moves to the newest release; a `--ref main` install moves to the newest commit. When the plugin starts, it refreshes each enrolled bot's runtime and templates. The panel flags any bot whose refresh did not finish. Press **Apply settings** in the panel to finish it.
 
 What existing installs keep:
 
 - Owner files, goals, portraits, reflections, proposals, approvals and grants.
-- Custom schedules, pause state and the MCP registration.
+- Custom schedules, pause state and the MCP registration. A Dream or Study schedule you set in Orca stays until you change **Dream time** or **Study time**; saving other settings leaves it alone.
 - Weekly Skill review, until you opt in to daily.
 - One delivery post per day, until you change it.
 - Model choices you set yourself. An old plain `sonnet` default moves to the per-job defaults, including on upkeep jobs older versions created without a launch record.
 - Saved plugin settings. Enrollment and reconcile read them and never write them; CLI flags apply to one run only.
+- A bot you unenrolled, in this version or an older one. Automatic apply leaves it alone until you remove it from **Bots**, save, and add it back, or press **Apply settings**.
 
 What upgrade adds:
 
@@ -289,7 +294,7 @@ What migrates automatically on the first update after upgrading to 1.2.2:
 What migrates automatically on the first update after upgrading to 1.2.3:
 
 - Coverage state moves to schema 3: each job's progress and each batch is stored in its own small file, so busy hours write much less and unused files are cleaned up within minutes, also on idle bots. An update that changes nothing writes nothing.
-- Rolling back: do not downgrade below 1.2.3. Once a bot's state is on schema 3, 1.2.2 and earlier cannot read it. Their jobs and the panel stop with "unsupported orca-goals state schema 3; upgrade the runtime" and change nothing, so no data is lost. To recover, install this version or newer again and run **Goals for Orca: Enroll or reconcile bots**.
+- Rolling back: do not downgrade below 1.2.3. Once a bot's state is on schema 3, 1.2.2 and earlier cannot read it. Their jobs and the panel stop with "unsupported orca-goals state schema 3; upgrade the runtime" and change nothing, so no data is lost. To recover, install this version or newer again and press **Apply settings** in the panel.
 
 What changes on the first update after upgrading to 1.2.4:
 
@@ -318,7 +323,7 @@ What changes on the first update after upgrading to 1.2.14:
 
 What changes on the first update after upgrading to 1.2.15:
 
-- Nothing for bots you already manage. Bot names with spaces, apostrophes, accented or non-Latin letters now work in **Bots** and **Knowledge bots**; earlier versions skipped them without a message. Add such a bot to **Bots**, then run **Goals for Orca: Enroll or reconcile bots**.
+- Nothing for bots you already manage. Bot names with spaces, apostrophes, accented or non-Latin letters now work in **Bots** and **Knowledge bots**; earlier versions skipped them without a message. Add such a bot to **Bots** and save.
 - On Windows, a bot whose name contains `"`, `%` or `^` cannot be enrolled, because those characters cannot be passed safely on a Windows command line. Enrollment says so and changes nothing.
 
 What changes on the first update after upgrading to 1.2.16:
@@ -329,6 +334,10 @@ What changes on the first update after upgrading to 1.2.18:
 
 - A bot enrolled for the first time now gets every job. Orca 1.4.298 rejected the twice-daily Inbox delivery schedule, so enrollment stopped after Dream, Study and Skill review. Inbox delivery now runs at 08:05 and 16:05 through a cron schedule (`5 8,16 * * *`). Run **Goals for Orca: Enroll or reconcile bots** once to finish a bot that was left half set up. Installed schedules stay as they are.
 - When one enrollment step fails, the others still run, and the message names each failed step. Run **Enroll or reconcile bots** again to finish.
+
+What changes on the first update after upgrading to 1.2.19:
+
+- Saving a setting applies it. You no longer need to run **Goals for Orca: Enroll or reconcile bots** after changing **Bots**, **Knowledge bots**, a schedule or a model. Each enrolled bot is reconciled once after the update, so settings saved but never applied take effect. One exception: a Dream or Study schedule you set in Orca stays, and the Dream time or Study time setting applies the next time you change it.
 
 ### Moving from a development folder
 
@@ -344,25 +353,28 @@ The first command previews; `--apply` copies the saved settings. It never overwr
 
 ## Settings
 
+Settings are ordered by importance with clear group prefixes (`Bots`, `Knowledge`, `Schedules`, `General` and `Advanced (per-job)`). All existing setting keys and stored values stay unchanged. Saving a setting applies it to the affected bots within a few seconds; a value that cannot be read changes nothing.
+
 | Setting | Default | Purpose |
 | --- | --- | --- |
-| Bots | `@enrolled` | Bots already enrolled; list names to add more, or leave empty to select none |
-| Background model | Empty | Global override for Claude jobs left at `default` |
-| Background effort | Empty | Global effort override for Claude jobs left at `default` |
-| Per-job model and effort | `default` | One pair each for Dream, Study, Skill review, Memory upkeep, Relationships, Ideas, Inbox delivery and Goal check-ins |
-| Other agent models | Empty | `agent=model:effort` for non-Claude bots; otherwise the bot's own model |
-| Node path | Automatic | Absolute path to Node if detection fails |
-| Dream time | `04:00` | Daily |
-| Study time | `04:30` | Daily |
-| Use daily Skill review on existing bots | Off | Move existing weekly reviews to daily on reconcile |
-| Skill review frequency or weekday | `DAILY` | Daily, or a weekday `MO` to `SU` |
-| Skill review time | `05:00` | Daily or weekly time |
-| Knowledge bots (preview) | Empty | Bots that get Knowledge; see [Knowledge (preview)](#knowledge-preview) |
+| Bots: Managed bots (`bots`) | `@enrolled` | Bots already enrolled; list names to add more (for example `Alpha, Beta Bot`), or leave empty to select none. Saving enrolls new bots |
+| Knowledge: Enabled bots (preview) (`knowledgeBots`) | Empty | Bots that get Knowledge (for example `Alpha`); saving applies it. See [Knowledge (preview)](#knowledge-preview) |
+| Schedules: Dream time (`dreamTime`) | `04:00` | Daily |
+| Schedules: Study time (`studyTime`) | `04:30` | Daily |
+| Schedules: Skill review time (`skillReviewTime`) | `05:00` | Daily or weekly time |
+| Schedules: Skill review cadence (`skillReviewDay`) | `DAILY` | Daily, or a weekday `MO` to `SU` |
+| Schedules: Migrate existing Skill review to daily (`skillReviewDaily`) | Off | Move existing weekly reviews to daily when saved |
+| General: Default Claude model override (`model`) | Empty | Global override for Claude jobs left at `default` |
+| General: Default Claude effort override (`effort`) | Empty | Global effort override for Claude jobs left at `default` |
+| General: Other agent models (`agentModels`) | Empty | `agent=model:effort` for non-Claude bots; otherwise the bot's own model |
+| General: Node.js path (`nodePath`) | Automatic | Absolute path to Node if detection fails |
+| Advanced (per-job): model and effort (`*Model`, `*Effort`) | `default` | One pair each for Dream, Study, Skill review, Ideas, Goal check-in, Memory upkeep, Relationships and Inbox delivery |
 
-Per-job `default` means Background model and effort if you set them, otherwise the job default in the table above (`claude-sonnet-5-5` or `claude-opus-5-5`). A per-job value you set wins. Clear both model values to use the bot's own model.
+Per-job `default` uses the General Claude override (ignoring legacy plain `sonnet` and `sonnet`/`medium` effort), otherwise the job default in the table above (`claude-sonnet-5-5` or `claude-opus-5-5`). An empty per-job value inherits the General model or effort as-is; clearing both model values uses the bot's own model and effort. An explicit per-job value wins.
 
 ## Troubleshooting
 
+- **A setting did not apply:** open the background mind panel. It shows each bot's enrollment and Knowledge state, any setting saved but not applied yet, and the last error. Press **Apply settings** to retry now and see what changed. A bot that failed is retried automatically after ten minutes, or as soon as you change its settings again.
 - **Job health** shows quiet skips, unread backlog, history gaps, failed reads, timeouts, failed dispatches, blocked work and missing reports. Reports live under `mind/reports/`, one file per job per day. Each run and continuation adds a section on top, newest first. If you edit the day's file, it is left alone and the next run starts a new `~<n>` file. A run that reads more than one batch keeps verified health, including a later batch that writes the Dream or `goals/STUDYING.md`. A report written by an older version keeps its run as its own section, so a later rewrite cannot drop it. If an agent reports the same batch again, the repeat changes nothing: no new section and no health change.
 - **Rejected model:** if the agent rejects an `agentModels` value, health shows the first provider error and activation holds model changes on every job until you correct the value or a later run of any of the bot's jobs dispatches with that model. An error about a different model ID never holds a corrected value. Scheduled changes you approved still apply. Missing jobs, including ones you re-enable from chat, are created after the hold clears.
 - **Quiet skip message:** Orca shows "Precheck exited with code 1" for every quiet skip. Plugin health shows `quiet_skip` for these runs.

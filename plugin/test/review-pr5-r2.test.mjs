@@ -95,7 +95,7 @@ test('P2: removing an effort from Other agent models clears it and reconcile the
     assert.deepEqual(edits[i + 1].args.slice(3), ['--model', 'gpt-6.1-sol'])
   }
   assert.ok(orca.state.automations.every((a) => a.model === 'gpt-6.1-sol' && !a.effort))
-  assert.deepEqual(readState(w.home).jobSettings.dream, { agent: 'copilot', model: 'gpt-6.1-sol', effort: null })
+  assert.deepEqual(readState(w.home).jobSettings.dream, { agent: 'copilot', model: 'gpt-6.1-sol', effort: null, requestedSchedule: 'FREQ=DAILY;BYHOUR=4;BYMINUTE=0' })
   assert.deepEqual(await run('copilot=gpt-6.1-sol'), [])
   // An effort Orca lists that orca-goals never pinned (the bot's own) is left alone.
   for (const a of orca.state.automations) a.effort = 'low'

@@ -588,7 +588,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
           return { slug: g.slug, schedule, automation: spec.name, done: steps, closed: true, removed, error: `goal ${g.slug} was closed while scheduling; its check-in job was removed` }
         }
       } catch (err) {
-        return { slug: g.slug, schedule, automation: spec.name, error: `could not update the automation: ${err.message}`, next: 'The schedule is saved; run "orca-goals: Enroll or reconcile bots" to create the job.' }
+        return { slug: g.slug, schedule, automation: spec.name, error: `could not update the automation: ${err.message}`, next: 'The schedule is saved; press Apply settings in the Background mind panel to create the job.' }
       }
       return { slug: g.slug, schedule, automation: spec.name, done: steps }
     },

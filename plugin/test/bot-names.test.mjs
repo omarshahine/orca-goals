@@ -42,7 +42,9 @@ test('a bot list keeps names with spaces, apostrophes and non-ASCII letters, and
   const names = ['Plainbot', 'Bot With Spaces', "Helper on Example's Desk", 'Comma, Bot', 'Say "hi"', '-dash']
   assert.deepEqual(parseBotList(formatBotList(names)), names)
   // Not names Orca accepts: a control character, and more than 64 characters.
-  assert.deepEqual(parseBotList(`Bell\u0007Bot, ${'x'.repeat(65)}`), [])
+  assert.throws(() => parseBotList('Plainbot, Bell\u0007Bot'), /not a bot name/)
+  assert.throws(() => parseBotList(`Plainbot, ${'x'.repeat(65)}`), /not a bot name/)
+  assert.deepEqual(parseBotList(' , Plainbot,,'), ['Plainbot'])
 })
 
 test('the Knowledge bots setting matches names with spaces without regard to case', () => {

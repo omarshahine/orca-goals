@@ -1,16 +1,19 @@
-// The background mind panel (R27): one section per bot with its latest dream,
-// STUDYING.md, leads and proposals awaiting the owner, goals with their item, and job
-// health from the cron.d mirrors. Buttons run a job now or pause a bot. All data
-// comes from the worker, which reads the bot homes; the panel never writes files.
+// The background mind panel (R27): one section per bot with its waiting items,
+// goals, grouped job health and inline details, feed, latest dream and studying
+// notes. Buttons run a job now or pause a bot. All data comes from the worker;
+// the panel never writes files.
 import {
   atom,
   Badge,
+  Box,
   Button,
   Callout,
+  Code,
   Collapsible,
   EmptyState,
   Heading,
   IconButton,
+  KeyValue,
   List,
   ListItem,
   Markdown,
@@ -26,19 +29,48 @@ import {
   Text,
   type PanelContext
 } from 'orca'
-import type { TaskDetail, FeedCard, BotView, Goal, Hosts, Job, LastRunRef, Overview, RemoteBot, RemoteHost } from './protocol'
+import {
+  formatDateYmd,
+  formatDecisionKind,
+  formatDeliverySummary,
+  formatExactNextRun,
+  formatFeedKind,
+  formatFeedStatus,
+  formatGoalItem,
+  formatGoalStatus,
+  formatJobName,
+  formatJobRunSummary,
+  formatRelativeTime,
+  formatRunRecordStatus,
+  formatTimestampWithRelative,
+  formatVersion,
+  groupJobs,
+  waitingText
+} from './format'
+import type { BotView, FeedCard, Goal, Hosts, Job, LastRunRef, Overview, RemoteBot, RemoteHost, TaskDetail } from './protocol'
 
 const view = atom<Overview | null>(null)
 const failure = atom<string | null>(null)
 const busy = atom<string | null>(null)
-const notice = atom<string | null>(null)
+const notice = atom<{ text: string; tone: 'success' | 'danger' } | null>(null)
 let visibility: PanelContext['visible'] | null = null
+let clockProvider: () => number = () => Date.now()
+const clockNow = atom<number>(0)
+const CLOCK_TICK_MS = 30_000
 const feedViews = atom<Record<string, { cards: FeedCard[]; next_offset: number | null; retained: number }>>({})
 const feedFilters = atom<Record<string, string>>({})
 const taskViews = atom<Record<string, TaskDetail>>({})
-// Views are keyed by bot name, which may be any text (constructor, __proto__).
-const viewOf = <T,>(map: Record<string, T>, key: string): T | undefined => (Object.prototype.hasOwnProperty.call(map, key) ? map[key] : undefined)
+const taskLoading = atom<Record<string, boolean>>({})
+const taskErrors = atom<Record<string, string>>({})
+const taskSeq = new Map<string, number>()
+let overviewSeq = 0
+let taskEpoch = 0
 const feedDetails = atom<Record<string, boolean>>({})
+const awaitingDetails = atom<Record<string, boolean>>({})
+const jobDetailsOpen = atom<Record<string, boolean>>({})
+const runMenuOpen = atom<Record<string, boolean>>({})
+const runtimeDetailsOpen = atom<Record<string, boolean>>({})
+const showHostHint = atom<boolean>(false)
 // The host picker (issue 1): Orca does not tell plugins which chat is open,
 // so the owner picks the host whose bots to show. 'local' is this computer.
 const LOCAL = 'local'
@@ -50,8 +82,17 @@ const remoteFailures = atom<Record<string, string>>({})
 const remoteLoading = atom<Record<string, boolean>>({})
 // The newest read per host: an older answer that arrives late is dropped.
 const remoteSeq = new Map<string, number>()
-// Environment names are data: `constructor` or `toString` must never read
-// an inherited property of a host-keyed record.
+
+export function setClockForTest(fn: (() => number) | null): void {
+  clockProvider = fn ?? (() => Date.now())
+}
+
+function nowClock(): number {
+  return clockProvider()
+}
+
+// Host and bot names are data: `constructor` or `toString` must never read
+// an inherited property of a keyed record.
 function own<T>(record: Record<string, T>, key: string): T | undefined {
   return Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined
 }
@@ -61,20 +102,48 @@ function message(err: unknown): string {
 }
 
 async function load(refreshMirrors: boolean): Promise<void> {
+  const seq = ++overviewSeq
   try {
-    set(view, await plugin.request('mind.overview', { refreshMirrors }, { timeoutMs: 60000 }))
+    const nextView = await plugin.request('mind.overview', { refreshMirrors }, { timeoutMs: 60000 })
+    if (seq !== overviewSeq) return
+    set(view, nextView)
     set(failure, null)
+    set(clockNow, nowClock())
+    // A newer overview supersedes every cached or in-flight task detail snapshot.
+    taskEpoch++
+    set(taskViews, {})
+    set(taskErrors, {})
+    set(taskLoading, {})
+    const openMap = read(jobDetailsOpen)
+    const openKeys = Object.keys(openMap).filter(k => own(openMap, k) === true)
+    if (openKeys.length) {
+      const nextOpen: Record<string, boolean> = {}
+      const toReload: Array<[string, string]> = []
+      for (const b of nextView.bots) {
+        if (!b.ok || !b.enrolled) continue
+        for (const j of b.jobs ?? []) {
+          if (!j.ours) continue
+          const key = `${b.bot}:${j.id}`
+          if (own(openMap, key) === true) {
+            nextOpen[key] = true
+            toReload.push([b.bot, j.id])
+          }
+        }
+      }
+      set(jobDetailsOpen, nextOpen)
+      for (const [bot, id] of toReload) void showTask(bot, id)
+    }
   } catch (err) {
-    set(failure, message(err))
+    if (seq === overviewSeq) set(failure, message(err))
   }
 }
 
 async function act(key: string, run: () => Promise<string>): Promise<void> {
   set(busy, key)
   try {
-    set(notice, await run())
+    set(notice, { text: await run(), tone: 'success' })
   } catch (err) {
-    set(notice, `Failed: ${message(err)}`)
+    set(notice, { text: `Failed: ${message(err)}`, tone: 'danger' })
   } finally {
     set(busy, null)
   }
@@ -93,13 +162,74 @@ const pause = (bot: string, paused: boolean) =>
     return `${bot} ${r.paused ? 'paused' : 'resumed'}: ${r.automations} automations ${r.paused ? 'disabled' : 'enabled'}.`
   })
 
+// Saving a setting applies it on its own; this runs the same apply now and
+// says what changed, or why it could not.
+const applySettings = () =>
+  act('apply', async () => {
+    const r = await plugin.request('mind.apply', undefined, { timeoutMs: 120000 })
+    if (!r.ok) throw new Error(r.summary.split('\n').join(' '))
+    return `Settings applied. ${r.summary.split('\n').join(' ')}`
+  })
+
+function knowledgeBadge(state: BotView['knowledge']) {
+  if (state === 'on') return <Badge tone="success">Knowledge on</Badge>
+  if (state === 'unknown') return <Badge tone="warning">Knowledge flag unreadable</Badge>
+  if (state === 'off' || state === 'missing') return <Badge tone="neutral">Knowledge off</Badge>
+  return null
+}
+
+// Setup at a glance: the Apply settings button, saved settings that are not
+// applied yet, a settings read that failed, and the last automatic apply.
+function Setup({ o }: { o: Overview }) {
+  const working = read(busy)
+  const waiting = o.bots.filter(b => b.settingsPending && !b.applyHeld)
+  const last = o.lastApply && !o.lastApply.manual ? o.lastApply : null
+  return (
+    <Stack gap="xs">
+      <Row gap="xs" align="center" wrap>
+        <Button
+          size="sm"
+          variant={waiting.length ? 'solid' : 'outline'}
+          icon="check"
+          disabled={working !== null}
+          tooltip="Enroll the bots in your Bots setting, write Knowledge flags and update jobs now"
+          onPress={() => void applySettings()}
+        >
+          {working === 'apply' ? 'Applying…' : 'Apply settings'}
+        </Button>
+        <Text muted size="xs">Saving a setting applies it automatically. Use this to apply now and see what changed.</Text>
+      </Row>
+      {o.settingsError ? (
+        <Callout tone="danger" title="Settings could not be read">
+          {`${o.settingsError}. Nothing was applied. Fix the value in Settings, Goals for Orca, then save.`}
+        </Callout>
+      ) : null}
+      {!o.settingsError && waiting.length ? (
+        <Callout tone="warning" title="Settings saved, not applied yet">
+          {waitingText(waiting, o.applying === true, read(clockNow))}
+        </Callout>
+      ) : null}
+      {last ? (
+        <Callout tone={last.ok ? 'success' : 'danger'} title={last.ok ? 'Settings applied automatically' : 'Automatic apply failed'}>
+          <Stack gap="xs">
+            {last.summary.split('\n').map((line, i) => <Text key={i} size="sm">{line}</Text>)}
+            <Text muted size="xs"><RelativeTime at={last.at} /></Text>
+          </Stack>
+        </Callout>
+      ) : null}
+    </Stack>
+  )
+}
+
 async function loadHosts(): Promise<void> {
   // A failed discovery keeps the last host list and says so; the local
   // overview stays usable either way.
   try {
     set(hostList, await plugin.request('mind.hosts', undefined, { timeoutMs: 30000 }))
     set(hostsFailure, null)
-  } catch (err) { set(hostsFailure, message(err)) }
+  } catch (err) {
+    set(hostsFailure, message(err))
+  }
 }
 
 async function loadRemote(environment: string): Promise<void> {
@@ -111,6 +241,7 @@ async function loadRemote(environment: string): Promise<void> {
     const r = await plugin.request('mind.remote', { environment }, { timeoutMs: 120000 })
     if (!latest()) return
     set(remoteViews, { ...read(remoteViews), [environment]: r })
+    set(clockNow, nowClock())
     const failures = { ...read(remoteFailures) }
     delete failures[environment]
     set(remoteFailures, failures)
@@ -123,11 +254,17 @@ async function loadRemote(environment: string): Promise<void> {
 
 function chooseHost(value: string): void {
   set(hostChoice, value)
+  set(clockNow, nowClock())
   if (value !== LOCAL && !own(read(remoteViews), value)) void loadRemote(value)
 }
 
 export function setup(ctx: PanelContext): void {
   visibility = ctx.visible
+  set(clockNow, nowClock())
+  const timer = setInterval(() => {
+    if (visibility === null || read(visibility) === true) set(clockNow, nowClock())
+  }, CLOCK_TICK_MS)
+  ctx.subscriptions.push({ dispose: () => { clearInterval(timer); overviewSeq++; taskEpoch++ } })
   ctx.subscriptions.push(plugin.on('mind.changed', () => void load(false)))
   void load(true)
   void loadHosts()
@@ -136,60 +273,183 @@ export function setup(ctx: PanelContext): void {
 async function interact(bot: string, id: string, event: 'impression' | 'click' | 'helpful' | 'unhelpful'): Promise<void> {
   const visible = visibility !== null && read(visibility) === true
   if (event === 'impression' && !visible) return
-  try { await plugin.request('mind.feed.interact', { bot, id, event, visible }) }
-  catch (err) { set(notice, `Feed feedback failed: ${message(err)}`) }
+  try {
+    await plugin.request('mind.feed.interact', { bot, id, event, visible })
+  } catch (err) {
+    set(notice, { text: `Feed feedback failed: ${message(err)}`, tone: 'danger' })
+  }
 }
+
 async function readFeed(bot: string, kind: string, offset = 0): Promise<void> {
   try {
     const page = await plugin.request('mind.feed.read', { bot, kind, offset })
     set(feedViews, { ...read(feedViews), [bot]: page })
     set(feedFilters, { ...read(feedFilters), [bot]: kind })
-    if (visibility !== null && read(visibility) === true) await plugin.request('mind.feed.interact', { bot, ids: page.cards.map(c => c.id), event: 'impression', visible: true })
-  } catch (err) { set(notice, `Feed read failed: ${message(err)}`) }
-}
-function Feed({ b }: { b: BotView }) {
-  const page = viewOf(read(feedViews), b.bot) || b.feed
-  if (!page) return null
-  const details = read(feedDetails)
-  const kind = viewOf(read(feedFilters), b.bot) || 'all'
-  return <Collapsible title="Feed" defaultOpen={false} onChange={open => { if (open) void readFeed(b.bot, kind) }}>
-    <Stack>
-      <Select label="Feed filter" value={kind} options={['all', 'idea', 'research', 'reflection', 'outcome', 'delivery'].map(value => ({ value, label: value }))} onChange={value => void readFeed(b.bot, value)} />
-      <Text muted size="sm">Recent cards on this host. View and feedback never accept an idea. Use its item buttons to Accept, Dismiss or choose Not now.</Text>
-      {page.cards.map(c => <Stack key={c.id}>
-        <Row wrap>{c.at > 0 ? <RelativeTime at={c.at} /> : <Text muted>Undated</Text>}<Text>{`${c.title} (${c.kind}, ${c.status})${c.goal ? `; goal ${c.goal}` : ''}${c.item ? `; item #${c.item}` : ''}`}</Text>
-          <Button size="sm" onPress={() => { set(feedDetails, { ...read(feedDetails), [c.id]: !details[c.id] }); void interact(b.bot, c.id, 'click') }}>Details</Button>
-          <Button size="sm" onPress={() => void interact(b.bot, c.id, 'helpful')}>Helpful</Button>
-          <Button size="sm" onPress={() => void interact(b.bot, c.id, 'unhelpful')}>Not helpful</Button>
-        </Row>
-        {details[c.id] ? <Markdown content={c.text} /> : null}
-      </Stack>)}
-      {page.next_offset !== null ? <Button size="sm" onPress={() => void readFeed(b.bot, kind, page.next_offset!)}>Older cards</Button> : null}
-    </Stack>
-  </Collapsible>
+    if (visibility !== null && read(visibility) === true) {
+      await plugin.request('mind.feed.interact', { bot, ids: page.cards.map(c => c.id), event: 'impression', visible: true })
+    }
+  } catch (err) {
+    set(notice, { text: `Feed read failed: ${message(err)}`, tone: 'danger' })
+  }
 }
 
-function Awaiting({ b }: { b: BotView }) {
+function Feed({ b }: { b: BotView }) {
+  const page = own(read(feedViews), b.bot) || b.feed
+  if (!page) return null
+  const details = read(feedDetails)
+  const kind = own(read(feedFilters), b.bot) || 'all'
+  const countLabel = page.retained ? `${page.retained} recent` : 'Empty'
+  return (
+    <Collapsible title="Feed" description={countLabel} defaultOpen={false} onChange={open => { if (open) void readFeed(b.bot, kind) }}>
+      <Stack gap="sm">
+        <Select
+          label="Feed filter"
+          value={kind}
+          options={['all', 'idea', 'research', 'reflection', 'outcome', 'delivery'].map(value => ({ value, label: formatFeedKind(value) }))}
+          onChange={value => void readFeed(b.bot, value)}
+        />
+        <Text muted size="xs">View and feedback never accept an idea. Use its item buttons in chat to accept, dismiss, or defer.</Text>
+        {page.cards.map(c => {
+          const cardKey = `${b.bot}:${c.id}`
+          const open = own(details, cardKey) === true
+          return (
+            <Box key={c.id} padding="xs" radius="sm" border>
+              <Stack gap="xs">
+                <Text size="sm" weight="medium">{c.title}</Text>
+                <Row gap="xs" wrap align="center">
+                  <Badge tone="neutral">{formatFeedKind(c.kind)}</Badge>
+                  <Text muted size="xs">{formatFeedStatus(c.status)}</Text>
+                  {c.at > 0 ? <RelativeTime at={c.at} format="short" muted /> : <Text muted size="xs">Undated</Text>}
+                  {c.goal ? <Text muted size="xs">{`Goal: ${c.goal}`}</Text> : null}
+                  {c.item ? <Text muted size="xs">{`Item ${c.item}`}</Text> : null}
+                </Row>
+                <Row gap="xs" wrap>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    tooltip={c.path ? `File: ${c.path}` : 'Show card details'}
+                    onPress={() => {
+                      set(feedDetails, { ...read(feedDetails), [cardKey]: !open })
+                      void interact(b.bot, c.id, 'click')
+                    }}
+                  >
+                    {open ? 'Hide' : 'Details'}
+                  </Button>
+                  <Button size="xs" variant="ghost" onPress={() => void interact(b.bot, c.id, 'helpful')}>Helpful</Button>
+                  <Button size="xs" variant="ghost" onPress={() => void interact(b.bot, c.id, 'unhelpful')}>Not helpful</Button>
+                </Row>
+                {open ? (
+                  <Stack gap="xs">
+                    <Markdown content={c.text} />
+                    {c.path ? (
+                      <Row gap="xs" align="center" wrap>
+                        <Text muted size="xs">File:</Text>
+                        <Code>{c.path}</Code>
+                      </Row>
+                    ) : null}
+                  </Stack>
+                ) : null}
+              </Stack>
+            </Box>
+          )
+        })}
+        {page.next_offset !== null ? <Button size="sm" variant="outline" onPress={() => void readFeed(b.bot, kind, page.next_offset!)}>Older cards</Button> : null}
+      </Stack>
+    </Collapsible>
+  )
+}
+
+type AwaitingEntry = {
+  key: string
+  title: string
+  status: string
+  detail: string
+  path: string
+}
+
+function Awaiting({ b, nowMs }: { b: BotView; nowMs: number }) {
   const leads = b.leads ?? []
   const proposals = b.proposals ?? []
   const decisions = b.decisions ?? []
-  const orphans = (b.goals ?? []).filter((g) => g.noItem)
-  if (!leads.length && !proposals.length && !orphans.length && !decisions.length) return <Text muted size="sm">Nothing awaiting the owner.</Text>
+  const orphans = (b.goals ?? []).filter(g => g.noItem)
+  const items: AwaitingEntry[] = [
+    ...leads.map(l => ({
+      key: `lead:${l.id}`,
+      title: l.title,
+      status: l.snoozed && l.snoozeUntil
+        ? `Lead, snoozed until ${formatDateYmd(l.snoozeUntil)}`
+        : `Lead${l.confidence ? `, ${l.confidence} confidence` : ''}`,
+      detail: l.snoozed && l.snoozeUntil
+        ? `Snoozed until ${formatDateYmd(l.snoozeUntil)}. Review in chat to confirm, reject, or defer.`
+        : 'Review in chat to confirm, reject, or defer.',
+      path: 'goals/LEADS.md',
+    })),
+    ...proposals.map(p => ({
+      key: `proposal:${p.path}`,
+      title: p.kind === 'skill' ? `Skill: ${p.title}` : `${p.kind === 'soul' ? 'SOUL.md' : 'USER-CORE.md'}: ${p.title}`,
+      status: `Proposal${p.date ? `, ${formatRelativeTime(p.date, nowMs) ?? p.date}` : ''}`,
+      detail: `Proposed${p.date ? ` on ${p.date}` : ''}. Approve or decline in chat.`,
+      path: p.path,
+    })),
+    ...orphans.map(g => ({
+      key: `goal:${g.slug}`,
+      title: g.title,
+      status: 'Goal not linked to a chat item',
+      detail: 'Ask the bot in chat to link this goal to an item.',
+      path: `goals/${g.slug}/STATUS.md`,
+    })),
+    ...decisions.map(d => ({
+      key: `decision:${d.id}`,
+      title: d.title,
+      status: `${formatDecisionKind(d.kind)}, ${formatFeedStatus(d.status).toLowerCase()}${d.item ? `, Item ${d.item}` : ''}`,
+      detail: d.item ? `Answer Item ${d.item} in chat.` : 'Queued for daytime delivery.',
+      path: `mind/inbox/${d.id}.md`,
+    })),
+  ]
+
+  if (!items.length) return <Text muted size="sm">Nothing waiting for you.</Text>
+
+  const details = read(awaitingDetails)
+  const heading = b.awaiting > 0
+    ? `Waiting for you (${b.awaiting})`
+    : `Waiting for you (0 due, ${items.length} tracked)`
+
   return (
-    <List label={`Awaiting the owner (${b.awaiting})`}>
-      {leads.map((l) => (
-        <ListItem key={`lead:${l.id}`} icon="lightbulb" title={l.title} description={l.snoozed && l.snoozeUntil ? `Snoozed until ${new Date(l.snoozeUntil).toLocaleDateString()}. goals/LEADS.md` : `Lead to confirm, reject or defer${l.confidence ? `, ${l.confidence} confidence` : ''}. goals/LEADS.md`} />
-      ))}
-      {proposals.map((p) => (
-        <ListItem key={`proposal:${p.path}`} icon="file-text" title={p.kind === 'skill' ? `Skill: ${p.title}` : `${p.kind === 'soul' ? 'SOUL.md' : 'USER-CORE.md'}: ${p.title}`} description={`Proposal${p.date ? ` from ${p.date}` : ''}. ${p.path}`} />
-      ))}
-      {orphans.map((g) => (
-        <ListItem key={`goal:${g.slug}`} icon="flag" title={g.title} description={`Goal with no linked item. goals/${g.slug}/STATUS.md`} />
-      ))}
-      {decisions.map(d => (
-        <ListItem key={`decision:${d.id}`} icon="file-text" title={d.title} description={`${d.kind}, ${d.status}${d.item ? `. Item #${d.item}` : '. Queued for daytime delivery'}. mind/inbox/${d.id}.md`} />
-      ))}
-    </List>
+    <Collapsible title={heading} defaultOpen={true}>
+      <Stack gap="xs">
+        {items.map(item => {
+          const detailKey = `${b.bot}:${item.key}`
+          const open = own(details, detailKey) === true
+          return (
+            <Box key={item.key} padding="xs" radius="sm" border>
+              <Stack gap="xs">
+                <Text size="sm" weight="medium">{item.title}</Text>
+                <Row justify="between" align="center" gap="xs">
+                  <Text muted size="xs">{item.status}</Text>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    tooltip={`File: ${item.path}`}
+                    onPress={() => set(awaitingDetails, { ...read(awaitingDetails), [detailKey]: !open })}
+                  >
+                    {open ? 'Hide' : 'Details'}
+                  </Button>
+                </Row>
+                {open ? (
+                  <Stack gap="xs">
+                    <Text muted size="xs">{item.detail}</Text>
+                    <Row gap="xs" align="center" wrap>
+                      <Text muted size="xs">File:</Text>
+                      <Code>{item.path}</Code>
+                    </Row>
+                  </Stack>
+                ) : null}
+              </Stack>
+            </Box>
+          )
+        })}
+      </Stack>
+    </Collapsible>
   )
 }
 
@@ -198,13 +458,17 @@ function GoalTable({ goals, label = 'Goals' }: { goals: Goal[]; label?: string }
     <Table
       label={label}
       columns={[
-        { key: 'goal', label: 'Goal' },
-        { key: 'item', label: 'Item', width: 'xs' },
-        { key: 'status', label: 'Status', width: 'sm' }
+        { key: 'goal', label: 'Goal', minWidth: 'md' },
+        { key: 'item', label: 'Chat item', width: 'sm' },
+        { key: 'status', label: 'Status', width: 'md' }
       ]}
-      rows={goals.map((g) => ({
+      rows={goals.map(g => ({
         key: g.slug,
-        cells: { goal: `${g.title}${g.parent ? ` (child of ${g.parent})` : ''}${g.openChildren?.length ? `; remaining child work: ${g.openChildren.map(c => `${c.title} (${c.status})`).join(', ')}` : ''}`, item: g.item ? `#${g.item}` : 'none', status: `${g.completion ? 'completed' : g.status === 'paused' ? 'paused, cadence saved' : g.blocked ? `${g.status}, blocked` : g.checkin ? `${g.status}, check-ins on` : g.status}${g.muted ? ', notifications muted' : ''}` }
+        cells: {
+          goal: `${g.title}${g.parent ? ` (child of ${g.parent})` : ''}${g.openChildren?.length ? `; open child goals: ${g.openChildren.map(c => `${c.title} (${c.status})`).join(', ')}` : ''}`,
+          item: formatGoalItem(g.item),
+          status: formatGoalStatus(g),
+        }
       }))}
     />
   )
@@ -216,100 +480,292 @@ function Goals({ b }: { b: BotView }) {
   const completed = goals.filter(g => g.completion && !g.openChildren?.length)
   const current = goals.filter(g => !g.completion || g.openChildren?.length)
   return (
-    <Stack>
-      {current.length > 0 && <GoalTable goals={current} />}
-      {completed.length > 0 && (
+    <Stack gap="xs">
+      {current.length > 0 ? <GoalTable goals={current} /> : null}
+      {completed.length > 0 ? (
         <Collapsible title={`Completed goals (${completed.length})`} defaultOpen={false}>
           <GoalTable goals={completed} label="Completed goals" />
         </Collapsible>
-      )}
+      ) : null}
     </Stack>
   )
 }
 
-function lastRunText(job: Job, run?: LastRunRef | null): string {
-  const short = (text?: string) => String(text ?? '').trim().split(/\r?\n/, 1)[0].slice(0, 96)
-  const history = job.historyError ? `; history unavailable: ${short(job.historyError)}` : ''
-  if (job.health) {
-    const retries = job.health.retries ? ` (${job.health.retries} tool retries)` : ''
-    const at = job.health.finished ?? job.health.started
-    const time = at === undefined ? null : new Date(at)
-    const date = time ? [time.getFullYear(), time.getMonth() + 1, time.getDate()].map(n => String(n).padStart(2, '0')).join('-') : run?.date
-    const reason = short(job.health.reason)
-    return `${job.health.status}${date ? ` ${date}` : ''}${reason ? `: ${reason}` : ''}${retries}${history}`
-  }
-  if (run) return `${run.status} ${run.date} (report only)${history}`
-  if (job.historyError) return `History unavailable: ${short(job.historyError)}`
-  return job.ours ? 'none yet' : ''
-}
-
 async function showTask(bot: string, id: string): Promise<void> {
-  try { set(taskViews, { ...read(taskViews), [`${bot}:${id}`]: await plugin.request('mind.task.details', { bot, id }) }) }
-  catch (err) { set(notice, `Task details failed: ${message(err)}`) }
-}
-function TaskDetails({ b }: { b: BotView }) {
-  return <Stack>{(b.jobs || []).filter(j => j.ours).map(j => {
-    const detail = read(taskViews)[`${b.bot}:${j.id}`]
-    return <Collapsible key={j.id} title={`Task details: ${j.name}`} defaultOpen={false} onChange={open => { if (open) void showTask(b.bot, j.id) }}>
-      <Stack>
-        <Text>{`Schedule: ${j.schedule || 'unavailable'}; next run: ${j.nextRun || 'unavailable'}`}</Text>
-        {detail ? <Stack>
-          <Text>{detail.scope}</Text>
-          <Text>{`Local health: ${detail.health?.status || 'no local evidence'}${detail.health?.reason ? `: ${detail.health.reason}` : ''}`}</Text>
-          <Text>{detail.historyLabel}</Text>
-          {detail.historyError ? <Text>{detail.historyError}</Text> : null}
-          {detail.history.map((r, i) => <Text key={r.id || String(i)}>{`${r.at || 'Undated'}: ${r.status || 'unknown'}${r.error ? `; ${r.error}` : ''}`}</Text>)}
-          <Text>{`Delivery decisions (latest 20): ${detail.decisions.map(d => `${d.kind}: ${d.status}${d.item ? ` (item #${d.item})` : ''}`).join('; ') || 'none'}`}</Text>
-          <Text>{`Existing action grants: ${detail.grants.map(g => `${g.kind}, ${g.repository}, issues ${g.issues.join(', ')}, ${g.used}/${g.max_actions}, expires ${g.expires_at}${g.revoked ? ', revoked' : ''}; approval item #${g.item}`).join('; ') || 'none'}`}</Text>
-        </Stack> : <Text muted>Open to load bounded history and current local evidence.</Text>}
-      </Stack>
-    </Collapsible>
-  })}</Stack>
+  const key = `${bot}:${id}`
+  const epoch = taskEpoch
+  const seq = (taskSeq.get(key) ?? 0) + 1
+  taskSeq.set(key, seq)
+  const latest = () => taskEpoch === epoch && taskSeq.get(key) === seq
+  // Drop any cached detail snapshot before refreshing so stale runs, decisions
+  // or grants are never shown as current while loading or after a failed reload.
+  const clearedViews = { ...read(taskViews) }
+  delete clearedViews[key]
+  set(taskViews, clearedViews)
+  set(taskLoading, { ...read(taskLoading), [key]: true })
+  const clearedErrors = { ...read(taskErrors) }
+  delete clearedErrors[key]
+  set(taskErrors, clearedErrors)
+  try {
+    const detail = await plugin.request('mind.task.details', { bot, id })
+    if (!latest()) return
+    set(taskViews, { ...read(taskViews), [key]: detail })
+  } catch (err) {
+    if (latest()) set(taskErrors, { ...read(taskErrors), [key]: message(err) })
+  } finally {
+    if (latest()) set(taskLoading, { ...read(taskLoading), [key]: false })
+  }
 }
 
-function Jobs({ b }: { b: BotView }) {
-  const jobs = b.jobs ?? []
-  const runs = b.lastRuns ?? {}
-  if (!jobs.length) return <Text muted size="sm">No automations mirrored in cron.d yet.</Text>
+function JobDetailView({
+  job,
+  detail,
+  reportRun,
+  loading,
+  error,
+  nowMs,
+  onRetry,
+}: {
+  job: Job
+  detail?: TaskDetail
+  reportRun?: LastRunRef | null
+  loading: boolean
+  error?: string
+  nowMs: number
+  onRetry: () => void
+}) {
+  // Treat a loaded detail response as an authoritative snapshot; fall back to
+  // overview fields only before a detail response has loaded.
+  const activeJob = detail ? detail.job : job
+  const activeHealth = detail ? detail.health : job.health
+  const nextLabel = formatExactNextRun(activeJob?.nextRun ?? null, nowMs)
+  const healthStatus = activeHealth?.status ?? null
+  const healthReason = String(activeHealth?.reason ?? '').trim() || null
+  const latestHistory = detail && !detail.health && detail.history.length ? detail.history[0] : null
+  const statusCodeItem = healthStatus
+    ? { label: 'Status code', value: healthStatus, code: true }
+    : latestHistory
+      ? { label: 'Status code', value: `${latestHistory.status || 'unknown'} (Orca history)` }
+      : reportRun
+        ? { label: 'Status code', value: `${reportRun.status} (${reportRun.date}, report only)` }
+        : { label: 'Status code', value: 'none' }
+  const summaryItems = [
+    { label: 'Schedule', value: activeJob?.schedule || 'Unavailable' },
+    { label: 'Next run', value: nextLabel },
+    statusCodeItem,
+  ]
   return (
-    <Stack><Table
-      label="Jobs"
-      columns={[
-        { key: 'name', label: 'Job' },
-        { key: 'state', label: 'State', width: 'xs' },
-        { key: 'last', label: 'Last run', width: 'sm' }
-      ]}
-      rows={jobs.map((j) => {
-        // The worker matches each job to its newest report by one shared key
-        // (lib/reports.mjs); older overviews only had lastRuns by key.
-        const run = j.lastRun ?? (j.key ? runs[j.key] : undefined)
-        return {
-          key: j.id,
-          cells: { name: j.name, state: j.enabled ? 'on' : 'off', last: lastRunText(j, run) }
-        }
-      })}
-    /><TaskDetails b={b} /></Stack>
+    <Box background="muted" padding="xs" radius="sm">
+      <Stack gap="xs">
+        <KeyValue label={`${formatJobName(activeJob)} details`} items={summaryItems} />
+        {healthReason ? (
+          <Stack gap="none">
+            <Text size="xs" weight="medium">Health note</Text>
+            {healthReason.split(/\r?\n/).map((line, i) => (
+              <Text key={String(i)} size="xs">{line}</Text>
+            ))}
+          </Stack>
+        ) : null}
+        {error ? (
+          <Callout tone="danger" title="Could not load job details">
+            <Stack gap="xs">
+              <Text size="xs">{error}</Text>
+              <Row><Button size="xs" icon="refresh" tooltip="Retry loading job details" onPress={onRetry}>Retry</Button></Row>
+            </Stack>
+          </Callout>
+        ) : null}
+        {detail ? (
+          <Stack gap="xs">
+            <Text muted size="xs">{detail.historyLabel}</Text>
+            {detail.historyError ? <Text tone="warning" size="xs">{detail.historyError}</Text> : null}
+            {detail.history.length ? (
+              <Stack gap="none">
+                {detail.history.map((r, i) => {
+                  const st = formatRunRecordStatus(r.status)
+                  const when = r.at !== null ? (formatTimestampWithRelative(r.at, nowMs) ?? String(r.at)) : 'Undated'
+                  return (
+                    <Text key={r.id || String(i)} size="xs" muted={!r.error} tone={r.error ? 'danger' : undefined}>
+                      {`${when}: ${st.label}${r.status ? ` (${r.status})` : ''}${r.error ? `; ${r.error}` : ''}`}
+                    </Text>
+                  )
+                })}
+              </Stack>
+            ) : detail.historyAvailable && !detail.historyError ? (
+              <Text muted size="xs">No recorded Orca runs.</Text>
+            ) : null}
+            <Text muted size="xs">
+              {`Delivery decisions (latest 20): ${detail.decisions.map(d => `${formatDecisionKind(d.kind)}: ${formatFeedStatus(d.status).toLowerCase()}${d.item ? ` (Item ${d.item})` : ''}`).join('; ') || 'none'}`}
+            </Text>
+            {detail.grants.length ? (
+              <Text muted size="xs">
+                {`Action grants: ${detail.grants.map(g => `${g.kind}, ${g.repository}, issues ${g.issues.join(', ')}, ${g.used}/${g.max_actions}, expires ${g.expires_at}${g.revoked ? ', revoked' : ''}; approval Item ${g.item}`).join('; ')}`}
+              </Text>
+            ) : null}
+            <Text muted size="xs">{detail.scope}</Text>
+          </Stack>
+        ) : loading ? (
+          <Text muted size="xs">Loading run history and local evidence...</Text>
+        ) : null}
+      </Stack>
+    </Box>
   )
 }
 
-function BotSection({ b, open }: { b: BotView; open: boolean }) {
+function Jobs({ b, nowMs }: { b: BotView; nowMs: number }) {
+  const jobs = b.jobs ?? []
+  const runs = b.lastRuns ?? {}
+  if (!jobs.length) return <Text muted size="sm">No automations mirrored in cron.d yet.</Text>
+  const { pluginJobs, otherJobs } = groupJobs(jobs)
+  const openMap = read(jobDetailsOpen)
+  const detailsMap = read(taskViews)
+  const loadingMap = read(taskLoading)
+  const errorMap = read(taskErrors)
+
+  const toggleJob = (jobId: string) => {
+    const key = `${b.bot}:${jobId}`
+    const next = own(openMap, key) !== true
+    set(jobDetailsOpen, { ...openMap, [key]: next })
+    if (next) {
+      void showTask(b.bot, jobId)
+    } else {
+      // Cancel any in-flight detail read and clear cached state on close.
+      taskSeq.set(key, (taskSeq.get(key) ?? 0) + 1)
+      const nextViews = { ...read(taskViews) }
+      delete nextViews[key]
+      set(taskViews, nextViews)
+      const nextLoading = { ...read(taskLoading) }
+      delete nextLoading[key]
+      set(taskLoading, nextLoading)
+      const nextErrors = { ...read(taskErrors) }
+      delete nextErrors[key]
+      set(taskErrors, nextErrors)
+    }
+  }
+
+  return (
+    <Stack gap="sm">
+      {pluginJobs.length > 0 ? (
+        <Stack gap="xs">
+          <Text size="xs" weight="semibold" muted>Background mind jobs</Text>
+          {pluginJobs.map(j => {
+            const run = j.lastRun ?? (j.key && Object.prototype.hasOwnProperty.call(runs, j.key) ? runs[j.key] : undefined)
+            const key = `${b.bot}:${j.id}`
+            const isOpen = own(openMap, key) === true
+            const detail = own(detailsMap, key)
+            const snapshot = isOpen ? detail : undefined
+            const effectiveJob = snapshot
+              ? { ...j, ...snapshot.job, health: snapshot.health, historyError: snapshot.historyError ?? undefined }
+              : j
+            // A detail snapshot without health or Orca history keeps the
+            // local report as the run evidence.
+            const latestHistory = snapshot && !snapshot.health && snapshot.history.length ? snapshot.history[0] : null
+            const fallbackRun = snapshot ? (snapshot.health || latestHistory ? null : run) : run
+            const summary = formatJobRunSummary(effectiveJob, fallbackRun, nowMs, latestHistory)
+            const loading = own(loadingMap, key) === true
+            const error = own(errorMap, key)
+            const showInlineReason = summary.reasonPreview && (summary.statusTone === 'warning' || summary.statusTone === 'danger')
+            return (
+              <Box key={j.id} padding="xs" radius="sm" border>
+                <Stack gap="xs">
+                  <Row justify="between" align="center" gap="xs">
+                    <Row gap="xs" align="center" wrap>
+                      <Text size="sm" weight="medium">{formatJobName(effectiveJob)}</Text>
+                      {!effectiveJob.enabled ? <Badge tone="neutral">Off</Badge> : null}
+                    </Row>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      tooltip={summary.tooltip}
+                      onPress={() => toggleJob(j.id)}
+                    >
+                      {isOpen ? 'Hide' : 'Details'}
+                    </Button>
+                  </Row>
+                  <Row gap="xs" align="center" wrap>
+                    <Badge tone={summary.statusTone}>{summary.statusLabel}</Badge>
+                    {summary.relativeTime ? <Text muted size="xs">{summary.relativeTime}</Text> : null}
+                  </Row>
+                  {showInlineReason ? <Text muted size="xs">{summary.reasonPreview}</Text> : null}
+                  {isOpen ? (
+                    <JobDetailView
+                      job={j}
+                      detail={detail}
+                      reportRun={fallbackRun}
+                      loading={loading}
+                      error={error}
+                      nowMs={nowMs}
+                      onRetry={() => void showTask(b.bot, j.id)}
+                    />
+                  ) : null}
+                </Stack>
+              </Box>
+            )
+          })}
+        </Stack>
+      ) : null}
+      {otherJobs.length > 0 ? (
+        <Collapsible title={`Other automations (${otherJobs.length})`} defaultOpen={false}>
+          <Table
+            label="Other automations"
+            columns={[
+              { key: 'name', label: 'Automation' },
+              { key: 'state', label: 'State', width: 'xs' }
+            ]}
+            rows={otherJobs.map(j => ({
+              key: j.id,
+              cells: { name: j.name, state: j.enabled ? 'On' : 'Off' }
+            }))}
+          />
+        </Collapsible>
+      ) : null}
+    </Stack>
+  )
+}
+
+function BotSection({ b, open, nowMs }: { b: BotView; open: boolean; nowMs: number }) {
   const working = read(busy)
   if (!b.ok) {
     return (
       <Collapsible title={b.bot} description="not found" defaultOpen={open}>
         <Callout tone="warning" title={b.bot}>
-          {b.error ?? 'Not available'}
+          <Stack gap="xs">
+            <Text size="sm">{b.error ?? 'Not available'}</Text>
+            {b.settingsPending ? <Text size="sm">{waitingText([b], false, nowMs)}</Text> : null}
+          </Stack>
         </Callout>
       </Collapsible>
     )
   }
-  const state = [b.awaiting ? `${b.awaiting} awaiting` : 'nothing awaiting', b.paused ? 'paused' : null, b.enrolled ? null : 'not enrolled'].filter(Boolean).join(', ')
+  const state = [
+    b.awaiting ? `${b.awaiting} awaiting` : 'nothing awaiting',
+    b.paused ? 'paused' : null,
+    b.enrolled ? null : 'not enrolled',
+  ].filter(Boolean).join(', ')
+  const ver = formatVersion(b.version)
+  const delivery = formatDeliverySummary(b.ordinaryDelivery)
+  const menuOpen = own(read(runMenuOpen), b.bot) === true
+  const runtimeOpen = own(read(runtimeDetailsOpen), b.bot) === true
+  const closeRunMenu = () => set(runMenuOpen, { ...read(runMenuOpen), [b.bot]: false })
+
+  const runtimeItems = [
+    ...(delivery ? [
+      { label: 'Ordinary posts', value: delivery.quotaLine },
+      { label: 'Active hours', value: delivery.hoursLine },
+    ] : []),
+    ...(ver ? [
+      { label: 'Runtime version', value: ver.display },
+      ...(ver.hash ? [{ label: 'Runtime hash', value: ver.hash, code: true }] : []),
+    ] : []),
+  ]
+
   return (
     <Collapsible title={b.bot} description={state} defaultOpen={open || b.awaiting > 0 || b.paused === true || !b.enrolled}>
       <Stack gap="sm">
         {!b.enrolled ? (
           <Callout tone="neutral" title="Not enrolled">
-            Run "orca-goals: Enroll or reconcile bots" from the palette.
+            {b.applyHeld
+              ? 'You unenrolled this bot, so it stays off. Press Apply settings to enroll it again, or remove it from Bots, save, and add it back.'
+              : `It enrolls automatically because it is in your Bots setting. Press Apply settings to do it now.${b.applyError ? ` Last try failed: ${b.applyError}` : ''}`}
           </Callout>
         ) : null}
         {b.mirrorError ? (
@@ -317,102 +773,201 @@ function BotSection({ b, open }: { b: BotView; open: boolean }) {
             {b.mirrorError}
           </Callout>
         ) : null}
-        {b.jobModelWarning ? <Callout tone="warning" title="Job model update needs attention">{b.jobModelWarning} Retry Enroll or reconcile bots.</Callout> : null}
-        {b.relationshipUpkeepWarning ? <Callout tone="warning" title="Relationship upkeep needs attention">{b.relationshipUpkeepWarning} Retry Enroll or reconcile bots. Other controls remain available.</Callout> : null}
-        {b.memoryUpkeepWarning ? <Callout tone="warning" title="Memory upkeep needs attention">{b.memoryUpkeepWarning} Retry Enroll or reconcile bots. Other controls remain available.</Callout> : null}
-        {b.deliveryJobMissing ? <Callout tone="warning" title="Decision delivery needs setup">Run Enroll or reconcile bots to add the daytime decision delivery job.</Callout> : null}
+        {b.jobModelWarning ? <Callout tone="warning" title="Job model update needs attention">{b.jobModelWarning} Press Apply settings to retry.</Callout> : null}
+        {b.relationshipUpkeepWarning ? <Callout tone="warning" title="Relationship upkeep needs attention">{b.relationshipUpkeepWarning} Press Apply settings to retry. Other controls remain available.</Callout> : null}
+        {b.memoryUpkeepWarning ? <Callout tone="warning" title="Memory upkeep needs attention">{b.memoryUpkeepWarning} Press Apply settings to retry. Other controls remain available.</Callout> : null}
+        {b.deliveryJobMissing ? <Callout tone="warning" title="Decision delivery needs setup">Press Apply settings to add the daytime decision delivery job.</Callout> : null}
         {b.enrolled && (b.runtimeCompatible === false || b.runtimeError) ? (
           <Callout tone="warning" title="Runtime upgrade needed">
-            {`Installed: ${b.version ?? 'missing'}. Plugin expects: ${b.expectedRuntime ?? 'unknown'}. ${b.runtimeError ?? ''} Run Enroll or reconcile bots before starting a job.`}
+            {`Installed: ${b.version ?? 'missing'}. Plugin expects: ${b.expectedRuntime ?? 'unknown'}. ${b.runtimeError ?? ''} Press Apply settings before starting a job.`}
           </Callout>
         ) : null}
-        <Row gap="xs" wrap>
-          {b.paused ? <Badge tone="warning">Paused</Badge> : <Badge tone="success">Running</Badge>}
+        <Row gap="xs" wrap align="center">
+          {b.enrolled ? (b.paused ? <Badge tone="warning">Paused</Badge> : <Badge tone="success">Running</Badge>) : <Badge tone="neutral">Not enrolled</Badge>}
+          {knowledgeBadge(b.knowledge)}
+          {b.settingsPending && !b.applyHeld ? <Badge tone="warning">Settings not applied yet</Badge> : null}
           {b.messagedToday ? <Badge tone="neutral">Messaged today</Badge> : null}
-          {b.version ? <Badge tone="neutral">{`v${b.version}`}</Badge> : null}
+          {ver ? (
+            ver.hash ? (
+              <Button
+                size="xs"
+                variant="ghost"
+                tooltip={`Runtime ${ver.full}`}
+                onPress={() => set(runtimeDetailsOpen, { ...read(runtimeDetailsOpen), [b.bot]: !runtimeOpen })}
+              >
+                {ver.display}
+              </Button>
+            ) : (
+              <Badge tone="neutral">{ver.display}</Badge>
+            )
+          ) : null}
         </Row>
-        <Row gap="xs" wrap>
-          <Button size="sm" icon="play" disabled={!b.enrolled || working !== null} onPress={() => runJob(b.bot, 'dream', 'Dream')}>
-            Run Dream now
+        <Row gap="xs" align="center">
+          <Button
+            size="sm"
+            variant={menuOpen ? 'solid' : 'outline'}
+            icon="play"
+            disabled={!b.enrolled || working !== null}
+            tooltip="Choose a background job to run now"
+            onPress={() => set(runMenuOpen, { ...read(runMenuOpen), [b.bot]: !menuOpen })}
+          >
+            Run now
           </Button>
-          <Button size="sm" icon="play" disabled={!b.enrolled || working !== null} onPress={() => runJob(b.bot, 'study', 'Study')}>
-            Run Study now
-          </Button>
-          <Button size="sm" icon="play" disabled={!b.enrolled || working !== null} onPress={() => runJob(b.bot, 'skill-review', 'Skill review')}>
-            Run Skill review now
-          </Button>
-          <Button size="sm" variant="outline" tone={b.paused ? 'accent' : 'neutral'} icon={b.paused ? 'play' : 'pause'} disabled={!b.enrolled || working !== null} onPress={() => pause(b.bot, !b.paused)}>
+          <Button
+            size="sm"
+            variant="outline"
+            tone={b.paused ? 'accent' : 'neutral'}
+            icon={b.paused ? 'play' : 'pause'}
+            disabled={!b.enrolled || working !== null}
+            onPress={() => pause(b.bot, !b.paused)}
+          >
             {b.paused ? 'Resume' : 'Pause'}
           </Button>
         </Row>
+        {menuOpen ? (
+          <Box background="muted" padding="xs" radius="sm" border>
+            <Row gap="xs" wrap align="center">
+              <Button size="sm" variant="ghost" icon="play" disabled={!b.enrolled || working !== null} tooltip="Run nightly Dream reflection now" onPress={() => { closeRunMenu(); void runJob(b.bot, 'dream', 'Dream') }}>
+                Dream
+              </Button>
+              <Button size="sm" variant="ghost" icon="play" disabled={!b.enrolled || working !== null} tooltip="Run Study and lead check now" onPress={() => { closeRunMenu(); void runJob(b.bot, 'study', 'Study') }}>
+                Study
+              </Button>
+              <Button size="sm" variant="ghost" icon="play" disabled={!b.enrolled || working !== null} tooltip="Run Skill review now" onPress={() => { closeRunMenu(); void runJob(b.bot, 'skill-review', 'Skill review') }}>
+                Skill review
+              </Button>
+            </Row>
+          </Box>
+        ) : null}
         {b.ideasUpkeepWarning ? <Callout tone="warning" title="Ideas need attention">{b.ideasUpkeepWarning}</Callout> : null}
-        {b.ordinaryDelivery ? <Text muted size="sm">{`Ordinary sends: ${b.ordinaryDelivery.sent}/${b.ordinaryDelivery.limit} today; waking window ${b.ordinaryDelivery.start}-${b.ordinaryDelivery.end} (${b.ordinaryDelivery.timezone}). Per bot on this host.`}</Text> : null}
-        <Feed b={b} />
-        <Awaiting b={b} />
+        <Awaiting b={b} nowMs={nowMs} />
         <Goals b={b} />
-        <Jobs b={b} />
-        <Collapsible title="Latest dream" description={b.dream ? (b.dream.date ?? 'undated') : 'none yet'} disabled={!b.dream}>
+        <Jobs b={b} nowMs={nowMs} />
+        <Feed b={b} />
+        {runtimeItems.length ? (
+          <Collapsible
+            title="Delivery & runtime"
+            description={delivery ? delivery.summary : ver?.display}
+            open={runtimeOpen}
+            onChange={next => set(runtimeDetailsOpen, { ...read(runtimeDetailsOpen), [b.bot]: next })}
+          >
+            <KeyValue label="Delivery and runtime" items={runtimeItems} />
+          </Collapsible>
+        ) : null}
+        <Collapsible
+          title="Latest dream"
+          description={b.dream ? (b.dream.date ? (formatRelativeTime(b.dream.date, nowMs) ?? b.dream.date) : 'Undated') : 'None yet'}
+          disabled={!b.dream}
+        >
           {b.dream?.markdown ? <Markdown content={b.dream.markdown} /> : <Text muted>No dream yet.</Text>}
         </Collapsible>
-        <Collapsible title="Studying" description={b.studying ? 'goals/STUDYING.md' : 'none yet'} disabled={!b.studying}>
-          {b.studying ? <Markdown content={b.studying} /> : <Text muted>No STUDYING.md yet.</Text>}
+        <Collapsible
+          title="Studying"
+          description={b.studying ? 'Active notes' : 'None yet'}
+          disabled={!b.studying}
+        >
+          {b.studying ? (
+            <Stack gap="xs">
+              <Markdown content={b.studying} />
+              <Row gap="xs" align="center" wrap>
+                <Text muted size="xs">File:</Text>
+                <Code>goals/STUDYING.md</Code>
+              </Row>
+            </Stack>
+          ) : (
+            <Text muted>No studying notes yet.</Text>
+          )}
         </Collapsible>
       </Stack>
     </Collapsible>
   )
 }
 
-const when = (ms: number | null) => (ms === null ? 'none' : new Date(ms).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }))
-
-function RemoteBotSection({ b, host, open }: { b: RemoteBot; host: string; open: boolean }) {
+function RemoteBotSection({ b, host, open, nowMs }: { b: RemoteBot; host: string; open: boolean; nowMs: number }) {
   const total = b.needsYouTotal ?? b.needsYou.length
   const count = `${total}${b.needsYouMore ? '+' : ''}`
-  const state = [b.itemsError ? 'items unavailable' : total ? `${count} need you` : 'nothing needs you', b.jobsError ? 'jobs unavailable' : null, b.paused ? 'paused' : null, b.enrolled || b.jobsError ? null : 'no orca-goals jobs'].filter(Boolean).join(', ')
+  const state = [
+    b.itemsError ? 'items unavailable' : total ? `${count} need you` : 'nothing needs you',
+    b.jobsError ? 'jobs unavailable' : null,
+    b.paused ? 'paused' : null,
+    b.enrolled || b.jobsError ? null : 'no orca-goals jobs',
+  ].filter(Boolean).join(', ')
   return (
     <Collapsible title={b.bot} description={state} defaultOpen={open || total > 0 || Boolean(b.itemsError || b.jobsError)}>
       <Stack gap="sm">
-        {b.jobsError ? <Callout tone="warning" title="Jobs unavailable">{`Could not read ${b.bot}'s orca-goals jobs: ${b.jobsError}`}</Callout> : !b.enrolled ? <Text muted size="sm">{`No orca-goals jobs for ${b.bot} on ${host}.`}</Text> : (
+        {b.jobsError ? (
+          <Callout tone="warning" title="Jobs unavailable">{`Could not read ${b.bot}'s orca-goals jobs: ${b.jobsError}`}</Callout>
+        ) : !b.enrolled ? (
+          <Text muted size="sm">{`No orca-goals jobs for ${b.bot} on ${host}.`}</Text>
+        ) : (
           <Table
-            label="Jobs"
+            label="Background mind jobs"
             columns={[
               { key: 'name', label: 'Job' },
               { key: 'state', label: 'State', width: 'xs' },
-              { key: 'next', label: 'Next run', width: 'sm' },
-              { key: 'last', label: 'Last run', width: 'sm' }
+              { key: 'next', label: 'Next run', width: 'md' },
+              { key: 'last', label: 'Last run', width: 'md' }
             ]}
-            rows={b.jobs.map(j => ({
-              key: j.id,
-              cells: { name: j.name, state: j.enabled ? 'on' : 'off', next: j.enabled ? when(j.nextRun) : 'off', last: j.lastRun ? `${j.lastRun.status} ${when(j.lastRun.at)}${j.lastRun.error ? `: ${j.lastRun.error}` : ''}` : j.historyError ? `History unavailable: ${j.historyError}` : 'none yet' }
-            }))}
+            rows={b.jobs.map(j => {
+              const st = j.lastRun ? formatRunRecordStatus(j.lastRun.status) : null
+              const lastWhen = j.lastRun?.at ? formatTimestampWithRelative(j.lastRun.at, nowMs) : null
+              const lastText = j.lastRun
+                ? `${st!.label}${lastWhen ? `, ${lastWhen}` : ''}${j.lastRun.error ? `: ${j.lastRun.error}` : ''}`
+                : j.historyError
+                  ? `History unavailable: ${j.historyError}`
+                  : 'Not run yet'
+              return {
+                key: j.id,
+                cells: {
+                  name: formatJobName({ name: j.name, ours: true }),
+                  state: j.enabled ? 'On' : 'Off',
+                  next: j.enabled ? formatExactNextRun(j.nextRun, nowMs) : 'Off',
+                  last: lastText,
+                }
+              }
+            })}
           />
         )}
         {b.jobs.filter(j => j.lastRun?.summary).map(j => (
-          <Collapsible key={`summary:${j.id}`} title={`Last ${j.name} run`} description={when(j.lastRun!.at)} defaultOpen={false}>
+          <Collapsible
+            key={`summary:${j.id}`}
+            title={`Last ${formatJobName({ name: j.name, ours: true })} run`}
+            description={j.lastRun!.at ? (formatTimestampWithRelative(j.lastRun!.at, nowMs) ?? 'Undated') : 'Undated'}
+            defaultOpen={false}
+          >
             <Text>{j.lastRun!.summary!}</Text>
           </Collapsible>
         ))}
-        {b.itemsError ? <Callout tone="warning" title="Items unavailable">{`Could not read the items that need you: ${b.itemsError}`}</Callout> : b.needsYou.length ? (
+        {b.itemsError ? (
+          <Callout tone="warning" title="Items unavailable">{`Could not read the items that need you: ${b.itemsError}`}</Callout>
+        ) : b.needsYou.length ? (
           <List label={`Needs you (${count})`}>
-            {b.needsYou.map(i => <ListItem key={`item:${i.number}`} icon="flag" title={i.title} description={`Item #${i.number}. Answer it in ${b.bot}'s chat.`} />)}
+            {b.needsYou.map(i => (
+              <ListItem key={`item:${i.number}`} icon="flag" title={i.title} description={`Item ${i.number}. Answer in ${b.bot}'s chat.`} />
+            ))}
           </List>
-        ) : <Text muted size="sm">No items need you.</Text>}
-        {!b.itemsError && (b.needsYouMore || total > b.needsYou.length) ? <Text muted size="sm">{`Showing the newest ${b.needsYou.length} of ${count}. ${b.bot}'s chat has the rest.`}</Text> : null}
+        ) : (
+          <Text muted size="sm">No items need you.</Text>
+        )}
+        {!b.itemsError && (b.needsYouMore || total > b.needsYou.length) ? (
+          <Text muted size="sm">{`Showing the newest ${b.needsYou.length} of ${count}. ${b.bot}'s chat has the rest.`}</Text>
+        ) : null}
       </Stack>
     </Collapsible>
   )
 }
 
-function RemotePanel({ environment, name }: { environment: string; name: string }) {
+function RemotePanel({ environment, name, nowMs }: { environment: string; name: string; nowMs: number }) {
   const r = own(read(remoteViews), environment)
   const err = own(read(remoteFailures), environment)
   const loading = own(read(remoteLoading), environment) === true
   return (
     <Stack gap="sm">
-      <Text muted size="sm">{`Read through Orca from ${name}: each bot's orca-goals jobs, their newest runs and the items that need you. Dreams, leads, goals and proposals stay in the bot's files on ${name}; Orca offers no supported way to read them from here. Run now and Pause work only on the host where the bot lives.`}</Text>
+      <Text muted size="xs">{`Read-only view from ${name}. Jobs and items come from Orca; bot files, Run now, and Pause stay on ${name}.`}</Text>
       {err ? <Callout tone="danger" title={`Could not read ${name}`}>{err}</Callout> : null}
       {loading && !r ? <Spinner label={`Reading ${name}`} /> : null}
       {r && !r.bots.length ? <EmptyState icon="bot" title={`No bots on ${name}`} description="Orca lists no bots on this paired server." /> : null}
-      {r ? r.bots.map(b => <RemoteBotSection key={b.bot} b={b} host={name} open={r.bots.length === 1} />) : null}
+      {r ? r.bots.map(b => <RemoteBotSection key={b.bot} b={b} host={name} open={r.bots.length === 1} nowMs={nowMs} />) : null}
       {r ? <Text muted size="xs">Read <RelativeTime at={r.at} />.</Text> : null}
     </Stack>
   )
@@ -420,7 +975,8 @@ function RemotePanel({ environment, name }: { environment: string; name: string 
 
 function HostPicker({ hosts, choice }: { hosts: Hosts | null; choice: string }) {
   if (!hosts || !hosts.paired.length) return null
-  const label = (name: string, bots: string[], suffix = '', unknown = false) => `${name}${suffix}: ${bots.length ? `${bots.join(', ')}${unknown ? ', maybe more' : ''}` : unknown ? 'bots not listed' : 'no bots'}`
+  const label = (name: string, bots: string[], suffix = '', unknown = false) =>
+    `${name}${suffix}: ${bots.length ? `${bots.join(', ')}${unknown ? ', maybe more' : ''}` : unknown ? 'bots not listed' : 'no bots'}`
   return (
     <Select
       label="Host"
@@ -440,19 +996,52 @@ export default function Panel() {
   const note = read(notice)
   const hosts = read(hostList)
   const choice = read(hostChoice)
+  const hintOpen = read(showHostHint)
+  void read(clockNow)
+  if (visibility !== null) void read(visibility)
+  const nowMs = nowClock()
   const remote = choice === LOCAL ? null : hosts?.paired.find(h => h.environment === choice) ?? null
   const localName = hosts?.local.name ?? 'this host'
-  const hostName = remote ? remote.name : localName
+  const hasPaired = Boolean(hosts && hosts.paired.length > 0)
+  const hostHintFull = `The open chat may belong to a bot on another host. Orca does not tell plugins which chat is open, so this panel shows the host you pick${hasPaired ? ' above' : ''}, not the chat.`
+
   return (
     <Stack gap="md">
-      <Row justify="between" align="center">
-        <Heading level={2}>{`Bots on ${hostName}`}</Heading>
+      <Row justify="between" align="center" gap="xs">
+        <Heading level={2}>Background mind</Heading>
         <Row gap="xs" align="center">
-          {!remote && o ? <Badge tone={o.awaiting ? 'accent' : 'neutral'}>{`${o.awaiting} awaiting on ${localName}`}</Badge> : null}
-          <IconButton icon="refresh" label="Refresh" tooltip={remote ? `Read ${remote.name} again` : 'Refresh files and cron.d mirrors'} onPress={() => (remote ? loadRemote(remote.environment) : Promise.all([load(true), loadHosts()]).then(() => undefined))} />
+          {!remote && o ? <Badge tone={o.awaiting ? 'accent' : 'neutral'}>{`${o.awaiting} awaiting`}</Badge> : null}
+          <IconButton
+            icon="info"
+            size="sm"
+            variant="ghost"
+            label="About host selection"
+            tooltip={hostHintFull}
+            onPress={() => set(showHostHint, !hintOpen)}
+          />
+          <IconButton
+            icon="refresh"
+            size="sm"
+            variant="ghost"
+            label="Refresh"
+            tooltip={remote ? `Read ${remote.name} again` : 'Refresh files and cron.d mirrors'}
+            onPress={() => (remote ? loadRemote(remote.environment) : Promise.all([load(true), loadHosts()]).then(() => undefined))}
+          />
         </Row>
       </Row>
-      <HostPicker hosts={hosts} choice={remote ? choice : LOCAL} />
+      {hasPaired ? (
+        <Stack gap="xs">
+          <HostPicker hosts={hosts} choice={remote ? choice : LOCAL} />
+          <Text muted size="xs">Shows the selected host, not the open chat.</Text>
+        </Stack>
+      ) : (
+        <Text muted size="xs">{`Host: ${localName}. Shows this host's bots, not the open chat.`}</Text>
+      )}
+      {hintOpen ? (
+        <Callout tone="neutral" title="Host selection">
+          {hostHintFull}
+        </Callout>
+      ) : null}
       {read(hostsFailure) ? (
         <Callout tone="warning" title="Could not list paired hosts">
           <Stack gap="xs">
@@ -461,20 +1050,26 @@ export default function Panel() {
           </Stack>
         </Callout>
       ) : null}
-      <Text muted size="sm">{`The open chat may belong to a bot on another host. Orca does not tell plugins which chat is open, so this panel shows the host you pick${hosts?.paired.length ? ' above' : ''}, not the chat.`}</Text>
-      {remote ? <RemotePanel environment={remote.environment} name={remote.name} /> : null}
+      {remote ? <RemotePanel environment={remote.environment} name={remote.name} nowMs={nowMs} /> : null}
       {!remote && err ? (
         <Callout tone="danger" title="Could not read the bots">
           {err}
         </Callout>
       ) : null}
-      {!remote && note ? <Callout tone={note.startsWith('Failed') ? 'danger' : 'success'}>{note}</Callout> : null}
+      {!remote && note ? <Callout tone={note.tone}>{note.text}</Callout> : null}
       {!remote && !o && !err ? <Spinner label="Reading bot homes" /> : null}
-      {!remote && o && !o.bots.some((b) => b.enrolled) ? <EmptyState icon="bot" title={`No enrolled bots to show on ${localName}`} description="Choose local bot names in the orca-goals Bots setting, then run Enroll or reconcile bots." /> : null}
-      {!remote && o ? o.bots.map((b) => <BotSection key={b.bot} b={b} open={o.bots.length === 1} />) : null}
+      {!remote && o ? <Setup o={o} /> : null}
+      {!remote && o && !o.bots.some(b => b.enrolled) ? (
+        <EmptyState
+          icon="bot"
+          title={`No enrolled bots on ${localName}`}
+          description="Add your bot names in Settings, Goals for Orca, Bots (for example: Alpha, Beta). Saving applies them; there is nothing else to run."
+        />
+      ) : null}
+      {!remote && o ? o.bots.map(b => <BotSection key={b.bot} b={b} open={o.bots.length === 1} nowMs={nowMs} />) : null}
       {!remote && o ? (
         <Text muted size="xs">
-          Read <RelativeTime at={o.at} />. Approve leads and proposals in the bot's chat; Feed feedback is separate from approval.
+          Updated <RelativeTime at={o.at} />. Approve leads and proposals in chat; Feed feedback is separate.
         </Text>
       ) : null}
     </Stack>
