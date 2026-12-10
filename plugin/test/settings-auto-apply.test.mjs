@@ -3,11 +3,11 @@
 // once. Everything here is synthetic.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync } from 'node:fs'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import activate, { deactivate } from '../worker.mjs'
 import { applyUnenroll, planUnenroll } from '../lib/enroll.mjs'
+import { readState } from '../lib/state.mjs'
 import { OTHER_ID, fakeHost, fakeOrca, fakeWorld } from './helpers.mjs'
 
 const flagFile = (home) => join(home, 'mind', 'knowledge.json')
@@ -16,12 +16,12 @@ const enrolled = (home) => existsSync(join(home, 'mind', 'VERSION'))
 // A host with Orca's settings change event, a CLI that records how many
 // calls are in flight at once and in what order, a count of finished
 // reconciles, and a clock the backoff test can move.
-function world(settings) {
+function world(settings, cliOptions) {
   const w = fakeWorld()
   const h = fakeHost(settings)
   let listener = null
   h.host.settings = { onDidChange: (fn) => { listener = fn; return { dispose() { listener = null } } } }
-  const cli = fakeOrca()
+  const cli = fakeOrca(cliOptions)
   let active = 0
   let reconciles = 0
   const track = { maxActive: 0 }
@@ -267,4 +267,129 @@ test('a failure before planning is retried only after the backoff or a settings 
   w.change()
   r = await w.nextAuto()
   assert.equal(r.attempted, 1)
+})
+
+test('renaming an enrolled bot reconciles it under its new name', async (t) => {
+  t.after(deactivate)
+  const settings = { bots: '', knowledgeBots: '' }
+  const w = world(settings)
+  w.start()
+  settings.bots = w.bot
+  w.change()
+  await w.nextAuto()
+  settings.bots = '@enrolled'
+  w.change()
+  assert.equal((await w.nextAuto()).attempted, 0)
+  // The owner renames the bot in Orca; Bots still says @enrolled.
+  const card = JSON.parse(readFileSync(join(w.home, 'bot.json'), 'utf8'))
+  writeFileSync(join(w.home, 'bot.json'), JSON.stringify({ ...card, name: 'Renamedbot' }))
+  w.change()
+  const r = await w.nextAuto()
+  assert.equal(r.attempted, 1)
+  assert.equal(r.ok, true)
+  const installed = JSON.stringify(w.cli.state.automations)
+  assert.ok(installed.includes('Renamedbot'))
+  assert.ok(!installed.includes(w.bot))
+  w.change()
+  assert.equal((await w.nextAuto()).attempted, 0)
+})
+
+test('a held model change stays pending and is retried after the backoff', async (t) => {
+  t.after(deactivate)
+  const settings = { bots: '', knowledgeBots: '', agentModels: 'copilot=selected-model' }
+  const w = world(settings, { tools: { agent: 'copilot', own: [] } })
+  const card = JSON.parse(readFileSync(join(w.home, 'bot.json'), 'utf8'))
+  writeFileSync(join(w.home, 'bot.json'), JSON.stringify({ ...card, agent: 'copilot' }))
+  w.start()
+  settings.bots = w.bot
+  w.change()
+  assert.equal((await w.nextAuto()).ok, true)
+  const job = (name) => w.cli.state.automations.find(a => a.name === `orca-goals: ${name}`)
+  const later = Date.now() + 10_000
+  const failing = job('ideas').id, working = job('dream').id
+  let success = []
+  w.cli.automationRuns = async (id) => id === failing ? [{ status: 'dispatch_failed', startedAt: later + 1000, error: 'Invalid modelId selected-model' }] : id === working ? success : []
+  settings.dreamTime = '03:00'
+  w.change()
+  let r = await w.nextAuto()
+  assert.equal(r.attempted, 1)
+  let view = await w.requests['mind.overview']({ refreshMirrors: false })
+  assert.equal(view.bots[0].settingsPending, true)
+  assert.match(view.bots[0].applyWaiting, /held/)
+  assert.equal(typeof view.bots[0].applyRetryAt, 'number')
+  assert.equal(view.applying, false)
+  w.change()
+  assert.equal((await w.nextAuto()).attempted, 0)
+  // A run with the selected model dispatches, and the retry applies it.
+  success = [{ status: 'completed', startedAt: later + 2000 }]
+  w.advance(11 * 60 * 1000)
+  w.change()
+  r = await w.nextAuto()
+  assert.equal(r.attempted, 1)
+  view = await w.requests['mind.overview']({ refreshMirrors: false })
+  assert.equal(view.bots[0].settingsPending, false)
+  assert.equal(view.bots[0].applyWaiting, undefined)
+})
+
+test('a pause queued behind a reconcile checks the Bots setting when its turn comes', async (t) => {
+  t.after(deactivate)
+  const settings = { bots: '', knowledgeBots: '' }
+  const w = world(settings)
+  w.start()
+  settings.bots = w.bot
+  const auto = w.nextAuto()
+  const listed = w.listed()
+  w.change()
+  await listed
+  const pause = w.requests['mind.pause']({ bot: w.bot, paused: true })
+  // The owner removes the bot while the reconcile still runs.
+  settings.bots = ''
+  await assert.rejects(pause, /not a bot in the orca-goals Bots setting/)
+  await auto
+  assert.ok(w.cli.state.automations.length > 0)
+  assert.ok(w.cli.state.automations.every((a) => a.enabled !== false))
+})
+
+test('the settings check reads state without loading the coverage ledger', async (t) => {
+  t.after(deactivate)
+  const settings = { bots: '', knowledgeBots: '' }
+  const w = world(settings)
+  w.start()
+  settings.bots = w.bot
+  w.change()
+  await w.nextAuto()
+  // A newer state version whose coverage ledger cannot be loaded: a full
+  // read fails, so a check that loads it would fail too.
+  const dir = join(w.home, 'mind/state')
+  const top = readdirSync(dir).filter(f => /^\d{12}\.json$/.test(f)).sort().at(-1)
+  const file = JSON.parse(readFileSync(join(dir, top), 'utf8'))
+  file.state.coverageRef = 'f'.repeat(64)
+  writeFileSync(join(dir, `${String(Number(top.slice(0, 12)) + 1).padStart(12, '0')}.json`), JSON.stringify(file))
+  assert.throws(() => readState(w.home, w.env), /coverage/)
+  w.change()
+  const r = await w.nextAuto()
+  assert.equal(r.attempted, 0)
+  assert.equal(r.ok, true)
+})
+
+test('the overview does not say applying while a failed bot waits out its backoff', async (t) => {
+  t.after(deactivate)
+  const settings = { bots: '', knowledgeBots: '' }
+  const w = world(settings)
+  w.start()
+  settings.bots = w.bot
+  w.change()
+  await w.nextAuto()
+  // Make the real bot fail: its home now belongs to another bot.
+  const card = JSON.parse(readFileSync(join(w.home, 'bot.json'), 'utf8'))
+  settings.dreamTime = '03:00'
+  writeFileSync(join(w.home, 'bot.json'), JSON.stringify({ ...card, id: OTHER_ID, name: 'Someone else' }))
+  w.change()
+  const r = await w.nextAuto()
+  assert.equal(r.ok, false)
+  writeFileSync(join(w.home, 'bot.json'), JSON.stringify(card))
+  const view = await w.requests['mind.overview']({ refreshMirrors: false })
+  assert.equal(view.bots[0].settingsPending, true)
+  assert.equal(typeof view.bots[0].applyRetryAt, 'number')
+  assert.equal(view.applying, false)
 })

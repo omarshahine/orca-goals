@@ -942,3 +942,85 @@ test('preserves exact timestamps alongside relative labels in local history and 
   assert.equal(summaryCollapsible.props.description, '2026-12-09 13:45 (2 h ago)')
   assert.deepEqual(panel.errors, [])
 })
+test('an overview refresh reloads open job details, and a late reply from before it is ignored', async () => {
+  const now = new Date('2026-12-09T16:00:00').getTime()
+  panelModule.setClockForTest(() => now)
+  let current = structuredClone(pendingBot)
+  current.bots[0].jobs![0].health = { status: 'ok', finished: now - 3_600_000, reason: 'Before pause.' }
+  let detailCalls = 0
+  let resolveStale: ((d: unknown) => void) | null = null
+  const detail = (reason: string, job = current.bots[0].jobs![0]) => ({
+    job,
+    health: { ...job.health, reason },
+    historyAvailable: true,
+    historyLabel: 'Newest available Orca runs (up to 20)',
+    historyError: null,
+    history: [],
+    decisions: [],
+    grants: [],
+    scope: 'This bot on this host.'
+  })
+  const host = mockHost({
+    requests: {
+      'mind.overview': () => current,
+      'mind.pause': (input: { bot: string; paused: boolean }) => {
+        current = structuredClone(current)
+        current.bots[0].paused = input.paused
+        current.bots[0].jobs = current.bots[0].jobs!.map(j => (j.ours ? { ...j, enabled: !input.paused } : j))
+        return { paused: input.paused, automations: 4 }
+      },
+      'mind.task.details': () => {
+        detailCalls++
+        if (detailCalls === 1) return detail('Before pause.')
+        // The reload after Pause answers only after the next refresh began.
+        if (detailCalls === 2) return new Promise(resolve => { resolveStale = resolve })
+        return detail(current.bots[0].jobs![0].health!.reason as string)
+      }
+    }
+  })
+  panel = await mount(panelModule, { host })
+  const dreamBtn = panel.findAll({ type: 'Button', text: 'Details' }).find(b => typeof b.props.tooltip === 'string' && b.props.tooltip.includes('Status code: ok'))!
+  await panel.press(dreamBtn)
+  assert.equal(detailCalls, 1)
+  assert.ok(panel.find({ text: 'Before pause.' }))
+  assert.ok(!panel.find({ type: 'Badge', text: 'Off' }))
+  // Pausing refreshes the overview: the cached enabled snapshot is dropped
+  // and the open details reload.
+  const pauseAction = panel.press({ role: 'button', text: 'Pause' })
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(detailCalls, 2)
+  assert.ok(panel.find({ type: 'Badge', text: 'Off' }))
+  current = structuredClone(current)
+  current.bots[0].jobs![0].health = { status: 'failed_run', finished: now - 600_000, reason: 'Fresh failure after refresh.' }
+  const refresh = panel.press({ type: 'IconButton', label: 'Refresh' })
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(detailCalls, 3)
+  resolveStale!(detail('Stale reply from before the refresh.', { ...current.bots[0].jobs![0], enabled: true }))
+  await refresh
+  await pauseAction
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.ok(panel.find({ type: 'Badge', text: 'Failed' }))
+  assert.ok(panel.find({ type: 'Badge', text: 'Off' }))
+  assert.ok(panel.find({ text: 'Fresh failure after refresh.' }))
+  assert.ok(!panel.find({ text: /Stale reply/ }))
+  assert.deepEqual(panel.errors, [])
+})
+
+test('a bot waiting out a failed or held apply shows the retry time, not applying now', async () => {
+  const now = new Date('2026-12-09T16:00:00').getTime()
+  panelModule.setClockForTest(() => now)
+  const view = { ...structuredClone(pendingBot), applying: true }
+  view.bots[0].settingsPending = true
+  view.bots[0].applyWaiting = 'Dream is not created while launch updates are held.'
+  view.bots[0].applyRetryAt = now + 7 * 60_000
+  panel = await mount(panelModule, { host: mockHost({ requests: { 'mind.overview': () => view } }) })
+  assert.ok(panel.find({ type: 'Callout', label: 'Settings saved, not applied yet' }))
+  assert.ok(panel.find({ text: /Testbot: Waiting: Dream is not created while launch updates are held\. Automatic retry in about 7 min, or press Apply settings\./ }))
+  assert.ok(!panel.find({ text: /applying now/ }))
+  panel.unmount()
+  delete view.bots[0].applyWaiting
+  view.bots[0].applyError = 'synthetic CLI failure'
+  panel = await mount(panelModule, { host: mockHost({ requests: { 'mind.overview': () => view } }) })
+  assert.ok(panel.find({ text: /Testbot: Last try failed: synthetic CLI failure Automatic retry in about 7 min/ }))
+  assert.deepEqual(panel.errors, [])
+})

@@ -399,3 +399,20 @@ export function formatDecisionKind(kind: string): string {
   const key = kind.trim().toLowerCase()
   return Object.prototype.hasOwnProperty.call(DECISION_KIND_LABELS, key) ? DECISION_KIND_LABELS[key] : capitalize(key.replace(/[_-]+/g, ' '))
 }
+
+// Bots waiting out a failure or a held model change say when the automatic
+// retry comes; only the others are being applied now.
+export function waitingText(waiting: BotView[], applying: boolean, nowMs: number): string {
+  const retrying = waiting.filter(b => typeof b.applyRetryAt === 'number')
+  const fresh = waiting.filter(b => typeof b.applyRetryAt !== 'number')
+  const parts: string[] = []
+  if (fresh.length) parts.push(`${fresh.map(b => b.bot).join(', ')}: ${applying ? 'applying now.' : 'they apply automatically in a moment, or press Apply settings.'}`)
+  const failed = fresh.filter(b => b.applyError)
+  if (failed.length) parts.push(`Last try failed: ${failed.map(b => `${b.bot}: ${b.applyError}`).join('; ')}`)
+  for (const b of retrying) {
+    const minutes = Math.max(1, Math.ceil(((b.applyRetryAt as number) - nowMs) / 60000))
+    const why = b.applyWaiting ? `Waiting: ${b.applyWaiting}` : b.applyError ? `Last try failed: ${b.applyError}` : 'Last try did not finish.'
+    parts.push(`${b.bot}: ${why} Automatic retry in about ${minutes} min, or press Apply settings.`)
+  }
+  return parts.join(' ')
+}

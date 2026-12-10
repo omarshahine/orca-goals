@@ -40,9 +40,13 @@ export type BotView = {
   knowledge?: 'on' | 'off' | 'missing' | 'unknown'
   /** Saved settings differ from what was last applied to this bot. */
   settingsPending?: boolean
-  /** Unenrolled by the owner: automatic applies skip it until Bots changes. */
+  /** Unenrolled by the owner: automatic applies skip it until it leaves Bots and comes back. */
   applyHeld?: boolean
   applyError?: string
+  /** A held model change that waits for a run with that model to dispatch. */
+  applyWaiting?: string
+  /** When the automatic retry after a failure or held model change comes (ms). */
+  applyRetryAt?: number
   awaiting: number
 }
 export type ApplyResult = { ok: boolean; at: number; manual: boolean; summary: string }

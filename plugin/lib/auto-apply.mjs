@@ -11,10 +11,12 @@ export const APPLIED_KEYS = [...LAUNCH_SETTING_KEYS, 'dreamTime', 'studyTime', '
 // What one bot should have applied. Knowledge is this bot's own on/off
 // choice, so adding another bot to Knowledge bots does not touch this one.
 // An absent Knowledge bots value is null: reconcile keeps the recorded flag.
-// The runtime stamp makes a plugin upgrade apply itself too.
+// The runtime stamp makes a plugin upgrade apply itself too. The bot's name
+// is part of it because installed prechecks and tools carry the name, so a
+// renamed bot (Bots set to @enrolled) is reconciled with its new one.
 export function settingsFingerprint(bot, settings, { runtime = null, env = process.env } = {}) {
   const values = Object.fromEntries(APPLIED_KEYS.map(key => [key, settings[key] ?? null]))
-  return JSON.stringify({ ...values, knowledge: flagFromSetting(bot, settings.knowledgeBots, env) ?? null, runtime })
+  return JSON.stringify({ bot, ...values, knowledge: flagFromSetting(bot, settings.knowledgeBots, env) ?? null, runtime })
 }
 
 // The recorded Knowledge flag for the panel: on, off, missing or unknown.

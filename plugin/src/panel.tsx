@@ -44,7 +44,8 @@ import {
   formatRunRecordStatus,
   formatTimestampWithRelative,
   formatVersion,
-  groupJobs
+  groupJobs,
+  waitingText
 } from './format'
 import type { BotView, FeedCard, Goal, Hosts, Job, Overview, RemoteBot, RemoteHost, TaskDetail } from './protocol'
 
@@ -62,6 +63,8 @@ const taskViews = atom<Record<string, TaskDetail>>({})
 const taskLoading = atom<Record<string, boolean>>({})
 const taskErrors = atom<Record<string, string>>({})
 const taskSeq = new Map<string, number>()
+let overviewSeq = 0
+let taskEpoch = 0
 const feedDetails = atom<Record<string, boolean>>({})
 const awaitingDetails = atom<Record<string, boolean>>({})
 const jobDetailsOpen = atom<Record<string, boolean>>({})
@@ -99,12 +102,39 @@ function message(err: unknown): string {
 }
 
 async function load(refreshMirrors: boolean): Promise<void> {
+  const seq = ++overviewSeq
   try {
-    set(view, await plugin.request('mind.overview', { refreshMirrors }, { timeoutMs: 60000 }))
+    const nextView = await plugin.request('mind.overview', { refreshMirrors }, { timeoutMs: 60000 })
+    if (seq !== overviewSeq) return
+    set(view, nextView)
     set(failure, null)
     set(clockNow, nowClock())
+    // A newer overview supersedes every cached or in-flight task detail snapshot.
+    taskEpoch++
+    set(taskViews, {})
+    set(taskErrors, {})
+    set(taskLoading, {})
+    const openMap = read(jobDetailsOpen)
+    const openKeys = Object.keys(openMap).filter(k => own(openMap, k) === true)
+    if (openKeys.length) {
+      const nextOpen: Record<string, boolean> = {}
+      const toReload: Array<[string, string]> = []
+      for (const b of nextView.bots) {
+        if (!b.ok || !b.enrolled) continue
+        for (const j of b.jobs ?? []) {
+          if (!j.ours) continue
+          const key = `${b.bot}:${j.id}`
+          if (own(openMap, key) === true) {
+            nextOpen[key] = true
+            toReload.push([b.bot, j.id])
+          }
+        }
+      }
+      set(jobDetailsOpen, nextOpen)
+      for (const [bot, id] of toReload) void showTask(bot, id)
+    }
   } catch (err) {
-    set(failure, message(err))
+    if (seq === overviewSeq) set(failure, message(err))
   }
 }
 
@@ -176,7 +206,7 @@ function Setup({ o }: { o: Overview }) {
       ) : null}
       {!o.settingsError && waiting.length ? (
         <Callout tone="warning" title="Settings saved, not applied yet">
-          {`${waiting.map(b => b.bot).join(', ')}: ${o.applying ? 'applying now.' : 'they apply automatically in a moment, or press Apply settings.'}${waiting.some(b => b.applyError) ? ` Last try failed: ${waiting.filter(b => b.applyError).map(b => `${b.bot}: ${b.applyError}`).join('; ')}` : ''}`}
+          {waitingText(waiting, o.applying === true, read(clockNow))}
         </Callout>
       ) : null}
       {last ? (
@@ -234,7 +264,7 @@ export function setup(ctx: PanelContext): void {
   const timer = setInterval(() => {
     if (visibility === null || read(visibility) === true) set(clockNow, nowClock())
   }, CLOCK_TICK_MS)
-  ctx.subscriptions.push({ dispose: () => clearInterval(timer) })
+  ctx.subscriptions.push({ dispose: () => { clearInterval(timer); overviewSeq++; taskEpoch++ } })
   ctx.subscriptions.push(plugin.on('mind.changed', () => void load(false)))
   void load(true)
   void loadHosts()
@@ -463,9 +493,10 @@ function Goals({ b }: { b: BotView }) {
 
 async function showTask(bot: string, id: string): Promise<void> {
   const key = `${bot}:${id}`
+  const epoch = taskEpoch
   const seq = (taskSeq.get(key) ?? 0) + 1
   taskSeq.set(key, seq)
-  const latest = () => taskSeq.get(key) === seq
+  const latest = () => taskEpoch === epoch && taskSeq.get(key) === seq
   // Drop any cached detail snapshot before refreshing so stale runs, decisions
   // or grants are never shown as current while loading or after a failed reload.
   const clearedViews = { ...read(taskViews) }
@@ -584,7 +615,21 @@ function Jobs({ b, nowMs }: { b: BotView; nowMs: number }) {
     const key = `${b.bot}:${jobId}`
     const next = own(openMap, key) !== true
     set(jobDetailsOpen, { ...openMap, [key]: next })
-    if (next) void showTask(b.bot, jobId)
+    if (next) {
+      void showTask(b.bot, jobId)
+    } else {
+      // Cancel any in-flight detail read and clear cached state on close.
+      taskSeq.set(key, (taskSeq.get(key) ?? 0) + 1)
+      const nextViews = { ...read(taskViews) }
+      delete nextViews[key]
+      set(taskViews, nextViews)
+      const nextLoading = { ...read(taskLoading) }
+      delete nextLoading[key]
+      set(taskLoading, nextLoading)
+      const nextErrors = { ...read(taskErrors) }
+      delete nextErrors[key]
+      set(taskErrors, nextErrors)
+    }
   }
 
   return (

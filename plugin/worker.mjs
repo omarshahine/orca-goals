@@ -18,7 +18,7 @@ import { botHome, botsRoot, isHomeEntry } from './lib/paths.mjs'
 import { formatBotList, isBotName, parseBotList } from './lib/bot-names.mjs'
 import { readJson, readText } from './lib/files.mjs'
 import { botIdOf } from './lib/precheck.mjs'
-import { readState, updateState } from './lib/state.mjs'
+import { readStateFields, updateState } from './lib/state.mjs'
 import { repairProposals } from './lib/tools/proposals.mjs'
 import { jobHealth } from './lib/health.mjs'
 import { REMOTE_BUDGET_MS, hostsFrom, limitCalls, readRemoteHost } from './lib/hosts.mjs'
@@ -281,12 +281,17 @@ export default function activate(orca, deps = {}) {
     const p = await plan({ bot, orca: cli, pluginRoot, env, settings: settingsOf(settings) })
     const done = await apply(p, { orca: cli, pluginRoot, env })
     delete runtimeErrors[bot]
-    updateState(home, s => ({ ...s, memoryUpkeepError: null, relationshipUpkeepError: null, appliedSettings: fingerprint }), env)
+    // A held model change (a rejected agentModels value) skipped some launch
+    // updates, so these settings are not fully applied yet: leave the
+    // fingerprint unrecorded and let the caller retry after the backoff.
+    const held = p.steps.filter(x => x.kind === 'model-warning').map(x => x.note)
+    updateState(home, s => ({ ...s, memoryUpkeepError: null, relationshipUpkeepError: null, ...(held.length ? {} : { appliedSettings: fingerprint }) }), env)
     orca.log(`reconcile: steps=${done.length}, launches changed=${p.steps.filter(launchStep).length}, errors=0`)
     const notes = p.steps.filter((x) => x.note).map((x) => x.note)
     return {
       line: `${done.length} steps (${[...new Set(done)].join(', ')})${notes.length ? `; ${notes.join('; ')}` : ''}`,
       plain: describeApply(bot, p.steps, { wasEnrolled }),
+      held: held.length ? held.join(' ') : null,
     }
   }
   // The panel shows the selection and any settings read error, so a change
@@ -314,10 +319,20 @@ export default function activate(orca, deps = {}) {
       const home = join(botsRoot(env), e.name)
       if (selected.has(home) || !existsSync(join(home, 'mind/state'))) continue
       try {
-        if (!readState(home, env).autoApplyHold) continue
+        if (!readStateFields(home, env).autoApplyHold) continue
         updateState(home, st => { const next = { ...st }; delete next.autoApplyHold; return next }, env)
       } catch (err) { orca.log(`auto-apply: could not release a hold in ${e.name}: ${err && err.message}`) }
     }
+  }
+  // Backoff is keyed by the saved settings alone, so a failure before any
+  // bot lookup (an ambiguous name, unreadable state) waits like any other.
+  const settingsKey = settings => JSON.stringify([settings.bots, settings.knowledgeBots ?? null, settingsFingerprint('', { ...settings, knowledgeBots: undefined }, { runtime: expectedRuntime, env })])
+  // When an automatic run may try this bot again, or null if it may now.
+  function retryAt(bot, key) {
+    const failure = autoFailures[bot]
+    if (!failure || failure.key !== key) return null
+    const at = failure.at + AUTO_RETRY_MS
+    return now() < at ? at : null
   }
   // Manual runs reconcile every bot in Bots; automatic runs only the bots
   // whose settings changed, never a held (unenrolled) bot, and retry a
@@ -337,34 +352,30 @@ export default function activate(orca, deps = {}) {
     const bots = parseBots(settings.bots)
     const selectionChanged = observe({ bots })
     releaseHolds(bots)
-    // Backoff is keyed by the saved settings alone, so a failure before any
-    // bot lookup (an ambiguous name, unreadable state) waits like any other.
-    const settingsKey = JSON.stringify([settings.bots, settings.knowledgeBots ?? null, settingsFingerprint('', { ...settings, knowledgeBots: undefined }, { runtime: expectedRuntime, env })])
+    const key = settingsKey(settings)
     const lines = [], plain = []
     let attempted = 0, failed = 0
     for (const bot of bots) {
       let fingerprint = null
       try {
-        if (!manual) {
-          const failure = autoFailures[bot]
-          if (failure && failure.key === settingsKey && now() - failure.at < AUTO_RETRY_MS) continue
-        }
+        if (!manual && retryAt(bot, key) !== null) continue
         const home = botHome(bot, env)
         fingerprint = settingsFingerprint(bot, settings, { runtime: expectedRuntime, env })
         if (!manual) {
-          const state = existsSync(join(home, 'mind/state')) ? readState(home, env) : {}
+          const state = existsSync(join(home, 'mind/state')) ? readStateFields(home, env) : {}
           if (state.autoApplyHold) continue
           if (existsSync(join(home, 'mind/VERSION')) && state.appliedSettings === fingerprint) continue
         }
         attempted++
         const r = await reconcileBot(bot, settings, fingerprint)
-        delete autoFailures[bot]
+        if (r.held) autoFailures[bot] = { key, at: now(), held: r.held }
+        else delete autoFailures[bot]
         lines.push(`${bot}: ${r.line}`)
         plain.push(r.plain)
       } catch (err) {
         attempted++
         failed++
-        autoFailures[bot] = { key: settingsKey, at: now(), error: err && err.message }
+        autoFailures[bot] = { key, at: now(), error: err && err.message }
         lines.push(`${bot}: failed: ${err && err.message}`)
         plain.push(`${bot}: could not apply: ${err && err.message}`)
         orca.log(`${bot}: ${err && err.stack}`)
@@ -480,15 +491,22 @@ export default function activate(orca, deps = {}) {
       try {
         const home = botHome(b.bot, env)
         b.knowledge = knowledgeState(home)
-        const state = existsSync(join(home, 'mind/state')) ? readState(home, env) : {}
+        const state = existsSync(join(home, 'mind/state')) ? readStateFields(home, env) : {}
         if (!settingsError) {
           b.settingsPending = !b.enrolled || state.appliedSettings !== settingsFingerprint(b.bot, settings, { runtime: expectedRuntime, env })
           b.applyHeld = Boolean(state.autoApplyHold)
-          if (b.settingsPending && !b.applyHeld) pending = true
+          // A bot waiting out a failure's backoff is not applied now; the
+          // panel shows when the automatic retry comes instead.
+          const retry = b.settingsPending ? retryAt(b.bot, settingsKey(settings)) : null
+          if (retry !== null) b.applyRetryAt = retry
+          else if (b.settingsPending && !b.applyHeld) pending = true
         }
       } catch (err) { b.applyError = err.message }
       const failure = autoFailures[b.bot]
-      if (failure && b.settingsPending) b.applyError = failure.error
+      if (failure && b.settingsPending) {
+        if (failure.held) b.applyWaiting = failure.held
+        else b.applyError = failure.error
+      }
     }
     if (settingsError) o.settingsError = settingsError
     if (pending && !autoTimer && !autoQueued) scheduleApply()
@@ -603,9 +621,13 @@ export default function activate(orca, deps = {}) {
   })
 
   orca.panels.handle('mind.pause', async (input) => {
-    const bot = await settingsBot(orca, input && input.bot, env)
     const paused = input && input.paused === true
-    const ids = await exclusive(() => setPaused({ bot, orca: cli, paused, env }))
+    // The selection is checked when the request reaches the front of the
+    // queue, so a bot removed from Bots while a reconcile ran is left alone.
+    const { bot, ids } = await exclusive(async () => {
+      const bot = await settingsBot(orca, input && input.bot, env)
+      return { bot, ids: await setPaused({ bot, orca: cli, paused, env }) }
+    })
     const o = overview(parseBots((await readSettings(orca, env)).bots), { env })
     await refreshStatus(o)
     orca.panels.post('mind.changed', { bot })
