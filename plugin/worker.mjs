@@ -324,13 +324,23 @@ export default function activate(orca, deps = {}) {
   let autoTimer = null
   let lastApply = null
   let stopped = false
+  const stoppedError = () => Object.assign(new Error('Goals for Orca stopped; the request was cancelled'), { code: 'cancelled' })
+  // Requests still waiting their turn when the worker stops are cancelled
+  // (a stalled call ahead of them may never finish); they never run later.
+  const queued = new Set()
   function exclusive(fn) {
+    const entry = { cancelled: false }
+    const cancelled = new Promise((resolve, reject) => { entry.cancel = () => { entry.cancelled = true; reject(stoppedError()) } })
+    cancelled.catch(() => {})
+    queued.add(entry)
     const run = applyQueue.then(async () => {
+      queued.delete(entry)
+      if (entry.cancelled) throw stoppedError()
       applying++
       try { return await fn() } finally { applying-- }
     })
     applyQueue = run.catch(() => {})
-    return run
+    return Promise.race([run, cancelled])
   }
   async function reconcileBot({ bot, name }, settings, fingerprint, started) {
     const home = botHome(name, env)
@@ -476,7 +486,7 @@ export default function activate(orca, deps = {}) {
       if (stopped) return null
       try { return await reconcileAll(false) }
       catch (err) { orca.log(`auto-apply: ${err && err.message}`); return null }
-    })
+    }).catch(() => null)
     autoQueued = run
     run.then(result => {
       // Activation upkeep waits for the first automatic run that read
@@ -496,9 +506,19 @@ export default function activate(orca, deps = {}) {
 
   // Handlers wait for runtimeReady: activation upkeep finished, or the
   // startup apply could not read settings (they must not hang on retries).
-  // Deactivation releases it too, so no request waits forever.
+  // Deactivation releases it too, so no request waits forever; a request
+  // that changes anything and was still waiting is cancelled (whenReady).
   let markReady
-  const runtimeReady = new Promise(resolve => { markReady = resolve })
+  let ready = false
+  const runtimeReady = new Promise(resolve => { markReady = resolve }).then(() => { ready = true })
+  const readyWaiters = new Set()
+  async function whenReady() {
+    if (ready) return
+    const waiter = { cancelled: false }
+    readyWaiters.add(waiter)
+    try { await runtimeReady } finally { readyWaiters.delete(waiter) }
+    if (waiter.cancelled) throw stoppedError()
+  }
   let upkeepQueued = false
   function queueUpkeep() {
     if (upkeepQueued) return
@@ -561,7 +581,7 @@ export default function activate(orca, deps = {}) {
     }, env),
   ))
   for (const job of RUN_JOBS) orca.commands.register(`${job}-now`, () => eachBot(orca, async (bot) => {
-    await runtimeReady
+    await whenReady()
     requireRuntime(bot)
     historyCache.clear()
     const warnings = []
@@ -742,13 +762,13 @@ export default function activate(orca, deps = {}) {
 
   orca.panels.handle('mind.feed.read', async input => { await runtimeReady; const bot = await settingsBot(orca, input?.bot, env, false); requireRuntime(bot); return feedPage(botHome(bot, env), input, env) })
   orca.panels.handle('mind.feed.interact', async input => {
-    await runtimeReady
+    await whenReady()
     const bot = await settingsBot(orca, input?.bot, env)
     requireRuntime(bot)
     return feedInteraction(botHome(bot, env), input, env)
   })
   orca.panels.handle('mind.run', async (input) => {
-    await runtimeReady
+    await whenReady()
     const bot = await settingsBot(orca, input && input.bot, env)
     const job = input && input.job
     if (!RUN_JOBS.includes(job)) throw Object.assign(new Error(`unknown job: ${job}`), { code: 'bad_job' })
@@ -789,6 +809,9 @@ export default function activate(orca, deps = {}) {
   activations.add(() => {
     stopped = true
     markReady()
+    for (const waiter of readyWaiters) waiter.cancelled = true
+    for (const entry of queued) entry.cancel()
+    queued.clear()
     clearInterval(timer)
     clearInterval(applyTimer)
     if (autoTimer) clearTimeout(autoTimer)

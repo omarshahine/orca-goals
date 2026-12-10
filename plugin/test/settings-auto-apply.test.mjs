@@ -374,6 +374,25 @@ test('deactivation releases requests waiting for activation upkeep', async (t) =
   assert.equal(settled, true)
 })
 
+test('deactivation cancels changes waiting for activation upkeep instead of running them', async (t) => {
+  t.after(deactivate)
+  const { w, settings } = await enrolledWorld()
+  restart(w, settings, { hangBotToolsAfter: 0 })
+  w.start()
+  assert.equal((await w.nextAuto()).attempted, 0)
+  let dispatched = 0
+  const run = w.cli.runAutomation
+  w.cli.runAutomation = async (...args) => { dispatched++; return run.apply(w.cli, args) }
+  const within = (p) => Promise.race([p.then(() => 'resolved', (err) => err.code), new Promise((resolve) => setTimeout(() => resolve('pending'), 1000))])
+  const job = w.requests['mind.run']({ bot: w.bot, job: 'dream' })
+  const apply = w.requests['mind.apply']()
+  deactivate()
+  assert.equal(await within(job), 'cancelled')
+  assert.equal(await within(apply), 'cancelled')
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  assert.equal(dispatched, 0)
+})
+
 test('an unenrolled bot stays unenrolled until it leaves the Bots selection and comes back', async (t) => {
   t.after(deactivate)
   const settings = { bots: '', knowledgeBots: '' }
