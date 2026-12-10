@@ -3,16 +3,24 @@
 // once. Everything here is synthetic.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import activate, { deactivate } from '../worker.mjs'
 import { applyUnenroll, planUnenroll } from '../lib/enroll.mjs'
 import { readState, updateState } from '../lib/state.mjs'
 import { botHome } from '../lib/paths.mjs'
-import { OTHER_ID, fakeHost, fakeOrca, fakeWorld } from './helpers.mjs'
+import { OTHER_ID, fakeHost, fakeOrca, fakeWorld, linkHome } from './helpers.mjs'
 
 const flagFile = (home) => join(home, 'mind', 'knowledge.json')
 const enrolled = (home) => existsSync(join(home, 'mind', 'VERSION'))
+
+test('linked homes use Windows junctions and POSIX directory symlinks', () => {
+  for (const platform of ['win32', 'darwin', 'linux']) {
+    let args
+    linkHome('target', 'link', { platform, symlink: (...values) => { args = values } })
+    assert.deepEqual(args, ['target', 'link', platform === 'win32' ? 'junction' : 'dir'])
+  }
+})
 
 // A host with Orca's settings change event, a CLI that records how many
 // calls are in flight at once and in what order, a count of finished
@@ -845,7 +853,7 @@ test('a symlinked alias of a held home does not release its hold', async (t) => 
   await w.nextAuto()
   await w.handlers.unenroll()
   assert.ok(!enrolled(w.home))
-  symlinkSync(w.home, join(w.env.ORCA_GOALS_BOTS_ROOT, 'alias-of-testbot'))
+  linkHome(w.home, join(w.env.ORCA_GOALS_BOTS_ROOT, 'alias-of-testbot'))
   w.change()
   const r = await w.nextAuto()
   assert.equal(r.attempted, 0)
@@ -911,7 +919,7 @@ test('a selected name that turns ambiguous does not release its hold', async (t)
 
 test('a symlink beside a home does not make its folded name ambiguous', () => {
   const w = fakeWorld()
-  symlinkSync(w.home, join(w.env.ORCA_GOALS_BOTS_ROOT, 'zz-link'))
+  linkHome(w.home, join(w.env.ORCA_GOALS_BOTS_ROOT, 'zz-link'))
   assert.equal(botHome('TESTBOT', w.env), w.home)
 })
 

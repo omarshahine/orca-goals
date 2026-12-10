@@ -283,6 +283,10 @@ export function symlinkSkipReason({ platform = process.platform, symlink = (t, p
 
 export const SYMLINK_SKIP = symlinkSkipReason()
 
+export function linkHome(target, link, { platform = process.platform, symlink = fs.symlinkSync } = {}) {
+  symlink(target, link, platform === 'win32' ? 'junction' : 'dir')
+}
+
 // How Orca splits a `bot tools add` command (checked against Orca's own
 // tokenizer): POSIX-style quotes on a Mac, where a backslash escapes the next
 // character outside single quotes; on Windows its literal mode, where a
