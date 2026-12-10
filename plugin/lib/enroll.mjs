@@ -278,15 +278,12 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
     return []
   }
   const blocked = new Set()
-  const automationFailed = () => failed.some(f => f.step.args?.[0] === 'automations')
   for (const s of p.steps) {
     if (s.applied) continue
     if (stopped) continue
     // Re-adding the MCP tool after its removal failed would only fail again.
     if (s.kind === 'add-mcp' && failed.some(f => f.step.kind === 'remove-mcp')) continue
     if (dependsOn(s).some(t => blocked.has(t))) continue
-    // Launch requests are recorded only once every automation took its launch.
-    if (s.kind === 'record-launch-requests' && automationFailed()) continue
     try {
       await applyStep(s)
     } catch (err) {
@@ -362,7 +359,8 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
           const value = flag => s.args.includes(flag) ? s.args[s.args.indexOf(flag) + 1] : null
           const spec = { ...s.spec, name, rrule: value('--trigger'), prompt: value('--prompt'), precheck: value('--precheck'), item: value('--item') ? Number(value('--item')) : null }
           const steps = reconcileJob({ bot, botId: p.botId, automations: found, job: s.job, spec, applied: readState(home, env).jobSettings?.[s.settingsKey || s.job], paused: readState(home, env).paused, previousRequest: readState(home, env).jobLaunchRequests?.[s.settingsKey || s.job] ?? readState(home, env).jobLaunchRequests?.[s.job] })
-          if (steps.some(step => step.kind === 'duplicate-automation')) throw new Error('duplicate automations need reconciliation')
+          // Duplicates found now block only this automation: nothing was written.
+          if (steps.some(step => step.kind === 'duplicate-automation')) throw new OrcaStepError(new Error('duplicate automations need reconciliation'))
           for (const step of steps) if (step.args) await orcaCall(step.args)
           const live = launchOf(found[0], readState(home, env).jobSettings?.[s.settingsKey || s.job])
           const reconciled = steps.findLast(step => step.spec)?.spec || { agent: live.agent || spec.agent || null, model: live.model, effort: live.effort }
@@ -419,9 +417,21 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
       case 'model-warning':
         if (!s.job) updateState(home, st => ({ ...st, jobModelWarning: s.note }), env)
         break
-      case 'record-launch-requests':
-        updateState(home, st => ({ ...st, jobLaunchRequests: s.requests, jobModelWarning: s.warning || null }), env)
+      case 'record-launch-requests': {
+        // A job whose automation step failed or did not run keeps its old
+        // request, so the rerun still sees the change; a job that took its
+        // launch records the new one, so the rerun keeps a direct owner edit.
+        const pending = new Set(p.steps.filter(t => t.job && t.args?.[0] === 'automations' && !t.applied).flatMap(t => [t.job, t.settingsKey].filter(Boolean)))
+        updateState(home, st => {
+          const requests = { ...s.requests }
+          for (const key of pending) {
+            if (st.jobLaunchRequests && Object.hasOwn(st.jobLaunchRequests, key)) requests[key] = st.jobLaunchRequests[key]
+            else delete requests[key]
+          }
+          return { ...st, jobLaunchRequests: requests, jobModelWarning: s.warning || null }
+        }, env)
         break
+      }
       case 'record-upkeep-settings':
         updateState(home, st => ({ ...st, upkeepSettings: s.settings }), env)
         break

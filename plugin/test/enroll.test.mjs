@@ -341,7 +341,9 @@ test('a failed step mid-apply still runs the independent steps, names what faile
   assert.match(err.message, /1 enroll step failed: create-automation inbox-delivery: fake orca: failed automations create/)
   assert.match(err.message, /Run Enroll or reconcile bots again to finish the setup/)
   assert.deepEqual(err.failed.map(f => f.step.job), ['inbox-delivery'])
-  assert.deepEqual(err.notRun.map(s => s.kind), ['record-launch-requests'])
+  assert.deepEqual(err.notRun, [])
+  assert.equal(readState(home).jobLaunchRequests['inbox-delivery'], undefined)
+  assert.ok(readState(home).jobLaunchRequests.dream)
   assert.deepEqual(orca.state.automations.map(a => a.name).sort(), ['orca-goals: dream', 'orca-goals: ideas', 'orca-goals: memory-upkeep', 'orca-goals: relationships', 'orca-goals: skill-review', 'orca-goals: study'])
   assert.ok(orca.state.tools.own.some(t => t.name === 'orca-goals'))
   assert.equal(readState(home).deliveryPolicy.trigger, undefined)
@@ -399,13 +401,19 @@ test('a failed effort clear skips the model edit for that job only, and the reru
   assert.match(err.message, /1 enroll step failed: edit-automation dream/)
   assert.ok(!orca.calls.some(c => c[1] === 'edit' && c[2] === dream.id && c.includes('--model')))
   assert.ok(err.notRun.some(s => s.id === dream.id && s.args.includes('--model')))
-  assert.ok(err.notRun.some(s => s.kind === 'record-launch-requests'))
   assert.equal(orca.state.automations.find(a => a.id === dream.id).effort, 'high')
   assert.equal(readState(home).jobSettings.dream.effort, 'high')
   assert.deepEqual([orca.state.automations.find(a => a.id === study.id).effort, readState(home).jobSettings.study.effort], [null, null])
+  // Only the job that took its launch records the new request.
+  assert.deepEqual([readState(home).jobLaunchRequests.dream.effort, readState(home).jobLaunchRequests.study.effort], ['high', null])
+  // The owner then sets study's model directly in Orca; the rerun keeps it.
+  orca.state.automations.find(a => a.id === study.id).model = 'gpt-6.2-astra'
   orca.state.failOn = null
+  const before = orca.calls.length
   await run('copilot=gpt-6.1-sol')
   assert.deepEqual([orca.state.automations.find(a => a.id === dream.id).model, orca.state.automations.find(a => a.id === dream.id).effort], ['gpt-6.1-sol', null])
+  assert.equal(orca.state.automations.find(a => a.id === study.id).model, 'gpt-6.2-astra')
+  assert.ok(!orca.calls.slice(before).some(c => c[1] === 'edit' && c[2] === study.id))
   assert.deepEqual((await plan({ bot, orca, pluginRoot, nodePath: '/usr/local/bin/node', settings: { agentModels: 'copilot=gpt-6.1-sol' } })).steps.filter(s => s.args), [])
 })
 
@@ -454,4 +462,40 @@ test('a failed removal does not block removing another automation with the same 
   orca.state.failOn = null
   await enroll(bot, orca)
   assert.equal(orca.state.automations.filter(a => a.name === 'orca-goals: memory-upkeep').length, 0)
+})
+
+test('duplicates found during apply block only that automation', async () => {
+  const { bot } = fakeWorld()
+  const orca = fakeOrca()
+  const p = await plan({ bot, orca, pluginRoot, nodePath: '/usr/local/bin/node' })
+  // Two study jobs appear between the plan and the apply.
+  const twin = { name: 'orca-goals: study', bot: { botId: '00000000-0000-4000-8000-000000000001' }, rrule: 'FREQ=DAILY;BYHOUR=4;BYMINUTE=30', enabled: true }
+  orca.state.automations.push({ ...twin, id: 'auto-twin-1' }, { ...twin, id: 'auto-twin-2' })
+  const err = await apply(p, { orca, pluginRoot }).then(() => null, e => e)
+  assert.match(err.message, /1 enroll step failed: create-automation study: duplicate automations need reconciliation/)
+  assert.deepEqual(err.notRun, [])
+  assert.ok(orca.state.automations.some(a => a.name === 'orca-goals: dream'))
+  assert.ok(orca.state.automations.some(a => a.name === 'orca-goals: inbox-delivery'))
+  assert.ok(orca.state.tools.own.some(t => t.name === 'orca-goals'))
+})
+
+test('a failed MCP removal keeps the old registration, and the rerun replaces it', async () => {
+  const { bot } = fakeWorld()
+  const orca = fakeOrca()
+  await enroll(bot, orca)
+  const mine = orca.state.tools.own.find(t => t.name === 'orca-goals')
+  mine.detail = '/old/node /old/mcp.mjs'
+  orca.state.failOn = args => args[0] === 'bot' && args[2] === 'rm'
+  const p = await plan({ bot, orca, pluginRoot, nodePath: '/usr/local/bin/node' })
+  assert.deepEqual(p.steps.filter(s => s.kind.endsWith('-mcp')).map(s => s.kind), ['remove-mcp', 'add-mcp'])
+  const err = await apply(p, { orca, pluginRoot }).then(() => null, e => e)
+  assert.match(err.message, /1 enroll step failed: remove-mcp/)
+  assert.ok(err.notRun.some(s => s.kind === 'add-mcp'))
+  assert.ok(!orca.calls.slice(orca.calls.findLastIndex(c => c[2] === 'rm')).some(c => c[0] === 'bot' && c[2] === 'add'))
+  assert.deepEqual(orca.state.tools.own.filter(t => t.name === 'orca-goals').map(t => t.detail), ['/old/node /old/mcp.mjs'])
+  orca.state.failOn = null
+  await enroll(bot, orca)
+  const now = orca.state.tools.own.filter(t => t.name === 'orca-goals')
+  assert.equal(now.length, 1)
+  assert.match(now[0].detail, /mind\/bin\/mcp\.mjs/)
 })
