@@ -219,6 +219,74 @@ test('a settings read that fails at startup keeps the startup apply pending', as
   assert.equal(JSON.parse(readFileSync(flagFile(w.home), 'utf8')).enabled, true)
 })
 
+// Startup with a settings reply that can fail on chosen calls, a CLI whose
+// botTools can be made to hang, and a promise for the upkeep summary line.
+function restart(w, settings, { failReads = [], hangBotToolsAfter = Infinity } = {}) {
+  const call = w.host.host.call
+  let reads = 0
+  w.host.host.call = async (method, params) => {
+    if (method === 'settings.get' && failReads.includes(++reads)) throw new Error('host busy')
+    return call(method, params)
+  }
+  const botTools = w.cli.botTools
+  let tools = 0
+  w.cli.botTools = async (...args) => (++tools > hangBotToolsAfter ? new Promise(() => {}) : botTools.apply(w.cli, args))
+  const log = w.host.log
+  let upkept = false
+  const upkeep = new Promise((resolve) => {
+    w.host.log = (line) => { log(line); if (String(line).startsWith('activation: bots refreshed')) { upkept = true; resolve() } }
+  })
+  return { upkeep, get upkept() { return upkept }, get botToolsCalls() { return tools } }
+}
+async function enrolledWorld() {
+  const settings = { bots: '', knowledgeBots: '' }
+  const w = world(settings)
+  settings.bots = w.bot
+  const first = restart(w, settings)
+  w.start()
+  await w.nextAuto()
+  await first.upkeep
+  deactivate()
+  return { w, settings }
+}
+
+test('activation upkeep still runs when settings recover after failed startup reads', async (t) => {
+  t.after(deactivate)
+  const { w, settings } = await enrolledWorld()
+  // The bot is applied already, so the recovered apply has nothing to do.
+  const r = restart(w, settings, { failReads: [1, 2] })
+  w.start()
+  assert.equal((await w.nextAuto()).ok, false)
+  assert.equal((await w.nextAuto()).attempted, 0)
+  await r.upkeep
+})
+
+test('activation upkeep waits behind the startup apply retry', async (t) => {
+  t.after(deactivate)
+  const { w, settings } = await enrolledWorld()
+  settings.knowledgeBots = w.bot
+  // The first apply read fails; upkeep would stall on its second botTools call.
+  restart(w, settings, { failReads: [2], hangBotToolsAfter: 1 })
+  w.start()
+  assert.equal((await w.nextAuto()).ok, false)
+  assert.equal((await w.nextAuto()).ok, true)
+  assert.equal(JSON.parse(readFileSync(flagFile(w.home), 'utf8')).enabled, true)
+})
+
+test('queued activation upkeep does not run after deactivation', async (t) => {
+  t.after(deactivate)
+  const settings = { bots: '', knowledgeBots: '' }
+  const w = world(settings)
+  settings.bots = w.bot
+  const r = restart(w, settings)
+  let calls = null
+  void w.listed().then(() => { deactivate(); calls = r.botToolsCalls })
+  w.start()
+  await new Promise((resolve) => setTimeout(resolve, 500))
+  assert.equal(r.botToolsCalls, calls)
+  assert.equal(r.upkept, false)
+})
+
 test('an unenrolled bot stays unenrolled until it leaves the Bots selection and comes back', async (t) => {
   t.after(deactivate)
   const settings = { bots: '', knowledgeBots: '' }

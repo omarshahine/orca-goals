@@ -478,35 +478,52 @@ export default function activate(orca, deps = {}) {
       catch (err) { orca.log(`auto-apply: ${err && err.message}`); return null }
     })
     autoQueued = run
-    run.then(result => { if (!stopped) deps.onAutoApply?.(result) }, () => {})
+    run.then(result => {
+      // Activation upkeep waits for the first automatic run that read
+      // settings, so a stalled upkeep call never delays saved settings.
+      if (result && !result.error) queueUpkeep()
+      if (!stopped) deps.onAutoApply?.(result)
+    }, () => {})
     return run
   }
   // Settings changes arrive in bursts while the owner types; wait for a pause.
   function scheduleApply(delay = autoDelayMs) {
-    if (stopped) return
+    if (stopped || deps.autoApply === false) return
     if (autoTimer) clearTimeout(autoTimer)
     autoTimer = setTimeout(() => { autoTimer = null; void autoApply() }, delay)
     if (autoTimer.unref) autoTimer.unref()
   }
 
+  // Handlers wait for runtimeReady: activation upkeep finished, or the
+  // startup apply could not read settings (they must not hang on retries).
+  let markReady
+  const runtimeReady = new Promise(resolve => { markReady = resolve })
+  let upkeepQueued = false
+  function queueUpkeep() {
+    if (upkeepQueued) return
+    upkeepQueued = true
+    exclusive(async () => { if (!stopped) await upkeep() })
+      .catch(err => { orca.log(`activation: ${err && err.message}`) })
+      .finally(markReady)
+  }
   // The startup apply stays pending while settings cannot be read: it
   // retries with a doubling delay until the minute check takes over.
   function startupApply(delay = autoDelayMs) {
     void autoApply().then(r => {
-      if (stopped || !r || !r.error) return
+      if (stopped || (r && !r.error)) return markReady()
+      markReady()
       const every = deps.autoApplyEveryMs ?? AUTO_APPLY_EVERY_MS
       if (delay >= every) return
       const t = setTimeout(() => { if (!stopped) startupApply(Math.max(delay, 1) * 2) }, delay)
       if (t.unref) t.unref()
     })
   }
-  const runtimeReady = runtimeRefreshed.then(ready => {
+  void runtimeRefreshed.then(() => {
     // This run reads settings when it starts, so it covers any change saved
     // before now: a pending debounced check would only repeat it.
     if (autoTimer) { clearTimeout(autoTimer); autoTimer = null }
+    if (deps.autoApply === false) return queueUpkeep() // Tests of the upkeep pass alone.
     startupApply()
-    if (!ready) return
-    return exclusive(upkeep).catch(err => { orca.log(`activation: ${err && err.message}`) })
   })
 
   orca.commands.register('reconcile', async () => {
