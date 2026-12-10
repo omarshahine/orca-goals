@@ -3,6 +3,7 @@ import { assert, test } from 'orca/testing'
 import {
   formatDecisionKind,
   formatDeliverySummary,
+  formatExactNextRun,
   formatFeedKind,
   formatFeedStatus,
   formatGoalItem,
@@ -39,12 +40,22 @@ test('formatRelativeTime formats past, future and date-only stamps', () => {
   assert.equal(formatRelativeTime(now - 3 * 86_400_000, now), '3 d ago')
   assert.equal(formatRelativeTime(now - 45 * 86_400_000, now), '2026-10-25')
   assert.equal(formatRelativeTime(now + 2 * 3_600_000, now), 'in 2 h')
-  assert.equal(formatRelativeTime(now + 20_000, now), 'just now')
+  assert.equal(formatRelativeTime(now + 40_000, now), 'in <1 m')
+  assert.equal(formatRelativeTime(now + 500, now), 'just now')
   assert.equal(formatRelativeTime('2026-12-09', now), 'today')
   assert.equal(formatRelativeTime('2026-12-08', now), '1 d ago')
   assert.equal(formatRelativeTime('2026-12-04', now), '5 d ago')
   assert.equal(formatRelativeTime('2026-10-01', now), '2026-10-01')
   assert.equal(formatRelativeTime(null, now), null)
+})
+
+test('formatExactNextRun keeps exact timestamps and reports missing values as Unavailable', () => {
+  const now = new Date('2026-12-09T16:00:00').getTime()
+  assert.equal(formatExactNextRun(null, now), 'Unavailable')
+  assert.equal(formatExactNextRun('', now), 'Unavailable')
+  assert.equal(formatExactNextRun('2026-12-09T18:00:00', now), '2026-12-09 18:00 (in 2 h)')
+  assert.equal(formatExactNextRun('2026-12-09T16:00:40', now), '2026-12-09 16:00:40 (in <1 m)')
+  assert.equal(formatExactNextRun('tomorrow morning', now), 'tomorrow morning')
 })
 
 test('formatJobStatus maps raw codes to plain words and tones', () => {
@@ -130,9 +141,21 @@ test('formatDeliverySummary produces plain English quota and hours', () => {
       hoursLine: '08:00 to 20:00 (UTC)',
     },
   )
-  assert.equal(
-    formatDeliverySummary({ sent: 0, limit: 0, start: '08:00', end: '20:00', timezone: 'UTC' })?.summary,
-    'Proactive messages paused',
+  assert.deepEqual(
+    formatDeliverySummary({ sent: 0, limit: 0, start: '08:00', end: '20:00', timezone: 'UTC' }),
+    {
+      summary: 'Proactive messages paused',
+      quotaLine: '0 proactive messages sent today; daily limit is 0 (paused for this bot)',
+      hoursLine: '08:00 to 20:00 (UTC)',
+    },
+  )
+  assert.deepEqual(
+    formatDeliverySummary({ sent: 1, limit: 0, start: '08:00', end: '20:00', timezone: 'UTC' }),
+    {
+      summary: 'Proactive messages paused (1 sent today)',
+      quotaLine: '1 proactive message sent today; daily limit is 0 (paused for this bot)',
+      hoursLine: '08:00 to 20:00 (UTC)',
+    },
   )
   assert.equal(formatDeliverySummary(null), null)
 })
