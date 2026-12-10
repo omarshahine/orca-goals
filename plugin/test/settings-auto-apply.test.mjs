@@ -221,11 +221,10 @@ test('a settings read that fails at startup keeps the startup apply pending', as
 
 // Startup with a settings reply that can fail on chosen calls, a CLI whose
 // botTools can be made to hang, and a promise for the upkeep summary line.
-function restart(w, settings, { failReads = [], hangBotToolsAfter = Infinity } = {}) {
+function restart(w, settings, { failRead = () => false, hangBotToolsAfter = Infinity } = {}) {
   const call = w.host.host.call
-  let reads = 0
   w.host.host.call = async (method, params) => {
-    if (method === 'settings.get' && failReads.includes(++reads)) throw new Error('host busy')
+    if (method === 'settings.get' && failRead()) throw new Error('host busy')
     return call(method, params)
   }
   const botTools = w.cli.botTools
@@ -237,6 +236,11 @@ function restart(w, settings, { failReads = [], hangBotToolsAfter = Infinity } =
     w.host.log = (line) => { log(line); if (String(line).startsWith('activation: bots refreshed')) { upkept = true; resolve() } }
   })
   return { upkeep, get upkept() { return upkept }, get botToolsCalls() { return tools } }
+}
+// Fails the first `times` settings reads made from code matching `where`.
+function failFrom(where, times = 1) {
+  let left = times
+  return () => left > 0 && where.test(new Error().stack) && left-- > 0
 }
 async function enrolledWorld() {
   const settings = { bots: '', knowledgeBots: '' }
@@ -254,7 +258,8 @@ test('activation upkeep still runs when settings recover after failed startup re
   t.after(deactivate)
   const { w, settings } = await enrolledWorld()
   // The bot is applied already, so the recovered apply has nothing to do.
-  const r = restart(w, settings, { failReads: [1, 2] })
+  // The runtime refresh (run inside activate) and the startup apply fail.
+  const r = restart(w, settings, { failRead: failFrom(/\bat (activate|reconcileAll)\b/, 2) })
   w.start()
   assert.equal((await w.nextAuto()).ok, false)
   assert.equal((await w.nextAuto()).attempted, 0)
@@ -266,7 +271,7 @@ test('activation upkeep waits behind the startup apply retry', async (t) => {
   const { w, settings } = await enrolledWorld()
   settings.knowledgeBots = w.bot
   // The first apply read fails; upkeep would stall on its second botTools call.
-  restart(w, settings, { failReads: [2], hangBotToolsAfter: 1 })
+  restart(w, settings, { failRead: failFrom(/\breconcileAll\b/), hangBotToolsAfter: 1 })
   w.start()
   assert.equal((await w.nextAuto()).ok, false)
   assert.equal((await w.nextAuto()).ok, true)
@@ -285,6 +290,43 @@ test('queued activation upkeep does not run after deactivation', async (t) => {
   await new Promise((resolve) => setTimeout(resolve, 500))
   assert.equal(r.botToolsCalls, calls)
   assert.equal(r.upkept, false)
+})
+
+test('panel requests wait for activation upkeep after a successful startup apply', async (t) => {
+  t.after(deactivate)
+  const { w, settings } = await enrolledWorld()
+  const r = restart(w, settings)
+  let release
+  const held = new Promise((resolve) => { release = resolve })
+  t.after(() => release())
+  const botTools = w.cli.botTools
+  w.cli.botTools = async (...args) => { await held; return botTools.apply(w.cli, args) }
+  w.start()
+  assert.equal((await w.nextAuto()).attempted, 0)
+  let answered = false
+  const view = w.requests['mind.overview']({ refreshMirrors: false }).then((v) => { answered = true; return v })
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  assert.equal(answered, false)
+  release()
+  await view
+  assert.equal(r.upkept, true)
+})
+
+test('activation upkeep runs on the next apply after its own settings read fails', async (t) => {
+  t.after(deactivate)
+  const { w, settings } = await enrolledWorld()
+  // Only upkeep's first settings read fails.
+  let failed = false
+  const fromUpkeep = failFrom(/\bupkeep\b/)
+  const r = restart(w, settings, { failRead: () => fromUpkeep() && (failed = true) })
+  w.start()
+  assert.equal((await w.nextAuto()).ok, true)
+  await w.requests['mind.overview']({ refreshMirrors: false })
+  assert.equal(r.upkept, false)
+  assert.equal(failed, true)
+  w.change()
+  await w.nextAuto()
+  await r.upkeep
 })
 
 test('an unenrolled bot stays unenrolled until it leaves the Bots selection and comes back', async (t) => {

@@ -238,7 +238,7 @@ export default function activate(orca, deps = {}) {
     let refreshed = 0, launchesChanged = 0, errors = 0, holds = 0
     let settings
     try { settings = await readSettings(orca, env, true) }
-    catch { orca.log('activation: settings unavailable; launches not refreshed'); return }
+    catch { orca.log('activation: settings unavailable; launches not refreshed'); return false }
     for (const bot of parseBots(settings.bots)) {
       // Bots may have changed since runtimeRefreshed: validate and refresh
       // each one again (a no-op when current) before any write for it.
@@ -502,7 +502,8 @@ export default function activate(orca, deps = {}) {
   function queueUpkeep() {
     if (upkeepQueued) return
     upkeepQueued = true
-    exclusive(async () => { if (!stopped) await upkeep() })
+    // A failed settings read leaves upkeep for the next successful apply.
+    exclusive(async () => { if (!stopped && (await upkeep()) === false) upkeepQueued = false })
       .catch(err => { orca.log(`activation: ${err && err.message}`) })
       .finally(markReady)
   }
@@ -510,8 +511,10 @@ export default function activate(orca, deps = {}) {
   // retries with a doubling delay until the minute check takes over.
   function startupApply(delay = autoDelayMs) {
     void autoApply().then(r => {
-      if (stopped || (r && !r.error)) return markReady()
+      // After a successful read, queued upkeep releases handlers when done.
+      if (r && !r.error) return
       markReady()
+      if (stopped) return
       const every = deps.autoApplyEveryMs ?? AUTO_APPLY_EVERY_MS
       if (delay >= every) return
       const t = setTimeout(() => { if (!stopped) startupApply(Math.max(delay, 1) * 2) }, delay)
