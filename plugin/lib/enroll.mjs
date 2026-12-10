@@ -260,8 +260,36 @@ export function outsideCommands(p, platform = HOST.platform) {
 export async function apply(p, { orca, pluginRoot, env = process.env, now = new Date() }) {
   const { bot, home, version } = p
   const done = []
+  const failed = []
+  let stopped = null
   for (const s of p.steps) {
     if (s.applied) continue
+    if (stopped) continue
+    // Re-adding the MCP tool after its removal failed would only fail again.
+    if (s.kind === 'add-mcp' && failed.some(f => f.step.kind === 'remove-mcp')) continue
+    try {
+      await applyStep(s)
+    } catch (err) {
+      failed.push({ step: s, error: err })
+      // A failed Orca call leaves the files untouched, so the independent
+      // steps after it still run. A failed file write stops the apply, since
+      // later steps may read what it should have written.
+      if (!s.args) stopped = s
+      continue
+    }
+    s.applied = true
+    done.push(s.kind)
+  }
+  if (failed.length) {
+    const label = s => [s.kind, s.job].filter(Boolean).join(' ')
+    const notRun = p.steps.filter(s => !s.applied && !failed.some(f => f.step === s))
+    const error = new Error(`${failed.length} enroll step${failed.length === 1 ? '' : 's'} failed: ${failed.map(f => `${label(f.step)}: ${f.error?.message || f.error}`).join('; ')}.${done.length ? ` Applied: ${done.join(', ')}.` : ''}${notRun.length ? ` Not run: ${notRun.map(label).join(', ')}.` : ''} Run Enroll or reconcile bots again to finish the setup.`)
+    Object.assign(error, { done, failed, notRun })
+    throw error
+  }
+  return done
+
+  async function applyStep(s) {
     switch (s.kind) {
       case 'mkdir':
         ensureDirIn(home, s.rel, env)
@@ -384,10 +412,7 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
       default:
         throw new Error(`unknown step ${s.kind}`)
     }
-    s.applied = true
-    done.push(s.kind)
   }
-  return done
 }
 
 // Pause or resume a bot's orca-goals automations. Never deletes them (KTD11).

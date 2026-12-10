@@ -7,7 +7,8 @@ import { test } from 'node:test'
 import { apply, outsideCommands, plan, runNow, runtimeStamp, setPaused, SOUL_LINE } from '../lib/enroll.mjs'
 import { userCorePath } from '../lib/paths.mjs'
 import { readState } from '../lib/state.mjs'
-import { fakeOrca, fakeWorld, testTempDir } from './helpers.mjs'
+import { fakeOrca, fakeWorld, orcaTriggerError, testTempDir } from './helpers.mjs'
+import { SYSTEM_JOBS, jobSpec } from '../lib/jobs.mjs'
 
 const pluginRoot = fileURLToPath(new URL('..', import.meta.url))
 const R2 = ['AGENTS.md', 'CLAUDE.md', 'bot.json', 'SOUL.md', 'MEMORY.md', 'skills/example/SKILL.md']
@@ -32,7 +33,7 @@ test('a dry plan changes nothing and lists the outside commands', async () => {
   assert.match(cmds[0], /^orca automations create --name 'orca-goals: dream' --bot 00000000-0000-4000-8000-000000000001 --trigger 'FREQ=DAILY;BYHOUR=4;BYMINUTE=0' .*--runs-in new --results-to none --model claude-opus-5-5 --effort high$/)
   assert.match(cmds[1], /^orca automations create --name 'orca-goals: study' --bot 00000000-0000-4000-8000-000000000001 --trigger 'FREQ=DAILY;BYHOUR=4;BYMINUTE=30' .*--job study' --runs-in new --results-to none --model claude-opus-5-5 --effort high$/)
   assert.match(cmds[2], /^orca automations create --name 'orca-goals: skill-review' --bot 00000000-0000-4000-8000-000000000001 --trigger 'FREQ=DAILY;BYHOUR=5;BYMINUTE=0' .*--precheck '.*--job skill-review' --runs-in new --results-to none --model claude-opus-5-5 --effort high$/)
-  assert.match(cmds[3], /--name 'orca-goals: inbox-delivery'.*--trigger 'FREQ=DAILY;BYHOUR=8,16;BYMINUTE=5'/)
+  assert.match(cmds[3], /--name 'orca-goals: inbox-delivery'.*--trigger '5 8,16 \* \* \*'/)
   // POSIX quoting of a Windows home path (a test on a Windows host) nests quotes.
   if (process.platform !== 'win32') assert.match(cmds[7], /^orca bot tools add '\/usr\/local\/bin\/node .*mind\/bin\/mcp\.mjs --bot Testbot --bot-id=00000000-0000-4000-8000-000000000001' --name orca-goals --bot 00000000-0000-4000-8000-000000000001$/)
   else assert.match(cmds[7], /^orca bot tools add .*mcp\.mjs.* --bot Testbot --bot-id=00000000-0000-4000-8000-000000000001' --name orca-goals --bot 00000000-0000-4000-8000-000000000001$/)
@@ -274,6 +275,92 @@ test('a partially failed enroll --apply prints remaining commands without repeat
   const remaining = r.stdout.split('Outside commands:')[1]
   assert.ok(remaining)
   assert.match(remaining, /orca-goals: study/)
-  assert.match(remaining, /orca-goals: inbox-delivery/)
+  // The independent steps after the failure still ran.
+  assert.doesNotMatch(remaining, /orca-goals: inbox-delivery|orca bot tools add/)
   assert.doesNotMatch(remaining, /orca-goals: dream/)
+  assert.match(r.stderr, /Run Enroll or reconcile bots again/)
+})
+
+test('inbox delivery asks Orca for a trigger it accepts: one RRULE time for limit 1, cron for limit 2', () => {
+  const { home, bot } = fakeWorld()
+  const trigger = settings => jobSpec('inbox-delivery', { bot, home, nodePath: '/usr/local/bin/node', settings }).rrule
+  assert.equal(trigger({ ordinaryDeliveryLimit: 1 }), 'FREQ=DAILY;BYHOUR=8;BYMINUTE=5')
+  assert.equal(trigger({ ordinaryDeliveryLimit: 2 }), '5 8,16 * * *')
+  // A list trigger an earlier version recorded is never requested again.
+  assert.equal(trigger({ ordinaryDeliveryLimit: 2, ordinaryDeliveryTrigger: 'FREQ=DAILY;BYHOUR=8,16;BYMINUTE=5' }), '5 8,16 * * *')
+  assert.equal(trigger({ ordinaryDeliveryLimit: 2, ordinaryDeliveryTrigger: 'FREQ=HOURLY;BYMINUTE=37' }), 'FREQ=HOURLY;BYMINUTE=37')
+  // Every job the plugin installs, on every schedule setting, passes Orca's check.
+  for (const settings of [{}, { ordinaryDeliveryLimit: 1 }, { ordinaryDeliveryLimit: 2 }, { skillReviewDay: 'DAILY' }, { skillReviewDay: 'WE', skillReviewTime: '06:15' }]) {
+    for (const job of [...SYSTEM_JOBS, 'memory-upkeep', 'relationships', 'ideas']) {
+      const t = jobSpec(job, { bot, home, nodePath: '/usr/local/bin/node', settings }).rrule
+      assert.equal(orcaTriggerError(t), null, `${job}: ${t}`)
+    }
+  }
+  assert.match(orcaTriggerError('FREQ=DAILY;BYHOUR=8,16;BYMINUTE=5'), /Invalid automation trigger/)
+})
+
+test('a new bot enrolls fully against an Orca that rejects BYHOUR lists, and the next reconcile is quiet', async () => {
+  const { home, bot } = fakeWorld()
+  const orca = fakeOrca()
+  await enroll(bot, orca)
+  assert.equal(readState(home).deliveryPolicy.limit, 2)
+  const delivery = orca.state.automations.find(a => a.name === 'orca-goals: inbox-delivery')
+  assert.equal(delivery.rrule, '5 8,16 * * *')
+  assert.equal(readState(home).deliveryPolicy.trigger, '5 8,16 * * *')
+  assert.equal(orca.state.automations.length, 7)
+  assert.ok(orca.state.tools.own.some(t => t.name === 'orca-goals'))
+  const again = await plan({ bot, orca, pluginRoot, nodePath: '/usr/local/bin/node' })
+  assert.deepEqual(outsideCommands(again), [])
+})
+
+test('reconcile keeps an installed delivery trigger, including the list form an older Orca accepted', async () => {
+  for (const installed of ['FREQ=DAILY;BYHOUR=8;BYMINUTE=5', 'FREQ=DAILY;BYHOUR=8,16;BYMINUTE=5', '5 8,16 * * *']) {
+    const { home, bot } = fakeWorld()
+    const orca = fakeOrca()
+    await enroll(bot, orca)
+    orca.state.automations.find(a => a.name === 'orca-goals: inbox-delivery').rrule = installed
+    await enroll(bot, orca)
+    const calls = orca.calls.length
+    const p = await enroll(bot, orca)
+    assert.ok(!p.steps.some(s => s.job === 'inbox-delivery' && s.args), installed)
+    assert.equal(orca.calls.length, calls)
+    assert.equal(orca.state.automations.find(a => a.name === 'orca-goals: inbox-delivery').rrule, installed)
+    assert.equal(readState(home).deliveryPolicy.trigger, installed)
+  }
+})
+
+test('a failed step mid-apply still runs the independent steps, names what failed, and a rerun finishes the setup', async () => {
+  const { home, bot } = fakeWorld()
+  const orca = fakeOrca()
+  orca.state.failOn = args => args[1] === 'create' && args.includes('orca-goals: inbox-delivery')
+  const p = await plan({ bot, orca, pluginRoot, nodePath: '/usr/local/bin/node' })
+  const err = await apply(p, { orca, pluginRoot, now: new Date('2026-11-30T09:00:00') }).then(() => null, e => e)
+  assert.ok(err, 'apply reports the failure')
+  assert.match(err.message, /1 enroll step failed: create-automation inbox-delivery: fake orca: failed automations create/)
+  assert.match(err.message, /Run Enroll or reconcile bots again to finish the setup/)
+  assert.deepEqual(err.failed.map(f => f.step.job), ['inbox-delivery'])
+  assert.deepEqual(err.notRun, [])
+  assert.deepEqual(orca.state.automations.map(a => a.name).sort(), ['orca-goals: dream', 'orca-goals: ideas', 'orca-goals: memory-upkeep', 'orca-goals: relationships', 'orca-goals: skill-review', 'orca-goals: study'])
+  assert.ok(orca.state.tools.own.some(t => t.name === 'orca-goals'))
+  assert.equal(readState(home).deliveryPolicy.trigger, undefined)
+  assert.deepEqual(outsideCommands(p).length, 1)
+
+  orca.state.failOn = null
+  const rerun = await plan({ bot, orca, pluginRoot, nodePath: '/usr/local/bin/node' })
+  assert.deepEqual(rerun.steps.filter(s => s.args).map(s => [s.kind, s.job]), [['create-automation', 'inbox-delivery']])
+  await apply(rerun, { orca, pluginRoot })
+  assert.equal(orca.state.automations.find(a => a.name === 'orca-goals: inbox-delivery').rrule, '5 8,16 * * *')
+  assert.deepEqual(outsideCommands(await plan({ bot, orca, pluginRoot, nodePath: '/usr/local/bin/node' })), [])
+})
+
+test('a failed file step stops the apply and lists the steps that did not run', async () => {
+  const { bot } = fakeWorld()
+  const orca = fakeOrca()
+  const p = await plan({ bot, orca, pluginRoot, nodePath: '/usr/local/bin/node' })
+  const template = p.steps.findIndex(s => s.kind === 'job-template')
+  p.steps[template] = { kind: 'job-template', job: 'missing-template' }
+  const err = await apply(p, { orca, pluginRoot }).then(() => null, e => e)
+  assert.match(err.message, /job-template missing-template: ENOENT/)
+  assert.ok(err.notRun.some(s => s.kind === 'create-automation'))
+  assert.equal(orca.state.automations.length, 0)
 })
