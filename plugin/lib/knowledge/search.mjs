@@ -303,7 +303,14 @@ export function sync(ctx, idx, { full = false } = {}) {
   const inputs = new Map(rows.map(r => [r.id, digestOf([r, (histories.get(r.id) || []).map(h => [h, ctx.io.stat?.(recordPath(h.hash)) || null])])]))
   const old = new Map(idx.all('SELECT id, hash FROM inputs').map(r => [r.id, r.hash]))
   const global = digestOf([ctx.vault || '', ctx.db.all('SELECT text_key, kind FROM fences ORDER BY text_key, kind')])
-  const reset = full || metaValue(idx, 'global') !== global || [...old].some(([id, hash]) => id.startsWith('source:') && sources.get(id) !== hash)
+  const reset = full || metaValue(idx, 'global') !== global || [...old].some(([id, hash]) => {
+    if (!id.startsWith('source:')) return false
+    if (sources.has(id)) return sources.get(id) !== hash
+    // A replaced citation may have just become historical, before its
+    // dependency cache is refreshed. Its absence alone is not a file change.
+    const row = ctx.db.get('SELECT * FROM sources WHERE id = ?', id.slice('source:'.length))
+    return !row || digestOf([row, ctx.io.stat?.(`sources/${row.hash}.txt`) || null]) !== hash
+  })
   if (reset) clearIndex(idx)
   else {
     for (const [id, hash] of old) {

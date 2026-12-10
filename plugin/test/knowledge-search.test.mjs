@@ -79,6 +79,30 @@ test('one changed record does not re-read unrelated record files when syncing se
   } finally { ctx.db.close(); idx.db.close() }
 })
 
+test('replacing one citation does not reread unrelated records', async () => {
+  const wd = world()
+  await openSession(wd)
+  const unrelated = new Set()
+  for (let i = 0; i < 5; i++) {
+    const record = await page(wd.k, `unrelated-${i}`, { title: `Comet ${i}`, body: 'Comet observation.' })
+    unrelated.add(`records/${record.hash}.md`)
+  }
+  const first = await page(wd.k, 'citation-before', { title: 'Old record', body: 'Historical quasar wording.' })
+  await wd.k.knowledge_reindex({})
+  const source = await wd.k.knowledge_ingest({ request_id: 'citation-after', source: { kind: 'text', title: 'New source', text: 'Current arrival wording.' } })
+  await wd.k.knowledge_write({ request_id: 'replace-citation', records: [{ id: first.id, expected_revision: 1, expected_hash: first.hash, kind: 'page', title: 'Current record', body: 'Current arrival wording.', evidence: [{ source_id: source.source_id, start_line: 1, end_line: 1 }] }] })
+  const ctx = await openStore(wd.w.home, wd.env), idx = await openIndex(wd.w.home, wd.env)
+  try {
+    const read = ctx.io.read
+    let reads = 0
+    ctx.io.read = name => { if (unrelated.has(name)) reads++; return read(name) }
+    const args = { facts: { provider: 'codex' }, now: new Date(wd.clock.t), linkStatus: () => ({ memory: {}, entity: {} }) }
+    assert.equal(storeSearch(ctx, idx.db, { ...args, args: { query: 'arrival' } }).results.length, 1)
+    assert.equal(reads, 0)
+    assert.equal(storeSearch(ctx, idx.db, { ...args, args: { query: 'quasar' } }).results[0].match, 'superseded')
+  } finally { ctx.db.close(); idx.db.close() }
+})
+
 test('incremental search stats only cited sources', async () => {
   const wd = world()
   await openSession(wd)
