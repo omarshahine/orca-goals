@@ -515,7 +515,7 @@ test('retrying the same plan after a failed create refreshes the mirrors and lau
   assert.deepEqual((await plan({ bot, orca, pluginRoot, nodePath: '/usr/local/bin/node' })).steps, [])
 })
 
-test('a failed goal check-in edit keeps its own launch request, and the shared check-in default advances', async () => {
+test('independent create and check-in edit failures retain requests while successful jobs advance', async () => {
   const { home, bot } = fakeWorld()
   const orca = fakeOrca()
   for (const [slug, item] of [['alpha', 11], ['beta', 12]]) {
@@ -527,14 +527,23 @@ test('a failed goal check-in edit keeps its own launch request, and the shared c
   const alpha = orca.state.automations.find(a => a.name === 'orca-goals: goal-checkin alpha')
   assert.ok(alpha && orca.state.automations.some(a => a.name === 'orca-goals: goal-checkin beta'))
   const before = readState(home).jobLaunchRequests
-  orca.state.failOn = args => args[1] === 'edit' && args[2] === alpha.id
-  await assert.rejects(run('claude=haiku:low'), /edit-automation goal-checkin/)
+  // An unrelated create and edit fail in the same apply. Neither failed job
+  // may inherit the successful jobs' new launch request.
+  orca.state.automations = orca.state.automations.filter(a => a.name !== 'orca-goals: inbox-delivery')
+  orca.state.failOn = args => args[1] === 'edit' && args[2] === alpha.id || args[1] === 'create' && args.includes('orca-goals: inbox-delivery')
+  const err = await run('claude=haiku:low').then(() => null, e => e)
+  assert.ok(err)
+  assert.deepEqual(err.failed.map(f => f.step.job).sort(), ['goal-checkin', 'inbox-delivery'])
   const requests = readState(home).jobLaunchRequests
   assert.equal(requests['goal-checkin'].model, 'haiku')
   assert.equal(requests['goal-checkin beta'].model, 'haiku')
   assert.deepEqual(requests['goal-checkin alpha'], before['goal-checkin alpha'] ?? before['goal-checkin'])
   assert.equal(requests['goal-checkin alpha'].model, 'sonnet')
+  assert.deepEqual(requests['inbox-delivery'], before['inbox-delivery'])
+  assert.equal(requests.dream.model, 'haiku')
   orca.state.failOn = null
   await run('claude=haiku:low')
   assert.equal(orca.state.automations.find(a => a.id === alpha.id).model, 'haiku')
+  assert.equal(readState(home).jobLaunchRequests['inbox-delivery'].model, 'haiku')
+  assert.deepEqual((await plan({ bot, orca, pluginRoot, nodePath: '/usr/local/bin/node', settings: { agentModels: 'claude=haiku:low' } })).steps, [])
 })
