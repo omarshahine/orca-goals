@@ -30,7 +30,7 @@ export function parseDoc(text) {
   return { data, body: text.slice(m[0].length) }
 }
 
-// Bare words stay bare (quiz: off), everything else is a safe YAML scalar.
+// Bare on/off words stay bare, everything else is a safe YAML scalar.
 function scalar(v) {
   if (typeof v === 'string' && /^(on|off)$/.test(v)) return v
   return yamlScalar(v)

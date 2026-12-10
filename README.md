@@ -91,7 +91,7 @@ A nightly Dream update builds on the previous reflection instead of replacing it
 
 Runs nightly for every active goal, whatever its kind. It writes one of these per goal: a cited brief and next question in `research.md`, a cited progress note in `notes.md`, or an explicit no-change, blocked or deferred outcome.
 
-It also keeps learning topics in `goals/STUDYING.md` (mastery, next review, prompts, prerequisites, misconceptions) and inferred goal leads in `goals/LEADS.md`. Reading research never proves you mastered a topic. Quizzing in chat stays off until you set `quiz: on` in a goal's `GOAL.md`. A lead never creates or runs a goal by itself.
+It also keeps learning topics in `goals/STUDYING.md` (mastery, next review, prompts, prerequisites, misconceptions) and inferred goal leads in `goals/LEADS.md`. Reading research never proves you mastered a topic. A lead never creates or runs a goal by itself.
 
 Research is on by default. Turn it off per bot with `research_control`. Study never runs actions or moves a goal's check-in checkpoint. Paused and closed goals are skipped. With no active goals, Study still looks for new leads, and skips when there is nothing new.
 
@@ -320,6 +320,10 @@ What changes on the first update after upgrading to 1.2.15:
 
 - Nothing for bots you already manage. Bot names with spaces, apostrophes, accented or non-Latin letters now work in **Bots** and **Knowledge bots**; earlier versions skipped them without a message. Add such a bot to **Bots**, then run **Goals for Orca: Enroll or reconcile bots**.
 - On Windows, a bot whose name contains `"`, `%` or `^` cannot be enrolled, because those characters cannot be passed safely on a Windows command line. Enrollment says so and changes nothing.
+
+What changes on the first update after upgrading to 1.2.16:
+
+- Quizzing is gone. Study no longer quizzes in chat. Old quiz lines in `goals/STUDYING.md` may remain until Study next updates the file; they do nothing. Mastery, next review and retrieval prompts stay. A `quiz:` line left in a goal's `GOAL.md` is ignored and never rewritten, and a standing-goal setup interrupted before the update still finishes.
 
 ### Moving from a development folder
 

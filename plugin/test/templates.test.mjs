@@ -69,9 +69,9 @@ for (const [file, uses] of [
   })
 }
 
-test('the study template keeps quizzing behind quiz: on and covers learning goals only (R30, KD4)', () => {
+test('the study template has no quizzing and covers learning goals only (KD4)', () => {
   const t = read('jobs/study.md')
-  assert.match(t, /quiz: on/)
+  assert.doesNotMatch(t, /quiz/i)
   assert.match(t, /`kind` is `learning`/)
   assert.match(t, /never create a goal or an item/)
 })
