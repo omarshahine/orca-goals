@@ -496,14 +496,22 @@ export default function activate(orca, deps = {}) {
 
   // Handlers wait for runtimeReady: activation upkeep finished, or the
   // startup apply could not read settings (they must not hang on retries).
+  // Deactivation releases it too, so no request waits forever.
   let markReady
   const runtimeReady = new Promise(resolve => { markReady = resolve })
   let upkeepQueued = false
   function queueUpkeep() {
     if (upkeepQueued) return
     upkeepQueued = true
+    // A settings save waiting out its debounce runs before upkeep, not behind it.
+    if (autoTimer && deps.autoApply !== false) { clearTimeout(autoTimer); autoTimer = null; void autoApply() }
     // A failed settings read leaves upkeep for the next successful apply.
-    exclusive(async () => { if (!stopped && (await upkeep()) === false) upkeepQueued = false })
+    exclusive(async () => {
+      if (stopped) return
+      if ((await upkeep()) === false) { upkeepQueued = false; return }
+      // Upkeep may add jobs or warnings an open panel already loaded without.
+      if (!stopped) orca.panels.post('mind.changed', { bot: '' })
+    })
       .catch(err => { orca.log(`activation: ${err && err.message}`) })
       .finally(markReady)
   }
@@ -780,6 +788,7 @@ export default function activate(orca, deps = {}) {
   catch (err) { orca.log(`settings change events unavailable: ${err && err.message}`) }
   activations.add(() => {
     stopped = true
+    markReady()
     clearInterval(timer)
     clearInterval(applyTimer)
     if (autoTimer) clearTimeout(autoTimer)
