@@ -153,7 +153,7 @@
       {
         "key": "model",
         "title": "General: Default Claude model override",
-        "description": "Optional global Claude model override for jobs set to default or empty. Leave empty to use each job default.",
+        "description": "Global Claude model override. In per-job default mode, plain sonnet is ignored; empty per-job inherits this value (clear both to use the bot model).",
         "type": "string",
         "default": "",
         "maxLength": 80
@@ -161,7 +161,7 @@
       {
         "key": "effort",
         "title": "General: Default Claude effort override",
-        "description": "Optional global Claude effort override for jobs set to default or empty. Leave empty to use each job default.",
+        "description": "Global Claude effort override. In per-job default mode, legacy sonnet with medium is ignored; empty per-job inherits this value (or bot effort if inheriting model).",
         "type": "string",
         "default": "",
         "enum": [
@@ -190,7 +190,7 @@
       {
         "key": "dreamModel",
         "title": "Advanced (per-job): Dream model",
-        "description": "Claude model for Dream. Use default for claude-opus-5-5, or leave empty to inherit General override or bot model.",
+        "description": "Claude model for Dream. default uses General override (ignoring plain sonnet) else claude-opus-5-5; empty uses General model (clear both for bot model).",
         "type": "string",
         "default": "default",
         "maxLength": 80
@@ -198,7 +198,7 @@
       {
         "key": "dreamEffort",
         "title": "Advanced (per-job): Dream effort",
-        "description": "Claude effort for Dream. Use default for high, or leave empty to inherit General effort.",
+        "description": "Claude effort for Dream. default uses General effort (ignoring legacy sonnet/medium) else high; empty uses General effort.",
         "type": "string",
         "default": "default",
         "enum": [
@@ -212,7 +212,7 @@
       {
         "key": "studyModel",
         "title": "Advanced (per-job): Study model",
-        "description": "Claude model for Study. Use default for claude-opus-5-5, or leave empty to inherit General override or bot model.",
+        "description": "Claude model for Study. default uses General override (ignoring plain sonnet) else claude-opus-5-5; empty uses General model (clear both for bot model).",
         "type": "string",
         "default": "default",
         "maxLength": 80
@@ -220,7 +220,7 @@
       {
         "key": "studyEffort",
         "title": "Advanced (per-job): Study effort",
-        "description": "Claude effort for Study. Use default for high, or leave empty to inherit General effort.",
+        "description": "Claude effort for Study. default uses General effort (ignoring legacy sonnet/medium) else high; empty uses General effort.",
         "type": "string",
         "default": "default",
         "enum": [
@@ -234,7 +234,7 @@
       {
         "key": "skillReviewModel",
         "title": "Advanced (per-job): Skill review model",
-        "description": "Claude model for Skill review. Use default for claude-opus-5-5, or leave empty to inherit General override or bot model.",
+        "description": "Claude model for Skill review. default uses General override (ignoring plain sonnet) else claude-opus-5-5; empty uses General model (clear both for bot model).",
         "type": "string",
         "default": "default",
         "maxLength": 80
@@ -242,7 +242,7 @@
       {
         "key": "skillReviewEffort",
         "title": "Advanced (per-job): Skill review effort",
-        "description": "Claude effort for Skill review. Use default for high, or leave empty to inherit General effort.",
+        "description": "Claude effort for Skill review. default uses General effort (ignoring legacy sonnet/medium) else high; empty uses General effort.",
         "type": "string",
         "default": "default",
         "enum": [
@@ -256,7 +256,7 @@
       {
         "key": "ideasModel",
         "title": "Advanced (per-job): Ideas model",
-        "description": "Claude model for Ideas. Use default for claude-opus-5-5, or leave empty to inherit General override or bot model.",
+        "description": "Claude model for Ideas. default uses General override (ignoring plain sonnet) else claude-opus-5-5; empty uses General model (clear both for bot model).",
         "type": "string",
         "default": "default",
         "maxLength": 80
@@ -264,7 +264,7 @@
       {
         "key": "ideasEffort",
         "title": "Advanced (per-job): Ideas effort",
-        "description": "Claude effort for Ideas. Use default for high, or leave empty to inherit General effort.",
+        "description": "Claude effort for Ideas. default uses General effort (ignoring legacy sonnet/medium) else high; empty uses General effort.",
         "type": "string",
         "default": "default",
         "enum": [
@@ -278,7 +278,7 @@
       {
         "key": "goalCheckinModel",
         "title": "Advanced (per-job): Goal check-in model",
-        "description": "Claude model for Goal check-ins. Use default for claude-opus-5-5, or leave empty to inherit General override or bot model.",
+        "description": "Claude model for Goal check-ins. default uses General override (ignoring plain sonnet) else claude-opus-5-5; empty uses General model (clear both for bot model).",
         "type": "string",
         "default": "default",
         "maxLength": 80
@@ -286,7 +286,7 @@
       {
         "key": "goalCheckinEffort",
         "title": "Advanced (per-job): Goal check-in effort",
-        "description": "Claude effort for Goal check-ins. Use default for high, or leave empty to inherit General effort.",
+        "description": "Claude effort for Goal check-ins. default uses General effort (ignoring legacy sonnet/medium) else high; empty uses General effort.",
         "type": "string",
         "default": "default",
         "enum": [
@@ -300,7 +300,7 @@
       {
         "key": "memoryUpkeepModel",
         "title": "Advanced (per-job): Memory upkeep model",
-        "description": "Claude model for Memory upkeep. Use default for claude-sonnet-5-5, or leave empty to inherit General override or bot model.",
+        "description": "Claude model for Memory upkeep. default uses General override (ignoring plain sonnet) else claude-sonnet-5-5; empty uses General model (clear both for bot model).",
         "type": "string",
         "default": "default",
         "maxLength": 80
@@ -308,7 +308,7 @@
       {
         "key": "memoryUpkeepEffort",
         "title": "Advanced (per-job): Memory upkeep effort",
-        "description": "Claude effort for Memory upkeep. Use default for medium, or leave empty to inherit General effort.",
+        "description": "Claude effort for Memory upkeep. default uses General effort (ignoring legacy sonnet/medium) else medium; empty uses General effort.",
         "type": "string",
         "default": "default",
         "enum": [
@@ -322,7 +322,7 @@
       {
         "key": "relationshipsModel",
         "title": "Advanced (per-job): Relationships model",
-        "description": "Claude model for Relationships. Use default for claude-sonnet-5-5, or leave empty to inherit General override or bot model.",
+        "description": "Claude model for Relationships. default uses General override (ignoring plain sonnet) else claude-sonnet-5-5; empty uses General model (clear both for bot model).",
         "type": "string",
         "default": "default",
         "maxLength": 80
@@ -330,7 +330,7 @@
       {
         "key": "relationshipsEffort",
         "title": "Advanced (per-job): Relationships effort",
-        "description": "Claude effort for Relationships. Use default for medium, or leave empty to inherit General effort.",
+        "description": "Claude effort for Relationships. default uses General effort (ignoring legacy sonnet/medium) else medium; empty uses General effort.",
         "type": "string",
         "default": "default",
         "enum": [
@@ -344,7 +344,7 @@
       {
         "key": "inboxDeliveryModel",
         "title": "Advanced (per-job): Inbox delivery model",
-        "description": "Claude model for Inbox delivery. Use default for claude-sonnet-5-5, or leave empty to inherit General override or bot model.",
+        "description": "Claude model for Inbox delivery. default uses General override (ignoring plain sonnet) else claude-sonnet-5-5; empty uses General model (clear both for bot model).",
         "type": "string",
         "default": "default",
         "maxLength": 80
@@ -352,7 +352,7 @@
       {
         "key": "inboxDeliveryEffort",
         "title": "Advanced (per-job): Inbox delivery effort",
-        "description": "Claude effort for Inbox delivery. Use default for medium, or leave empty to inherit General effort.",
+        "description": "Claude effort for Inbox delivery. default uses General effort (ignoring legacy sonnet/medium) else medium; empty uses General effort.",
         "type": "string",
         "default": "default",
         "enum": [
