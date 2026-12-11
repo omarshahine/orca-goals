@@ -85,6 +85,22 @@ test('check-in scheduling reports failure when create succeeds without a readabl
   assert.equal(readState(w.home, w.env).jobSettings?.[`goal-checkin ${SLUG}`], undefined)
 })
 
+test('schedule retry links a job left behind by a failed create-time item link', async () => {
+  const w = world()
+  await createSwift(w)
+  const call = w.orca.call
+  w.orca.call = async args => {
+    const result = await call(args)
+    if (args[0] === 'automations' && args[1] === 'create') throw new Error('Created automation, but linking it to the item failed')
+    return result
+  }
+  const args = { slug: SLUG, schedule: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0' }
+  assert.match((await withApproval(() => w.t.goal_checkin_schedule(args), w.orca, 12)).error, /linking.*failed/)
+  assert.equal((await withApproval(() => w.t.goal_checkin_schedule(args), w.orca, 12)).error, undefined)
+  assert.equal(w.orca.state.automations.length, 1)
+  assert.deepEqual(w.orca.state.automationLinks[12], [`automation:${w.orca.state.automations[0].id}`])
+})
+
 for (const failure of ['missing-id', 'wrong-id', 'wrong-bot', 'unreadable-list']) {
   test(`check-in scheduling does not report done after ${failure} creation verification`, async () => {
     const w = world()

@@ -23,7 +23,7 @@ import { join } from 'node:path'
 import { ApprovalError, gate, requireChat } from '../approval.mjs'
 import { botAgentOf, appendAtomicInHome, moveExclusiveInHome, createAtomicExclusiveInHome, createExclusiveInHome, ensureDirIn, readJson, readText, removeInHome, writeInHome } from '../files.mjs'
 import { parseDoc, renderDoc } from '../frontmatter.mjs'
-import { CHECKIN_JOB, SLUG, checkSchedule, checkinName, checkinSpec, createJobAutomation, findJob, launchFor, reconcileJob, recordLaunch, launchSettingsKey, stableNode } from '../jobs.mjs'
+import { CHECKIN_JOB, SLUG, checkSchedule, checkinName, checkinSpec, createJobAutomation, ensureJobItemLink, launchFor, reconcileJob, recordLaunch, launchSettingsKey, stableNode } from '../jobs.mjs'
 import { createOrca, execRunner, findOrca } from '../orca.mjs'
 import { botCommandLine } from '../platform.mjs'
 import { localDate } from '../paths.mjs'
@@ -588,7 +588,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
           }
           return { slug: g.slug, schedule, automation: spec.name, closed: true, removed, error: `goal ${g.slug} was closed while scheduling; its check-in job was removed` }
         }
-        if (!findJob(await cli().listAutomations(), botId, spec.name).length) throw new Error('could not verify check-in automation: not found in the bot\'s automations')
+        await ensureJobItemLink(cli(), { botId, name: spec.name, item: g.item })
       } catch (err) {
         return { slug: g.slug, schedule, automation: spec.name, error: `could not update the automation: ${err.message}`, next: 'The schedule is saved; retry goal_checkin_schedule from the bot\'s owner chat to create and verify the linked job.' }
       }

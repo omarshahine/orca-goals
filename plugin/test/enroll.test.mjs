@@ -240,6 +240,30 @@ test('a stale create reconciles changed launch requests and replaces a foreign i
   assert.ok(orca.calls.some(a => a[1] === 'remove' && a[2] === oldId))
 })
 
+test('an uncertain create is retried through reconcile rather than a duplicate manual command', async () => {
+  const w = fakeWorld(); const orca = fakeOrca()
+  const p = await plan({ ...w, orca, pluginRoot, nodePath: process.execPath })
+  p.steps = p.steps.filter(s => s.kind === 'create-automation' && s.job === 'dream')
+  const call = orca.call
+  const list = orca.listAutomations
+  let unreadable = false
+  orca.call = async args => {
+    const result = await call(args)
+    if (args[0] === 'automations' && args[1] === 'create') unreadable = true
+    return result
+  }
+  orca.listAutomations = async () => {
+    if (unreadable) throw new Error('synthetic verification outage')
+    return list()
+  }
+  await assert.rejects(apply(p, { orca, pluginRoot, env: w.env }), /Run Enroll or reconcile bots again/)
+  assert.deepEqual(outsideCommands(p), [])
+  assert.equal(readState(w.home, w.env).jobSettings?.dream, undefined)
+  unreadable = false
+  await apply(p, { orca, pluginRoot, env: w.env })
+  assert.equal(orca.state.automations.length, 1)
+})
+
 test('stale creates save reconciled owner pins, separately from the requested launch', async () => {
   for (const drift of [false, true]) {
     const w = fakeWorld(); const orca = fakeOrca()
@@ -290,12 +314,8 @@ test('a partially failed enroll --apply prints remaining commands without repeat
   const r = spawnSync(process.execPath, [script, '--settings', settingsFile, '--bot', w.bot, '--node', process.execPath, '--apply'], { env: { ...process.env, ...w.env, ORCA_GOALS_ORCA_BIN: fake }, encoding: 'utf8' })
   assert.equal(r.status, 1)
   assert.match(r.stderr, /synthetic study failure/)
-  const remaining = r.stdout.split('Outside commands:')[1]
-  assert.ok(remaining)
-  assert.match(remaining, /orca-goals: study/)
-  // The independent steps after the failure still ran.
-  assert.doesNotMatch(remaining, /orca-goals: inbox-delivery|orca bot tools add/)
-  assert.doesNotMatch(remaining, /orca-goals: dream/)
+  // Creation failures are retried by reconciliation, never a raw create.
+  assert.doesNotMatch(r.stdout, /Outside commands:/)
   assert.match(r.stderr, /Run Enroll or reconcile bots again/)
 })
 
@@ -365,7 +385,7 @@ test('a failed step mid-apply still runs the independent steps, names what faile
   assert.deepEqual(orca.state.automations.map(a => a.name).sort(), ['orca-goals: dream', 'orca-goals: ideas', 'orca-goals: memory-upkeep', 'orca-goals: relationships', 'orca-goals: skill-review', 'orca-goals: study'])
   assert.ok(orca.state.tools.own.some(t => t.name === 'orca-goals'))
   assert.equal(readState(home).deliveryPolicy.trigger, undefined)
-  assert.deepEqual(outsideCommands(p).length, 1)
+  assert.deepEqual(outsideCommands(p), [])
 
   orca.state.failOn = null
   const rerun = await plan({ bot, orca, pluginRoot, nodePath: '/usr/local/bin/node' })

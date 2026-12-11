@@ -262,7 +262,7 @@ export async function plan({ bot, orca, pluginRoot, nodePath = null, settings = 
 
 // Commands with an outside effect, as the owner would type them.
 export function outsideCommands(p, platform = HOST.platform) {
-  return p.steps.filter((s) => s.args && !s.applied).map((s) => commandLine(s.args, platform))
+  return p.steps.filter((s) => s.args && !s.applied && !s.retryReconcile).map((s) => commandLine(s.args, platform))
 }
 
 export async function apply(p, { orca, pluginRoot, env = process.env, now = new Date() }) {
@@ -302,10 +302,14 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
     try {
       await applyStep(s)
     } catch (err) {
+      // A create may have committed before its reply, link or readback
+      // failed. A raw manual create could duplicate it; reconcile re-lists.
+      if (s.kind === 'create-automation') s.retryReconcile = true
       failed.push({ step: s, error: err })
       for (const t of failedTargets(s)) blocked.add(t)
-      // A failed Orca call changes no files, so the steps for other
-      // automations still run. Any other failure (a file or state write,
+      // An Orca failure may leave a committed automation; retry re-lists it,
+      // while independent automation steps can still run. A local failure
+      // (a file or state write,
       // including one after an Orca call succeeded) stops the apply, since
       // later steps may read what it should have written.
       if (!(err instanceof OrcaStepError)) stopped = s

@@ -6,6 +6,37 @@ import { fakeWorld } from './helpers.mjs'
 import { updateMemory, searchMemory, explainMemory, publishMemory } from '../lib/memory.mjs'
 const now = new Date('2026-12-05T12:00:00Z')
 const markEnrolled = w => { mkdirSync(join(w.home, 'mind'), { recursive: true }); writeFileSync(join(w.home, 'mind/VERSION'), 'fixture-runtime') }
+
+for (const path of ['reconcileUpkeep', 'memory', 'relationships']) test(`${path} does not record successful upkeep after creation readback fails`, async () => {
+ const { fakeOrca, fakeSession } = await import('./helpers.mjs')
+ const { allTools } = await import('../lib/tools/index.mjs')
+ const { reconcileMemoryUpkeep } = await import('../lib/enroll.mjs')
+ const { readState, updateState } = await import('../lib/state.mjs')
+ const w = fakeWorld(); markEnrolled(w)
+ updateState(w.home, s => ({ ...s, nodePath: process.execPath }), w.env)
+ const orca = fakeOrca(), call = orca.call
+ orca.call = async args => {
+  const result = await call(args)
+  if (args[0] === 'automations' && args[1] === 'create') orca.state.automations.length = 0
+  return result
+ }
+ const tools = Object.fromEntries(allTools({ ...w, env: fakeSession(w).env, orca, clock: () => now }).map(t => [t.name, t.handler]))
+ const run = async () => {
+  if (path === 'reconcileUpkeep') return reconcileMemoryUpkeep({ ...w, orca })
+  if (path === 'memory') return tools.memory_control({ item: 7, operation: 'enable' })
+  const args = { item: 7, operation: 'enable' }
+  const ask = await tools.relationship_control(args)
+  orca.comment(7, ask.phrase)
+  return tools.relationship_control(args)
+ }
+ await assert.rejects(run(), /could not verify automation creation/)
+ const state = readState(w.home, w.env)
+ const key = path === 'relationships' ? 'relationshipUpkeep' : 'memoryUpkeep'
+ assert.notEqual(state[key]?.automationSeen, true)
+ assert.notEqual(state[key]?.creating, false)
+ assert.equal(state[path === 'relationships' ? 'relationshipUpkeepError' : 'memoryUpkeepError'], undefined)
+ assert.equal(state.jobSettings?.[path === 'relationships' ? 'relationships' : 'memory-upkeep'], undefined)
+})
 const claim = (id = 'tea', extra = {}) => ({ id, bank: 'world', text: 'Tea is preferred.', scope: 'chat:fixture', source: '[chat:fixture 2026-12-04]', date: '2026-12-04', speaker: 'unknown', kind: 'observation', ...extra })
 test('memory deltas survive restart, retain omitted claims and reject stale writers', () => {
  const w = fakeWorld(); const before = ['MEMORY.md', 'SOUL.md', 'AGENTS.md', 'CLAUDE.md', 'skills/example/SKILL.md'].map(p => readFileSync(join(w.home, p), 'utf8'))

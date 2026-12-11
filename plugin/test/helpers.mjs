@@ -132,6 +132,13 @@ export function fakeOrca({ automations = [], chats = [], tools = { own: [] } } =
         state.itemLinks[number] = flag(args, '--link')
         return { item: { number } }
       }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'link') {
+        const ref = args[4]
+        if (!state.automations.some(a => `automation:${a.id}` === ref)) throw new Error('automation not found for item link')
+        state.automationLinks ||= {}
+        state.automationLinks[args[3]] = [...new Set([...(state.automationLinks[args[3]] || []), ref])]
+        return {}
+      }
       if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'set') {
         const number = args[3]
         if (Number(flag(args, '--expected-version')) !== state.items[number].length + 1) throw Object.assign(new Error('item changed'), { code: 'item_changed' })

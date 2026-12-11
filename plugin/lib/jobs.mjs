@@ -214,6 +214,14 @@ export async function createJobAutomation(orca, args) {
   return result
 }
 
+// Item linking can fail after create has committed. Retry it idempotently
+// even when reconciliation finds an existing definition and only edits it.
+export async function ensureJobItemLink(orca, { botId, name, item }) {
+  const found = findJob(await orca.listAutomations(), botId, name)
+  if (!found.length) throw new Error('could not verify check-in automation: not found in the bot\'s automations')
+  await orca.call(['bot', 'item', 'link', String(item), `automation:${found[0].id}`])
+}
+
 // Steps that make one named automation match its spec: create it, edit what
 // drifted, or (when the item changed, which edit cannot do) remove and recreate.
 // Orca lists a precheck as {command, timeoutSeconds}; older builds as the
