@@ -135,6 +135,39 @@ test('an unchanged index invalidates a missing historical-only source', async ()
   assert.equal(out.index.unindexed, 1)
 })
 
+for (const mode of ['unchanged', 'unrelated write', 'shared source']) test(`sync repairs missing citation metadata: ${mode}`, async () => {
+  const wd = world()
+  await openSession(wd)
+  const first = await page(wd.k, 'missing-cache-history', { title: 'Old record', body: 'Historical quasar wording.' })
+  const source = await wd.k.knowledge_ingest({ request_id: 'missing-cache-current', source: { kind: 'text', title: 'Current source', text: 'Current comet wording.' } })
+  await wd.k.knowledge_write({ request_id: 'missing-cache-replace', records: [{ id: first.id, expected_revision: 1, expected_hash: first.hash, kind: 'page', title: 'Current record', body: 'Current comet wording.', evidence: [{ source_id: source.source_id, start_line: 1, end_line: 1 }] }] })
+  if (mode === 'shared source') {
+    // Keep the historical source in sourceInputs after losing the cache row,
+    // so both fingerprints still match and only the missing-cache guard fires.
+    await wd.k.knowledge_write({ request_id: 'missing-cache-shared', records: [{ kind: 'page', title: 'Supporting record', body: 'Supporting observation.', evidence: [{ source_id: first.source_id, start_line: 1, end_line: 1 }] }] })
+  }
+  assert.equal((await wd.k.knowledge_search({ query: 'quasar' })).results[0].match, 'superseded')
+  const idx = await openIndex(wd.w.home, wd.env)
+  try { idx.db.run('DELETE FROM meta WHERE key = ?', `sources:${first.id}`) }
+  finally { idx.db.close() }
+  if (mode === 'unrelated write') await page(wd.k, 'missing-cache-unrelated', { title: 'Unrelated', body: 'A new observation.' })
+  assert.equal((await wd.k.knowledge_search({ query: 'quasar' })).results[0].match, 'superseded')
+  const repaired = await openIndex(wd.w.home, wd.env)
+  try {
+    const ids = JSON.parse(repaired.db.get('SELECT value FROM meta WHERE key = ?', `sources:${first.id}`).value)
+    assert.ok(ids.includes(first.source_id))
+  } finally { repaired.db.close() }
+  const ctx = await openStore(wd.w.home, wd.env)
+  try {
+    const old = ctx.db.get('SELECT hash FROM sources WHERE id = ?', first.source_id)
+    unlinkSync(join(wd.store, 'sources', `${old.hash}.txt`))
+  } finally { ctx.db.close() }
+  const out = await wd.k.knowledge_search({ query: 'quasar' })
+  assert.equal(out.results.length, 0)
+  assert.equal(out.index.unindexed, mode === 'shared source' ? 2 : 1)
+  assert.equal((await wd.k.knowledge_search({ query: 'comet' })).results.length, 1)
+})
+
 for (const mode of ['pending', 'excluded']) test(`dropping ${mode} documents removes their citation cache`, async () => {
   const wd = world()
   await openSession(wd)

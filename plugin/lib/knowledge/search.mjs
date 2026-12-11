@@ -290,10 +290,13 @@ export function sync(ctx, idx, { full = false } = {}) {
   const g = generation(ctx.db)
   if (!Number.isInteger(g)) throw new StoreError('Knowledge state generation is damaged; nothing was indexed', 'state_unreadable')
   const built = `${String(ctx.vault || '')}|${stateFingerprint(ctx.db)}`
+  // An indexed document without its citation cache has unknown historical
+  // dependencies. Rebuild it before certifying the source fingerprints.
+  const missingSources = new Set(idx.all("SELECT d.id FROM docs d LEFT JOIN meta m ON m.key = 'sources:' || d.id WHERE m.key IS NULL").map(r => r.id))
   const sources = sourceInputs(ctx, idx)
   const files = fileFingerprint(ctx, sources)
   const pendingBefore = Number(idx.get('SELECT COUNT(*) AS n FROM pending').n)
-  if (!full && metaValue(idx, 'built') === built && metaValue(idx, 'files') === files && !pendingBefore) return { synced: 'none', errors: [], epoch: metaValue(idx, 'epoch') }
+  if (!full && metaValue(idx, 'built') === built && metaValue(idx, 'files') === files && !pendingBefore && !missingSources.size) return { synced: 'none', errors: [], epoch: metaValue(idx, 'epoch') }
   const rows = ctx.db.all("SELECT * FROM records WHERE status = 'active' ORDER BY id")
   const histories = new Map()
   for (const h of ctx.db.all('SELECT * FROM revisions ORDER BY record_id, revision')) {
@@ -314,13 +317,13 @@ export function sync(ctx, idx, { full = false } = {}) {
   if (reset) clearIndex(idx)
   else {
     for (const [id, hash] of old) {
-      if (id.startsWith('source:') || inputs.get(id) === hash && !idx.get('SELECT id FROM pending WHERE id = ?', id)) continue
+      if (id.startsWith('source:') || inputs.get(id) === hash && !missingSources.has(id) && !idx.get('SELECT id FROM pending WHERE id = ?', id)) continue
       removeDoc(idx, id)
     }
   }
   const errors = []
   for (const row of rows) {
-    if (!reset && old.get(row.id) === inputs.get(row.id) && !idx.get('SELECT id FROM pending WHERE id = ?', row.id)) continue
+    if (!reset && old.get(row.id) === inputs.get(row.id) && !missingSources.has(row.id) && !idx.get('SELECT id FROM pending WHERE id = ?', row.id)) continue
     const out = addDoc(ctx, idx, row)
     if (out.error) errors.push({ id: row.id, reason: out.error })
   }
