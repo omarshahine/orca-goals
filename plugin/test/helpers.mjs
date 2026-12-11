@@ -157,7 +157,7 @@ export function fakeOrca({ automations = [], chats = [], tools = { own: [] } } =
           precheck: flag(args, '--precheck') ?? null,
           rrule: flag(args, '--trigger'),
           enabled: !args.includes('--disabled'),
-          bot: { botId: BOT_ID, runsIn: flag(args, '--runs-in'), resultsTo: flag(args, '--results-to') },
+          bot: { botId: flag(args, '--bot') === 'Testbot' ? BOT_ID : flag(args, '--bot'), runsIn: flag(args, '--runs-in'), resultsTo: flag(args, '--results-to') },
           model: flag(args, '--model'),
           effort: flag(args, '--effort'),
           item: flag(args, '--item') ? Number(flag(args, '--item')) : null,

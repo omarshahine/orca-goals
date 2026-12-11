@@ -14,6 +14,23 @@ const pluginRoot = fileURLToPath(new URL('..', import.meta.url))
 const R2 = ['AGENTS.md', 'CLAUDE.md', 'bot.json', 'SOUL.md', 'MEMORY.md', 'skills/example/SKILL.md']
 const fingerprint = (home) => Object.fromEntries(R2.map((f) => [f, createHash('sha256').update(readFileSync(join(home, f))).digest('hex') + statSync(join(home, f)).mtimeMs]))
 
+function syntheticAutomationCli(failStudy = false) {
+  return `#!${process.execPath}
+const fs = require('node:fs');
+const a = process.argv.slice(2), file = process.argv[1] + '.state';
+const rows = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : [];
+const flag = k => a[a.indexOf(k) + 1];
+const fail = ${failStudy} && a[0] === 'automations' && a[1] === 'create' && a.includes('orca-goals: study');
+let result = a[0] === 'bot' && a[1] === 'tools' ? { own: [] } : {};
+if (a[0] === 'automations' && a[1] === 'list') result = { automations: rows };
+if (!fail && a[0] === 'automations' && a[1] === 'create') {
+  const automation = { id: 'auto-' + rows.length, name: flag('--name'), bot: { botId: flag('--bot') } };
+  rows.push(automation); fs.writeFileSync(file, JSON.stringify(rows)); result = { automation };
+}
+process.stdout.write(JSON.stringify(fail ? { ok: false, error: { code: 'conflict', message: 'synthetic study failure' } } : { ok: true, result }));
+`
+}
+
 async function enroll(bot, orca, opts = {}) {
   const p = await plan({ bot, orca, pluginRoot, nodePath: '/usr/local/bin/node', ...opts })
   await apply(p, { orca, pluginRoot, now: new Date('2026-11-30T09:00:00') })
@@ -213,6 +230,7 @@ test('a stale create reconciles changed launch requests and replaces a foreign i
   const step = desired.steps.find(s => s.kind === 'create-automation' && s.job === 'dream')
   step.args.push('--item', '42')
   const previous = orca.state.automations.find(a => a.name === 'orca-goals: dream')
+  previous.item = 41
   const oldId = previous.id
   await apply({ ...desired, steps: [step] }, { orca, pluginRoot, env: w.env })
   const current = orca.state.automations.find(a => a.name === previous.name)
@@ -247,7 +265,7 @@ test('enroll --apply prints applied steps without outside commands to run again'
   const { spawnSync } = await import('node:child_process')
   const w = fakeWorld()
   const fake = join(w.root, 'fake-orca')
-  writeFileSync(fake, `#!${process.execPath}\nconst a=process.argv.slice(2); const result=a[0]==='automations'&&a[1]==='list'?{automations:[]}:a[0]==='bot'&&a[1]==='tools'?{own:[]}:{};process.stdout.write(JSON.stringify({ok:true,result}));\n`)
+  writeFileSync(fake, syntheticAutomationCli())
   chmodSync(fake, 0o755)
   const settingsFile = join(w.root, 'settings.json')
   writeFileSync(settingsFile, '{}')
@@ -264,7 +282,7 @@ test('a partially failed enroll --apply prints remaining commands without repeat
   const { spawnSync } = await import('node:child_process')
   const w = fakeWorld()
   const fake = join(w.root, 'fake-orca')
-  writeFileSync(fake, `#!${process.execPath}\nconst a=process.argv.slice(2); const result=a[0]==='automations'&&a[1]==='list'?{automations:[]}:a[0]==='bot'&&a[1]==='tools'?{own:[]}:{};const fail=a[0]==='automations'&&a[1]==='create'&&a.includes('orca-goals: study');process.stdout.write(JSON.stringify(fail?{ok:false,error:{code:'conflict',message:'synthetic study failure'}}:{ok:true,result}));\n`)
+  writeFileSync(fake, syntheticAutomationCli(true))
   chmodSync(fake, 0o755)
   const settingsFile = join(w.root, 'settings.json')
   writeFileSync(settingsFile, '{}')

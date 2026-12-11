@@ -76,6 +76,7 @@ test('R3 #5: a close that lands while the scheduler waits on Orca removes the jo
   const r = await w.t.goal_checkin_schedule({ slug: SLUG, schedule: DAILY })
   w.orca.call = call
   assert.equal(r.closed, true)
+  assert.equal(r.done, undefined)
   assert.equal(r.removed.length, 1)
   assert.deepEqual(w.orca.state.automations, [])
   assert.equal(readState(w.home).goals[SLUG].status, 'closed')

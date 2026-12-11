@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node
 import { dirname, join, relative } from 'node:path'
 import { atomicWriteAbs, botAgentOf, ensureDirIn, readJson, readText, removeInHome, writeInHome, yamlScalar } from './files.mjs'
 import { mirrorChanges, writeMirrors } from './mirror.mjs'
-import { CHECKIN_JOB, DEFAULTS, LAUNCH_SETTING_KEYS, launchRecord, SYSTEM_JOBS, WEEKDAYS, checkinName, checkinSpec, createArgs, findJob, jobSpec, launchFor, launchOf, launchSettingsKey, parseAgentModels, recordLaunch, reconcileJob, rrule, stableNode } from './jobs.mjs'
+import { CHECKIN_JOB, DEFAULTS, LAUNCH_SETTING_KEYS, launchRecord, SYSTEM_JOBS, WEEKDAYS, checkinName, checkinSpec, createArgs, createJobAutomation, findJob, jobSpec, launchFor, launchOf, launchSettingsKey, parseAgentModels, recordLaunch, reconcileJob, rrule, stableNode } from './jobs.mjs'
 import { commandLine } from './orca.mjs'
 import { botArgs, botIdArgs, orcaBotArgs } from './bot-names.mjs'
 import { HOST, commandString, pathFor } from './platform.mjs'
@@ -332,7 +332,7 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
   async function viaOrca(fn) {
     try { return await fn() } catch (err) { throw new OrcaStepError(err) }
   }
-  function orcaCall(args) { return viaOrca(() => orca.call(args)) }
+  function orcaCall(args) { return viaOrca(() => args[0] === 'automations' && args[1] === 'create' ? createJobAutomation(orca, args) : orca.call(args)) }
 
   async function applyStep(s) {
     switch (s.kind) {
@@ -657,7 +657,7 @@ async function reconcileUpkeep(job, key, { bot, orca, settings = {}, env = proce
   if (warning) throw modelHoldError(warning)
   const spec = jobSpec(job, { bot, home, nodePath: state.nodePath || stableNode(settings.nodePath || '', { platform, env }), settings, agent: botAgentOf(home) || 'claude', platform })
   updateState(home, s => ({ ...s, [key]: { ...s[key], creating: true } }), env)
-  await orca.call(createArgs(botId, spec, { disabled: state.paused === true }))
+  await createJobAutomation(orca, createArgs(botId, spec, { disabled: state.paused === true }))
   // Record the launch so a later reconcile can tell it from an owner pin.
   updateState(home, s => ({ ...recordLaunch(s, job, { ...s.jobSettings?.[job], ...launchRecord(spec), ownerOverride: undefined }), [key]: { ...s[key], automationSeen: true, creating: false } }), env)
   return true

@@ -202,6 +202,18 @@ export function findJob(automations, botId, name) {
   return automations.filter((a) => a.bot && a.bot.botId === botId && a.name === name)
 }
 
+// A successful CLI reply alone is not proof that the definition survived.
+// Verify the returned ID in the same bot's list before recording any success.
+export async function createJobAutomation(orca, args) {
+  const result = await orca.call(args)
+  const id = result?.automation?.id
+  const value = flag => args[args.indexOf(flag) + 1]
+  if (typeof id !== 'string' || !id) throw new Error('could not verify automation creation: no automation ID returned')
+  const found = findJob(await orca.listAutomations(), value('--bot'), value('--name'))
+  if (!found.some(a => a.id === id)) throw new Error(`could not verify automation creation: ${id} was not found in the bot's automations`)
+  return result
+}
+
 // Steps that make one named automation match its spec: create it, edit what
 // drifted, or (when the item changed, which edit cannot do) remove and recreate.
 // Orca lists a precheck as {command, timeoutSeconds}; older builds as the
@@ -262,7 +274,11 @@ export function reconcileJob({ bot, botId, automations, job, spec, applied = {},
   if (found.length === 0) return [{ kind: 'create-automation', job, ...(job === CHECKIN_JOB ? { settingsKey: launchSettingsKey(job, spec.name) } : {}), spec: settingsOf, args: createArgs(botId, spec, { disabled: paused }) }]
   const a = found[0]
   const item = a.item ?? a.bot?.item ?? null
-  if (spec.item != null && item !== spec.item) {
+  // --item is an item-side link in current Orca, absent from list/show.
+  // Only explicit conflicting metadata proves a foreign binding. Treating
+  // absence as a mismatch deletes healthy jobs before a background worker
+  // (which cannot write item links) attempts to recreate them.
+  if (spec.item != null && item != null && item !== spec.item) {
     steps.push({ kind: 'remove-automation', id: a.id, args: ['automations', 'remove', a.id] })
     steps.push({ kind: 'create-automation', job, spec: settingsOf, args: createArgs(botId, spec, { disabled: paused }) })
   } else {

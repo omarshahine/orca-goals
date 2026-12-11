@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { existsSync, readdirSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { writeMirrors } from '../lib/mirror.mjs'
+import { mirrorChanges, writeMirrors } from '../lib/mirror.mjs'
 import { BOT_ID, fakeWorld } from './helpers.mjs'
 
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/automations.json', import.meta.url), 'utf8'))
@@ -40,4 +40,16 @@ test('a goal-linked automation is mirrored under its goal too', () => {
   const { home } = fakeWorld()
   writeMirrors(home, BOT_ID, fixture, { goalItems: { 7: 'learn-swift' } })
   assert.ok(existsSync(join(home, 'goals/learn-swift/crons/aaaaaaaa-0000-4000-8000-000000000003.yaml')))
+})
+
+test('check-in mirrors survive Orca omitting item-side link metadata', () => {
+  const { home } = fakeWorld()
+  const automation = { id: 'checkin', name: 'orca-goals: goal-checkin example', bot: { botId: BOT_ID } }
+  const options = { goalItems: { 7: 'example' } }
+  const rel = 'goals/example/crons/checkin.yaml'
+  assert.ok(mirrorChanges(home, BOT_ID, [automation], options).write.includes(rel))
+  writeMirrors(home, BOT_ID, [automation], options)
+  assert.ok(existsSync(join(home, rel)))
+  assert.deepEqual(mirrorChanges(home, BOT_ID, [automation], options), { write: [], remove: [] })
+  assert.equal(mirrorChanges(home, BOT_ID, [automation]).write.includes(rel), false)
 })
