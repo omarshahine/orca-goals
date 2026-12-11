@@ -14,6 +14,23 @@ const pluginRoot = fileURLToPath(new URL('..', import.meta.url))
 const R2 = ['AGENTS.md', 'CLAUDE.md', 'bot.json', 'SOUL.md', 'MEMORY.md', 'skills/example/SKILL.md']
 const fingerprint = (home) => Object.fromEntries(R2.map((f) => [f, createHash('sha256').update(readFileSync(join(home, f))).digest('hex') + statSync(join(home, f)).mtimeMs]))
 
+function syntheticAutomationCli(failStudy = false) {
+  return `#!${process.execPath}
+const fs = require('node:fs');
+const a = process.argv.slice(2), file = process.argv[1] + '.state';
+const rows = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : [];
+const flag = k => a[a.indexOf(k) + 1];
+const fail = ${failStudy} && a[0] === 'automations' && a[1] === 'create' && a.includes('orca-goals: study');
+let result = a[0] === 'bot' && a[1] === 'tools' ? { own: [] } : {};
+if (a[0] === 'automations' && a[1] === 'list') result = { automations: rows };
+if (!fail && a[0] === 'automations' && a[1] === 'create') {
+  const automation = { id: 'auto-' + rows.length, name: flag('--name'), bot: { botId: flag('--bot') } };
+  rows.push(automation); fs.writeFileSync(file, JSON.stringify(rows)); result = { automation };
+}
+process.stdout.write(JSON.stringify(fail ? { ok: false, error: { code: 'conflict', message: 'synthetic study failure' } } : { ok: true, result }));
+`
+}
+
 async function enroll(bot, orca, opts = {}) {
   const p = await plan({ bot, orca, pluginRoot, nodePath: '/usr/local/bin/node', ...opts })
   await apply(p, { orca, pluginRoot, now: new Date('2026-11-30T09:00:00') })
@@ -213,6 +230,7 @@ test('a stale create reconciles changed launch requests and replaces a foreign i
   const step = desired.steps.find(s => s.kind === 'create-automation' && s.job === 'dream')
   step.args.push('--item', '42')
   const previous = orca.state.automations.find(a => a.name === 'orca-goals: dream')
+  previous.item = 41
   const oldId = previous.id
   await apply({ ...desired, steps: [step] }, { orca, pluginRoot, env: w.env })
   const current = orca.state.automations.find(a => a.name === previous.name)
@@ -220,6 +238,30 @@ test('a stale create reconciles changed launch requests and replaces a foreign i
   assert.equal(current.model, 'synthetic-model'); assert.equal(current.effort, 'low')
   assert.deepEqual(readState(w.home, w.env).jobLaunchRequests.dream, step.spec)
   assert.ok(orca.calls.some(a => a[1] === 'remove' && a[2] === oldId))
+})
+
+test('an uncertain create is retried through reconcile rather than a duplicate manual command', async () => {
+  const w = fakeWorld(); const orca = fakeOrca()
+  const p = await plan({ ...w, orca, pluginRoot, nodePath: process.execPath })
+  p.steps = p.steps.filter(s => s.kind === 'create-automation' && s.job === 'dream')
+  const call = orca.call
+  const list = orca.listAutomations
+  let unreadable = false
+  orca.call = async args => {
+    const result = await call(args)
+    if (args[0] === 'automations' && args[1] === 'create') unreadable = true
+    return result
+  }
+  orca.listAutomations = async () => {
+    if (unreadable) throw new Error('synthetic verification outage')
+    return list()
+  }
+  await assert.rejects(apply(p, { orca, pluginRoot, env: w.env }), /Run Enroll or reconcile bots again/)
+  assert.deepEqual(outsideCommands(p), [])
+  assert.equal(readState(w.home, w.env).jobSettings?.dream, undefined)
+  unreadable = false
+  await apply(p, { orca, pluginRoot, env: w.env })
+  assert.equal(orca.state.automations.length, 1)
 })
 
 test('stale creates save reconciled owner pins, separately from the requested launch', async () => {
@@ -247,7 +289,7 @@ test('enroll --apply prints applied steps without outside commands to run again'
   const { spawnSync } = await import('node:child_process')
   const w = fakeWorld()
   const fake = join(w.root, 'fake-orca')
-  writeFileSync(fake, `#!${process.execPath}\nconst a=process.argv.slice(2); const result=a[0]==='automations'&&a[1]==='list'?{automations:[]}:a[0]==='bot'&&a[1]==='tools'?{own:[]}:{};process.stdout.write(JSON.stringify({ok:true,result}));\n`)
+  writeFileSync(fake, syntheticAutomationCli())
   chmodSync(fake, 0o755)
   const settingsFile = join(w.root, 'settings.json')
   writeFileSync(settingsFile, '{}')
@@ -264,7 +306,7 @@ test('a partially failed enroll --apply prints remaining commands without repeat
   const { spawnSync } = await import('node:child_process')
   const w = fakeWorld()
   const fake = join(w.root, 'fake-orca')
-  writeFileSync(fake, `#!${process.execPath}\nconst a=process.argv.slice(2); const result=a[0]==='automations'&&a[1]==='list'?{automations:[]}:a[0]==='bot'&&a[1]==='tools'?{own:[]}:{};const fail=a[0]==='automations'&&a[1]==='create'&&a.includes('orca-goals: study');process.stdout.write(JSON.stringify(fail?{ok:false,error:{code:'conflict',message:'synthetic study failure'}}:{ok:true,result}));\n`)
+  writeFileSync(fake, syntheticAutomationCli(true))
   chmodSync(fake, 0o755)
   const settingsFile = join(w.root, 'settings.json')
   writeFileSync(settingsFile, '{}')
@@ -272,12 +314,8 @@ test('a partially failed enroll --apply prints remaining commands without repeat
   const r = spawnSync(process.execPath, [script, '--settings', settingsFile, '--bot', w.bot, '--node', process.execPath, '--apply'], { env: { ...process.env, ...w.env, ORCA_GOALS_ORCA_BIN: fake }, encoding: 'utf8' })
   assert.equal(r.status, 1)
   assert.match(r.stderr, /synthetic study failure/)
-  const remaining = r.stdout.split('Outside commands:')[1]
-  assert.ok(remaining)
-  assert.match(remaining, /orca-goals: study/)
-  // The independent steps after the failure still ran.
-  assert.doesNotMatch(remaining, /orca-goals: inbox-delivery|orca bot tools add/)
-  assert.doesNotMatch(remaining, /orca-goals: dream/)
+  // Creation failures are retried by reconciliation, never a raw create.
+  assert.doesNotMatch(r.stdout, /Outside commands:/)
   assert.match(r.stderr, /Run Enroll or reconcile bots again/)
 })
 
@@ -347,7 +385,7 @@ test('a failed step mid-apply still runs the independent steps, names what faile
   assert.deepEqual(orca.state.automations.map(a => a.name).sort(), ['orca-goals: dream', 'orca-goals: ideas', 'orca-goals: memory-upkeep', 'orca-goals: relationships', 'orca-goals: skill-review', 'orca-goals: study'])
   assert.ok(orca.state.tools.own.some(t => t.name === 'orca-goals'))
   assert.equal(readState(home).deliveryPolicy.trigger, undefined)
-  assert.deepEqual(outsideCommands(p).length, 1)
+  assert.deepEqual(outsideCommands(p), [])
 
   orca.state.failOn = null
   const rerun = await plan({ bot, orca, pluginRoot, nodePath: '/usr/local/bin/node' })

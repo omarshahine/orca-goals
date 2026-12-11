@@ -4,7 +4,7 @@ import { defaultOrca, gate } from '../approval.mjs'
 import { searchMemory, explainMemory, updateMemory, previewMemoryUpdate, parseMemoryClaim, MEMORY_BANKS } from '../memory.mjs'
 import { localDate, jobName } from '../paths.mjs'
 import { readState, updateState } from '../state.mjs'
-import { createArgs, jobSpec, stableNode, findJob } from '../jobs.mjs'
+import { createArgs, createJobAutomation, jobSpec, stableNode, findJob } from '../jobs.mjs'
 import { readJson, readText } from '../files.mjs'
 import { HOST } from '../platform.mjs'
 import { join } from 'node:path'
@@ -52,7 +52,7 @@ export function memoryTools({ bot, home, env = process.env, clock = () => new Da
     const launch = state.upkeepSettings ? null : [state.jobSettings?.['memory-upkeep']].find(saved => saved?.agent === agent) || null
     const spec = jobSpec('memory-upkeep', { bot, home, nodePath: state.nodePath || stableNode(state.upkeepSettings?.nodePath || '', { platform, env }), agent, launch, platform, settings: state.upkeepSettings || {} })
     updateState(home, s => ({ ...s, memoryUpkeep: { ...s.memoryUpkeep, creating: true } }), env)
-    await cli().call(createArgs(botId, spec, { disabled: state.paused }))
+    await createJobAutomation(cli(), createArgs(botId, spec, { disabled: state.paused }))
     schedule = spec.rrule
    }
    updateState(home, s => ({ ...s, memoryUpkeepError: null, memoryUpkeep: { ...s.memoryUpkeep, automationSeen: true, creating: false } }), env)

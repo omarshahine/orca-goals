@@ -50,6 +50,78 @@ test('closing a goal removes check-in health and late reports cannot recreate it
 })
 
 const record = (home, slug = SLUG) => readState(home).goals[slug]
+
+test('reconcile preserves a check-in when Orca lists item links only on the item', async () => {
+  const w = world()
+  await enroll(w)
+  await createSwift(w)
+  await withApproval(() => w.t.goal_checkin_schedule({ slug: SLUG, schedule: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0' }), w.orca, 12)
+  const created = w.orca.state.automations.find(a => a.name === `orca-goals: goal-checkin ${SLUG}`)
+  delete created.item // Real Orca stores --item as an item link, not an automation field.
+  const call = w.orca.call.bind(w.orca)
+  w.orca.call = args => {
+    if (args[0] === 'automations' && args[1] === 'create' && args.includes('--item')) throw new Error('Only a bot writes items, from one of its own chats')
+    return call(args)
+  }
+  const p = await plan({ ...w, orca: w.orca, pluginRoot, nodePath: '/usr/local/bin/node', env: w.env })
+  assert.equal(p.steps.some(s => s.kind === 'remove-automation' && s.id === created.id), false)
+  assert.equal(p.steps.some(s => s.kind === 'create-automation' && s.job === 'goal-checkin'), false)
+  await apply(p, { orca: w.orca, pluginRoot, env: w.env })
+  assert.ok(w.orca.state.automations.some(a => a.id === created.id))
+})
+
+test('check-in scheduling reports failure when create succeeds without a readable automation', async () => {
+  const w = world()
+  await createSwift(w)
+  const call = w.orca.call.bind(w.orca)
+  w.orca.call = async args => {
+    const result = await call(args)
+    if (args[0] === 'automations' && args[1] === 'create') w.orca.state.automations.length = 0
+    return result
+  }
+  const result = await withApproval(() => w.t.goal_checkin_schedule({ slug: SLUG, schedule: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0' }), w.orca, 12)
+  assert.match(result.error || '', /not.*(?:found|visible)|could not verify/i)
+  assert.equal(result.done, undefined)
+  assert.equal(readState(w.home, w.env).jobSettings?.[`goal-checkin ${SLUG}`], undefined)
+})
+
+test('schedule retry links a job left behind by a failed create-time item link', async () => {
+  const w = world()
+  await createSwift(w)
+  const call = w.orca.call
+  w.orca.call = async args => {
+    const result = await call(args)
+    if (args[0] === 'automations' && args[1] === 'create') throw new Error('Created automation, but linking it to the item failed')
+    return result
+  }
+  const args = { slug: SLUG, schedule: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0' }
+  assert.match((await withApproval(() => w.t.goal_checkin_schedule(args), w.orca, 12)).error, /linking.*failed/)
+  assert.equal((await withApproval(() => w.t.goal_checkin_schedule(args), w.orca, 12)).error, undefined)
+  assert.equal(w.orca.state.automations.length, 1)
+  assert.deepEqual(w.orca.state.automationLinks[12], [`automation:${w.orca.state.automations[0].id}`])
+})
+
+for (const failure of ['missing-id', 'wrong-id', 'wrong-bot', 'unreadable-list']) {
+  test(`check-in scheduling does not report done after ${failure} creation verification`, async () => {
+    const w = world()
+    await createSwift(w)
+    const call = w.orca.call.bind(w.orca)
+    w.orca.call = async args => {
+      const result = await call(args)
+      if (args[0] === 'automations' && args[1] === 'create') {
+        if (failure === 'missing-id') return {}
+        if (failure === 'wrong-id') return { automation: { ...result.automation, id: 'not-the-created-job' } }
+        if (failure === 'wrong-bot') result.automation.bot.botId = 'another-bot'
+        if (failure === 'unreadable-list') w.orca.listAutomations = async () => { throw new Error('synthetic read failure') }
+      }
+      return result
+    }
+    const result = await withApproval(() => w.t.goal_checkin_schedule({ slug: SLUG, schedule: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0' }), w.orca, 12)
+    assert.match(result.error || '', /could not update the automation/)
+    assert.equal(result.done, undefined)
+    assert.equal(readState(w.home, w.env).jobSettings?.[`goal-checkin ${SLUG}`], undefined)
+  })
+}
 const goalMd = (home, slug = SLUG) => readFileSync(join(home, 'goals', slug, 'GOAL.md'), 'utf8')
 
 async function enroll(w) {

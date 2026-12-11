@@ -132,6 +132,13 @@ export function fakeOrca({ automations = [], chats = [], tools = { own: [] } } =
         state.itemLinks[number] = flag(args, '--link')
         return { item: { number } }
       }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'link') {
+        const ref = args[4]
+        if (!state.automations.some(a => `automation:${a.id}` === ref)) throw new Error('automation not found for item link')
+        state.automationLinks ||= {}
+        state.automationLinks[args[3]] = [...new Set([...(state.automationLinks[args[3]] || []), ref])]
+        return {}
+      }
       if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'set') {
         const number = args[3]
         if (Number(flag(args, '--expected-version')) !== state.items[number].length + 1) throw Object.assign(new Error('item changed'), { code: 'item_changed' })
@@ -157,7 +164,7 @@ export function fakeOrca({ automations = [], chats = [], tools = { own: [] } } =
           precheck: flag(args, '--precheck') ?? null,
           rrule: flag(args, '--trigger'),
           enabled: !args.includes('--disabled'),
-          bot: { botId: BOT_ID, runsIn: flag(args, '--runs-in'), resultsTo: flag(args, '--results-to') },
+          bot: { botId: flag(args, '--bot') === 'Testbot' ? BOT_ID : flag(args, '--bot'), runsIn: flag(args, '--runs-in'), resultsTo: flag(args, '--results-to') },
           model: flag(args, '--model'),
           effort: flag(args, '--effort'),
           item: flag(args, '--item') ? Number(flag(args, '--item')) : null,

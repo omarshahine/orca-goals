@@ -3,7 +3,7 @@ import { defaultOrca, gate } from '../approval.mjs'
 import { readRelationships, updateRelationships, controlRelationship, relationshipBinding } from '../relationships.mjs'
 import { readState, updateState } from '../state.mjs'
 import { readText, readJson } from '../files.mjs'
-import { createArgs, jobSpec, stableNode, findJob } from '../jobs.mjs'
+import { createArgs, createJobAutomation, jobSpec, stableNode, findJob } from '../jobs.mjs'
 import { jobName } from '../paths.mjs'
 import { HOST } from '../platform.mjs'
 import { join } from 'node:path'
@@ -26,7 +26,7 @@ export function relationshipTools({ bot, home, env = process.env, clock = () => 
    const launch = state.upkeepSettings ? null : [state.jobSettings?.relationships].find(x => x?.agent === agent) || null
    const spec = jobSpec('relationships', { bot, home, nodePath: state.nodePath || stableNode(state.upkeepSettings?.nodePath || '', { platform, env }), agent, launch, platform, settings: state.upkeepSettings || {} })
    updateState(home, s => ({ ...s, relationshipUpkeep: { ...s.relationshipUpkeep, creating: true } }), env)
-   await cli().call(createArgs(botId, spec, { disabled: state.paused }))
+   await createJobAutomation(cli(), createArgs(botId, spec, { disabled: state.paused }))
   }
   updateState(home, s => ({ ...s, relationshipUpkeepError: null, relationshipUpkeep: { ...s.relationshipUpkeep, automationSeen: true, creating: false } }), env)
   return { enabled: operation === 'enable' }

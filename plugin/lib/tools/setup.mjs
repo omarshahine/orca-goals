@@ -7,7 +7,7 @@ import { defaultOrca, gate, requireChat } from '../approval.mjs'
 import { createAtomicExclusiveInHome, ensureDirIn, readJson, readText, removeInHome, writeInHome } from '../files.mjs'
 import { orcaBotArgs } from '../bot-names.mjs'
 import { renderDoc } from '../frontmatter.mjs'
-import { CHECKIN_JOB, checkSchedule, checkinName, checkinSpec, reconcileJob, stableNode } from '../jobs.mjs'
+import { CHECKIN_JOB, checkSchedule, checkinName, checkinSpec, createJobAutomation, ensureJobItemLink, reconcileJob, stableNode } from '../jobs.mjs'
 import { localDate } from '../paths.mjs'
 import { readState, updateState } from '../state.mjs'
 import { hierarchyView, validateParent, muteGoalState } from '../goal-hierarchy.mjs'
@@ -81,12 +81,14 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
     if (steps.some(s => s.kind === 'duplicate-automation')) throw new Error('duplicate check-in jobs need reconciliation')
     for (const step of steps) {
       guard()
-      if (step.args) await cli().call(step.args)
+      if (step.kind === 'create-automation') await createJobAutomation(cli(), step.args)
+      else if (step.args) await cli().call(step.args)
       if (readState(home, env).goals[slug]?.status !== 'active') {
         for (const a of await cli().listAutomations()) if (a.bot?.botId === botId() && a.name === spec.name) await cli().call(['automations', 'remove', a.id])
         throw new Error('goal paused or stopped during scheduling; check-in jobs removed')
       }
     }
+    await ensureJobItemLink(cli(), { botId: botId(), name: spec.name, item: g.item })
     guard()
     updateState(home, s => ({ ...s, jobSettings: { ...(s.jobSettings || {}), [CHECKIN_JOB]: { agent, ...launch } } }), env)
   }

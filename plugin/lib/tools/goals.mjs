@@ -23,7 +23,7 @@ import { join } from 'node:path'
 import { ApprovalError, gate, requireChat } from '../approval.mjs'
 import { botAgentOf, appendAtomicInHome, moveExclusiveInHome, createAtomicExclusiveInHome, createExclusiveInHome, ensureDirIn, readJson, readText, removeInHome, writeInHome } from '../files.mjs'
 import { parseDoc, renderDoc } from '../frontmatter.mjs'
-import { CHECKIN_JOB, SLUG, checkSchedule, checkinName, checkinSpec, launchFor, reconcileJob, recordLaunch, launchSettingsKey, stableNode } from '../jobs.mjs'
+import { CHECKIN_JOB, SLUG, checkSchedule, checkinName, checkinSpec, createJobAutomation, ensureJobItemLink, launchFor, reconcileJob, recordLaunch, launchSettingsKey, stableNode } from '../jobs.mjs'
 import { createOrca, execRunner, findOrca } from '../orca.mjs'
 import { botCommandLine } from '../platform.mjs'
 import { localDate } from '../paths.mjs'
@@ -566,7 +566,8 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
         const warning = await rejectedAgentModel({ home, agent, settings: readState(home, env).upkeepSettings || {}, orca: cli(), automations, botId, env })
         for (const st of reconcileJob({ bot, botId, automations, job: CHECKIN_JOB, spec, applied, paused, previousRequest: readState(home, env).jobLaunchRequests?.[settingsKey] ?? readState(home, env).jobLaunchRequests?.[CHECKIN_JOB], launchWarning: warning })) {
           if (st.kind === 'model-warning') throw new Error(st.reason || st.note)
-          if (st.args && st.kind !== 'duplicate-automation') await cli().call(st.args)
+          if (st.kind === 'create-automation') await createJobAutomation(cli(), st.args)
+          else if (st.args && st.kind !== 'duplicate-automation') await cli().call(st.args)
           // Record what was applied, as reconcile does, so a pinned effort
           // can be cleared later when the setting drops it.
           if (st.spec && ['create-automation', 'edit-automation', 'record-job-launch'].includes(st.kind)) {
@@ -585,10 +586,11 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
             await cli().call(['automations', 'remove', a.id])
             removed.push(a.id)
           }
-          return { slug: g.slug, schedule, automation: spec.name, done: steps, closed: true, removed, error: `goal ${g.slug} was closed while scheduling; its check-in job was removed` }
+          return { slug: g.slug, schedule, automation: spec.name, closed: true, removed, error: `goal ${g.slug} was closed while scheduling; its check-in job was removed` }
         }
+        await ensureJobItemLink(cli(), { botId, name: spec.name, item: g.item })
       } catch (err) {
-        return { slug: g.slug, schedule, automation: spec.name, error: `could not update the automation: ${err.message}`, next: 'The schedule is saved; press Apply settings in the Background mind panel to create the job.' }
+        return { slug: g.slug, schedule, automation: spec.name, error: `could not update the automation: ${err.message}`, next: 'The schedule is saved; retry goal_checkin_schedule from the bot\'s owner chat to create and verify the linked job.' }
       }
       return { slug: g.slug, schedule, automation: spec.name, done: steps }
     },

@@ -246,6 +246,54 @@ for (const platform of ['darwin', 'win32']) test(`${platform}: approval survives
   assert.equal(w.orca.state.automations.length, 1)
 })
 
+for (const mode of ['setup', 'resume']) for (const failure of ['missing-id', 'wrong-id', 'missing-job']) {
+  test(`${mode} rejects ${failure} check-in creation without recording launch success`, async () => {
+    const w = world()
+    const { candidate } = await approved(w)
+    const slug = candidate.plan.slug
+    if (mode === 'resume') {
+      await w.t.goal_setup({ id: candidate.id })
+      const pause = await w.t.goal_control({ slug, action: 'pause' })
+      answer(w, { ...pause, item: readGoal(w.home, slug, w.env).item })
+      await w.t.goal_control({ slug, action: 'pause' })
+      const resume = await w.t.goal_control({ slug, action: 'resume' })
+      answer(w, { ...resume, item: readGoal(w.home, slug, w.env).item })
+      updateState(w.home, s => ({ ...s, jobSettings: { ...s.jobSettings, 'goal-checkin': { model: 'previous-launch' } } }), w.env)
+    }
+    const before = readState(w.home, w.env).jobSettings?.['goal-checkin']
+    const call = w.orca.call
+    w.orca.call = async args => {
+      const result = await call(args)
+      if (args[0] === 'automations' && args[1] === 'create') {
+        if (failure === 'missing-id') return {}
+        if (failure === 'wrong-id') return { automation: { ...result.automation, id: 'wrong-id' } }
+        w.orca.state.automations.length = 0
+      }
+      return result
+    }
+    await assert.rejects(mode === 'setup' ? w.t.goal_setup({ id: candidate.id }) : w.t.goal_control({ slug, action: 'resume' }), /could not verify/)
+    assert.deepEqual(readState(w.home, w.env).jobSettings?.['goal-checkin'], before)
+    if (mode === 'setup') assert.notEqual((await w.t.goal_setup_status()).setups.find(s => s.id === candidate.id).status, 'ready')
+  })
+}
+
+test('retry repairs an item link after creation succeeds but linking fails', async () => {
+  const w = world()
+  const { candidate } = await approved(w)
+  const call = w.orca.call
+  let linked = false
+  w.orca.call = async args => {
+    const result = await call(args)
+    if (args[0] === 'automations' && args[1] === 'create') throw new Error('Created automation, but linking it to the item failed')
+    if (args.slice(0, 3).join(' ') === 'bot item link') linked = true
+    return result
+  }
+  await assert.rejects(w.t.goal_setup({ id: candidate.id }), /linking.*failed/)
+  assert.equal((await w.tools().goal_setup({ id: candidate.id })).status, 'ready')
+  assert.equal(w.orca.state.automations.length, 1)
+  assert.equal(linked, true)
+})
+
 test('lost schedule-create response resumes without a duplicate or another approval', async () => {
   const w = world()
   const { candidate } = await approved(w)
