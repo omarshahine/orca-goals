@@ -547,7 +547,9 @@ test('a bound manual turn with unavailable history can finish local work with it
  assert.ok(state.healthRuns[context.precheck_id].finished)
 })
 
-for (const path of ['Orca UI', 'panel']) test(`${path} Run now collects fresh chat input once before source collection`, async () => {
+for (const path of ['Orca UI', 'panel']) test(`${path} Run now collects fresh chat input once before source collection`, async t => {
+ // Run now uses the wall clock; pin it to the same date as the chat fixture.
+ t.mock.timers.enable({ apis: ['Date'], now: now.getTime() })
  const { runNow } = await import('../lib/enroll.mjs')
  for (const job of SIGNAL_JOBS) {
   const w = world(); w.enable()

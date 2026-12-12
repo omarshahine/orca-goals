@@ -1,0 +1,127 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { fakeWorld, fakeOrca } from './helpers.mjs'
+import { enqueueDecision, enqueueLead, deliverInbox, pendingDecisions, prepareDelivery, shortHeadline } from '../lib/inbox.mjs'
+import { readState, updateState } from '../lib/state.mjs'
+const now = new Date('2026-12-05T10:00:00Z')
+function world() {
+  const w = { ...fakeWorld(), orca: fakeOrca() }
+  w.orca.state.now = now.getTime()
+  updateState(w.home, s => ({ ...s, deliveryPolicy: { limit: 1, start: '08:00', end: '20:00', timezone: 'UTC' } }), w.env)
+  return w
+}
+const entry = (w, subject = 'Add a check for a blocked prompt') => enqueueDecision(w.home, { kind: 'idea', subject, body: 'Why now: A recent check failed.\n\nExpected value: Easier recovery.\n\nEvidence:\n- A full evidence record.' }, w.env, now)
+
+test('one card, word-bounded title, short named ask and three-line context without decision codes', async () => {
+  const w = world()
+  const c = entry(w, 'Add a check for a blocked prompt with a helpful explanation that gives the owner useful next steps')
+  entry(w, 'An unrelated idea'); entry(w, 'Another unrelated idea')
+  const delivered = await deliverInbox({ ...w, now })
+  const add = w.orca.calls.find(a => a[2] === 'add')
+  const title = add[add.indexOf('--title') + 1]
+  assert.ok(title.length <= 70)
+  assert.ok(c.subject.startsWith(title + ' '))
+  const ask = w.orca.state.items[delivered.item].find(e => e.data.ask).data.ask
+  assert.equal(ask.questions.length, 1)
+  const q = ask.questions[0]
+  assert.ok(q.prompt.length <= 140); assert.match(q.prompt, /^Discuss the idea "Add a check.*"\?$/)
+  assert.deepEqual(q.options.map(o => o.label), ["Yes, let's talk", 'Not now', 'No'])
+  assert.equal(ask.context.split('\n').length, 3)
+  assert.ok(ask.context.split('\n').every(line => line.length <= 110))
+  assert.match(ask.context, /Yes opens a discussion only/)
+  assert.doesNotMatch(ask.context, /Evidence|Expected value/)
+  assert.doesNotMatch(JSON.stringify({ title, ask }), /[a-f0-9]{8,}/)
+  const evidence = readFileSync(add[add.indexOf('--description-file') + 1], 'utf8')
+  assert.match(evidence, /A full evidence record/)
+  assert.equal(Object.keys(w.orca.state.items).length, 1)
+  assert.equal((await deliverInbox({ ...w, now })).status, 'hold', 'daily allowance is shared across runs')
+  assert.equal(Object.keys(w.orca.state.items).length, 1)
+})
+
+test('headlines strip formatting and codes and never end inside a word', () => {
+  assert.equal(shortHeadline('**A useful idea** 5aa52db9'), 'A useful idea')
+  assert.equal(shortHeadline('Useful words with more words', 15), 'Useful words')
+  assert.ok(shortHeadline('x'.repeat(200)).length <= 70)
+})
+
+for (const kind of ['idea', 'lead']) for (const location of ['index', 'file', 'bank']) test(`${kind} defers a parked subject from ${location} and reports it without spending a slot`, async () => {
+  const w = world()
+  const text = 'The owner parked the example project.'
+  if (location === 'index') writeFileSync(join(w.home, 'MEMORY.md'), text)
+  if (location === 'file') writeFileSync(join(w.home, 'memory', 'rules.md'), 'Example project is paused.')
+  if (location === 'bank') updateState(w.home, s => ({ ...s, memoryBank: { schema: 1, revision: 1, claims: { hold: { id: 'hold', bank: 'world', scope: 'owner', text, date: '2026-12-05' } }, exclusions: {} } }), w.env)
+  const lead = { id: 'example', statement: 'Improve the example project', kind: 'project', status: 'open', confidence: 'high', evidence: ['A repeated owner request.'] }
+  if (kind === 'lead') updateState(w.home, s => ({ ...s, leads: { example: lead } }), w.env)
+  const c = kind === 'idea' ? entry(w, 'Improve the example project') : enqueueLead(w.home, lead, w.env, now)
+  assert.equal(pendingDecisions(w.home, w.env, now).length, 0)
+  const held = await deliverInbox({ ...w, now })
+  assert.equal(held.status, 'hold'); assert.equal(held.deferred.length, 1)
+  assert.match(held.deferred[0].reason, /paused or parked/)
+  assert.equal(w.orca.calls.length, 0)
+  assert.equal(readState(w.home, w.env).inbox[c.id].status, 'pending')
+  entry(w, 'An unrelated discussion')
+  const next = await deliverInbox({ ...w, now })
+  assert.equal(next.status, 'delivered'); assert.notEqual(next.id, c.id)
+  assert.equal(next.deferred.length, 1)
+})
+
+test('a pause added after reservation still prevents the ask', async () => {
+  const w = world(); entry(w, 'Improve the example project')
+  const reservation = prepareDelivery(w.home, w.env, now)
+  writeFileSync(join(w.home, 'MEMORY.md'), 'Example project is paused.')
+  assert.equal((await deliverInbox({ ...w, now, token: reservation.token })).status, 'hold')
+  assert.equal(Object.keys(w.orca.state.items).length, 0)
+})
+
+test('paused goal cards remain pending and send no notification', async () => {
+  const w = world()
+  updateState(w.home, s => ({ ...s, goals: { example: { status: 'paused' } } }), w.env)
+  enqueueDecision(w.home, { kind: 'idea', subject: 'Improve the example', body: 'Discuss only.', goal: 'example' }, w.env, now)
+  assert.equal((await deliverInbox({ ...w, now })).status, 'hold')
+  assert.equal(w.orca.calls.length, 0)
+})
+
+
+test('an updated owner hold releases the pending card and cannot match part of another word', async () => {
+  const w = world(); entry(w, 'Improve the example project')
+  writeFileSync(join(w.home, 'MEMORY.md'), 'Example project is parked.')
+  assert.equal((await deliverInbox({ ...w, now })).status, 'hold')
+  writeFileSync(join(w.home, 'MEMORY.md'), 'Example project is active. Art is paused.')
+  assert.equal((await deliverInbox({ ...w, now })).status, 'delivered')
+})
+
+test('maximum-length source headlines still produce one complete question under 140 characters', async () => {
+  const w = world(); entry(w, ('Discuss a useful improvement ').repeat(6).trim())
+  const d = await deliverInbox({ ...w, now })
+  const q = w.orca.state.items[d.item].find(e => e.data.ask).data.ask.questions[0].prompt
+  assert.ok(q.length <= 140); assert.ok(q.endsWith('"?'))
+})
+
+
+test('an unposted legacy batch dissolves before a single-card delivery', async () => {
+  const w = world(); const a = entry(w, 'First idea'); const b = entry(w, 'Second idea')
+  const ids = [a.id, b.id]
+  updateState(w.home, s => ({ ...s, inbox: Object.fromEntries(Object.entries(s.inbox).map(([id, e]) => [id, { ...e, batch: { ids } }])) }), w.env)
+  const d = await deliverInbox({ ...w, now })
+  assert.equal(d.ids.length, 1)
+  assert.equal(Object.keys(w.orca.state.items).length, 1)
+  assert.equal(w.orca.state.items[d.item].find(e => e.data.ask).data.ask.questions.length, 1)
+  assert.equal(Object.values(readState(w.home, w.env).inbox).filter(e => e.status === 'pending').length, 1)
+})
+
+
+test('lead evidence files retain every citation outside the short question', async () => {
+  const w = world()
+  const lead = { id: 'example', statement: 'Improve a recurring workflow', kind: 'project', status: 'open', confidence: 'high', evidence: ['First source.', 'Second source.', 'Third source.'] }
+  updateState(w.home, s => ({ ...s, leads: { example: lead } }), w.env)
+  enqueueLead(w.home, lead, w.env, now)
+  const d = await deliverInbox({ ...w, now })
+  const add = w.orca.calls.find(a => a[2] === 'add')
+  const evidence = readFileSync(add[add.indexOf('--description-file') + 1], 'utf8')
+  for (const citation of lead.evidence) assert.ok(evidence.includes(citation))
+  const context = w.orca.state.items[d.item].find(e => e.data.ask).data.ask.context
+  assert.doesNotMatch(context, /Second source|Third source/)
+  assert.equal(context.split('\n').length, 3)
+})

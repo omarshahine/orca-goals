@@ -28,6 +28,18 @@ const tools = w => Object.fromEntries(allTools({ ...w, clock: () => now }).map(t
 const write = (w, ...ideas) => writeIdeas(w.home, { ideas }, w.env, now)
 function answer(w, d, text, options = {}) { const e = w.orca.comment(d.item, text, { at: later.toISOString(), ...options }); e.data.answers = d.askEvent; return e }
 
+// Fixture for asks posted by older versions. New delivery never creates these.
+async function legacyBatch(w) {
+  const entries = Object.values(readState(w.home, w.env).inbox)
+  const ids = entries.map(e => e.id); const item = w.orca.addItem(1)
+  const context = entries.map(e => `${e.subject}\n\n${e.body}\n\nDecision ${e.id}`).join('\n\n---\n\n')
+  const questions = entries.map(e => ({ prompt: `Review this suggestion (${e.id.slice(0, 8)})?`, options: ['Accept', 'Dismiss', 'Not now'].map(label => ({ label: `${label} (${e.id.slice(0, 8)})` })) }))
+  const askEvent = 'legacy-ask'
+  w.orca.state.items[item].push({ id: askEvent, at: now.getTime(), kind: 'commented', actor: { kind: 'bot', botId: JSON.parse(readFileSync(join(w.home, 'bot.json'))).id }, data: { ask: { context, questions } } })
+  updateState(w.home, s => ({ ...s, inbox: Object.fromEntries(entries.map(e => [e.id, { ...e, batch: { ids }, item, askEvent, status: 'delivered', deliveredAt: now.getTime() }])) }), w.env)
+  return { item, askEvent, id: ids[0] }
+}
+
 test('source-qualified Ideas dedupe punctuation, retain why/value/goal, and acceptance grants no action', async () => {
   const w = world()
   updateState(w.home, s => ({ ...s, goals: { example: { status: 'active' } } }), w.env)
@@ -36,7 +48,7 @@ test('source-qualified Ideas dedupe punctuation, retain why/value/goal, and acce
   const entry = readState(w.home, w.env).inbox[card.decision]
   assert.equal(entry.goal, 'example'); assert.match(entry.body, /Why now:.*\n\nExpected value:/)
   const d = await deliverInbox({ ...w, now })
-  answer(w, d, 'Accept')
+  answer(w, d, "Yes, let's talk")
   assert.equal((await resolveDecision({ ...w, id: card.decision, now: later })).status, 'confirmed')
   assert.equal(readState(w.home, w.env).goals.example.status, 'active')
   assert.equal(readState(w.home, w.env).actionGrants, undefined)
@@ -45,42 +57,40 @@ test('source-qualified Ideas dedupe punctuation, retain why/value/goal, and acce
   assert.equal(write(w, idea()).ideas[0].status, 'confirmed')
 })
 
-test('compatible new ideas batch in one real post with individually bound named owner answers', async () => {
-  const w = world(); const cards = write(w, idea('First idea'), idea('Second idea')).ideas
+test('each delivery posts only one named idea and leaves other cards pending', async () => {
+  const w = world(); const cards = write(w, idea('First idea'), idea('Second idea'), idea('Third idea')).ideas
   const d = await deliverInbox({ ...w, now })
   const asks = Object.values(w.orca.state.items).flat().filter(e => e.data.ask)
-  assert.equal(asks.length, 1); assert.equal(asks[0].data.ask.questions.length, 2)
+  assert.equal(asks.length, 1); assert.equal(asks[0].data.ask.questions.length, 1)
+  assert.deepEqual(d.ids, [d.id])
+  assert.equal(cards.filter(c => readState(w.home, w.env).inbox[c.decision].status === 'pending').length, 2)
   assert.equal(deliveryCount(w.home, readState(w.home, w.env), now), 1)
-  const [q1, q2] = asks[0].data.ask.questions
-  // Real Orca uses "Question → answer" for several buttons, as one or more comments.
-  answer(w, d, `${q1.prompt} → ${q1.options[1].label}\n${q2.prompt} → ${q2.options[0].label}`)
-  for (const c of cards) await resolveDecision({ ...w, id: c.decision, now: later })
-  assert.deepEqual(new Set(cards.map(c => readState(w.home, w.env).inbox[c.decision].status)), new Set(['rejected', 'confirmed']))
+  answer(w, d, "Yes, let's talk")
+  assert.equal((await resolveDecision({ ...w, id: d.id, now: later })).status, 'confirmed')
 })
 
-for (const invalid of ['bot', 'unbound', 'wrong-question', 'changed-options']) test(`batch answers fail closed for ${invalid}`, async () => {
-  const w = world(); const cards = write(w, idea('First idea'), idea('Second idea')).ideas
+for (const invalid of ['bot', 'unbound', 'wrong-question', 'changed-options', 'wrong-ask', 'wrong-context', 'wrong-bot']) test(`readable answers fail closed for ${invalid}`, async () => {
+  const w = world(); write(w, idea('First idea'), idea('Second idea'))
   const d = await deliverInbox({ ...w, now })
   const ask = Object.values(w.orca.state.items).flat().find(e => e.data.ask)
-  const q = ask.data.ask.questions[0]
-  const text = `${invalid === 'wrong-question' ? 'Different question' : q.prompt} → ${q.options[0].label}`
-  const event = answer(w, d, text, invalid === 'bot' ? { actor: { kind: 'bot' } } : {})
+  const event = answer(w, d, invalid === 'wrong-question' ? 'Different question' : "Yes, let's talk", invalid === 'bot' ? { actor: { kind: 'bot' } } : {})
   if (invalid === 'unbound') delete event.data.answers
+  if (invalid === 'wrong-ask') event.data.answers = 'another-ask'
+  if (invalid === 'wrong-context') ask.data.ask.context = 'Different context'
+  if (invalid === 'wrong-bot') ask.actor.botId = 'another-bot'
   if (invalid === 'changed-options') ask.data.ask.questions[0].options[0].label = 'Changed'
-  for (const c of cards) assert.equal((await resolveDecision({ ...w, id: c.decision, now: later })).status, 'awaiting-owner')
+  assert.equal((await resolveDecision({ ...w, id: d.id, now: later })).status, 'awaiting-owner')
 })
 
-test('snoozing one batch question never replaces its unanswered sibling', async () => {
+test('Not now snoozes only the delivered card for seven days', async () => {
   const w = world(); const cards = write(w, idea('First idea'), idea('Second idea')).ideas
   const d = await deliverInbox({ ...w, now })
-  const ask = Object.values(w.orca.state.items).flat().find(e => e.data.ask)
-  const q = ask.data.ask.questions[0]; const first = cards.find(c => q.prompt.includes(c.decision.slice(0, 8)))
-  answer(w, d, `${q.prompt} → ${q.options[2].label}`)
-  await resolveDecision({ ...w, id: first.decision, now: later })
-  assert.equal((await deliverInbox({ ...w, now: new Date('2026-12-06T10:00:00Z') })).status, 'hold')
-  const next = new Date('2026-12-13T10:00:00Z'); w.orca.state.now = next.getTime()
-  const secondPost = await deliverInbox({ ...w, now: next })
+  answer(w, d, 'Not now')
+  assert.equal((await resolveDecision({ ...w, id: d.id, now: later })).status, 'snoozed')
+  assert.equal(readState(w.home, w.env).inbox[d.id].snoozeUntil, later.getTime() + 7 * 86400000)
+  const secondPost = await deliverInbox({ ...w, now: later })
   assert.notEqual(secondPost.item, d.item)
+  assert.equal(secondPost.id, cards.find(c => c.decision !== d.id).decision)
   assert.equal(w.orca.state.items[d.item].filter(e => e.data.ask).length, 1)
 })
 
@@ -194,7 +204,7 @@ test('Ideas consumes a signal once, then quiet-skips without model or agent-cont
 
 test('Feed filters and pagination are bounded; view/click feedback never accepts, retention keeps rejection identity', async () => {
   const w = world(); const c = write(w, idea()).ideas[0]; const d = await deliverInbox({ ...w, now })
-  answer(w, d, 'Dismiss'); await resolveDecision({ ...w, id: c.decision, now: later })
+  answer(w, d, 'No'); await resolveDecision({ ...w, id: c.decision, now: later })
   const page = feedPage(w.home, { kind: 'idea' }, w.env, later)
   assert.equal(page.cards.length, 1)
   const id = page.cards[0].id
@@ -296,7 +306,7 @@ test('Feed shows original research publication rather than the newest quiet prob
 
 test('quiet daily maintenance prunes interaction retention without dropping rejection identities', async () => {
   const w = world(); const c = write(w, idea()).ideas[0]; const d = await deliverInbox({ ...w, now })
-  answer(w, d, 'Dismiss'); await resolveDecision({ ...w, id: c.decision, now: later })
+  answer(w, d, 'No'); await resolveDecision({ ...w, id: c.decision, now: later })
   const card = feedPage(w.home, { kind: 'idea' }, w.env).cards[0]
   feedInteraction(w.home, { ids: [card.id], event: 'impression', visible: true }, w.env, now)
   mkdirSync(join(w.home, 'mind'), { recursive: true }); writeFileSync(join(w.home, 'mind/VERSION'), 'fixture')
@@ -440,7 +450,7 @@ test('relevance errors identify the actual coverage job', async () => {
 })
 
 for (const mode of ['unreadable', 'deleted']) test(`${mode} uncertain post is quarantined after bounded reads; unrelated approvals and ordinary cards still deliver`, async () => {
-  const w = world(); const cards = write(w, idea('Lost first'), idea('Lost second')).ideas
+  const w = world(); const cards = write(w, idea('Lost first')).ideas
   const call = w.orca.call; let fail = true
   w.orca.call = async args => { if (fail && args[2] === 'set') { fail = false; throw new Error('failed before posting') }; return call(args) }
   await assert.rejects(deliverInbox({ ...w, now }), /failed before posting/)
@@ -510,8 +520,8 @@ test('transient item read failures recover within the bound without a duplicate 
   assert.ok(Object.values(readState(w.home, w.env).inbox).every(e => e.status === 'delivered' && !e.recoveryError))
 })
 
-for (const status of ['done', 'canceled']) test(`a ${status} shared batch item closes every sibling without re-posting`, async () => {
-  const w = world(); const cards = write(w, idea('Closed first'), idea('Closed second')).ideas
+for (const status of ['done', 'canceled']) test(`a ${status} single-card item closes without affecting other cards without re-posting`, async () => {
+  const w = world(); const cards = write(w, idea('Closed first')).ideas
   const call = w.orca.call; let fail = true
   w.orca.call = async args => { if (fail && args[2] === 'set') { fail = false; throw new Error('failed before posting') }; return call(args) }
   await assert.rejects(deliverInbox({ ...w, now }), /failed before posting/)
@@ -604,7 +614,7 @@ test('closed goal Ideas leave the live bank and enter the cited archive', async 
 test('unanswered Ideas expire after 30 days; pruning full archives keeps posted answers and rejection identities', async () => {
   const { maintainIdeas, IDEA_RETENTION } = await import('../lib/idea-lifecycle.mjs')
   const w = world(); const [expired, rejected] = write(w, idea('Unanswered'), idea('Rejected identity')).ideas
-  const d = await deliverInbox({ ...w, now })
+  const d = await legacyBatch(w)
   const ask = w.orca.state.items[d.item].find(e => e.data.ask)
   const q = ask.data.ask.questions.find(q => q.prompt.includes(rejected.decision.slice(0, 8)))
   const ownerEvent = answer(w, d, `${q.prompt} → ${q.options[1].label}`)
@@ -750,7 +760,7 @@ test('a late owner deferral after archive pruning still snoozes the original Ide
   const next = new Date(lateTime.getTime() + 8 * 86400000); w.orca.state.now = next.getTime()
   const again = await deliverInbox({ ...w, now: next })
   assert.equal(again.status, 'delivered')
-  const reply = w.orca.comment(again.item, 'Dismiss', { at: new Date(next.getTime() + 1000).toISOString() }); reply.data.answers = again.askEvent
+  const reply = w.orca.comment(again.item, 'No', { at: new Date(next.getTime() + 1000).toISOString() }); reply.data.answers = again.askEvent
   assert.equal((await resolveDecision({ ...w, id: c.decision, now: next })).status, 'rejected')
   assert.deepEqual(readState(w.home, w.env).inbox[c.decision].answerHistory.map(a => a.event), [deferred.id, reply.id])
 })
@@ -775,7 +785,7 @@ test('archived Idea answer polling has a per-run cap, daily spacing and a deadli
   reads = 0; const late = new Date(at.getTime() + 31 * 86400000)
   await deliverInbox({ ...w, now: late })
   assert.equal(reads, 0)
-  const reply = w.orca.comment(posted.item, 'Dismiss', { at: late.toISOString() }); reply.data.answers = posted.askEvent
+  const reply = w.orca.comment(posted.item, 'No', { at: late.toISOString() }); reply.data.answers = posted.askEvent
   assert.equal((await resolveDecision({ ...w, id: c.decision, now: late })).status, 'rejected')
 })
 
@@ -850,7 +860,7 @@ test('a brief outage cannot quarantine a retirement; a sustained failure permits
 test('posted Idea bodies leave state under archive retention while late batch answers remain verifiable', async () => {
   const { maintainIdeas, readArchivedIdeaDecision, ideaDecisionId } = await import('../lib/idea-lifecycle.mjs')
   const w = world(); const cards = write(w, idea('Retained first'), idea('Retained second')).ideas
-  const posted = await deliverInbox({ ...w, now })
+  const posted = await legacyBatch(w)
   const expired = new Date(now.getTime() + 31 * 86400000)
   maintainIdeas(w.home, w.env, expired)
   const originals = readState(w.home, w.env).inbox
