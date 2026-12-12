@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { readFileSync, writeFileSync } from 'node:fs'
+import fs, { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { fakeWorld, fakeOrca } from './helpers.mjs'
-import { enqueueDecision, enqueueLead, deliverInbox, pendingDecisions, prepareDelivery, shortHeadline } from '../lib/inbox.mjs'
+import { fakeWorld, fakeOrca, BOT_ID } from './helpers.mjs'
+import { enqueueDecision, enqueueLead, deliverInbox, pendingDecisions, prepareDelivery, shortHeadline, resolveDecision, deferredDecisions } from '../lib/inbox.mjs'
+import { runPrecheck } from '../lib/precheck.mjs'
+import { syncBuiltinESMExports } from 'node:module'
 import { readState, updateState } from '../lib/state.mjs'
 const now = new Date('2026-12-05T10:00:00Z')
 function world() {
@@ -137,4 +139,95 @@ test('an old item created before a failed ask upgrades to readable labels before
   assert.deepEqual(ask.questions[0].options.map(o => o.label), ["Yes, let's talk", 'Not now', 'No'])
   assert.doesNotMatch(JSON.stringify(ask), /[a-f0-9]{8,}/)
   assert.equal(ask.context.split('\n').length, 3)
+})
+
+
+for (const text of ['This is paused.', 'That is parked.', 'Everything is parked.', 'Work is paused.', 'The project is paused.', 'Our work is parked.', 'This one is paused.', 'The current project is parked.']) test(`generic pause statements hold no named subject: ${text}`, async () => {
+  const w = world(); entry(w, 'Improve this project and its work')
+  writeFileSync(join(w.home, 'MEMORY.md'), text)
+  assert.equal((await deliverInbox({ ...w, now })).status, 'delivered')
+})
+
+for (const scope of ['owner', 'owner:preferences', 'owner-chat:example', 'third-party:example', 'project:example', 'ownerish']) test(`pause claims only apply in owner scopes: ${scope}`, async () => {
+  const w = world(); entry(w, 'Improve the example project')
+  updateState(w.home, s => ({ ...s, memoryBank: { schema: 1, revision: 1, claims: { hold: { id: 'hold', bank: 'world', scope, text: 'Example project is paused.', date: '2026-12-05' } }, exclusions: {} } }), w.env)
+  assert.equal((await deliverInbox({ ...w, now })).status, scope === 'owner' || scope.startsWith('owner:') || scope.startsWith('owner-chat:') ? 'hold' : 'delivered')
+})
+
+test('an unreadable memory directory is skipped and delivery reads the memory tree only once', async t => {
+  const w = world(); entry(w)
+  const read = fs.readdirSync; let reads = 0
+  t.mock.method(fs, 'readdirSync', (path, ...args) => {
+    if (String(path) === join(w.home, 'memory')) { reads++; throw Object.assign(new Error('Unreadable directory'), { code: 'EACCES' }) }
+    return read(path, ...args)
+  })
+  syncBuiltinESMExports()
+  try { assert.equal((await deliverInbox({ ...w, now })).status, 'delivered'); assert.equal(reads, 1) }
+  finally { t.mock.restoreAll(); syncBuiltinESMExports() }
+})
+
+test('deferred cards report their actual stale, snoozed or paused reason', () => {
+  const w = world()
+  const paused = entry(w, 'Paused example project')
+  const snoozed = entry(w, 'Snoozed example project')
+  const stale = entry(w, 'Stale example project')
+  writeFileSync(join(w.home, 'MEMORY.md'), 'Example project is paused.')
+  updateState(w.home, s => ({ ...s, inbox: { ...s.inbox, [snoozed.id]: { ...s.inbox[snoozed.id], snoozeUntil: now.getTime() + 86400000 }, [stale.id]: { ...s.inbox[stale.id], source: { kind: 'idea', id: '0'.repeat(32), snapshot: 'missing' } } } }), w.env)
+  const reasons = Object.fromEntries(deferredDecisions(w.home, w.env, now).map(e => [e.subject, e.reason]))
+  assert.match(reasons[paused.subject], /paused or parked/)
+  assert.match(reasons[snoozed.subject], /^Snoozed until/)
+  assert.match(reasons[stale.subject], /source is stale/)
+})
+
+test('the skipped delivery run still writes all held subjects and reasons to its daily report', async () => {
+  const w = world(); entry(w, 'Improve the example project')
+  writeFileSync(join(w.home, 'MEMORY.md'), 'Example project is paused.')
+  const result = await runPrecheck({ ...w, job: 'inbox-delivery', now })
+  assert.equal(result.run, false); assert.equal(result.nothingToDeliver, true)
+  assert.equal(result.deferred.length, 1)
+  assert.match(readFileSync(join(w.home, result.report), 'utf8'), /Improve the example project: Subject paused or parked/)
+  assert.equal(Object.keys(w.orca.state.items).length, 0)
+})
+
+function legacySingle(w, kind) {
+  const lead = { id: 'example', statement: 'Improve a recurring workflow', kind: 'project', status: 'open', confidence: 'high', evidence: ['A cited owner request.'] }
+  if (kind === 'lead') updateState(w.home, s => ({ ...s, leads: { example: lead } }), w.env)
+  const card = kind === 'idea' ? entry(w) : enqueueLead(w.home, lead, w.env, now)
+  const item = w.orca.addItem(1); const askEvent = 'legacy-single-ask'
+  const prompt = `${kind === 'idea' ? 'Review this suggestion' : 'Explore this standing goal'} (${card.id.slice(0, 8)})?`
+  const context = `${card.subject}\n\n${card.body}\n\nDecision ${card.id}`
+  const options = kind === 'idea' ? ['Accept', 'Dismiss', 'Not now'] : ['Yes', 'No', 'Not now']
+  w.orca.state.items[item].push({ id: askEvent, at: now.getTime() + 1000, kind: 'commented', actor: { kind: 'bot', botId: BOT_ID }, data: { ask: { context, questions: [{ prompt, options: options.map(label => ({ label })) }] } } })
+  updateState(w.home, s => ({ ...s, inbox: { ...s.inbox, [card.id]: { ...s.inbox[card.id], item, askEvent, status: 'delivered', deliveredAt: now.getTime() + 1000 } } }), w.env)
+  return { ...card, item, askEvent }
+}
+
+for (const [kind, label, status] of [['idea', 'Accept', 'confirmed'], ['idea', 'Dismiss', 'rejected'], ['lead', 'Yes', 'confirmed'], ['lead', 'No', 'rejected']]) test(`already-delivered legacy single ${kind} resolves ${label}`, async () => {
+  const w = world(); const card = legacySingle(w, kind)
+  const event = w.orca.comment(card.item, label, { at: new Date(now.getTime() + 2000).toISOString() }); event.data.answers = card.askEvent
+  const result = await resolveDecision({ ...w, id: card.id, now: new Date(now.getTime() + 3000) })
+  assert.equal(result.status, status); assert.equal(result.answer.event, event.id)
+  assert.equal(result.answer.askEvent, card.askEvent)
+})
+
+for (const kind of ['idea', 'lead']) test(`an authenticated old single ${kind} snooze reposts with new labels`, async () => {
+  const w = world(); const card = legacySingle(w, kind)
+  const answerAt = new Date(now.getTime() + 2000)
+  const event = w.orca.comment(card.item, 'Not now', { at: answerAt.toISOString() }); event.data.answers = card.askEvent
+  assert.equal((await resolveDecision({ ...w, id: card.id, now: answerAt })).status, 'snoozed')
+  const next = new Date(answerAt.getTime() + 8 * 86400000); w.orca.state.now = next.getTime()
+  const posted = await deliverInbox({ ...w, now: next })
+  assert.equal(posted.status, 'delivered'); assert.notEqual(posted.askEvent, card.askEvent)
+  const ask = w.orca.state.items[posted.item].find(e => e.id === posted.askEvent).data.ask
+  assert.deepEqual(ask.questions[0].options.map(o => o.label), ["Yes, let's talk", 'Not now', 'No'])
+  assert.doesNotMatch(JSON.stringify(ask), /[a-f0-9]{8,}/)
+  assert.equal(ask.context.split('\n').length, 3)
+})
+
+
+test('a lead snooze is reported as snoozed rather than a stale source', async () => {
+  const w = world(); const card = legacySingle(w, 'lead')
+  const event = w.orca.comment(card.item, 'Not now', { at: new Date(now.getTime() + 2000).toISOString() }); event.data.answers = card.askEvent
+  await resolveDecision({ ...w, id: card.id, now: new Date(now.getTime() + 3000) })
+  assert.match(deferredDecisions(w.home, w.env, new Date(now.getTime() + 4000))[0].reason, /^Snoozed until/)
 })

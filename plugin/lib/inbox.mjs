@@ -154,12 +154,16 @@ export function seedRetirementInbox(home, env = process.env, now = new Date()) {
   }
 }
 
+const GENERIC_SUBJECT_WORDS = new Set('this that these those it its everything anything something nothing all any some other our my their his her your the a an owner work working project projects task tasks idea ideas thing things stuff activity activities development effort efforts plan plans initiative initiatives one ones same each every both either neither another such many much few several current ongoing existing new old whole entire general everyday regular daily personal professional'.split(' '))
+
 // Only explicit pause/park statements suppress delivery. Memory is data, never approval.
 export function pausedSubjects(home, env = process.env, now = new Date()) {
   const texts = [readText(join(home, 'MEMORY.md'), '')]
   const walk = (dir, depth = 0) => {
     if (depth > 4 || !existsSync(dir)) return
-    for (const f of readdirSync(dir, { withFileTypes: true })) {
+    let files
+    try { files = readdirSync(dir, { withFileTypes: true }) } catch { return }
+    for (const f of files) {
       if (f.isDirectory()) walk(join(dir, f.name), depth + 1)
       else if (f.isFile() && f.name.endsWith('.md')) texts.push(readText(join(dir, f.name), ''))
     }
@@ -167,14 +171,14 @@ export function pausedSubjects(home, env = process.env, now = new Date()) {
   walk(join(home, 'memory'))
   const state = readState(home, env)
   const readClaim = memoryEvidenceReader(state, now)
-  texts.push(...Object.keys(state.memoryBank?.claims || {}).map(id => readClaim(id)?.text).filter(Boolean))
+  texts.push(...Object.keys(state.memoryBank?.claims || {}).map(id => readClaim(id)).filter(c => c && /^(?:owner(?::|$)|owner-chat:)/.test(c.scope)).map(c => c.text))
   const subjects = []
   for (const text of texts) for (const raw of text.split('\n')) {
     const line = raw.replace(/^\s*[-*]\s*/, '').replace(/^\d{4}-\d{2}-\d{2}\s+/, '').replace(/\s*\[memory:[^\]]*\]/g, '').trim()
     const match = /(?:^|[.!]\s+)(?:[-*]\s*)?(?:the owner (?:has )?(?:paused|parked)\s+(.+?)|(.+?)\s+(?:is|remains|has been)\s+(?:paused|parked))(?=[.!;]|$)/i.exec(line)
     if (match) {
       const subject = plain(match[1] || match[2]).replace(/^(?:the |project )/i, '').toLowerCase()
-      if (subject.length >= 3) subjects.push(subject)
+      if (subject.length >= 3 && subject.split(/[^\p{L}\p{N}]+/u).some(word => word.length >= 3 && !GENERIC_SUBJECT_WORDS.has(word))) subjects.push(subject)
     }
   }
   return subjects
@@ -184,9 +188,21 @@ function heldByMemory(entry, subjects) {
   return suggestion(entry) && subjects.some(subject => new RegExp(`(?:^|\\W)${subject.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=$|\\W)`, 'u').test(text))
 }
 
-export function pendingDecisions(home, env = process.env, now = new Date()) {
+// Reasons are ordered so an expired source or active snooze cannot be reported as a pause.
+export function deferredDecisions(home, env = process.env, now = new Date(), subjects = pausedSubjects(home, env, now)) {
   const state = readState(home, env)
-  const subjects = pausedSubjects(home, env, now)
+  return Object.values(state.inbox || {}).filter(e => suggestion(e) && ['pending', 'stale'].includes(e.status)).flatMap(e => {
+    const reason = e.status === 'stale' ? 'Suggestion source is stale'
+      : e.snoozeUntil > now.getTime() ? 'Snoozed until ' + new Date(e.snoozeUntil).toISOString()
+      : !sourceCurrent(home, state, e, env, now) ? 'Suggestion source is stale'
+      : heldByMemory(e, subjects) ? 'Subject paused or parked in owner memory'
+      : mutedForDelivery(state, e) ? 'Goal paused or muted by the owner' : null
+    return reason ? [{ subject: shortHeadline(e.subject), reason }] : []
+  })
+}
+
+export function pendingDecisions(home, env = process.env, now = new Date(), subjects = pausedSubjects(home, env, now)) {
+  const state = readState(home, env)
   return Object.values(state.inbox || {}).filter(entry => entry.status === 'pending' && !heldByMemory(entry, subjects) && !entry.posting &&
     (!entry.snoozeUntil || entry.snoozeUntil <= now.getTime()) && sourceCurrent(home, state, entry, env, now) && !mutedForDelivery(state, entry))
     .sort(byPriority)
@@ -198,10 +214,10 @@ function recordDelivery(home, state, entry, receipt, now) {
   return { ...state, approvalDeliveries: [...(state.approvalDeliveries || []).filter(r => r.askEvent !== receipt.askEvent && Date.parse(r.at) >= now.getTime() - 32 * 86400000), { ...receipt, category: 'approval' }].slice(-128) }
 }
 
-export function deliveryDue(home, env = process.env, now = new Date()) {
+export function deliveryDue(home, env = process.env, now = new Date(), subjects = pausedSubjects(home, env, now)) {
   const state = readState(home, env)
   return deliveryAwake(state, now) && !state.paused &&
-    !(state.deliveryReservation?.until > now.getTime()) && (pendingDecisions(home, env, now).some(e => canDeliver(home, state, e, now)) || Object.values(state.inbox || {}).some(e => e.posting && ['pending', 'stale'].includes(e.status) && (!e.recoveryError || e.recoveryError.retryAt <= now.getTime())))
+    !(state.deliveryReservation?.until > now.getTime()) && (pendingDecisions(home, env, now, subjects).some(e => canDeliver(home, state, e, now)) || Object.values(state.inbox || {}).some(e => e.posting && ['pending', 'stale'].includes(e.status) && (!e.recoveryError || e.recoveryError.retryAt <= now.getTime())))
 }
 
 export function deliveryCommand(home, bot, reservation, env = process.env) {
@@ -210,10 +226,9 @@ export function deliveryCommand(home, bot, reservation, env = process.env) {
   return { shell, command: (shell === 'powershell' ? '& ' : '') + argv.map(shell === 'powershell' ? psq : shq).join(' ') }
 }
 
-export function prepareDelivery(home, env = process.env, now = new Date()) {
+export function prepareDelivery(home, env = process.env, now = new Date(), subjects = pausedSubjects(home, env, now)) {
   maintainIdeas(home, env, now)
   if (!deliveryAwake(readState(home, env), now)) return null
-  const subjects = pausedSubjects(home, env, now)
   let reserved = null
   updateState(home, s => {
     reserved = null
@@ -438,15 +453,14 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
   // or its previous ask already has an authenticated consumed answer.
   updateState(home, s => ({ ...s, inbox: Object.fromEntries(Object.entries(s.inbox || {}).map(([id, e]) => [id, suggestion(e) && e.status === 'pending' && !e.batch && !e.posting && (!e.askEvent || e.answer?.askEvent === e.askEvent) ? { ...e, presentation: 2 } : e])) }), env)
   const subjects = pausedSubjects(home, env, now)
-  const current = readState(home, env)
-  const deferred = Object.values(current.inbox || {}).filter(e => e.status === 'pending' && (heldByMemory(e, subjects) || suggestion(e) && mutedForDelivery(current, e))).map(e => ({ subject: shortHeadline(e.subject), reason: heldByMemory(e, subjects) ? 'Subject paused or parked in owner memory' : 'Goal paused or muted by the owner' }))
+  const deferred = deferredDecisions(home, env, now, subjects)
   if (recovered.length) {
     // The caller may have reserved a different card before this older post
     // was recovered. Release only that caller's unused token, never a sender.
     if (token) updateState(home, s => s.deliveryReservation?.token === token && !s.deliveryReservation.running ? { ...s, deliveryReservation: null } : s, env)
     return { status: 'delivered', recovered: true, ...recovered[0], deferred }
   }
-  const reservation = token ? readState(home, env).deliveryReservation : prepareDelivery(home, env, now)
+  const reservation = token ? readState(home, env).deliveryReservation : prepareDelivery(home, env, now, subjects)
   if (!reservation || (token && reservation.token !== token) || !deliveryAwake(readState(home, env), now)) return { status: 'hold', deferred }
   token = reservation.token
   let claimed = false
@@ -461,7 +475,7 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
   try {
     let state = readState(home, env)
     let entry = state.inbox[reservation.id]
-    if (!(entry.batch?.ids || [entry.id]).every(id => sourceCurrent(home, state, state.inbox[id], env, now) && !mutedForDelivery(state, state.inbox[id]) && !heldByMemory(state.inbox[id], pausedSubjects(home, env, now)))) return { status: 'hold', deferred }
+    if (!(entry.batch?.ids || [entry.id]).every(id => sourceCurrent(home, state, state.inbox[id], env, now) && !mutedForDelivery(state, state.inbox[id]) && !heldByMemory(state.inbox[id], subjects))) return { status: 'hold', deferred }
     const botId = readJson(join(home, 'bot.json'), {}).id
     if (typeof botId !== 'string' || !botId) throw new Error('bot identity unavailable')
     const spec = deliverySpec(state, entry, botId)
@@ -498,7 +512,7 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
       if (!Number.isInteger(shown.item?.version)) throw new Error('item version unavailable; refusing an unguarded ask')
       state = readState(home, env)
       entry = state.inbox[entry.id]
-      if (!(entry.batch?.ids || [entry.id]).every(id => sourceCurrent(home, state, state.inbox[id], env, now) && !mutedForDelivery(state, state.inbox[id]) && !heldByMemory(state.inbox[id], pausedSubjects(home, env, now))) || state.deliveryReservation?.token !== token || state.paused || !canDeliver(home, state, entry, now)) throw new Error('decision changed before delivery')
+      if (!(entry.batch?.ids || [entry.id]).every(id => sourceCurrent(home, state, state.inbox[id], env, now) && !mutedForDelivery(state, state.inbox[id]) && !heldByMemory(state.inbox[id], subjects)) || state.deliveryReservation?.token !== token || state.paused || !canDeliver(home, state, entry, now)) throw new Error('decision changed before delivery')
       updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], posting: { version: shown.item.version, at: now.getTime() } } } }), env)
       if (spec.questions) throw new Error('Legacy batch has no recoverable ask; refusing to post multiple cards')
       await orca.call(['bot', 'item', 'set', String(item), '--expected-version', String(shown.item.version), '--status', 'needs-you', '--comment-file', file, ...(spec.questions || [{ prompt: spec.question, options: spec.options }]).flatMap(q => ['--ask', q.prompt, ...q.options.flatMap(option => ['--option', option])])])
