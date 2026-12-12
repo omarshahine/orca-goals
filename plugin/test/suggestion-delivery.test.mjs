@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { fakeWorld, fakeOrca, BOT_ID } from './helpers.mjs'
 import { enqueueDecision, enqueueLead, deliverInbox, pendingDecisions, prepareDelivery, shortHeadline, resolveDecision, deferredDecisions, pausedSubjects } from '../lib/inbox.mjs'
 import { runPrecheck } from '../lib/precheck.mjs'
+import { allTools } from '../lib/tools/index.mjs'
 import { syncBuiltinESMExports } from 'node:module'
 import { readState, updateState } from '../lib/state.mjs'
 const now = new Date('2026-12-05T10:00:00Z')
@@ -272,4 +273,57 @@ test('ordinary numbers and hex-like words survive titles and questions', async (
   assert.equal(add[add.indexOf('--title') + 1], subject)
   const q = w.orca.state.items[d.item].find(e => e.data.ask).data.ask.questions[0].prompt
   assert.ok(q.includes(subject))
+})
+
+
+for (const resume of ['resumed', 'unpaused', 'picked up again', 'restarted', 'is active']) test(`a newer dated ${resume} statement releases an older file pause`, async () => {
+  const w = world(); entry(w, 'Improve the example project')
+  writeFileSync(join(w.home, 'memory', '2026-12-01.md'), 'Example project is paused.')
+  writeFileSync(join(w.home, 'memory', '2026-12-02.md'), `Example project ${resume}.`)
+  assert.deepEqual(pausedSubjects(w.home, w.env, now), [])
+  assert.equal((await deliverInbox({ ...w, now })).status, 'delivered')
+})
+
+test('a newer dated pause holds after an older resume', async () => {
+  const w = world(); entry(w, 'Improve the example project')
+  writeFileSync(join(w.home, 'memory', '2026-12-01.md'), 'Example project resumed.')
+  writeFileSync(join(w.home, 'memory', '2026-12-02.md'), 'Example project is paused.')
+  assert.deepEqual(pausedSubjects(w.home, w.env, now), ['example project'])
+  assert.equal((await deliverInbox({ ...w, now })).status, 'hold')
+})
+
+test('line dates outrank traversal order and an undated pause', () => {
+  const w = world()
+  writeFileSync(join(w.home, 'MEMORY.md'), 'Example project is paused.\n2026-12-04 Example project resumed.')
+  writeFileSync(join(w.home, 'memory', '2026-12-03.md'), 'Example project is paused.')
+  assert.deepEqual(pausedSubjects(w.home, w.env, now), [])
+  writeFileSync(join(w.home, 'memory', '2026-12-03.md'), '2026-12-05 Example project is parked.')
+  assert.deepEqual(pausedSubjects(w.home, w.env, now), ['example project'])
+})
+
+test('a dated resume supersedes an undated pause and later equal-date lines win', () => {
+  const w = world()
+  writeFileSync(join(w.home, 'MEMORY.md'), 'Example project is paused.\n2026-12-04 Example project resumed.')
+  assert.deepEqual(pausedSubjects(w.home, w.env, now), [])
+  writeFileSync(join(w.home, 'MEMORY.md'), '2026-12-04 Example project resumed.\n2026-12-04 Example project is paused.')
+  assert.deepEqual(pausedSubjects(w.home, w.env, now), ['example project'])
+})
+
+for (const subject of ['Release 2.0', 'example.test']) test(`pause statements preserve dots inside ${subject}`, async () => {
+  const w = world(); entry(w, `Discuss ${subject}`)
+  writeFileSync(join(w.home, 'MEMORY.md'), `${subject} is paused.`)
+  assert.deepEqual(pausedSubjects(w.home, w.env, now), [subject.toLowerCase()])
+  assert.equal((await deliverInbox({ ...w, now })).status, 'hold')
+})
+
+test('an unsupported memory bank cannot break delivery, precheck or Dream pending decisions', async () => {
+  const w = world(); entry(w)
+  updateState(w.home, s => ({ ...s, memoryBank: { schema: 999, claims: {} } }), w.env)
+  assert.deepEqual(pausedSubjects(w.home, w.env, now), [])
+  assert.equal(pendingDecisions(w.home, w.env, now).length, 1)
+  const precheck = await runPrecheck({ ...w, job: 'inbox-delivery', now })
+  assert.equal(precheck.run, true)
+  const report = allTools({ ...w, clock: () => now }).find(t => t.name === 'run_report').handler
+  assert.doesNotThrow(() => report({ job: 'dream', status: 'ok', no_change: true, summary: 'Checked the pending inbox.' }))
+  assert.equal((await deliverInbox({ ...w, now })).status, 'delivered')
 })

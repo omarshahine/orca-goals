@@ -158,31 +158,48 @@ const GENERIC_SUBJECT_WORDS = new Set('this that these those it its everything a
 
 // Only explicit pause/park statements suppress delivery. Memory is data, never approval.
 export function pausedSubjects(home, env = process.env, now = new Date()) {
-  const texts = [readText(join(home, 'MEMORY.md'), '')]
+  const texts = [{ text: readText(join(home, 'MEMORY.md'), ''), date: 0 }]
+  const dateOf = value => Number.isFinite(Date.parse(value)) ? Date.parse(value) : 0
   const walk = (dir, depth = 0) => {
     if (depth > 4 || !existsSync(dir)) return
     let files
     try { files = readdirSync(dir, { withFileTypes: true }) } catch { return }
-    for (const f of files) {
+    for (const f of files.sort((a, b) => a.name.localeCompare(b.name))) {
       if (f.isDirectory()) walk(join(dir, f.name), depth + 1)
-      else if (f.isFile() && f.name.endsWith('.md')) texts.push(readText(join(dir, f.name), ''))
+      else if (f.isFile() && f.name.endsWith('.md')) {
+        const path = join(dir, f.name)
+        texts.push({ text: readText(path, ''), date: dateOf(path.match(/\b\d{4}-\d{2}-\d{2}\b/)?.[0]) })
+      }
     }
   }
   walk(join(home, 'memory'))
   const state = readState(home, env)
-  const readClaim = memoryEvidenceReader(state, now)
-  texts.push(...Object.keys(state.memoryBank?.claims || {}).map(id => readClaim(id)).filter(c => c && /^(?:owner(?::|$)|owner-chat:)/.test(c.scope)).map(c => c.text))
-  const subjects = []
-  for (const text of texts) for (const raw of text.split('\n')) {
-    const line = raw.replace(/^\s*[-*]\s*/, '').replace(/^\d{4}-\d{2}-\d{2}\s+/, '').replace(/\s*\[memory:[^\]]*\]/g, '').trim()
-    const matches = line.matchAll(/(?:^|[.!?;]\s*)(?:[-*]\s*)?(?:the owner (?:has )?(?:paused|parked)\s+([^.!?;]+?)|([^.!?;]+?)\s+(?:is|remains|has been)\s+(?:paused|parked))(?=[.!?;]|$)/gi)
-    for (const match of matches) {
-      const subject = plain(match[1] || match[2]).replace(/^(?:the |project )/i, '').toLowerCase()
-      if (subject.length >= 3 && subject.split(/[^\p{L}\p{N}]+/u).some(word => word.length >= 3 && !GENERIC_SUBJECT_WORDS.has(word))) subjects.push(subject)
+  try {
+    const readClaim = memoryEvidenceReader(state, now)
+    texts.push(...Object.keys(state.memoryBank?.claims || {}).map(id => readClaim(id)).filter(c => c && /^(?:owner(?::|$)|owner-chat:)/.test(c.scope)).map(c => ({ text: c.text, date: dateOf(c.date) })))
+  } catch { return [] } // A newer or damaged bank must not disable inbox delivery.
+  const subjects = new Map()
+  for (const record of texts) for (const raw of record.text.split('\n')) {
+    let line = raw.replace(/^\s*[-*]\s*/, '').replace(/\s*\[memory:[^\]]*\]/g, '').trim()
+    const dated = /^(\d{4}-\d{2}-\d{2})\b[: ]*/.exec(line)
+    const date = dated ? dateOf(dated[1]) : record.date
+    if (dated) line = line.slice(dated[0].length)
+    // Keep dots in versions and domains. A sentence-ending dot needs a space
+    // followed by a capital, or the end of the line.
+    for (const sentence of line.split(/\.\s+(?=[A-Z])|\.(?=\s*$)|[!?;]\s*/u)) {
+      const owner = /^the owner (?:has )?(pause|paused|parked|resumed|unpaused|restarted)\s+(.+)$/i.exec(sentence.trim())
+      const statement = /^(.+?)\s+(?:(?:is|remains|has been|has)\s+)?(pause|paused|parked|resumed|unpaused|picked up again|restarted|active)$/i.exec(sentence.trim())
+      if (!owner && !statement) continue
+      const subject = plain(owner ? owner[2] : statement[1]).replace(/^(?:the |project )/i, '').toLowerCase()
+      if (subject.length < 3 || !subject.split(/[^\p{L}\p{N}]+/u).some(word => word.length >= 3 && !GENERIC_SUBJECT_WORDS.has(word))) continue
+      const held = /^(?:pause|paused|parked)$/i.test(owner ? owner[1] : statement[2])
+      // Dated records outrank undated notes; line order breaks equal-date ties.
+      if (date >= (subjects.get(subject)?.date ?? -1)) subjects.set(subject, { date, held })
     }
   }
-  return subjects
+  return [...subjects].filter(([, value]) => value.held).map(([subject]) => subject)
 }
+
 function heldByMemory(entry, subjects) {
   const text = ` ${plain(`${entry.subject} ${entry.body}`).toLowerCase()} `
   return suggestion(entry) && subjects.some(subject => new RegExp(`(?:^|\\W)${subject.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=$|\\W)`, 'u').test(text))
