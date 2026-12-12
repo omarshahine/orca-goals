@@ -434,6 +434,9 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
   await recordInboxAnswers({ home, orca, env, now })
   seedLeadInbox(home, env, now)
   seedRetirementInbox(home, env, now)
+  // Migrate an old item only after recovery found no uncertain posted ask,
+  // or its previous ask already has an authenticated consumed answer.
+  updateState(home, s => ({ ...s, inbox: Object.fromEntries(Object.entries(s.inbox || {}).map(([id, e]) => [id, suggestion(e) && e.status === 'pending' && !e.batch && !e.posting && (!e.askEvent || e.answer?.askEvent === e.askEvent) ? { ...e, presentation: 2 } : e])) }), env)
   const subjects = pausedSubjects(home, env, now)
   const current = readState(home, env)
   const deferred = Object.values(current.inbox || {}).filter(e => e.status === 'pending' && (heldByMemory(e, subjects) || suggestion(e) && mutedForDelivery(current, e))).map(e => ({ subject: shortHeadline(e.subject), reason: heldByMemory(e, subjects) ? 'Subject paused or parked in owner memory' : 'Goal paused or muted by the owner' }))

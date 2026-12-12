@@ -125,3 +125,16 @@ test('lead evidence files retain every citation outside the short question', asy
   assert.doesNotMatch(context, /Second source|Third source/)
   assert.equal(context.split('\n').length, 3)
 })
+
+
+test('an old item created before a failed ask upgrades to readable labels before posting', async () => {
+  const w = world(); const c = entry(w)
+  const item = w.orca.addItem(1)
+  updateState(w.home, s => ({ ...s, inbox: { ...s.inbox, [c.id]: { ...s.inbox[c.id], item } } }), w.env)
+  const d = await deliverInbox({ ...w, now })
+  assert.equal(d.item, item)
+  const ask = w.orca.state.items[item].find(e => e.data.ask).data.ask
+  assert.deepEqual(ask.questions[0].options.map(o => o.label), ["Yes, let's talk", 'Not now', 'No'])
+  assert.doesNotMatch(JSON.stringify(ask), /[a-f0-9]{8,}/)
+  assert.equal(ask.context.split('\n').length, 3)
+})
