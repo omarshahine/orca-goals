@@ -17,8 +17,8 @@ goal. evidence is 1 to 5 short lines, each ending with a bracketed citation:
 `the owner asked for this twice [chat:<chat id> 2026-12-06]`. The tool refuses
 a line without one. Prefer no card over repetition or speculation. Never outreach,
 execute actions, create goals, or frame an idea as an exempt task report.
-Accept means discussion only. Owner decisions use item buttons; do not answer
-for the owner. Delivery batches compatible new Ideas and honors the bot's
+“Yes, let's talk” means discussion only. “No” dismisses; “Not now” snoozes seven days. Owner decisions use item buttons; do not answer
+for the owner. Delivery posts one card per item and one item per run, and honors the bot's
 shared ordinary allowance and waking hours. Never send directly.
 
 Finish with run_report(job="ideas", status="ok", summary=..., no_change=true

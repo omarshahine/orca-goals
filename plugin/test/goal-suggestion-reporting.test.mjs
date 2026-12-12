@@ -50,7 +50,7 @@ test('an unknown message goal is named in the saved report without queueing the 
  assert.ok(result.suggestion_warnings.length)
  assert.equal(JSON.stringify(readState(w.home, w.env).inbox), before)
 })
-for (const answerText of ['Yes', 'No', 'Not now']) test(`a delivered lead ask still accepts the owner's ${answerText} after mute`, async () => {
+for (const answerText of ["Yes, let's talk", 'No', 'Not now']) test(`a delivered lead ask still accepts the owner's ${answerText} after mute`, async () => {
  const w = await world(); const entry = lead(w)
  report(w, 'first', { kind: 'lead', lead_id: 'example', subject: 'A lead', body: 'Evidence.' })
  const delivered = await deliverInbox({ ...w, now, token: readState(w.home, w.env).deliveryReservation?.token })
@@ -59,7 +59,7 @@ for (const answerText of ['Yes', 'No', 'Not now']) test(`a delivered lead ask st
  assert.equal(readState(w.home, w.env).inbox[entry.id].status, 'delivered')
  const answer = w.orca.comment(delivered.item, answerText, { at: '2026-12-05T10:02:00' }); answer.data.answers = delivered.askEvent
  const result = await resolveDecision({ ...w, id: entry.id, now })
- assert.equal(result.status, answerText === 'Yes' ? 'confirmed' : answerText === 'No' ? 'rejected' : 'snoozed')
+ assert.equal(result.status, answerText === "Yes, let's talk" ? 'confirmed' : answerText === 'No' ? 'rejected' : 'snoozed')
  assert.equal(pendingDecisions(w.home, w.env, now).length, 0)
 })
 test('a muted report can deliver an unrelated global card', async () => {
@@ -87,7 +87,7 @@ test('closing a goal never changes its referenced global lead or posted ask', as
  await withApproval(() => w.t.goal_close({ slug: 'first', reason: 'Stopped.' }), w.orca, 1, '2026-12-05T10:01:00')
  assert.equal(readPanelLeads(w.home, w.env, now)[0].closedGoal, undefined)
  assert.equal(readState(w.home, w.env).inbox[entry.id].goal, undefined)
- const answer = w.orca.comment(delivered.item, 'Yes', { at: '2026-12-05T10:02:00' }); answer.data.answers = delivered.askEvent
+ const answer = w.orca.comment(delivered.item, "Yes, let's talk", { at: '2026-12-05T10:02:00' }); answer.data.answers = delivered.askEvent
  assert.equal((await resolveDecision({ ...w, id: entry.id, now })).status, 'confirmed')
 })
 test('mute does not allow an old Yes to approve a changed lead', async () => {
@@ -96,7 +96,7 @@ test('mute does not allow an old Yes to approve a changed lead', async () => {
  const delivered = await deliverInbox({ ...w, now, token: readState(w.home, w.env).deliveryReservation.token })
  await withApproval(() => w.t.goal_control({ slug: 'first', action: 'mute' }), w.orca, 1, '2026-12-05T10:01:00')
  updateState(w.home, s => ({ ...s, leads: { ...s.leads, example: { ...s.leads.example, statement: 'Changed suggestion.' } } }), w.env)
- const answer = w.orca.comment(delivered.item, 'Yes', { at: '2026-12-05T10:02:00' }); answer.data.answers = delivered.askEvent
+ const answer = w.orca.comment(delivered.item, "Yes, let's talk", { at: '2026-12-05T10:02:00' }); answer.data.answers = delivered.askEvent
  assert.equal((await resolveDecision({ ...w, id: entry.id, now })).status, 'stale')
  assert.equal(readState(w.home, w.env).leads.example.status, 'open')
 })

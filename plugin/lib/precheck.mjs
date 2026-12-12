@@ -1,7 +1,7 @@
 import { signalDue } from './source-signals.mjs'
 import { relationshipInput } from './relationship-input.mjs'
 import { createHash } from 'node:crypto'
-import { pruneUpkeepReports } from './reports.mjs'
+import { pruneUpkeepReports, saveDayReport, reportBase } from './reports.mjs'
 import { maintainIdeas } from './idea-lifecycle.mjs'
 import { pruneFeedInteractions } from './feed.mjs'
 // Precheck logic (R20, R23, KTD6, KTD7). Exit 0 runs the job, 1 skips it.
@@ -19,7 +19,7 @@ import { readState, updateState } from './state.mjs'
 import { goalItems, publishAllGoalStatus, listGoals, readGoal, recoverCheckin } from './tools/goals.mjs'
 import { leadRecords, publishLeads, renderStudying } from './tools/study.mjs'
 import { trackedPrecheck } from './health.mjs'
-import { deliveryDue, recordInboxAnswers } from './inbox.mjs'
+import { deliveryDue, recordInboxAnswers, pausedSubjects, deferredDecisions } from './inbox.mjs'
 import { researchDue, reuseResearch, researchProgress, RESEARCH_PROBE_MAX_AGE, researchNeedsRefresh, researchProbeCurrent } from './research.mjs'
 import { changeTopics, publishLearning } from './topics.mjs'
 import { studyInputs } from './study-inputs.mjs'
@@ -138,8 +138,16 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   if (job === 'inbox-delivery') {
     await recordInboxAnswers({ home, orca, env, now, budgetMs: answerBudgetMs })
     seedDecisionInbox(home, env, now)
-    const run = deliveryDue(home, env, now)
-    return { run, reason: run ? 'owner decisions ready for delivery' : 'no deliverable owner decisions in this window', ...(run ? {} : { nothingToDeliver: true }), mirrors }
+    const subjects = pausedSubjects(home, env, now)
+    const run = deliveryDue(home, env, now, subjects)
+    const deferred = deferredDecisions(home, env, now, subjects)
+    let report
+    const pendingCount = Object.values(readState(home, env).inbox || {}).filter(e => e.status === 'pending').length
+    if (!run && pendingCount > 0 && deferred.length === pendingCount) {
+      const day = localDate(now)
+      report = saveDayReport(home, { base: reportBase(day, job), job, env, section: `# ${job} run ${day}\n\n- status: ok\n- no_change: true\n- finished: ${now.toISOString()}\n- message: hold\n\n## Summary\n\nNo suggestion was delivered. The delivery precheck deferred these cards.\n\n## Deferred suggestions\n\n${deferred.map(e => `- ${e.subject}: ${e.reason}`).join('\n')}\n` }).rel
+    }
+    return { run, ...(deferred.length ? { deferred } : {}), ...(report ? { report } : {}), reason: run ? 'owner decisions ready for delivery' : 'no deliverable owner decisions in this window', ...(run ? {} : { nothingToDeliver: true }), mirrors }
   }
   // Re-render the projections from the newest state, so a copy left stale by
   // a crashed writer is repaired at the next run.

@@ -28,7 +28,7 @@ export function inboxTools({ bot, home, env = process.env, clock = () => new Dat
     },
     {
       name: 'decision_deliver',
-      description: 'Deliver one ordinary post with item buttons, batching up to three compatible new Ideas. The per-bot waking window and shared allowance apply (legacy one/day, new enrollments two/day). Failed delivery retains the entry and can retry. It never creates or executes a goal, applies a proposal or removes memory.',
+      description: 'Deliver at most one suggestion card as one item with one question and readable buttons. Report returned deferred subjects. The per-bot waking window and shared allowance apply (legacy one/day, new enrollments two/day). Failed delivery retains the entry and can retry. It never creates or executes a goal, applies a proposal or removes memory.',
       inputSchema: { type: 'object', properties: { token: { type: 'string', description: 'optional reservation returned by run_report' } } },
       handler: ({ token }) => {
         seedDecisionInbox(home, env, clock())

@@ -78,7 +78,7 @@ People from different sources stay separate even when names match. No evidence m
 
 Reads recent chats and earlier decisions. Writes cited Ideas with why now, expected value and an optional goal. Each piece of evidence is a bracketed citation, for example `[chat:<chat id> YYYY-MM-DD]`. The job template, the `idea_write` tool and its error message all show this format. Full details are in `mind/ideas/`. Cards appear in the panel's Feed and are delivered as item questions.
 
-Accept starts a discussion. It does not start an action or a goal. Dismiss keeps the rejection. Not now snoozes the card for seven days. Repeated, rejected and resolved ideas stay quiet. Unanswered Ideas expire after 30 days. Up to three new Ideas for the same goal can share one post, each with its own question. Pausing a goal holds its Ideas, and closing it archives them. `ideas_control` changes the switch and delivery preferences with your approval.
+“Yes, let's talk” starts a discussion. It does not start an action or a goal. “No” keeps the rejection. Not now snoozes the card for seven days. Repeated, rejected and resolved ideas stay quiet. Unanswered Ideas expire after 30 days. Each delivery posts one Idea in its own item with one short question and readable answer buttons. Pausing a goal holds its Ideas, and closing it archives them. `ideas_control` changes the switch and delivery preferences with your approval.
 
 ### Dreaming (reflection)
 

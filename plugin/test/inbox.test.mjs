@@ -395,7 +395,7 @@ test('background delivery records only the authenticated owner Yes for its bound
   updateState(w.home, s => ({ ...s, leads: { example: lead } }), w.env)
   const entry = enqueueLead(w.home, lead, w.env, early)
   const delivery = await deliverInbox({ ...w, now: morning })
-  const answer = w.orca.comment(delivery.item, 'Yes', { at: '2026-12-04T08:06:00' })
+  const answer = w.orca.comment(delivery.item, "Yes, let's talk", { at: '2026-12-04T08:06:00' })
   answer.data.answers = delivery.askEvent
   await deliverInbox({ ...w, now: new Date('2026-12-05T08:05:00') })
   const state = readState(w.home, w.env)
