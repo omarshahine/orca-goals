@@ -142,7 +142,8 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
     const run = deliveryDue(home, env, now, subjects)
     const deferred = deferredDecisions(home, env, now, subjects)
     let report
-    if (!run && deferred.length) {
+    const pendingCount = Object.values(readState(home, env).inbox || {}).filter(e => e.status === 'pending').length
+    if (!run && pendingCount > 0 && deferred.length === pendingCount) {
       const day = localDate(now)
       report = saveDayReport(home, { base: reportBase(day, job), job, env, section: `# ${job} run ${day}\n\n- status: ok\n- no_change: true\n- finished: ${now.toISOString()}\n- message: hold\n\n## Summary\n\nNo suggestion was delivered. The delivery precheck deferred these cards.\n\n## Deferred suggestions\n\n${deferred.map(e => `- ${e.subject}: ${e.reason}`).join('\n')}\n` }).rel
     }

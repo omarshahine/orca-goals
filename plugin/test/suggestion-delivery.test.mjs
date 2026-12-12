@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import fs, { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fakeWorld, fakeOrca, BOT_ID } from './helpers.mjs'
-import { enqueueDecision, enqueueLead, deliverInbox, pendingDecisions, prepareDelivery, shortHeadline, resolveDecision, deferredDecisions } from '../lib/inbox.mjs'
+import { enqueueDecision, enqueueLead, deliverInbox, pendingDecisions, prepareDelivery, shortHeadline, resolveDecision, deferredDecisions, pausedSubjects } from '../lib/inbox.mjs'
 import { runPrecheck } from '../lib/precheck.mjs'
 import { syncBuiltinESMExports } from 'node:module'
 import { readState, updateState } from '../lib/state.mjs'
@@ -43,7 +43,7 @@ test('one card, word-bounded title, short named ask and three-line context witho
 })
 
 test('headlines strip formatting and codes and never end inside a word', () => {
-  assert.equal(shortHeadline('**A useful idea** 5aa52db9'), 'A useful idea')
+  assert.equal(shortHeadline('**A useful idea** (5aa52db9)'), 'A useful idea')
   assert.equal(shortHeadline('Useful words with more words', 15), 'Useful words')
   assert.ok(shortHeadline('x'.repeat(200)).length <= 70)
 })
@@ -87,10 +87,11 @@ test('paused goal cards remain pending and send no notification', async () => {
 
 
 test('an updated owner hold releases the pending card and cannot match part of another word', async () => {
-  const w = world(); entry(w, 'Improve the example project')
+  const w = world(); entry(w, 'Start the example project')
   writeFileSync(join(w.home, 'MEMORY.md'), 'Example project is parked.')
   assert.equal((await deliverInbox({ ...w, now })).status, 'hold')
   writeFileSync(join(w.home, 'MEMORY.md'), 'Example project is active. Art is paused.')
+  assert.deepEqual(pausedSubjects(w.home, w.env, now), ['art'], 'the second sentence really supplies a hold, which must not match inside Start')
   assert.equal((await deliverInbox({ ...w, now })).status, 'delivered')
 })
 
@@ -166,7 +167,7 @@ test('an unreadable memory directory is skipped and delivery reads the memory tr
   finally { t.mock.restoreAll(); syncBuiltinESMExports() }
 })
 
-test('deferred cards report their actual stale, snoozed or paused reason', () => {
+test('deferred cards report snoozed or paused reasons and exclude unavailable sources', () => {
   const w = world()
   const paused = entry(w, 'Paused example project')
   const snoozed = entry(w, 'Snoozed example project')
@@ -176,7 +177,7 @@ test('deferred cards report their actual stale, snoozed or paused reason', () =>
   const reasons = Object.fromEntries(deferredDecisions(w.home, w.env, now).map(e => [e.subject, e.reason]))
   assert.match(reasons[paused.subject], /paused or parked/)
   assert.match(reasons[snoozed.subject], /^Snoozed until/)
-  assert.match(reasons[stale.subject], /source is stale/)
+  assert.equal(reasons[stale.subject], undefined)
 })
 
 test('the skipped delivery run still writes all held subjects and reasons to its daily report', async () => {
@@ -230,4 +231,45 @@ test('a lead snooze is reported as snoozed rather than a stale source', async ()
   const event = w.orca.comment(card.item, 'Not now', { at: new Date(now.getTime() + 2000).toISOString() }); event.data.answers = card.askEvent
   await resolveDecision({ ...w, id: card.id, now: new Date(now.getTime() + 3000) })
   assert.match(deferredDecisions(w.home, w.env, new Date(now.getTime() + 4000))[0].reason, /^Snoozed until/)
+})
+
+
+test('a pause in the second sentence on one memory line holds its named card', async () => {
+  const w = world(); entry(w, 'Discuss Art')
+  writeFileSync(join(w.home, 'MEMORY.md'), 'Example project is active. Art is paused.')
+  const result = await deliverInbox({ ...w, now })
+  assert.equal(result.status, 'hold')
+  assert.deepEqual(result.deferred.map(e => e.subject), ['Discuss Art'])
+  assert.equal(Object.keys(w.orca.state.items).length, 0)
+})
+
+test('an old stale card alone writes no deferred report', async () => {
+  const w = world(); const c = entry(w, 'An obsolete idea')
+  updateState(w.home, s => ({ ...s, inbox: { ...s.inbox, [c.id]: { ...s.inbox[c.id], status: 'stale' } } }), w.env)
+  assert.deepEqual(deferredDecisions(w.home, w.env, now), [])
+  const result = await runPrecheck({ ...w, job: 'inbox-delivery', now })
+  assert.equal(result.run, false); assert.equal(result.report, undefined)
+  assert.equal(result.deferred, undefined)
+  const delivered = await deliverInbox({ ...w, now })
+  assert.deepEqual(delivered.deferred, [])
+})
+
+test('a deferred report requires every pending card to be held', async () => {
+  const w = world(); entry(w, 'Improve the example project'); entry(w, 'An available discussion')
+  writeFileSync(join(w.home, 'MEMORY.md'), 'Example project is paused.')
+  const result = await runPrecheck({ ...w, job: 'inbox-delivery', now: new Date('2026-12-05T23:00:00Z') })
+  assert.equal(result.run, false); assert.equal(result.deferred.length, 1)
+  assert.equal(result.report, undefined, 'a closed window does not make the available card held')
+})
+
+test('ordinary numbers and hex-like words survive titles and questions', async () => {
+  const w = world(); const subject = 'Discuss 12345678 and deadbeef'
+  assert.equal(shortHeadline(subject), subject)
+  assert.equal(shortHeadline(`Keep this ${'a'.repeat(32)} (${'b'.repeat(8)}) ${'c'.repeat(64)}`), 'Keep this')
+  entry(w, subject)
+  const d = await deliverInbox({ ...w, now })
+  const add = w.orca.calls.find(a => a[2] === 'add')
+  assert.equal(add[add.indexOf('--title') + 1], subject)
+  const q = w.orca.state.items[d.item].find(e => e.data.ask).data.ask.questions[0].prompt
+  assert.ok(q.includes(subject))
 })

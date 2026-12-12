@@ -175,8 +175,8 @@ export function pausedSubjects(home, env = process.env, now = new Date()) {
   const subjects = []
   for (const text of texts) for (const raw of text.split('\n')) {
     const line = raw.replace(/^\s*[-*]\s*/, '').replace(/^\d{4}-\d{2}-\d{2}\s+/, '').replace(/\s*\[memory:[^\]]*\]/g, '').trim()
-    const match = /(?:^|[.!]\s+)(?:[-*]\s*)?(?:the owner (?:has )?(?:paused|parked)\s+(.+?)|(.+?)\s+(?:is|remains|has been)\s+(?:paused|parked))(?=[.!;]|$)/i.exec(line)
-    if (match) {
+    const matches = line.matchAll(/(?:^|[.!?;]\s*)(?:[-*]\s*)?(?:the owner (?:has )?(?:paused|parked)\s+([^.!?;]+?)|([^.!?;]+?)\s+(?:is|remains|has been)\s+(?:paused|parked))(?=[.!?;]|$)/gi)
+    for (const match of matches) {
       const subject = plain(match[1] || match[2]).replace(/^(?:the |project )/i, '').toLowerCase()
       if (subject.length >= 3 && subject.split(/[^\p{L}\p{N}]+/u).some(word => word.length >= 3 && !GENERIC_SUBJECT_WORDS.has(word))) subjects.push(subject)
     }
@@ -188,13 +188,12 @@ function heldByMemory(entry, subjects) {
   return suggestion(entry) && subjects.some(subject => new RegExp(`(?:^|\\W)${subject.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=$|\\W)`, 'u').test(text))
 }
 
-// Reasons are ordered so an expired source or active snooze cannot be reported as a pause.
+// Only pending cards that can become eligible again belong in a deferred report.
 export function deferredDecisions(home, env = process.env, now = new Date(), subjects = pausedSubjects(home, env, now)) {
   const state = readState(home, env)
-  return Object.values(state.inbox || {}).filter(e => suggestion(e) && ['pending', 'stale'].includes(e.status)).flatMap(e => {
-    const reason = e.status === 'stale' ? 'Suggestion source is stale'
-      : e.snoozeUntil > now.getTime() ? 'Snoozed until ' + new Date(e.snoozeUntil).toISOString()
-      : !sourceCurrent(home, state, e, env, now) ? 'Suggestion source is stale'
+  return Object.values(state.inbox || {}).filter(e => suggestion(e) && e.status === 'pending').flatMap(e => {
+    const reason = e.snoozeUntil > now.getTime() ? 'Snoozed until ' + new Date(e.snoozeUntil).toISOString()
+      : !sourceCurrent(home, state, e, env, now) ? null
       : heldByMemory(e, subjects) ? 'Subject paused or parked in owner memory'
       : mutedForDelivery(state, e) ? 'Goal paused or muted by the owner' : null
     return reason ? [{ subject: shortHeadline(e.subject), reason }] : []
@@ -252,7 +251,7 @@ export function prepareDelivery(home, env = process.env, now = new Date(), subje
 
 function contextFor(entry) { return `${entry.subject}\n\n${entry.body}\n\nDecision ${entry.id}` }
 const suggestion = entry => ['idea', 'lead'].includes(entry.kind)
-const plain = text => String(text).replace(/\b[a-f0-9]{8,}\b/gi, '').replace(/\[[^\]]*\]/g, '').replace(/[*_`#]/g, '').replace(/\s+/g, ' ').trim()
+const plain = text => String(text).replace(/\s*\([a-f0-9]{8}\)|\b(?:[a-f0-9]{32}|[a-f0-9]{64})\b/gi, '').replace(/\[[^\]]*\]/g, '').replace(/[*_`#]/g, '').replace(/\s+/g, ' ').trim()
 export function shortHeadline(text, max = 70) {
   const words = plain(text).replace(/[.!?]+$/, '').split(' ')
   let result = ''
