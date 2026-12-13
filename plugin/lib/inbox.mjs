@@ -1,6 +1,7 @@
-import { maintainIdeas, lookupIdea, IDEA_RETENTION, refreshGoalIdeas, readArchivedIdeaDecision } from './idea-lifecycle.mjs'
+import { maintainIdeas, lookupIdea, IDEA_RETENTION, ideaAnswerDeadline, refreshGoalIdeas, readArchivedIdeaDecision, retireIdeaAsk } from './idea-lifecycle.mjs'
 // Durable owner decisions. Ordinary slots are spent only after Orca confirms
 // the ask. Approval asks have separate receipts; retries recover by file link.
+import { decisionItem, historicalGoalItem } from './decision-items.mjs'
 import { deliveryAwake, deliveryFull, deliveryClock, spendDelivery } from './delivery-policy.mjs'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
@@ -387,24 +388,15 @@ async function recoverPosts(home, orca, env, now) {
   return recovered
 }
 
-// Background polling is bounded independently of retained owner-answer evidence.
-// Direct decision_resolve calls from item mail remain available without a deadline.
+// Scan only a bounded number of archived asks per run. Legacy shared asks
+// remain available for explicit resolution after background polling ends.
 function archivedAnswerScans(home, env, now) {
   const state = readState(home, env)
   const time = now.getTime(), day = 86400000
   const eligible = Object.values(state.inbox || {}).filter(e => {
-    const archived = e.ideaArchivedAt ?? Math.max(e.createdAt || 0, Date.parse(e.answer?.at || '') || 0) + IDEA_RETENTION.unansweredMs
-    return e.kind === 'idea' && e.askEvent && ['expired', 'closed'].includes(e.status) && e.answer?.askEvent !== e.askEvent && time - archived <= 30 * day && (!e.lastAnswerScan || time - e.lastAnswerScan >= day)
+    return e.kind === 'idea' && e.askEvent && !e.ideaAskRetired && ['expired', 'closed'].includes(e.status) && e.answer?.askEvent !== e.askEvent && time < ideaAnswerDeadline(e) && (!e.lastAnswerScan || time - e.lastAnswerScan >= day)
   }).sort((a, b) => (a.lastAnswerScan || 0) - (b.lastAnswerScan || 0) || a.id.localeCompare(b.id)).slice(0, 4)
   return new Set(eligible.map(e => e.id))
-}
-
-const historicalGoalItem = (state, item) => item && Object.values(state.goals || {}).some(goal => goal.item === item)
-
-// Historical goal items and legacy shared cards may still hold other asks.
-function decisionItem(state, entry) {
-  return entry.item && !entry.batch && !historicalGoalItem(state, entry.item) &&
-    !Object.values(state.inbox || {}).some(other => other.id !== entry.id && other.item === entry.item)
 }
 
 async function closeDecisionItem(home, id, orca, env, now) {
@@ -636,8 +628,18 @@ export async function resolveDecision({ home, id, orca, itemOrca = orca, env = p
     entry = readState(home, env).inbox?.[id]
   }
   if (!entry) throw new Error('no inbox decision with that id')
+  if (entry.kind === 'idea') {
+    const state = readState(home, env)
+    if (retireIdeaAsk(state, entry, now.getTime()) !== entry) {
+      entry = updateState(home, s => {
+        const current = s.inbox[id]
+        const retired = retireIdeaAsk(s, current, now.getTime())
+        return retired === current ? s : { ...s, inbox: { ...s.inbox, [id]: retired } }
+      }, env).inbox[id]
+    }
+  }
   const closeError = closeItems && entry.itemClose ? await closeDecisionItem(home, id, orca, env, now) : null
-  const archivedIdea = entry.kind === 'idea' && entry.askEvent && ['expired', 'closed'].includes(entry.status)
+  const archivedIdea = entry.kind === 'idea' && entry.askEvent && !entry.ideaAskRetired && ['expired', 'closed'].includes(entry.status)
   if (archivedIdea && entry.answer?.askEvent === entry.askEvent) return { id, status: entry.status }
   if (entry.status !== 'delivered' && !archivedIdea) return { id, status: entry.status, ...(closeError ? { item_close_error: closeError } : {}), ...(entry.source?.kind === 'retirement' && entry.status === 'confirmed' ? { goal: entry.source.slug, goal_status: 'closed', cleanup: entry.cleanup } : {}) }
   const proposalRef = entry.source?.kind === 'proposal' ? proposalStatusFile(entry.source.path) : null
