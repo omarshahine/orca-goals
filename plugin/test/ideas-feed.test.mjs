@@ -642,6 +642,26 @@ for (const mode of ['goal closure', 'archive deadline', 'changed snapshot']) tes
   assert.equal(readState(w.home, w.env).inbox[card.decision].itemClose, null)
 })
 
+test('the final archive scan preserves an in-window answer despite a newer late answer', async () => {
+  const { maintainIdeas } = await import('../lib/idea-lifecycle.mjs')
+  const w = world()
+  const card = write(w, idea('Answer before the archive deadline')).ideas[0]
+  const posted = await deliverInbox({ ...w, now })
+  const archived = new Date(now.getTime() + 30 * 86400000)
+  const deadline = new Date(archived.getTime() + 30 * 86400000)
+  maintainIdeas(w.home, w.env, archived)
+  await runPrecheck({ ...w, job: 'inbox-delivery', now: new Date(deadline.getTime() - 60000) })
+  const owner = answer(w, posted, 'No', { at: new Date(deadline.getTime() - 1000).toISOString() })
+  answer(w, posted, "Yes, let's talk", { at: new Date(deadline.getTime() + 1000).toISOString() })
+  const after = new Date(deadline.getTime() + 2000)
+  assert.equal((await runPrecheck({ ...w, job: 'inbox-delivery', now: after })).reason, 'resolved decision items ready to close')
+  const saved = readState(w.home, w.env).inbox[card.decision]
+  assert.equal(saved.status, 'rejected')
+  assert.equal(saved.answer.event, owner.id)
+  await deliverInbox({ ...w, now: after })
+  assert.equal(w.orca.state.itemStatuses[posted.item], 'done')
+})
+
 test('unanswered Ideas expire after 30 days; pruning full archives keeps posted answers and rejection identities', async () => {
   const { maintainIdeas, IDEA_RETENTION } = await import('../lib/idea-lifecycle.mjs')
   const w = world(); const [expired, rejected] = write(w, idea('Unanswered'), idea('Rejected identity')).ideas

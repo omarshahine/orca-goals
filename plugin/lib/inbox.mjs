@@ -1,4 +1,4 @@
-import { maintainIdeas, lookupIdea, IDEA_RETENTION, ideaAnswerDeadline, refreshGoalIdeas, readArchivedIdeaDecision, retireIdeaAsk } from './idea-lifecycle.mjs'
+import { maintainIdeas, lookupIdea, IDEA_RETENTION, ideaAnswerDeadline, refreshGoalIdeas, readArchivedIdeaDecision, ideaRetirementCutoff } from './idea-lifecycle.mjs'
 // Durable owner decisions. Ordinary slots are spent only after Orca confirms
 // the ask. Approval asks have separate receipts; retries recover by file link.
 import { decisionItem, historicalGoalItem } from './decision-items.mjs'
@@ -452,10 +452,12 @@ export async function recordInboxAnswers({ home, orca, env = process.env, now = 
   retireForgetDecisions(home, env)
   const archivedScans = archivedAnswerScans(home, env, now)
   // Consume authenticated owner decisions before considering refreshed lead snapshots.
-  const entries = Object.values(readState(home, env).inbox || {}).sort((a, b) => (a.answerScanAt || 0) - (b.answerScanAt || 0))
+  const scanState = readState(home, env)
+  const entries = Object.values(scanState.inbox || {}).sort((a, b) => (a.answerScanAt || 0) - (b.answerScanAt || 0))
   for (const entry of entries) {
     if (performance.now() >= deadline) break
-    if ((entry.status === 'delivered' && (!entry.answerRetryAt || entry.answerRetryAt <= now.getTime())) || archivedScans.has(entry.id)) {
+    if (!(entry.answerRetryAt > now.getTime()) &&
+        (entry.status === 'delivered' || archivedScans.has(entry.id) || ideaRetirementCutoff(scanState, entry, now.getTime()) !== null)) {
       // Save the retry fence before any slow CLI call, including a process kill.
       let claimed = false
       updateState(home, s => {
@@ -628,20 +630,11 @@ export async function resolveDecision({ home, id, orca, itemOrca = orca, env = p
     entry = readState(home, env).inbox?.[id]
   }
   if (!entry) throw new Error('no inbox decision with that id')
-  if (entry.kind === 'idea') {
-    const state = readState(home, env)
-    if (retireIdeaAsk(state, entry, now.getTime()) !== entry) {
-      entry = updateState(home, s => {
-        const current = s.inbox[id]
-        const retired = retireIdeaAsk(s, current, now.getTime())
-        return retired === current ? s : { ...s, inbox: { ...s.inbox, [id]: retired } }
-      }, env).inbox[id]
-    }
-  }
+  const ideaCutoff = ideaRetirementCutoff(readState(home, env), entry, now.getTime())
   const closeError = closeItems && entry.itemClose ? await closeDecisionItem(home, id, orca, env, now) : null
   const archivedIdea = entry.kind === 'idea' && entry.askEvent && !entry.ideaAskRetired && ['expired', 'closed'].includes(entry.status)
   if (archivedIdea && entry.answer?.askEvent === entry.askEvent) return { id, status: entry.status }
-  if (entry.status !== 'delivered' && !archivedIdea) return { id, status: entry.status, ...(closeError ? { item_close_error: closeError } : {}), ...(entry.source?.kind === 'retirement' && entry.status === 'confirmed' ? { goal: entry.source.slug, goal_status: 'closed', cleanup: entry.cleanup } : {}) }
+  if (entry.status !== 'delivered' && !archivedIdea && ideaCutoff === null) return { id, status: entry.status, ...(closeError ? { item_close_error: closeError } : {}), ...(entry.source?.kind === 'retirement' && entry.status === 'confirmed' ? { goal: entry.source.slug, goal_status: 'closed', cleanup: entry.cleanup } : {}) }
   const proposalRef = entry.source?.kind === 'proposal' ? proposalStatusFile(entry.source.path) : null
   if (proposalRef && proposalRef.key !== entry.source.key) throw new Error('Proposal key and path disagree; inspect the saved decision before resolving it')
   if (entry.source?.kind === 'retirement' && !sourceCurrent(home, readState(home, env), entry, env, now)) {
@@ -657,9 +650,21 @@ export async function resolveDecision({ home, id, orca, itemOrca = orca, env = p
   }
   const botId = readJson(join(home, 'bot.json'), {}).id
   const spec = deliverySpec(readState(home, env), entry, botId)
-  const answer = ownerItemAnswer(batchEvents(await itemEvents(itemOrca, entry.item), spec), { ...spec, askId: entry.askEvent })
+  const events = await itemEvents(itemOrca, entry.item)
+  const eligibleEvents = ideaCutoff === null ? events : events.filter(event => Number(event.at) < ideaCutoff)
+  const answer = ownerItemAnswer(batchEvents(eligibleEvents, spec), { ...spec, askId: entry.askEvent })
   if (answer && entry.batch) answer.answer = answer.answer.replace(/ \([a-f0-9]{8}\)$/, '')
   if (!answer) {
+    if (ideaCutoff !== null) {
+      const saved = updateState(home, s => {
+        const current = s.inbox[id]
+        if (current?.askEvent !== entry.askEvent || current.item !== entry.item ||
+            ideaRetirementCutoff(s, current, now.getTime()) !== ideaCutoff) return s
+        return { ...s, inbox: { ...s.inbox, [id]: { ...current, ideaAskRetired: true, itemClose: { item: current.item } } } }
+      }, env).inbox[id]
+      const error = closeItems ? await closeDecisionItem(home, id, orca, env, now) : null
+      return { id, status: saved?.status ?? entry.status, ...(error ? { item_close_error: error } : {}) }
+    }
     const resolvedExternally = state => proposalRef
       ? DECISIONS.includes(proposalStatus(home, proposalRef, state)?.status)
       : entry.source?.kind === 'lead' && ['confirmed', 'rejected'].includes(state.leads?.[entry.source.id]?.status)

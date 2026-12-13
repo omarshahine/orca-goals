@@ -11,14 +11,13 @@ export function ideaAnswerDeadline(card) {
   const archived = card.ideaArchivedAt ?? Math.max(card.createdAt || 0, Date.parse(card.answer?.at || '') || 0) + IDEA_RETENTION.unansweredMs
   return archived + IDEA_RETENTION.answerGraceMs
 }
-export function retireIdeaAsk(state, card, time) {
+export function ideaRetirementCutoff(state, card, time) {
   if (card?.kind !== 'idea' || !card.askEvent || card.ideaAskRetired || card.itemClose ||
-      card.answer?.askEvent === card.askEvent || !['closed', 'expired', 'stale'].includes(card.status)) return card
+      card.answer?.askEvent === card.askEvent || !['closed', 'expired', 'stale'].includes(card.status)) return null
   const goal = card.goal && state.goals?.[card.goal]
   const goalClosed = card.goal && (!goal || ['closed', 'deleted'].includes(goal.status))
-  if (!goalClosed && time < ideaAnswerDeadline(card)) return card
-  if (!decisionItem(state, card)) return card
-  return { ...card, ideaAskRetired: true, itemClose: { item: card.item } }
+  const cutoff = Math.min(ideaAnswerDeadline(card), goalClosed ? (card.status === 'closed' ? card.ideaArchivedAt ?? time : time) : Infinity)
+  return time >= cutoff && decisionItem(state, card) ? cutoff : null
 }
 const hash = text => createHash('sha256').update(text).digest('hex')
 export const ideaDecisionId = id => hash(`idea:${id}`).slice(0, 32)
@@ -114,12 +113,6 @@ function maintainOwnedIdeas(home, env, now, token) {
       const held = !closed && !expired && goal?.status === 'paused'
       if (status !== card.status || Boolean(card.ideaHeld) !== held) { inbox[cardId] = { ...card, status, ideaArchivedAt: status !== card.status ? time : card.ideaArchivedAt, ideaHeld: held }; changed = true }
     }
-    // Keep the question answerable during archive grace, except when its goal
-    // has closed. The inbox job retries the item write from this saved marker.
-    for (const [cardId, card] of Object.entries(inbox)) {
-      const retired = retireIdeaAsk(state, card, time)
-      if (retired !== card) { inbox[cardId] = retired; changed = true }
-    }
     return changed ? { ...state, ideas, inbox } : state
   }
   const before = readState(home, env)
@@ -179,7 +172,7 @@ function maintainOwnedIdeas(home, env, now, token) {
       // Posted context, answers and their full detail file remain an audit.
       const card = currentState.inbox?.[ideaDecisionId(id)]
       if (card?.askEvent || card?.answer) {
-        if (terminal(card.status) && !card.itemClose) { archiveDecision(home, card, env); pruned.push(id) }
+        if (terminal(card.status) && !card.itemClose && ideaRetirementCutoff(currentState, card, time) === null) { archiveDecision(home, card, env); pruned.push(id) }
       } else {
         const fullPath = `mind/ideas/${id}.md`; const full = readText(join(home, fullPath), null)
         if (full !== null && hash(full) === receipt.markdownHash) removeInHome(home, fullPath, env)
@@ -189,7 +182,7 @@ function maintainOwnedIdeas(home, env, now, token) {
   }
   // Repair a crash after archive deletion but before the state checkpoint.
   for (const card of Object.values(currentState.inbox || {})) {
-    if (card.kind !== 'idea' || card.itemClose || !terminal(card.status) || !/^[a-f0-9]{32}$/.test(card.source?.id || '')) continue
+    if (card.kind !== 'idea' || card.itemClose || ideaRetirementCutoff(currentState, card, time) !== null || !terminal(card.status) || !/^[a-f0-9]{32}$/.test(card.source?.id || '')) continue
     const id = card.source.id; const receipt = readJson(join(home, identityPath(id)), null)
     if (!receipt || existsSync(join(home, archivePath(id)))) continue
     if (!ownsLease()) return
