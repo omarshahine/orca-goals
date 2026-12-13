@@ -325,6 +325,29 @@ test('concurrent setup calls share one leased item and one owner challenge', asy
   assert.equal(Object.keys(w.orca.state.items).length, 1)
 })
 
+for (const label of ['Approve', 'Not now']) test(`goal control recovers ${label} from a review item already marked done`, async () => {
+  const w = world()
+  const { candidate } = await approved(w)
+  await w.t.goal_setup({ id: candidate.id })
+  const args = { slug: candidate.plan.slug, action: 'pause' }
+  const request = await w.t.goal_control(args)
+  const reply = answer(w, request, label)
+  w.orca.state.itemStatuses[request.item] = 'done'
+  const adds = () => w.orca.calls.filter(args => args[2] === 'add').length
+  const count = adds()
+  const result = await w.tools().goal_control(args)
+  assert.equal(adds(), count)
+  const goal = readState(w.home, w.env).goals[args.slug]
+  if (label === 'Approve') {
+    assert.equal(result.status, 'paused')
+    assert.equal(goal.approvals.pause.event, reply.id)
+  } else {
+    assert.equal(result.deferred, true)
+    assert.equal(result.item, request.item)
+    assert.equal(goal.status, 'active')
+  }
+})
+
 test('chat pause, resume and stop require owner-bound approvals and keep goal history', async () => {
   const w = world()
   const { candidate } = await approved(w)

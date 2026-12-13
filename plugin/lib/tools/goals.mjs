@@ -98,8 +98,7 @@ function withGoal(state, slug, rec) {
 }
 
 // Every goal: its state record joined with the owner's GOAL.md. Read-only; the
-// panel uses it too. flags: "no-item" when an active goal has no Orca item
-// yet (R13), "unregistered" for a folder with no state record.
+// panel uses it too. An unregistered folder has no state record.
 export function listGoals(home, env = process.env) {
   const state = readState(home, env)
   const recs = records(state)
@@ -120,7 +119,6 @@ export function listGoals(home, env = process.env) {
     const item = Number.isInteger(r?.item) && r.item > 0 ? r.item : null
     const flags = []
     if (!r) flags.push('unregistered')
-    if (!item && status === 'active') flags.push('no-item')
     if (status === 'deleted' || status === 'incomplete') flags.push(status)
     const outcome = /##\s+Outcome\s*\n([\s\S]*?)(?=\n##\s|$)/.exec(body)
     out.push({
@@ -425,7 +423,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
 
   const goal_search = {
     name: 'goal_search',
-    description: 'Search existing goals before creating one. Returns matching goals and every active goal, with flags such as "no-item". Call it in this chat before goal_create.',
+    description: 'Search existing goals before creating one. Returns matching goals and every active goal, with flags for incomplete or unregistered goals. Call it in this chat before goal_create.',
     inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
     handler: ({ query }) => {
       const q = text(query, 'query', 500)

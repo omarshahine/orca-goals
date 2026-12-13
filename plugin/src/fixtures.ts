@@ -49,8 +49,8 @@ export const pendingBot: Overview = {
       studying: '# Studying\n\n## Example topic\n\n- band: learning\n',
       leads: [{ id: 'learning-an-example-language', title: 'Learning an example language', status: 'open', confidence: 'medium', open: true }],
       goals: [
-        { slug: 'ship-example', title: 'Ship the example', status: 'active', kind: 'project', item: '12', itemStatus: null, checkpoint: 'Through week 2', checkin: 'FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=0', noItem: false },
-        { slug: 'read-more', title: 'Read more', status: 'active', kind: 'learning', item: null, itemStatus: null, checkpoint: null, noItem: true }
+        { slug: 'ship-example', title: 'Ship the example', status: 'active', kind: 'project', item: '12', itemStatus: null, checkpoint: 'Through week 2', checkin: 'FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=0' },
+        { slug: 'read-more', title: 'Read more', status: 'active', kind: 'learning', item: null, itemStatus: null, checkpoint: null }
       ],
       proposals: [{ path: 'proposals/skills/weekly-summary', kind: 'skill', title: 'weekly-summary', date: '2026-11-29' }],
       jobs: [
@@ -70,10 +70,10 @@ export const pendingBot: Overview = {
         dream: { date: '2026-11-29', status: 'ok', file: 'mind/reports/2026-11-29-dream.md' }
       },
       messagedToday: true,
-      awaiting: 3
+      awaiting: 2
     }
   ],
-  awaiting: 3,
+  awaiting: 2,
   at: 0
 }
 

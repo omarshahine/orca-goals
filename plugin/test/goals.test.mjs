@@ -202,13 +202,13 @@ test("a goal folder has GOAL.md, STATUS.md, files/, hidden_files/, notes.md and 
   await assert.rejects(w.t.goal_create(swift), /already exists/)
 })
 
-test('a goal with no item is flagged; linking is one item per goal (R13)', async () => {
+test('a goal can have no setup item; historical links remain unique (R13)', async () => {
   const w = world()
   await createSwift(w)
   assert.deepEqual(listGoals(w.home)[0].flags, [])
-  // A goal recorded before items were required has none: it is flagged.
+  // A goal with no setup item is valid.
   unlink(w)
-  assert.deepEqual(listGoals(w.home)[0].flags, ['no-item'])
+  assert.deepEqual(listGoals(w.home)[0].flags, [])
   await w.t.goal_link_item({ slug: SLUG, item: 12 })
   assert.deepEqual(listGoals(w.home)[0].flags, [])
   w.t.goal_search({ query: 'marathon' })

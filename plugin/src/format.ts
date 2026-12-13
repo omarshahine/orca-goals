@@ -406,7 +406,7 @@ export function formatDeliverySummary(
 
 export function formatGoalItem(item: string | null | undefined): string {
   const clean = String(item ?? '').trim()
-  return clean ? `Item ${clean}` : 'Not linked'
+  return clean ? `Item ${clean}` : 'No setup review'
 }
 
 export function formatGoalStatus(goal: Pick<Goal, 'status' | 'completion' | 'blocked' | 'checkin' | 'muted'>): string {

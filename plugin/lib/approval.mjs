@@ -242,9 +242,11 @@ export async function goalReview({ legacyItem, title, legacyParams, ...args }) {
     return { ...s, goalReviewLeases: { ...leases, [key]: { token, until: now + 5 * 60000 } } }
   }, env)
   try {
-    const deferred = approvals.find(a => a?.reviewKey === key && a.deferred && now - a.requestedAt < TTL_MS)
+    // A saved challenge can already have an answer on a done item. Let gate
+    // verify its original events before considering any new item.
+    const pending = Object.values(readState(home, env).approvals || {}).find(a => a?.reviewKey === key && now - a.requestedAt < TTL_MS)
     const link = writeInHome(home, `mind/approvals/review-${key}.md`, describe + '\n', env)
-    let item = deferred?.item
+    let item = pending?.item
     if (!item) {
       const listed = await orca.call(['bot', 'item', 'list', ...orcaBotArgs(botId), '--link', link, '--limit', '2'])
       const open = listed.items?.filter(row => !itemClosed(row))

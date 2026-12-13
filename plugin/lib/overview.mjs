@@ -53,7 +53,6 @@ export function readGoals(home, env = process.env) {
     completion: g.completion,
     muted: g.muted,
     openChildren: g.openChildren,
-    noItem: g.flags.includes('no-item'),
   }))
 }
 
@@ -129,7 +128,7 @@ export function botOverview(bot, { env = process.env, now = new Date(), expected
   const proposals = pendingProposals(home)
   const decisions = Object.values(state.inbox || {}).filter(e => ['pending', 'delivered'].includes(e.status) && e.kind !== 'forget' && e.source?.kind !== 'forget' && !['lead', 'proposal'].includes(e.source?.kind))
     .map(e => ({ id: e.id, kind: e.kind, title: e.subject, status: e.ideaHeld ? 'held' : e.status, item: e.item || null, snoozeUntil: e.snoozeUntil || null }))
-  const awaiting = leads.filter(l => !l.snoozed).length + proposals.length + goals.filter((g) => g.noItem).length + decisions.filter(e => e.status === 'pending' && (!e.snoozeUntil || e.snoozeUntil <= now.getTime())).length
+  const awaiting = leads.filter(l => !l.snoozed).length + proposals.length + decisions.filter(e => e.status === 'pending' && (!e.snoozeUntil || e.snoozeUntil <= now.getTime())).length
   return {
     bot,
     ok: true,

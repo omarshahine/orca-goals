@@ -192,7 +192,7 @@ test('formatDeliverySummary scopes quota and paused state to ordinary posts', ()
 
 test('formatGoalItem, formatGoalStatus, and feed/decision labels use plain words', () => {
   assert.equal(formatGoalItem('120'), 'Item 120')
-  assert.equal(formatGoalItem(null), 'Not linked')
+  assert.equal(formatGoalItem(null), 'No setup review')
   assert.equal(formatGoalStatus({ status: 'active', checkin: 'FREQ=DAILY', completion: null, blocked: null, muted: false }), 'Active, check-ins on')
   assert.equal(formatGoalStatus({ status: 'paused', checkin: 'FREQ=DAILY', completion: null, blocked: null, muted: false }), 'Paused, schedule saved')
   assert.equal(formatGoalStatus({ status: 'active', checkin: null, completion: null, blocked: 'waiting', muted: true }), 'Active, blocked, muted')

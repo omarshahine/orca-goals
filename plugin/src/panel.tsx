@@ -371,7 +371,6 @@ function Awaiting({ b, nowMs }: { b: BotView; nowMs: number }) {
   const leads = b.leads ?? []
   const proposals = b.proposals ?? []
   const decisions = b.decisions ?? []
-  const orphans = (b.goals ?? []).filter(g => g.noItem)
   const items: AwaitingEntry[] = [
     ...leads.map(l => ({
       key: `lead:${l.id}`,
@@ -390,13 +389,6 @@ function Awaiting({ b, nowMs }: { b: BotView; nowMs: number }) {
       status: `Proposal${p.date ? `, ${formatRelativeTime(p.date, nowMs) ?? p.date}` : ''}`,
       detail: `Proposed${p.date ? ` on ${p.date}` : ''}. Approve or decline in chat.`,
       path: p.path,
-    })),
-    ...orphans.map(g => ({
-      key: `goal:${g.slug}`,
-      title: g.title,
-      status: 'Goal not linked to a chat item',
-      detail: 'Ask the bot in chat to link this goal to an item.',
-      path: `goals/${g.slug}/STATUS.md`,
     })),
     ...decisions.map(d => ({
       key: `decision:${d.id}`,
@@ -459,7 +451,7 @@ function GoalTable({ goals, label = 'Goals' }: { goals: Goal[]; label?: string }
       label={label}
       columns={[
         { key: 'goal', label: 'Goal', minWidth: 'md' },
-        { key: 'item', label: 'Chat item', width: 'sm' },
+        { key: 'item', label: 'Setup review', width: 'sm' },
         { key: 'status', label: 'Status', width: 'md' }
       ]}
       rows={goals.map(g => ({
