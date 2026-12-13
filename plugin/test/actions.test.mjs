@@ -90,9 +90,9 @@ async function grant(w, t, kind, overrides = {}) {
   const c = { ...config(kind), ...overrides }
   const first = await t.goal_action_authorize(c)
   assert.equal(first.needs_approval, true)
-  const ask = w.orca.comment(7, first.question, { actor: { kind: 'bot', botId: BOT_ID }, at: '2026-12-05T10:00:01' })
+  const ask = w.orca.comment(first.item, first.question, { actor: { kind: 'bot', botId: BOT_ID }, at: '2026-12-05T10:00:01' })
   ask.data.ask = { context: first.context, questions: [{ prompt: first.question, options: first.options.map(label => ({ label })) }] }
-  const answer = w.orca.comment(7, 'Approve', { at: '2026-12-05T10:00:02' }); answer.data.answers = ask.id
+  const answer = w.orca.comment(first.item, 'Approve', { at: '2026-12-05T10:00:02' }); answer.data.answers = ask.id
   return t.goal_action_authorize(c)
 }
 async function action(t, id, kind = 'github.issue_comment') {
@@ -135,12 +135,12 @@ test('each kind needs its own approval; allowed labels are added without replaci
 test('approval fails closed for bot answers and background sessions; exact typed fallback remains', async () => {
   const w = world(); const t = w.tools()
   const first = await t.goal_action_authorize(config())
-  w.orca.comment(7, first.phrase, { actor: { kind: 'bot', botId: BOT_ID }, at: '2026-12-05T10:00:02' })
+  w.orca.comment(first.item, first.phrase, { actor: { kind: 'bot', botId: BOT_ID }, at: '2026-12-05T10:00:02' })
   assert.equal((await t.goal_action_authorize(config())).needs_approval, true)
   assert.equal(readState(w.home, w.env).actionGrants, undefined)
   const bg = fakeSession(w, { id: 'background-action', title: 'orca-goals: goal-checkin fixture' })
   await assert.rejects(w.tools({ env: bg.env }).goal_action_authorize(config()), /background/)
-  w.orca.comment(7, first.phrase, { at: '2026-12-05T10:00:03' })
+  w.orca.comment(first.item, first.phrase, { at: '2026-12-05T10:00:03' })
   assert.ok((await t.goal_action_authorize(config())).grant.approval.event)
 })
 
@@ -201,7 +201,7 @@ test('deleted or edited provider evidence is never reposted; an owner can abando
   assert.equal(w.writes.length, 1)
   const request = await t.goal_action_abandon({ action_id: result.id, reason: 'Owner inspected the issue; keep the edited comment.' })
   assert.equal(request.needs_approval, true)
-  w.orca.comment(7, request.phrase, { at: '2026-12-05T10:00:04' })
+  w.orca.comment(request.item, request.phrase, { at: '2026-12-05T10:00:04' })
   assert.equal((await t.goal_action_abandon({ action_id: result.id, reason: 'Owner inspected the issue; keep the edited comment.' })).status, 'abandoned')
   assert.equal(readState(w.home, w.env).actionGrants[approved.grant.id].used, 1)
   assert.equal(w.writes.length, 1)
@@ -209,13 +209,13 @@ test('deleted or edited provider evidence is never reposted; an owner can abando
 
 test('one-time grants exhaust after admission; revocation blocks later cadences', async () => {
   const w = world(); const t = w.tools(); const c = { ...config(), max_actions: 1 }
-  const first = await t.goal_action_authorize(c); w.orca.comment(7, first.phrase, { at: '2026-12-05T10:00:03' })
+  const first = await t.goal_action_authorize(c); w.orca.comment(first.item, first.phrase, { at: '2026-12-05T10:00:03' })
   const approved = await t.goal_action_authorize(c)
   await t.goal_action_execute(await action(t, approved.grant.id))
   w.setTime('2026-12-06T10:00:00')
   await assert.rejects(t.goal_action_execute(await action(t, approved.grant.id)), /exhausted/)
   const revoke = await t.goal_action_revoke({ grant_id: approved.grant.id })
-  w.orca.comment(7, revoke.phrase, { at: '2026-12-06T10:00:03' })
+  w.orca.comment(revoke.item, revoke.phrase, { at: '2026-12-06T10:00:03' })
   assert.equal((await t.goal_action_revoke({ grant_id: approved.grant.id })).revoked, true)
   await assert.rejects(t.goal_action_execute(await action(t, approved.grant.id)), /revoked|exhausted/)
   assert.equal(w.writes.length, 1)
@@ -264,7 +264,7 @@ test('read-only analysis callers cannot execute and grant validation never issue
 test('revoking unused permission or reapproving changed scope never authorizes an old snapshot', async () => {
   const w = world(); const t = w.tools(); const approved = await grant(w, t); const args = await action(t, approved.grant.id)
   const revoke = await t.goal_action_revoke({ grant_id: approved.grant.id })
-  w.orca.comment(7, revoke.phrase, { at: '2026-12-05T10:00:04' })
+  w.orca.comment(revoke.item, revoke.phrase, { at: '2026-12-05T10:00:04' })
   await t.goal_action_revoke({ grant_id: approved.grant.id })
   await assert.rejects(t.goal_action_execute(args), /revoked/)
   writeFileSync(join(w.home, 'goals/fixture/GOAL.md'), '# Owner changed scope\n')
@@ -341,7 +341,7 @@ test('an owner abandonment wins over a delayed recovery writer', async () => {
   await reading
   const abandonArgs = { action_id: uncertain.id, reason: 'Owner chooses to abandon the uncertain intent.' }
   const ask = await t.goal_action_abandon(abandonArgs)
-  w.orca.comment(7, ask.phrase, { at: '2026-12-05T10:00:04' })
+  w.orca.comment(ask.item, ask.phrase, { at: '2026-12-05T10:00:04' })
   await t.goal_action_abandon(abandonArgs)
   release(w.comments)
   assert.equal((await recovery).status, 'abandoned')

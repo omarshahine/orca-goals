@@ -3,11 +3,11 @@ import { refreshGoalIdeas } from '../idea-lifecycle.mjs'
 import { randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, lstatSync } from 'node:fs'
 import { join } from 'node:path'
-import { defaultOrca, gate, requireChat } from '../approval.mjs'
+import { defaultOrca, finishGoalReview, finishItem, gate, goalReview, requireChat } from '../approval.mjs'
 import { createAtomicExclusiveInHome, ensureDirIn, readJson, readText, removeInHome, writeInHome } from '../files.mjs'
 import { orcaBotArgs } from '../bot-names.mjs'
 import { renderDoc } from '../frontmatter.mjs'
-import { CHECKIN_JOB, checkSchedule, checkinName, checkinSpec, createJobAutomation, ensureJobItemLink, reconcileJob, stableNode } from '../jobs.mjs'
+import { CHECKIN_JOB, checkSchedule, checkinName, checkinSpec, createJobAutomation, reconcileJob, stableNode } from '../jobs.mjs'
 import { localDate } from '../paths.mjs'
 import { readState, updateState } from '../state.mjs'
 import { hierarchyView, validateParent, muteGoalState } from '../goal-hierarchy.mjs'
@@ -75,7 +75,7 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
     const g = readGoal(home, slug, env)
     if (!g || g.status !== 'active' || !g.checkin) throw new Error('goal is not active with a saved cadence')
     const { agent, launch } = checkinLaunch(home, env)
-    const spec = checkinSpec({ bot, home, nodePath: node(), slug, schedule: g.checkin, item: g.item, agent, launch })
+    const spec = checkinSpec({ bot, home, nodePath: node(), slug, schedule: g.checkin, agent, launch })
     const state = readState(home, env)
     const steps = reconcileJob({ bot, botId: botId(), automations: await cli().listAutomations(), job: CHECKIN_JOB, spec, applied: state.jobSettings?.[CHECKIN_JOB], paused: state.paused })
     if (steps.some(s => s.kind === 'duplicate-automation')) throw new Error('duplicate check-in jobs need reconciliation')
@@ -88,7 +88,6 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
         throw new Error('goal paused or stopped during scheduling; check-in jobs removed')
       }
     }
-    await ensureJobItemLink(cli(), { botId: botId(), name: spec.name, item: g.item })
     guard()
     updateState(home, s => ({ ...s, jobSettings: { ...(s.jobSettings || {}), [CHECKIN_JOB]: { agent, ...launch } } }), env)
   }
@@ -197,7 +196,7 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
             r = guard()
           }
           if (!r.approval) {
-            const result = await gate({ home, env, clock, orca: cli(), item: r.item, verb: 'setup', target: p.slug, params: { id, plan: p }, describe: outline(p), commit: (s, evidence) => withSetup(s, id, current => {
+            const result = await gate({ home, env, clock, orca: cli(), item: r.item, guardItem: true, verb: 'setup', target: p.slug, params: { id, plan: p }, describe: outline(p), commit: (s, evidence) => withSetup(s, id, current => {
               if (current.lease?.token !== token || current.status === 'canceled') throw new Error('setup changed before approval')
               return { ...current, approval: evidence, status: 'approved' }
             }) })
@@ -244,6 +243,7 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
           }
           await scheduleGoal(p.slug, () => { guard(); if (readState(home, env).goals[p.slug]?.status !== 'active') throw new Error('goal is no longer active') })
           publishGoalStatus(home, p.slug, env)
+          await finishItem(cli(), r.item)
           save(current => ({ ...current, status: 'ready', error: null }))
           return { ...brief(record(home, id, env)), goal: p.slug, mode: 'read-only' }
         } catch (err) {
@@ -279,20 +279,21 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
         await checkChat()
         if (!['pause', 'resume', 'mute', 'unmute'].includes(action)) throw new Error('action must be pause, resume, mute or unmute')
         const g = readGoal(home, slug, env)
-        if (!g || !g.item || !['active', 'paused'].includes(g.status)) throw new Error('no active or paused goal with an item')
+        if (!g || !['active', 'paused'].includes(g.status)) throw new Error('no active or paused goal')
         if (['mute', 'unmute'].includes(action)) {
           const muted = action === 'mute'
           if (g.muted !== muted) {
-            const result = await gate({ home, env, clock, orca: cli(), item: g.item, verb: action, target: slug, params: { slug, muted }, describe: `${action} ordinary notifications for ${g.title}; work, saved cadence and action grants stay unchanged. Mute only filters delivery; unmute permits pending cards with current sources. Card statuses and owner decisions stay unchanged. Posted asks remain answerable. Explicit approval questions remain available. Children stay unchanged.`, commit: (s, evidence) => muteGoalState(s, slug, muted, evidence) })
+            const result = await goalReview({ home, env, clock, orca: cli(), legacyItem: g.item, title: `${action}: ${g.title}`, verb: action, target: slug, params: { slug, muted }, describe: `${action} ordinary notifications for ${g.title}; work, saved cadence and action grants stay unchanged. Mute only filters delivery; unmute permits pending cards with current sources. Card statuses and owner decisions stay unchanged. Posted asks remain answerable. Explicit approval questions remain available. Children stay unchanged.`, commit: (s, evidence) => muteGoalState(s, slug, muted, evidence) })
             if (!result.approved) return approvalRequest(result)
           }
           publishGoalStatus(home, slug, env)
+          await finishGoalReview(cli(), readState(home, env).goals[slug].approvals?.[muted ? 'muted' : 'unmuted'])
           return { slug, status: g.status, muted, checkin: g.checkin, ...hierarchyView(readState(home, env), slug) }
         }
         const wanted = action === 'pause' ? 'paused' : 'active'
         if (action === 'resume' && !existsSync(join(home, 'goals', slug, 'GOAL.md'))) throw new Error('goal folder is missing; restore it before resuming')
         if (g.status !== wanted) {
-          const result = await gate({ home, env, clock, orca: cli(), item: g.item, verb: action, target: slug, params: { slug, action, cadence: g.checkin }, describe: `${action} the standing goal ${g.title}; saved cadence ${g.checkin}`, commit: (s, evidence) => {
+          const result = await goalReview({ home, env, clock, orca: cli(), legacyItem: g.item, title: `${action}: ${g.title}`, verb: action, target: slug, params: { slug, action, cadence: g.checkin }, describe: `${action} the standing goal ${g.title}; saved cadence ${g.checkin}`, commit: (s, evidence) => {
             const current = s.goals?.[slug]
             if (!current || current.status !== g.status || current.checkin !== g.checkin) throw new Error('goal changed before approval')
             if (action === 'resume' && !existsSync(join(home, 'goals', slug, 'GOAL.md'))) throw new Error('goal folder is missing; restore it before resuming')
@@ -304,6 +305,7 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
           for (const a of await cli().listAutomations()) if (a.bot?.botId === botId() && a.name === checkinName(slug)) await cli().call(['automations', 'remove', a.id])
         } else if (g.checkin) await scheduleGoal(slug, () => { if (readState(home, env).goals[slug]?.status !== 'active') throw new Error('goal no longer active') })
         publishGoalStatus(home, slug, env)
+        await finishGoalReview(cli(), readState(home, env).goals[slug].approvals?.[action])
         return { slug, status: wanted, checkin: g.checkin, ...refreshGoalIdeas(home, env, clock()) }
       },
     },

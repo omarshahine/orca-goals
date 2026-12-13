@@ -37,7 +37,7 @@ export function readPanelLeads(home, env = process.env, now = new Date()) {
 }
 
 // Goals: the state record joined with the owner's GOAL.md (U8, lib/tools/goals.mjs).
-// item is the linked Orca item number; a goal with no item is flagged (R13).
+// item is the historical setup review number, which can be absent (R13).
 export function readGoals(home, env = process.env) {
   return listGoals(home, env).map((g) => ({
     slug: g.slug,

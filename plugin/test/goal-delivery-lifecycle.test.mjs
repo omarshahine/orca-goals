@@ -78,7 +78,7 @@ test('goal, cross-goal and global citations share one card, including legacy pen
 test('a completion approved alongside a concurrent close retains both owner outcomes', async () => {
  const w = await world(); const args = { slug: 'first', outcome: 'The deliverable is complete.' }
  const request = await w.t.goal_complete(args)
- w.orca.comment(1, request.phrase, { at })
+ w.orca.comment(request.item, request.phrase, { at })
  const show = w.orca.itemShow.bind(w.orca); let raced = false
  w.orca.itemShow = async (...args) => {
   const result = await show(...args)

@@ -4,7 +4,7 @@ import { isLiveRun } from '../run-status.mjs'
 // blindly repeated; a checkpoint is not evidence that a provider write happened.
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
-import { gate, requireChat, defaultOrca } from '../approval.mjs'
+import { finishGoalReview, goalReview, requireChat, defaultOrca } from '../approval.mjs'
 import { createAtomicExclusiveInHome, readJson, readText } from '../files.mjs'
 import { githubActions } from '../github-actions.mjs'
 import { readState, updateState } from '../state.mjs'
@@ -18,7 +18,7 @@ const receiptPath = id => `mind/actions/${id}.json`
 function goal(home, slug, env) {
   if (typeof slug !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(slug)) throw new Error('invalid goal slug')
   const g = readGoal(home, slug, env)
-  if (!g || g.status !== 'active' || g.flags.includes('unregistered') || !g.item) throw new Error('actions require an active registered goal with an owner item')
+  if (!g || g.status !== 'active' || g.flags.includes('unregistered')) throw new Error('actions require an active registered goal')
   return g
 }
 function config(args, home, env, now) {
@@ -34,7 +34,7 @@ function config(args, home, env, now) {
   if (!Array.isArray(labels) || labels.length > 20 || !labels.every(x => typeof x === 'string' && x.trim() && x.length <= 50 && !/[\r\n]/.test(x))) throw new Error('labels must be exact label names, at most 20')
   if (args.kind === KINDS[1] && !labels.length) throw new Error('a label grant requires allowed labels')
   if (args.kind === KINDS[0] && labels.length) throw new Error('comment grants do not authorize labels')
-  return { slug: g.slug, kind: args.kind, repository: args.repository.toLowerCase(), issues: [...new Set(args.issues)].sort((a, b) => a - b), account: args.account, labels: [...new Set(labels)].sort(), expires_at: new Date(expires).toISOString(), max_actions: args.max_actions, goalHash: planHash(home, g.slug), item: g.item }
+  return { slug: g.slug, kind: args.kind, repository: args.repository.toLowerCase(), issues: [...new Set(args.issues)].sort((a, b) => a - b), account: args.account, labels: [...new Set(labels)].sort(), expires_at: new Date(expires).toISOString(), max_actions: args.max_actions, goalHash: planHash(home, g.slug) }
 }
 function payload(args, grant) {
   if (typeof args.repository !== 'string' || args.repository.toLowerCase() !== grant.repository || !grant.issues.includes(args.issue)) throw new Error('target is outside the approved grant scope')
@@ -101,16 +101,23 @@ export function actionTools({ bot, home, env = process.env, clock = () => new Da
       handler: async args => {
         await requireChat(home, env, { bot, orca: cli() })
         const c = config(args, home, env, clock()); const id = hash(c)
-        const old = readState(home, env).actionGrants?.[id]
+        const legacyItem = readGoal(home, c.slug, env).item
+        const legacyParams = { ...c, item: legacyItem }
+        const grants = readState(home, env).actionGrants || {}
+        const old = grants[id] || grants[hash(legacyParams)]
         if (old && old.used >= old.max_actions) throw new Error('this grant is exhausted; request a new expiry for a fresh owner approval')
-        if (old && !old.revoked) return { grant: old }
+        if (old && !old.revoked) {
+          await finishGoalReview(cli(), old.approval)
+          return { grant: old }
+        }
         if (old?.revoked) throw new Error('this grant was revoked; request a new expiry for a fresh approval')
-        const result = await gate({ home, env, clock, orca: cli(), item: c.item, verb: 'authorize-action', target: `${c.slug}:${c.kind}`, params: c, describe: `allow ${c.kind} for goal ${c.slug} as ${c.account} on github.com/${c.repository}, issues ${c.issues.join(', ')}, labels ${JSON.stringify(c.labels)}, at most ${c.max_actions} dispatches until ${c.expires_at}. Each dispatch can publish outward; this does not authorize other action kinds.${c.kind === KINDS[1] ? ' Adding labels can create approved labels missing from the repository, changing repository label metadata.' : ''}`, commit: (s, evidence) => {
+        const result = await goalReview({ home, env, clock, orca: cli(), legacyItem, legacyParams, title: `Authorize action: ${c.slug}`, verb: 'authorize-action', target: `${c.slug}:${c.kind}`, params: c, describe: `allow ${c.kind} for goal ${c.slug} as ${c.account} on github.com/${c.repository}, issues ${c.issues.join(', ')}, labels ${JSON.stringify(c.labels)}, at most ${c.max_actions} dispatches until ${c.expires_at}. Each dispatch can publish outward; this does not authorize other action kinds.${c.kind === KINDS[1] ? ' Adding labels can create approved labels missing from the repository, changing repository label metadata.' : ''}`, commit: (s, evidence) => {
           goal(home, c.slug, env)
           if (planHash(home, c.slug) !== c.goalHash) throw new Error('goal changed before action approval')
           if (s.actionGrants?.[id]) throw new Error('this grant already exists or was revoked; request a new expiry for a new approval')
-          return { ...s, actionGrants: { ...s.actionGrants, [id]: { ...c, id, used: 0, approval: evidence } } }
+          return { ...s, actionGrants: { ...s.actionGrants, [id]: { ...c, id, item: evidence.item, used: 0, approval: evidence } } }
         } })
+        await finishGoalReview(cli(), result.evidence)
         return result.approved ? { grant: readState(home, env).actionGrants[id] } : { needs_approval: true, ...result }
       },
     },
@@ -122,8 +129,12 @@ export function actionTools({ bot, home, env = process.env, clock = () => new Da
         await requireChat(home, env, { bot, orca: cli() })
         const grant = readState(home, env).actionGrants?.[grant_id]
         if (!grant) throw new Error('no such action grant')
-        if (grant.revoked) return { revoked: true, grant_id }
-        const result = await gate({ home, env, clock, orca: cli(), item: grant.item, verb: 'revoke-action', target: grant_id, params: { grant_id }, describe: `revoke ${grant.kind} permission for ${grant.slug}`, commit: (s, evidence) => ({ ...s, actionGrants: { ...s.actionGrants, [grant_id]: { ...s.actionGrants[grant_id], revoked: clock().toISOString(), revokedBy: evidence } } }) })
+        if (grant.revoked) {
+          await finishGoalReview(cli(), grant.revokedBy)
+          return { revoked: true, grant_id }
+        }
+        const result = await goalReview({ home, env, clock, orca: cli(), legacyItem: grant.approval?.reviewItem ? null : grant.item, title: `Revoke action: ${grant.slug}`, verb: 'revoke-action', target: grant_id, params: { grant_id }, describe: `revoke ${grant.kind} permission for ${grant.slug}`, commit: (s, evidence) => ({ ...s, actionGrants: { ...s.actionGrants, [grant_id]: { ...s.actionGrants[grant_id], revoked: clock().toISOString(), revokedBy: evidence } } }) })
+        await finishGoalReview(cli(), result.evidence)
         return result.approved ? { revoked: true, grant_id } : { needs_approval: true, ...result }
       },
     },
@@ -195,14 +206,18 @@ export function actionTools({ bot, home, env = process.env, clock = () => new Da
         await requireChat(home, env, { bot, orca: cli() })
         const action = record(home, action_id, env)
         if (!action) throw new Error('no such action receipt')
-        if (action.status !== 'uncertain') return action
+        if (action.status !== 'uncertain') {
+          await finishGoalReview(cli(), action.resolution)
+          return action.status === 'abandoned' ? persist(home, action, env) : action
+        }
         if (typeof reason !== 'string' || !reason.trim() || reason.length > 2000) throw new Error('reason is required, maximum 2000 characters')
         const grant = readState(home, env).actionGrants?.[action.grant_id]
         if (!grant) throw new Error('original grant record unavailable')
-        const result = await gate({ home, env, clock, orca: cli(), item: grant.item, verb: 'abandon-action', target: action_id, params: { action_id, signature: action.signature, reason }, describe: `abandon uncertain ${action.kind} on ${action.repository}#${action.issue}. A write may already have happened; it will not be repeated or undone. Reason: ${reason}`, commit: (s, evidence) => {
+        const result = await goalReview({ home, env, clock, orca: cli(), legacyItem: grant.approval?.reviewItem ? null : grant.item, title: `Abandon action: ${grant.slug}`, verb: 'abandon-action', target: action_id, params: { action_id, signature: action.signature, reason }, describe: `abandon uncertain ${action.kind} on ${action.repository}#${action.issue}. A write may already have happened; it will not be repeated or undone. Reason: ${reason}`, commit: (s, evidence) => {
           if (s.actions?.[action_id]?.status !== 'uncertain') throw new Error('action changed while awaiting owner decision')
           return { ...s, actions: { ...s.actions, [action_id]: { ...action, status: 'abandoned', reason, resolution: evidence } } }
         } })
+        await finishGoalReview(cli(), result.evidence)
         return result.approved ? persist(home, readState(home, env).actions[action_id], env) : { needs_approval: true, ...result }
       },
     },

@@ -73,7 +73,7 @@ test('quiet cadence results queue one retirement question and require its owner-
   answer.data.answers = ask.id
   assert.equal((await resolveDecision({ ...w, id: decision.id, orca: w.orca, now: w.time() })).status, 'confirmed')
   assert.equal(readState(w.home, w.env).goals.fixture.status, 'closed')
-  assert.deepEqual(w.orca.state.automations.map(a => a.id), ['other-bot', 'other-job'])
+  assert.deepEqual(w.orca.state.automations.map(a => a.id), ['linked-job', 'nested-linked', 'other-bot', 'other-job'])
   assert.equal((await runPrecheck({ ...w, job: 'goal-checkin', goal: 'fixture', orca: w.orca, now: w.time() })).run, false)
 })
 
@@ -247,9 +247,9 @@ test('retirement is disabled by owner policy and blocked results never count as 
 async function approveGate(w, call) {
   const request = await call()
   assert.equal(request.needs_approval, true)
-  const ask = w.orca.comment(7, request.question, { actor: { kind: 'bot', botId: BOT_ID }, at: new Date(w.time().getTime() + 100).toISOString() })
+  const ask = w.orca.comment(request.item, request.question, { actor: { kind: 'bot', botId: BOT_ID }, at: new Date(w.time().getTime() + 100).toISOString() })
   ask.data.ask = { context: request.context, questions: [{ prompt: request.question, options: request.options.map(label => ({ label })) }] }
-  ownerAnswer(w, { item: 7, askEvent: ask.id }, 'Approve')
+  ownerAnswer(w, { item: request.item, askEvent: ask.id }, 'Approve')
   const result = await call()
   assert.notEqual(result.needs_approval, true)
   return result
@@ -290,7 +290,7 @@ test('retirement resolution exposes incomplete cleanup, including on a repeated 
   for (const failure of ['list', 'remove']) {
     const w = world()
     const { entry, delivered } = await retirement(w)
-    w.orca.state.automations.push({ id: 'linked', name: 'Goal-specific task', item: 7, bot: { botId: BOT_ID } })
+    w.orca.state.automations.push({ id: 'linked', name: 'orca-goals: goal-followup fixture', item: 7, bot: { botId: BOT_ID } })
     if (failure === 'list') w.orca.listAutomations = async () => { throw new Error('Listing unavailable') }
     else {
       const call = w.orca.call
@@ -457,7 +457,7 @@ test('retirement confirm records incomplete cleanup if status publication or fin
     const { entry, delivered } = await retirement(w)
     ownerAnswer(w, delivered, 'Approve')
     const rename = fsOps.rename; const link = fsOps.link
-    if (failure === 'status') w.orca.state.automations.push({ id: 'linked-status', name: 'Goal task', item: 7, bot: { botId: BOT_ID } })
+    if (failure === 'status') w.orca.state.automations.push({ id: 'linked-status', name: 'orca-goals: goal-followup fixture', item: 7, bot: { botId: BOT_ID } })
     if (failure === 'status') fsOps.rename = (from, to) => {
       if (String(to).replaceAll('\\', '/').endsWith('/STATUS.md')) throw new Error('Status projection unavailable')
       return rename(from, to)

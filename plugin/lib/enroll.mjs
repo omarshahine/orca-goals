@@ -16,7 +16,7 @@ import { runPrecheck } from './precheck.mjs'
 import { modelHoldError, rejectedAgentModel, seedLaunchSince } from './model-health.mjs'
 import { isLiveRun } from './run-status.mjs'
 import { FLAG_FILE, flagFromSetting, knowledgeFlagState } from './knowledge/host.mjs'
-import { goalItems, listGoals } from './tools/goals.mjs'
+import { goalMirrorBindings, listGoals } from './tools/goals.mjs'
 
 export { DEFAULTS, WEEKDAYS, createArgs, launchFor, launchOf, launchSettingsKey, parseAgentModels, rrule, stableNode }
 
@@ -132,16 +132,16 @@ function botIdOf(home) {
 }
 
 
-// Goal check-in jobs (R16): one per open goal that has an item and a schedule
+// Goal check-in jobs (R16): one per open goal that has a schedule
 // the owner agreed (GOAL.md `checkin`). A check-in job whose goal is closed, gone or
 // unscheduled is removed.
 function reconcileCheckins({ bot, botId, home, automations, nodePath, settings, applied, paused, env, agent, platform, previousRequest, launchWarning }) {
   const steps = []
   const wanted = new Map()
   for (const g of listGoals(home, env)) {
-    if (g.status !== 'active' || !g.item || !g.checkin) continue
+    if (g.status !== 'active' || !g.checkin) continue
     try {
-      wanted.set(checkinName(g.slug), checkinSpec({ bot, home, nodePath, settings, slug: g.slug, schedule: g.checkin, item: g.item, agent, platform }))
+      wanted.set(checkinName(g.slug), checkinSpec({ bot, home, nodePath, settings, slug: g.slug, schedule: g.checkin, agent, platform }))
     } catch (err) {
       steps.push({ kind: 'bad-checkin', slug: g.slug, note: `goal ${g.slug}: ${err.message}` })
     }
@@ -248,13 +248,13 @@ export async function plan({ bot, orca, pluginRoot, nodePath = null, settings = 
     steps.push({ kind: 'remove-mcp', args: ['bot', 'tools', 'rm', MCP_NAME, ...orcaBotArgs(botId)] }, add)
   }
   const requests = Object.fromEntries([...SYSTEM_JOBS, ...upkeepJobs.map(([job]) => job), CHECKIN_JOB].map(job => [job, { agent, ...launchFor(agent, settings, job) }]))
-  for (const goal of listGoals(home, env)) if (goal.status === 'active' && goal.item && goal.checkin) requests[launchSettingsKey(CHECKIN_JOB, checkinName(goal.slug))] = requests[CHECKIN_JOB]
+  for (const goal of listGoals(home, env)) if (goal.status === 'active' && goal.checkin) requests[launchSettingsKey(CHECKIN_JOB, checkinName(goal.slug))] = requests[CHECKIN_JOB]
   if (!sameJson(state.jobLaunchRequests, requests) || (state.jobModelWarning || null) !== (modelWarning || null)) steps.push({ kind: 'record-launch-requests', warning: modelWarning, requests })
   // Mirrors follow any automation change; otherwise only missing, extra or
   // outdated mirror files (next-run times alone do not count).
   // The step names the mirror files it writes and removes; after automation
   // changes it also refreshes the mirrors of the automations changed above.
-  const mirrors = mirrorChanges(home, botId, automations, { goalItems: goalItems(home, env), env })
+  const mirrors = mirrorChanges(home, botId, automations, { ...goalMirrorBindings(home, env), env })
   const automationChanges = steps.some(step => step.args)
   if (automationChanges || mirrors.write.length || mirrors.remove.length) steps.push({ kind: 'mirrors', ...(mirrors.write.length ? { write: mirrors.write } : {}), ...(mirrors.remove.length ? { remove: mirrors.remove } : {}), ...(automationChanges ? { refresh: 'mirrors of the automations changed above' } : {}) })
   return { bot, botId, home, version, agent, nodePath: node, steps, automations }
@@ -477,7 +477,7 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
       case 'bad-checkin':
         break
       case 'mirrors':
-        writeMirrors(home, p.botId, await viaOrca(() => orca.listAutomations()), { goalItems: goalItems(home, env), env })
+        writeMirrors(home, p.botId, await viaOrca(() => orca.listAutomations()), { ...goalMirrorBindings(home, env), env })
         break
       default:
         throw new Error(`unknown step ${s.kind}`)
@@ -500,7 +500,7 @@ export async function setPaused({ bot, orca, paused, env = process.env }) {
   const ours = (await orca.listAutomations()).filter((a) => a.bot && a.bot.botId === botId && typeof a.name === 'string' && a.name.startsWith(jobName('').trim()))
   for (const a of ours) await orca.editAutomation(a.id, [paused ? '--disabled' : '--enabled'])
   updateState(home, (s) => ({ ...s, paused }), env)
-  writeMirrors(home, botId, await orca.listAutomations(), { goalItems: goalItems(home, env), env })
+  writeMirrors(home, botId, await orca.listAutomations(), { ...goalMirrorBindings(home, env), env })
   return ours.map((a) => a.id)
 }
 
@@ -513,7 +513,6 @@ function missingJobReason({ bot, home, job, goal, name, env }) {
     if (!g) return `${bot} has no goal ${goal}`
     if (g.status !== 'active') return `goal ${goal} is ${g.status}; only active goals have check-ins`
     if (!g.checkin) return `goal ${goal} has no check-in schedule, so it has no check-in to run; agree a schedule with the owner (goal_checkin_schedule) to create one`
-    if (!g.item) return `goal ${goal} has no linked item, so it has no check-in to run`
   }
   if (readState(home, env).jobModelWarning) return `${bot} has no ${name} automation; clear the model hold first, then reconcile`
   return `${bot} has no ${name} automation; reconcile first`
@@ -617,7 +616,7 @@ export async function applyUnenroll(p, { orca, env = process.env }) {
   for (const s of p.steps) {
     if (s.kind === 'remove-automation' || s.kind === 'remove-mcp') await orca.call(s.args)
     else if (s.kind === 'remove-runtime') removeInHome(p.home, s.rel, env)
-    else if (s.kind === 'mirrors') writeMirrors(p.home, p.botId, await orca.listAutomations(), { goalItems: goalItems(p.home, env), env })
+    else if (s.kind === 'mirrors') writeMirrors(p.home, p.botId, await orca.listAutomations(), { ...goalMirrorBindings(p.home, env), env })
     s.applied = true
     done.push(s.kind)
   }

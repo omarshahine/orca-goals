@@ -351,7 +351,7 @@ test('createArgs passes --model and --effort only for an agent with a launch', (
   assert.deepEqual(codex.slice(-4), ['--model', 'gpt-6.1-terra', '--effort', 'medium'])
   const checkin = createArgs('ResearchBot', checkinSpec({ ...base, agent: 'copilot', slug: 'learn-rust', schedule: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0', item: 4 }))
   assert.equal(checkin.includes('--model'), false)
-  assert.deepEqual(checkin.slice(-2), ['--item', '4'])
+  assert.equal(checkin.includes('--item'), false)
 })
 
 test('reconcile reads Orca\'s listing (precheck object, agentSetup) and makes no edit when nothing drifted', () => {

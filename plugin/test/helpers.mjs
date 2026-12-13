@@ -61,6 +61,7 @@ export function fakeOrca({ automations = [], chats = [], tools = { own: [] } } =
     const i = args.indexOf(f)
     return i >= 0 ? args[i + 1] : undefined
   }
+  state.itemStatuses = {}
   const api = {
     calls,
     state,
@@ -124,7 +125,7 @@ export function fakeOrca({ automations = [], chats = [], tools = { own: [] } } =
       // A test sets state.failOn(args) to make chosen calls fail.
       if (state.failOn?.(args)) throw new Error(`fake orca: failed ${args.slice(0, 3).join(' ')}`)
       if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
-        return { items: Object.entries(state.itemLinks).filter(([, link]) => link === flag(args, '--link')).map(([number]) => ({ number: Number(number) })), nextCursor: null }
+        return { items: Object.entries(state.itemLinks).filter(([number, link]) => link === flag(args, '--link') && (args.includes('--all') || !['done', 'canceled'].includes(state.itemStatuses[number]))).map(([number]) => ({ number: Number(number), status: state.itemStatuses[number] || 'open' })), nextCursor: null }
       }
       if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'add') {
         const number = 1 + Math.max(0, ...Object.keys(state.items).map(Number))
@@ -142,6 +143,9 @@ export function fakeOrca({ automations = [], chats = [], tools = { own: [] } } =
       if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'set') {
         const number = args[3]
         if (Number(flag(args, '--expected-version')) !== state.items[number].length + 1) throw Object.assign(new Error('item changed'), { code: 'item_changed' })
+        if (['done', 'canceled'].includes(state.itemStatuses[number])) throw new Error('item is closed')
+        state.itemStatuses[number] = flag(args, '--status')
+        if (!args.includes('--ask')) return { item: { number: Number(number), status: state.itemStatuses[number] } }
         const questions = []
         for (let i = 0; i < args.length; i++) {
           if (args[i] === '--ask') questions.push({ prompt: args[++i], options: [] })
@@ -200,7 +204,7 @@ export function fakeOrca({ automations = [], chats = [], tools = { own: [] } } =
         const start = i >= 0 ? all.findIndex((e) => e.id === args[i + 1]) + 1 : 0
         // Two events per page, so tests also walk nextCursor.
         const page = all.slice(start, start + 2)
-        return { item: { id: Number(n), number: Number(n), version: all.length + 1, title: `Item ${n}` }, events: structuredClone(page), nextCursor: start + 2 < all.length ? page.at(-1).id : null }
+        return { item: { id: Number(n), number: Number(n), version: all.length + 1, status: state.itemStatuses[n] || 'open', title: `Item ${n}` }, events: structuredClone(page), nextCursor: start + 2 < all.length ? page.at(-1).id : null }
       }
       if (args[0] === 'automations' && args[1] === 'remove') {
         state.automations = state.automations.filter((x) => x.id !== args[2])
@@ -266,7 +270,7 @@ export function fakeSession(w, { id = `sess-${Math.random().toString(36).slice(2
 export async function withApproval(call, orca, item, at) {
   const first = await call()
   if (!first || !first.needs_approval) throw new Error(`expected a request for approval, got ${JSON.stringify(first)}`)
-  orca.comment(item, first.phrase, at ? { at } : {})
+  orca.comment(first.item ?? item, first.phrase, at ? { at } : {})
   return call()
 }
 

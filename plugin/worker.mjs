@@ -13,7 +13,7 @@ import { writeMirrors } from './lib/mirror.mjs'
 import { createOrca } from './lib/orca.mjs'
 import { feedInteraction, feedPage } from './lib/feed.mjs'
 import { overview, statusFor } from './lib/overview.mjs'
-import { goalItems } from './lib/tools/goals.mjs'
+import { goalMirrorBindings } from './lib/tools/goals.mjs'
 import { botHome, botsRoot, isHomeEntry } from './lib/paths.mjs'
 import { formatBotList, isBotName, parseBotList } from './lib/bot-names.mjs'
 import { readJson, readText } from './lib/files.mjs'
@@ -618,7 +618,7 @@ export default function activate(orca, deps = {}) {
             const home = botHome(b, env)
             const botId = botIdOf(home)
             if (botId && existsSync(join(home, 'mind', 'VERSION'))) {
-              writeMirrors(home, botId, automations, { goalItems: goalItems(home, env), env })
+              writeMirrors(home, botId, automations, { ...goalMirrorBindings(home, env), env })
               // Finish any proposal file a crash left behind its state record.
               repairProposals(home, env)
             }

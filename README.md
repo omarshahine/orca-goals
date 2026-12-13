@@ -108,7 +108,7 @@ New bots review daily. Existing weekly schedules stay weekly until you turn on *
 
 ### Inbox delivery
 
-Delivers queued suggestions as Orca item questions during waking hours. It handles Ideas, leads, proposals, repairs and goal retirement questions. Memory removals never reach you; older queued ones go stale unsent. See [notifications and limits](#notifications-and-limits).
+Delivers queued suggestions as Orca item questions during waking hours. Each new question has its own item, which is marked done when the decision is resolved. It handles Ideas, leads, proposals, repairs and goal retirement questions. Memory removals never reach you; older queued ones go stale unsent. See [notifications and limits](#notifications-and-limits).
 
 ### Goal check-ins
 
@@ -116,7 +116,7 @@ Each goal can have its own check-in job. It saves its inputs, then records one r
 
 ## Goals
 
-A goal is a standing objective, such as "check my assigned issues each day and suggest next steps". Discuss it in the bot's chat. The bot previews the outcome, source scope, cadence and any access it needs, then asks for approval on an Orca item.
+A goal is a standing objective, such as "check my assigned issues each day and suggest next steps". Discuss it in the bot's chat. The bot previews the outcome, source scope, cadence and any access it needs, then asks for approval on an Orca review item. Once setup and scheduling finish, the bot marks that item done. Each goal owns its scheduled check-in. When a run finds a decision or proposal for you, inbox delivery opens a separate item and closes it after your answer. Goal controls, completion and stopping use their own review items.
 
 Each goal has a folder with `GOAL.md`, `notes.md`, `files/`, `hidden_files/` and `crons/`. You own `GOAL.md` and `notes.md`.
 
@@ -156,7 +156,7 @@ node plugin/scripts/run-now.mjs --bot ExampleBot --job dream
 node plugin/scripts/run-now.mjs --bot ExampleBot --job goal-checkin --goal example-goal
 ```
 
-Enrollment previews the reconcile plan before `--apply`. Its mirrors step names the mirror files it writes and removes. Any job name works with `--job`. A goal check-in Run now says why there is nothing to run: the goal has no check-in schedule, is not active, has no linked item or does not exist. For Inbox delivery with nothing due, Run now exits 0 and prints `"result": "nothing_to_deliver"` instead of failing. Run now uses the panel's forced precheck and refuses an already in-flight job or another preparing plugin request. When history is unavailable on an older build or a history request fails, Run now proceeds with a visible warning that in-flight runs could not be checked. A schedule can still start after that history check; direct Orca automation Run now bypasses this guard.
+Enrollment previews the reconcile plan before `--apply`. Its mirrors step names the mirror files it writes and removes. Any job name works with `--job`. A goal check-in Run now says why there is nothing to run: the goal has no check-in schedule, is inactive or does not exist. For Inbox delivery with nothing due, Run now exits 0 and prints `"result": "nothing_to_deliver"` instead of failing. Run now uses the panel's forced precheck and refuses an already in-flight job or another preparing plugin request. When history is unavailable on an older build or a history request fails, Run now proceeds with a visible warning that in-flight runs could not be checked. A schedule can still start after that history check; direct Orca automation Run now bypasses this guard.
 
 If a manual run cannot read every chat in time, it keeps the chats it has, says which input is unread, and its health shows a history gap. A job launch that fails to dispatch shows as `dispatch_failed` with the error in job health, instead of waiting forever for a report.
 

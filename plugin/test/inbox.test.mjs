@@ -15,6 +15,60 @@ function world() {
   return { ...w, orca }
 }
 
+test('a goal decision leaves its historical item alone and closes each delivery after an answer', async () => {
+  const w = world()
+  const historical = w.orca.addItem(20)
+  w.orca.state.itemStatuses[historical] = 'done'
+  updateState(w.home, s => ({ ...s, goals: { sample: { title: 'Sample goal', status: 'active', item: historical } } }), w.env)
+  const entry = enqueueDecision(w.home, { goal: 'sample', kind: 'repair', subject: 'Choose a next step', body: 'Cited evidence.' }, w.env, early)
+  updateState(w.home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...entry, item: historical } } }), w.env)
+  const first = await deliverInbox({ ...w, now: morning })
+  assert.equal(first.status, 'delivered')
+  assert.notEqual(first.item, historical)
+  const add = w.orca.calls.find(args => args[2] === 'add')
+  assert.equal(add[add.indexOf('--title') + 1], 'Sample goal: Choose a next step')
+  const answer = w.orca.comment(first.item, 'Not now', { at: '2026-12-04T08:06:00' })
+  answer.data.answers = first.askEvent
+  assert.equal((await resolveDecision({ ...w, id: entry.id, now: morning })).status, 'snoozed')
+  assert.equal(w.orca.state.itemStatuses[first.item], 'done')
+  const later = new Date(morning.getTime() + 8 * 86400000)
+  w.orca.state.now = later.getTime()
+  const second = await deliverInbox({ ...w, now: later })
+  assert.equal(second.status, 'delivered')
+  assert.notEqual(second.item, first.item)
+  assert.equal(w.orca.calls.some(args => args[2] === 'set' && Number(args[3]) === historical), false)
+})
+
+test('a decision answer survives a failed close, which a later inbox precheck retries', async () => {
+  const w = world()
+  const entry = enqueueDecision(w.home, { kind: 'repair', subject: 'Track a decision', body: 'Cited evidence.' }, w.env, early)
+  const posted = await deliverInbox({ ...w, now: morning })
+  const answer = w.orca.comment(posted.item, 'Review', { at: '2026-12-04T08:06:00' })
+  answer.data.answers = posted.askEvent
+  w.orca.state.failOn = args => args[2] === 'set' && args.includes('done')
+  const result = await resolveDecision({ ...w, id: entry.id, now: morning })
+  assert.equal(result.status, 'confirmed')
+  assert.match(result.item_close_error, /failed bot item set/)
+  w.orca.state.failOn = null
+  const retry = new Date(morning.getTime() + 6 * 60000)
+  assert.equal((await runPrecheck({ ...w, job: 'inbox-delivery', now: retry })).reason, 'resolved decision items ready to close')
+  assert.equal(w.orca.state.itemStatuses[posted.item], 'needs-you')
+  await deliverInbox({ ...w, now: retry })
+  assert.equal(w.orca.state.itemStatuses[posted.item], 'done')
+  assert.equal(readState(w.home, w.env).inbox[entry.id].itemClose, null)
+})
+
+test('an independently resolved proposal closes its decision item without a second answer', async () => {
+  const w = world()
+  const t = Object.fromEntries(allTools({ ...w, clock: () => early }).map(t => [t.name, t.handler]))
+  t.proposal_write({ kind: 'soul', markdown: '# Example\n\nA proposed convention.' })
+  const posted = await deliverInbox({ ...w, now: morning })
+  const entry = readState(w.home, w.env).inbox[posted.id]
+  updateState(w.home, s => ({ ...s, proposals: { ...s.proposals, [entry.source.key]: { ...s.proposals?.[entry.source.key], status: 'applied' } } }), w.env)
+  assert.equal((await resolveDecision({ ...w, id: entry.id, now: morning })).status, 'closed')
+  assert.equal(w.orca.state.itemStatuses[posted.item], 'done')
+})
+
 test('a budget-limited owner answer retries in minutes instead of waiting a day', async t => {
   let elapsed = 0
   t.mock.method(performance, 'now', () => elapsed)
@@ -145,13 +199,16 @@ test('slow owner-answer reads cannot stall a due delivery precheck and save back
   assert.equal(readState(w.home, w.env).inbox[old.id].answerRetryAt, state.inbox[old.id].answerRetryAt)
 })
 
-test('quiet delivery prechecks record a bound answer without starting a model turn', async () => {
+test('precheck records an answer and starts a turn only while the resolved item needs closure', async () => {
   const w = world()
   const entry = enqueueDecision(w.home, { kind: 'repair', subject: 'Example', body: 'Review evidence.' }, w.env, early)
   const posted = await deliverInbox({ ...w, now: morning })
   const answer = w.orca.comment(posted.item, 'Review', { at: '2026-12-04T08:06:00' }); answer.data.answers = posted.askEvent
-  assert.equal((await runPrecheck({ ...w, job: 'inbox-delivery', now: new Date('2026-12-04T08:07:00') })).run, false)
+  const now = new Date('2026-12-04T08:07:00')
+  assert.equal((await runPrecheck({ ...w, job: 'inbox-delivery', now })).reason, 'resolved decision items ready to close')
   assert.equal(readState(w.home, w.env).inbox[entry.id].status, 'confirmed')
+  await deliverInbox({ ...w, now })
+  assert.equal((await runPrecheck({ ...w, job: 'inbox-delivery', now })).run, false)
 })
 
 test('unreadable delivered asks back off while explicit resolution can still retry', async () => {

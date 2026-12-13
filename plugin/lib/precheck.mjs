@@ -16,10 +16,10 @@ import { hasPendingCoverage, maintainCoverage, writeCoverageDigest, cachedSessio
 import { writeMirrors } from './mirror.mjs'
 import { JOB_PREFIX, localDate } from './paths.mjs'
 import { readState, updateState } from './state.mjs'
-import { goalItems, publishAllGoalStatus, listGoals, readGoal, recoverCheckin } from './tools/goals.mjs'
+import { goalMirrorBindings, publishAllGoalStatus, listGoals, readGoal, recoverCheckin } from './tools/goals.mjs'
 import { leadRecords, publishLeads, renderStudying } from './tools/study.mjs'
 import { trackedPrecheck } from './health.mjs'
-import { deliveryDue, recordInboxAnswers, pausedSubjects, deferredDecisions } from './inbox.mjs'
+import { deliveryDue, inboxItemClosuresDue, recordInboxAnswers, pausedSubjects, deferredDecisions } from './inbox.mjs'
 import { researchDue, reuseResearch, researchProgress, RESEARCH_PROBE_MAX_AGE, researchNeedsRefresh, researchProbeCurrent } from './research.mjs'
 import { changeTopics, publishLearning } from './topics.mjs'
 import { studyInputs } from './study-inputs.mjs'
@@ -134,12 +134,14 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   pruneUpkeepReports(home, env, now)
   const automations = await orca.listAutomations()
   const ownAutomations = automations.filter((a) => !a || !a.bot || !a.bot.botId || a.bot.botId === botId)
-  const mirrors = writeMirrors(home, botId, automations, { goalItems: goalItems(home, env), env })
+  const mirrors = writeMirrors(home, botId, automations, { ...goalMirrorBindings(home, env), env })
   if (job === 'inbox-delivery') {
-    await recordInboxAnswers({ home, orca, env, now, budgetMs: answerBudgetMs })
+    await recordInboxAnswers({ home, orca, env, now, budgetMs: answerBudgetMs, closeItems: false })
     seedDecisionInbox(home, env, now)
     const subjects = pausedSubjects(home, env, now)
-    const run = deliveryDue(home, env, now, subjects)
+    const delivery = deliveryDue(home, env, now, subjects)
+    const closeItems = inboxItemClosuresDue(home, env, now)
+    const run = delivery || closeItems
     const deferred = deferredDecisions(home, env, now, subjects)
     let report
     const pendingCount = Object.values(readState(home, env).inbox || {}).filter(e => e.status === 'pending').length
@@ -147,7 +149,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
       const day = localDate(now)
       report = saveDayReport(home, { base: reportBase(day, job), job, env, section: `# ${job} run ${day}\n\n- status: ok\n- no_change: true\n- finished: ${now.toISOString()}\n- message: hold\n\n## Summary\n\nNo suggestion was delivered. The delivery precheck deferred these cards.\n\n## Deferred suggestions\n\n${deferred.map(e => `- ${e.subject}: ${e.reason}`).join('\n')}\n` }).rel
     }
-    return { run, ...(deferred.length ? { deferred } : {}), ...(report ? { report } : {}), reason: run ? 'owner decisions ready for delivery' : 'no deliverable owner decisions in this window', ...(run ? {} : { nothingToDeliver: true }), mirrors }
+    return { run, ...(deferred.length ? { deferred } : {}), ...(report ? { report } : {}), reason: delivery ? 'owner decisions ready for delivery' : closeItems ? 'resolved decision items ready to close' : 'no deliverable owner decisions in this window', ...(run ? {} : { nothingToDeliver: true }), mirrors }
   }
   // Re-render the projections from the newest state, so a copy left stale by
   // a crashed writer is repaired at the next run.
@@ -158,17 +160,14 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
     log(home, `projection refresh failed: ${err && err.message}`)
   }
 
-  // A goal check-in runs on the schedule the owner agreed, while its goal is open
-  // and linked to an item. It is not gated on chat activity: its inputs are
-  // mail and other sources the run reads itself.
+  // An active goal checks in on its saved cadence using its own input sources.
   if (job === 'goal-checkin') {
     if (typeof goal !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(goal)) throw new Error('goal-checkin needs --goal <slug>')
     const g = readGoal(home, goal, env)
     if (!g || g.flags.includes('unregistered')) return { run: false, reason: `no goal ${goal}`, mirrors }
     if (g.status !== 'active') return { run: false, reason: `goal ${goal} is ${g.status}`, mirrors }
-    if (!g.item) return { run: false, reason: `goal ${goal} has no item`, mirrors }
     // A scheduled run needs a schedule the owner still wants. An explicit Run now
-    // (force) may check in on an open, linked goal without one.
+    // (force) may check in on an active goal without one.
     if (!g.checkin && !force) return { run: false, reason: `goal ${goal} has no check-in schedule`, mirrors }
     recoverCheckin(home, goal, env)
     const rec = readState(home, env).goals?.[goal]
