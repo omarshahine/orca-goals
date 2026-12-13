@@ -460,16 +460,39 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       const s = checkSlug(slug ?? slugify(t))
       if (!GOAL_KINDS.includes(kind)) throw validationError(`kind must be one of ${GOAL_KINDS.join(', ')}`)
       const o = text(outcome, 'outcome', 4000)
+      const n = itemNumber(item)
+      const params = { s, t, kind, o, n, ...(parent ? { parent } : {}) }
+      const creationKey = createHash('sha256').update(JSON.stringify(params)).digest('hex')
+      const finishCreation = async () => {
+        const result = {
+          created: `goals/${s}/`,
+          item: n,
+          checkin: 'If the owner wants regular check-ins, agree a schedule with them and call goal_checkin_schedule.',
+        }
+        try {
+          await finishItem(cli(), n)
+          updateState(home, st => {
+            const rec = goalRecord(st, s)
+            if (rec?.creationReview !== creationKey || rec.item !== n) return st
+            const { creationReview, ...finished } = rec
+            return withGoal(st, s, finished)
+          }, env)
+        } catch (error) {
+          return { ...result, pending_close: `Review item closure is pending. Retry goal_create with the same arguments. ${error.message}` }
+        }
+        return result
+      }
+      const existing = goalRecord(readState(home, env), s)
+      if (existing?.files && existing.creationReview === creationKey && existing.item === n) return finishCreation()
       const search = session.lastSearch
       if (!search) throw new Error('call goal_search first: a goal is created only after searching the existing ones')
       if (![...tokens(`${s} ${t}`)].some((x) => search.tokens.has(x))) throw new Error(`your last goal_search ("${search.query}") was not about this goal; search for it first`)
-      const n = itemNumber(item)
       const all = listGoals(home, env)
       if (all.some((g) => g.slug === s) || existsSync(join(home, 'goals', s))) throw new Error(`goal ${s} already exists`)
       validateParent(home, readState(home, env), s, parent)
       if (n && all.some((g) => g.item === n)) throw new Error(`item ${n} already belongs to goal ${all.find((g) => g.item === n).slug}`)
 
-      const ok = await approval(n, 'goal', s, { s, t, kind, o, n, ...(parent ? { parent } : {}) }, `create the ${kind} goal "${t}" linked to item ${n}${parent ? ` as a child of ${parent}, with no inherited action grants` : ''}`)
+      const ok = await approval(n, 'goal', s, params, `create the ${kind} goal "${t}" linked to item ${n}${parent ? ` as a child of ${parent}, with no inherited action grants` : ''}`)
       if (!ok.approved) return needsApproval(ok)
 
       const d = today()
@@ -480,7 +503,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
           validateParent(home, st, s, parent)
           if (goalRecord(st, s)) throw new Error(`goal ${s} already exists`)
           if (n && Object.values(records(st)).some((r) => r.item === n)) throw new Error(`item ${n} already belongs to another goal`)
-          return withGoal(st, s, { title: t, kind, ...(parent ? { parent } : {}), status: 'active', cadenceRevision: 1, files: false, item: n, checkin: null, checkpoint: null, currentState: null, lastCheckin: null, created: d, approvals: { created: ok.evidence } })
+          return withGoal(st, s, { title: t, kind, ...(parent ? { parent } : {}), status: 'active', cadenceRevision: 1, files: false, item: n, checkin: null, checkpoint: null, currentState: null, lastCheckin: null, created: d, creationReview: creationKey, approvals: { created: ok.evidence } })
         },
         env,
       )
@@ -493,13 +516,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       updateState(home, (st) => (goalRecord(st, s) ? withGoal(st, s, { ...goalRecord(st, s), files: true }) : st), env)
       publishGoalStatus(home, s, env)
       session.lastSearch = null
-      await finishItem(cli(), n)
-      return {
-        created: `goals/${s}/`,
-        item: n,
-        ...(n ? {} : { next: 'Create the Orca item for this goal, then call goal_link_item. Until then the goal is flagged "no-item".' }),
-        checkin: 'If the owner wants regular check-ins, agree a schedule with them and call goal_checkin_schedule.',
-      }
+      return finishCreation()
     },
   }
 

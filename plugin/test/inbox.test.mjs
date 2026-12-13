@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { enqueueDecision, prepareDelivery, deliverInbox, enqueueLead, resolveDecision, pendingDecisions, deliveryDue, recordInboxAnswers } from '../lib/inbox.mjs'
 import { readState, updateState } from '../lib/state.mjs'
-import { fakeWorld, fakeOrca, fakeSession } from './helpers.mjs'
+import { fakeWorld, fakeOrca, fakeSession, withApproval } from './helpers.mjs'
 import { allTools } from '../lib/tools/index.mjs'
 import { runPrecheck } from '../lib/precheck.mjs'
 const morning = new Date('2026-12-04T08:05:00')
@@ -66,6 +66,26 @@ test('an independently resolved proposal closes its decision item without a seco
   const entry = readState(w.home, w.env).inbox[posted.id]
   updateState(w.home, s => ({ ...s, proposals: { ...s.proposals, [entry.source.key]: { ...s.proposals?.[entry.source.key], status: 'applied' } } }), w.env)
   assert.equal((await resolveDecision({ ...w, id: entry.id, now: morning })).status, 'closed')
+  assert.equal(w.orca.state.itemStatuses[posted.item], 'done')
+})
+
+for (const decision of ['yes', 'no']) test(`lead_decide ${decision} closes the delivered lead card without a second answer`, async () => {
+  const w = world()
+  const lead = { id: 'example', statement: 'Explore an example', kind: 'project', confidence: 'high', evidence: ['[chat:example 2026-12-04]'], confirmIf: 'Repeated request', rejectIf: 'One-off', status: 'open' }
+  updateState(w.home, s => ({ ...s, leads: { example: lead } }), w.env)
+  enqueueLead(w.home, lead, w.env, early)
+  const posted = await deliverInbox({ ...w, now: morning })
+  assert.equal(posted.status, 'delivered')
+
+  const chat = fakeSession(w)
+  const t = Object.fromEntries(allTools({ ...w, env: chat.env, clock: () => morning }).map(tool => [tool.name, tool.handler]))
+  const review = w.orca.addItem(20)
+  const decided = await withApproval(() => t.lead_decide({ id: lead.id, decision, item: review }), w.orca, review, '2026-12-04T08:06:00')
+  assert.equal(decided.status, decision === 'yes' ? 'confirmed' : 'rejected')
+  const checked = new Date('2026-12-04T08:07:00')
+  assert.equal((await runPrecheck({ ...w, job: 'inbox-delivery', now: checked })).reason, 'resolved decision items ready to close')
+  await deliverInbox({ ...w, now: checked })
+  assert.equal(readState(w.home, w.env).inbox[posted.id].status, 'closed')
   assert.equal(w.orca.state.itemStatuses[posted.item], 'done')
 })
 

@@ -35,6 +35,26 @@ async function createSwift(w, extra = {}) {
   return withApproval(() => w.t.goal_create({ ...swift, ...extra }), w.orca, extra.item ?? swift.item)
 }
 
+test('goal creation reports success and retries a failed setup review close', async () => {
+  const w = world()
+  w.orca.state.failOn = args => args[2] === 'set' && args.includes('done')
+  const created = await createSwift(w)
+  assert.equal(created.created, `goals/${SLUG}/`)
+  assert.match(created.pending_close, /Retry goal_create with the same arguments/)
+  assert.equal(record(w.home).files, true)
+  const original = readFileSync(join(w.home, 'goals', SLUG, 'GOAL.md'), 'utf8')
+  const retry = w.tools()
+  w.orca.state.failOn = null
+  retry.goal_search({ query: 'swift' })
+  await assert.rejects(retry.goal_create({ ...swift, outcome: 'A different outcome.' }), /already exists/)
+  assert.notEqual(w.orca.state.itemStatuses[swift.item], 'done')
+  const finished = await w.tools().goal_create(swift)
+  assert.equal(finished.created, created.created)
+  assert.equal(finished.pending_close, undefined)
+  assert.equal(w.orca.state.itemStatuses[swift.item], 'done')
+  assert.equal(readFileSync(join(w.home, 'goals', SLUG, 'GOAL.md'), 'utf8'), original)
+})
+
 test('closing a goal removes check-in health and late reports cannot recreate it', async () => {
   const w = world()
   await createSwift(w)

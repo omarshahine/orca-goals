@@ -658,11 +658,14 @@ export async function resolveDecision({ home, id, orca, itemOrca = orca, env = p
   const answer = ownerItemAnswer(batchEvents(await itemEvents(itemOrca, entry.item), spec), { ...spec, askId: entry.askEvent })
   if (answer && entry.batch) answer.answer = answer.answer.replace(/ \([a-f0-9]{8}\)$/, '')
   if (!answer) {
-    if (proposalRef && DECISIONS.includes(proposalStatus(home, proposalRef, readState(home, env))?.status)) {
+    const resolvedExternally = state => proposalRef
+      ? DECISIONS.includes(proposalStatus(home, proposalRef, state)?.status)
+      : entry.source?.kind === 'lead' && ['confirmed', 'rejected'].includes(state.leads?.[entry.source.id]?.status)
+    if (resolvedExternally(readState(home, env))) {
       const saved = updateState(home, s => {
         const current = s.inbox[id]
         if (current?.status !== 'delivered' || current.askEvent !== entry.askEvent ||
-            !DECISIONS.includes(proposalStatus(home, proposalRef, s)?.status)) return s
+            !resolvedExternally(s)) return s
         return { ...s, inbox: { ...s.inbox, [id]: { ...current, status: 'closed', ...(decisionItem(s, current) ? { itemClose: { item: current.item } } : {}) } } }
       }, env)
       if (saved.inbox[id].status === 'closed') {
