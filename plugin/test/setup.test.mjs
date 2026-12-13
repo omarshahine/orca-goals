@@ -45,6 +45,14 @@ test('a missing folder cannot consume resume approval or lose the paused state',
   assert.equal(readState(w.home, w.env).goals.missing.status, 'paused')
 })
 
+test('goal control refuses an unregistered folder without opening a review item', async () => {
+  const { mkdirSync } = await import('node:fs')
+  const w = world()
+  mkdirSync(join(w.home, 'goals', 'unregistered'), { recursive: true })
+  await assert.rejects(w.t.goal_control({ slug: 'unregistered', action: 'pause' }), /no active or paused goal/)
+  assert.equal(Object.keys(w.orca.state.items).length, 0)
+})
+
 test('resuming file setup cleans old staging files but keeps fresh and unrelated files', async () => {
   const { writeFileSync, utimesSync } = await import('node:fs')
   const w = world(); const { candidate } = await approved(w)

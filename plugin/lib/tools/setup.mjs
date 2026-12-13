@@ -279,7 +279,7 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
         await checkChat()
         if (!['pause', 'resume', 'mute', 'unmute'].includes(action)) throw new Error('action must be pause, resume, mute or unmute')
         const g = readGoal(home, slug, env)
-        if (!g || !['active', 'paused'].includes(g.status)) throw new Error('no active or paused goal')
+        if (!g || g.flags.includes('unregistered') || !['active', 'paused'].includes(g.status)) throw new Error('no active or paused goal')
         if (['mute', 'unmute'].includes(action)) {
           const muted = action === 'mute'
           if (g.muted !== muted) {
