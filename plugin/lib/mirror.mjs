@@ -34,18 +34,16 @@ function safeId(id) {
   return /^[A-Za-z0-9-]{1,64}$/.test(id) ? id : null
 }
 
-function goalSlug(a, goalItems) {
-  const item = a.item ?? a.bot?.item
-  if (item != null) return goalItems[String(item)] ?? null
-  // Current Orca keeps --item on the item, not on the automation. Our
-  // reserved check-in name still identifies a goal registered to this bot.
+function goalSlug(a, goalItems, goalNames) {
   const slug = /^orca-goals: goal-checkin ([a-z0-9][a-z0-9-]{0,63})$/.exec(a.name || '')?.[1]
-  return slug && Object.values(goalItems).includes(slug) ? slug : null
+  if (slug) return goalNames.includes(slug) ? slug : null
+  const item = a.item ?? a.bot?.item
+  return item == null ? null : goalItems[String(item)] ?? null
 }
 
 // Goal-linked automations are mirrored into goals/<slug>/crons/ too.
 // goalItems maps an item number to a goal slug.
-export function writeMirrors(home, botId, automations, { goalItems = {}, env = process.env } = {}) {
+export function writeMirrors(home, botId, automations, { goalItems = {}, goalNames = Object.values(goalItems), env = process.env } = {}) {
   const mine = automations.filter((a) => a.bot && a.bot.botId === botId && safeId(a.id))
   const dir = ensureDirIn(home, 'cron.d', env)
   const keep = new Set()
@@ -54,7 +52,7 @@ export function writeMirrors(home, botId, automations, { goalItems = {}, env = p
     const file = `${a.id}.yaml`
     keep.add(file)
     writeInHome(home, `cron.d/${file}`, mirrorDoc(a), env)
-    const slug = goalSlug(a, goalItems)
+    const slug = goalSlug(a, goalItems, goalNames)
     if (slug && /^[a-z0-9][a-z0-9-]{0,63}$/.test(slug)) {
       writeInHome(home, `goals/${slug}/crons/${file}`, mirrorDoc(a), env)
       if (!keepGoal.has(slug)) keepGoal.set(slug, new Set())
@@ -89,12 +87,12 @@ export function writeMirrors(home, botId, automations, { goalItems = {}, env = p
 // move after every run: { write: new or outdated files, remove: files with no
 // automation }, as paths in the bot home. Read-only: reconcile previews use it
 // to name the files the mirrors step writes.
-export function mirrorChanges(home, botId, automations, { goalItems = {} } = {}) {
+export function mirrorChanges(home, botId, automations, { goalItems = {}, goalNames = Object.values(goalItems) } = {}) {
   const sansNextRun = text => text == null ? null : text.split('\n').filter(line => !line.startsWith('next_run:')).join('\n')
   const expected = new Map()
   for (const a of automations.filter((a) => a.bot && a.bot.botId === botId && safeId(a.id))) {
     expected.set(`cron.d/${a.id}.yaml`, mirrorDoc(a))
-    const slug = goalSlug(a, goalItems)
+    const slug = goalSlug(a, goalItems, goalNames)
     if (slug && /^[a-z0-9][a-z0-9-]{0,63}$/.test(slug)) expected.set(`goals/${slug}/crons/${a.id}.yaml`, mirrorDoc(a))
   }
   const present = safeList(join(home, 'cron.d')).filter(f => f.endsWith('.yaml')).map(f => `cron.d/${f}`)

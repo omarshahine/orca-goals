@@ -21,6 +21,7 @@ test('shows waiting items with wrapping titles, plain statuses and paths only in
   assert.ok(panel.find({ text: /snoozed until 2026-12-11/ }))
   assert.ok(panel.find({ text: 'Review an interaction repair' }))
   assert.ok(panel.find({ text: /Repair, delivered, Item 42/ }))
+  assert.ok(!panel.find({ text: 'Goal not linked to a chat item' }))
   // File paths are kept out of the main rows until Details is opened.
   assert.ok(!panel.find({ text: /goals\/LEADS\.md/ }))
   assert.ok(!panel.find({ text: /mind\/inbox\/example-hash\.md/ }))
@@ -175,7 +176,7 @@ test('shows compact host line and info hint without repeating the host name', as
   const host = mockHost({ requests: { 'mind.overview': () => pendingBot } })
   panel = await mount(panelModule, { host })
   assert.ok(panel.find({ type: 'Heading', text: 'Background mind' }))
-  assert.ok(panel.find({ type: 'Badge', text: '3 awaiting' }))
+  assert.ok(panel.find({ type: 'Badge', text: '2 awaiting' }))
   assert.ok(panel.find({ text: /Host: this host\. Shows this host's bots, not the open chat\./ }))
   assert.ok(!panel.find({ type: 'Select', label: 'Host' }))
   // Pressing the info icon toggles the full explanation callout.
@@ -359,7 +360,7 @@ test('goals table uses plain item labels and clear status wording', async () => 
   panel = await mount(panelModule, { host: mockHost({ requests: { 'mind.overview': () => view } }) })
   assert.ok(panel.find({ type: 'Table', label: 'Goals' }))
   assert.ok(panel.find({ text: /Item 12/ }))
-  assert.ok(panel.find({ text: /Not linked/ }))
+  assert.ok(panel.find({ text: /No setup review/ }))
   assert.ok(panel.find({ text: /Paused, schedule saved/ }))
   assert.ok(!panel.find({ text: /#12/ }))
 })
@@ -367,8 +368,8 @@ test('goals table uses plain item labels and clear status wording', async () => 
 test('goal rows show hierarchy, open child goals, completion and mute state', async () => {
   const view = structuredClone(pendingBot)
   view.bots[0].goals = [
-    { slug: 'parent', title: 'Parent goal', kind: 'project', status: 'closed', item: '1', itemStatus: null, checkpoint: null, noItem: false, completion: { outcome: 'Delivered.', at: '2026-12-05' }, openChildren: [{ slug: 'child', title: 'Child goal', status: 'active' }] },
-    { slug: 'child', title: 'Child goal', kind: 'project', status: 'active', item: '2', itemStatus: null, checkpoint: null, noItem: false, parent: 'parent', muted: true, checkin: 'FREQ=DAILY;BYHOUR=9' },
+    { slug: 'parent', title: 'Parent goal', kind: 'project', status: 'closed', item: '1', itemStatus: null, checkpoint: null, completion: { outcome: 'Delivered.', at: '2026-12-05' }, openChildren: [{ slug: 'child', title: 'Child goal', status: 'active' }] },
+    { slug: 'child', title: 'Child goal', kind: 'project', status: 'active', item: '2', itemStatus: null, checkpoint: null, parent: 'parent', muted: true, checkin: 'FREQ=DAILY;BYHOUR=9' },
   ]
   const host = mockHost({ requests: { 'mind.overview': () => view } })
   panel = await mount(panelModule, { host })
@@ -382,7 +383,7 @@ test('goal rows show hierarchy, open child goals, completion and mute state', as
 test('completed goals without unfinished children are collapsed and global leads stay independent', async () => {
   const view = structuredClone(pendingBot)
   view.bots[0].goals = [
-    { slug: 'done', title: 'Finished goal', kind: 'project', status: 'closed', item: '1', itemStatus: null, checkpoint: null, noItem: false, completion: { outcome: 'Delivered.', at: '2026-12-05' } },
+    { slug: 'done', title: 'Finished goal', kind: 'project', status: 'closed', item: '1', itemStatus: null, checkpoint: null, completion: { outcome: 'Delivered.', at: '2026-12-05' } },
   ]
   const host = mockHost({ requests: { 'mind.overview': () => view } })
   panel = await mount(panelModule, { host })
@@ -439,7 +440,7 @@ test('offers paired servers in one host picker without repeating the host name o
   const host = mockHost({ requests: { 'mind.overview': () => pendingBot, 'mind.hosts': () => pairedHosts, 'mind.remote': () => { remoteReads++; return remoteHost } } })
   panel = await mount(panelModule, { host })
   assert.ok(panel.find({ type: 'Heading', text: 'Background mind' }))
-  assert.ok(panel.find({ type: 'Badge', text: '3 awaiting' }))
+  assert.ok(panel.find({ type: 'Badge', text: '2 awaiting' }))
   assert.ok(panel.find({ type: 'Select', label: 'Host' }))
   assert.ok(panel.find({ text: 'Shows the selected host, not the open chat.' }))
   assert.equal(remoteReads, 0)

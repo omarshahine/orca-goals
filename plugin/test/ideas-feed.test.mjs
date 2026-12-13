@@ -611,6 +611,57 @@ test('closed goal Ideas leave the live bank and enter the cited archive', async 
   assert.equal(write(w, idea()).ideas[0].status, 'closed')
 })
 
+for (const mode of ['goal closure', 'archive deadline', 'changed snapshot']) test(`retired Idea closes its dedicated item after ${mode}`, async () => {
+  const { maintainIdeas } = await import('../lib/idea-lifecycle.mjs')
+  const w = world()
+  updateState(w.home, s => ({ ...s, goals: { example: { status: 'active' } } }), w.env)
+  const card = write(w, { ...idea(), goal: 'example' }).ideas[0]
+  const posted = await deliverInbox({ ...w, now })
+  if (mode === 'goal closure') updateState(w.home, s => ({ ...s, goals: { example: { status: 'closed' } } }), w.env)
+  if (mode === 'changed snapshot') updateState(w.home, s => ({ ...s, ideas: { ...s.ideas, [card.id]: { ...s.ideas[card.id], snapshot: 'updated' } } }), w.env)
+  const archivedAt = mode === 'archive deadline' ? new Date(now.getTime() + 30 * 86400000) : later
+  const deadline = mode === 'goal closure' ? archivedAt : new Date(archivedAt.getTime() + 30 * 86400000)
+  if (mode !== 'goal closure') {
+    maintainIdeas(w.home, w.env, archivedAt)
+    assert.equal(readState(w.home, w.env).inbox[card.decision].itemClose, undefined)
+    assert.equal(w.orca.state.itemStatuses[posted.item], 'needs-you')
+    if (mode === 'archive deadline') {
+      const grace = new Date(deadline.getTime() - 1)
+      assert.equal((await resolveDecision({ ...w, id: card.decision, now: grace })).status, 'awaiting-owner')
+    }
+  }
+
+  const precheck = await runPrecheck({ ...w, job: 'inbox-delivery', now: deadline })
+  assert.equal(precheck.reason, 'resolved decision items ready to close')
+  assert.deepEqual(readState(w.home, w.env).inbox[card.decision].itemClose, { item: posted.item })
+  await deliverInbox({ ...w, now: deadline })
+  assert.equal(w.orca.state.itemStatuses[posted.item], 'done')
+  const status = mode === 'goal closure' ? 'closed' : mode === 'archive deadline' ? 'expired' : 'stale'
+  assert.equal((await resolveDecision({ ...w, id: card.decision, now: deadline })).status, status)
+  maintainIdeas(w.home, w.env, deadline)
+  assert.equal(readState(w.home, w.env).inbox[card.decision].itemClose, null)
+})
+
+test('the final archive scan preserves an in-window answer despite a newer late answer', async () => {
+  const { maintainIdeas } = await import('../lib/idea-lifecycle.mjs')
+  const w = world()
+  const card = write(w, idea('Answer before the archive deadline')).ideas[0]
+  const posted = await deliverInbox({ ...w, now })
+  const archived = new Date(now.getTime() + 30 * 86400000)
+  const deadline = new Date(archived.getTime() + 30 * 86400000)
+  maintainIdeas(w.home, w.env, archived)
+  await runPrecheck({ ...w, job: 'inbox-delivery', now: new Date(deadline.getTime() - 60000) })
+  const owner = answer(w, posted, 'No', { at: new Date(deadline.getTime() - 1000).toISOString() })
+  answer(w, posted, "Yes, let's talk", { at: new Date(deadline.getTime() + 1000).toISOString() })
+  const after = new Date(deadline.getTime() + 2000)
+  assert.equal((await runPrecheck({ ...w, job: 'inbox-delivery', now: after })).reason, 'resolved decision items ready to close')
+  const saved = readState(w.home, w.env).inbox[card.decision]
+  assert.equal(saved.status, 'rejected')
+  assert.equal(saved.answer.event, owner.id)
+  await deliverInbox({ ...w, now: after })
+  assert.equal(w.orca.state.itemStatuses[posted.item], 'done')
+})
+
 test('unanswered Ideas expire after 30 days; pruning full archives keeps posted answers and rejection identities', async () => {
   const { maintainIdeas, IDEA_RETENTION } = await import('../lib/idea-lifecycle.mjs')
   const w = world(); const [expired, rejected] = write(w, idea('Unanswered'), idea('Rejected identity')).ideas
@@ -629,6 +680,8 @@ test('unanswered Ideas expire after 30 days; pruning full archives keeps posted 
   assert.equal(existsSync(join(w.home, `mind/ideas/archive/${rejected.id}.json`)), false)
   assert.equal((await import('../lib/idea-lifecycle.mjs')).readArchivedIdeaDecision(w.home, rejected.decision).answer.event, ownerEvent.id)
   assert.equal(writeIdeas(w.home, { ideas: [idea('Rejected identity')] }, w.env, afterArchive).ideas[0].status, 'rejected')
+  // Legacy shared items stay open for other questions, even after pruning.
+  assert.equal(w.orca.calls.some(args => args[2] === 'set' && Number(args[3]) === d.item && args.includes('done')), false)
   // A late owner answer still binds to the exact original posted question.
   const lateQuestion = ask.data.ask.questions.find(q => q.prompt.includes(expired.decision.slice(0, 8)))
   const late = w.orca.comment(d.item, `${lateQuestion.prompt} → ${lateQuestion.options[0].label}`, { at: new Date(afterArchive.getTime() + 1000).toISOString() }); late.data.answers = d.askEvent
@@ -745,14 +798,14 @@ test('retention repairs a crash between archive pruning and the state checkpoint
   assert.equal(writeIdeas(w.home, { ideas: [idea('Prune checkpoint')] }, w.env, at).ideas[0].status, 'expired')
 })
 
-test('a late owner deferral after archive pruning still snoozes the original Idea and can be decided later', async () => {
+test('a late owner deferral during archive grace still snoozes the original Idea and can be decided later', async () => {
   const { maintainIdeas } = await import('../lib/idea-lifecycle.mjs')
   const w = world(); const c = write(w, idea('Late deferral')).ideas[0]
   const d = await deliverInbox({ ...w, now })
   maintainIdeas(w.home, w.env, new Date(now.getTime() + 31 * 86400000))
-  const lateTime = new Date(now.getTime() + 122 * 86400000)
+  const lateTime = new Date(now.getTime() + 45 * 86400000)
   maintainIdeas(w.home, w.env, lateTime)
-  assert.equal(existsSync(join(w.home, `mind/ideas/archive/${c.id}.json`)), false)
+  assert.equal(existsSync(join(w.home, `mind/ideas/archive/${c.id}.json`)), true)
   const deferred = w.orca.comment(d.item, 'Not now', { at: lateTime.toISOString() }); deferred.data.answers = d.askEvent
   assert.equal((await resolveDecision({ ...w, id: c.decision, now: lateTime })).status, 'snoozed')
   assert.equal(writeIdeas(w.home, { ideas: [idea('Late deferral')] }, w.env, lateTime).ideas[0].status, 'pending')

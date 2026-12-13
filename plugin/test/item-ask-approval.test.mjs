@@ -41,7 +41,7 @@ test('approval scans more than fifty event pages, but refuses repeated cursors',
 
 test('gated tools return an item ask with buttons and accept its owner-bound answer', async () => {
   const w = await setup()
-  assert.match(w.first.command, /bot item set 12 --status needs-you/)
+  assert.match(w.first.command, /bot item set 12 --expected-version \d+ --status needs-you/)
   assert.deepEqual(w.first.options, ['Approve', 'Not now'])
   w.orca.comment(12, 'Context without an ask', { actor: { kind: 'bot', botId: BOT_ID }, at: '2026-12-04T10:00:30' })
   const ask = postAsk(w)

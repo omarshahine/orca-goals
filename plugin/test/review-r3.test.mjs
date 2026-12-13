@@ -63,7 +63,7 @@ test('R3 #5: a close that lands while the scheduler waits on Orca removes the jo
   const w = world()
   await goal(w)
   const first = await w.t.goal_checkin_schedule({ slug: SLUG, schedule: DAILY })
-  w.orca.comment(12, first.phrase)
+  w.orca.comment(first.item, first.phrase)
   // goal_close commits and finishes its cleanup while `automations create` is
   // in flight, so the job appears only after the close.
   const call = w.orca.call

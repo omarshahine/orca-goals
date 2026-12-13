@@ -35,6 +35,26 @@ async function createSwift(w, extra = {}) {
   return withApproval(() => w.t.goal_create({ ...swift, ...extra }), w.orca, extra.item ?? swift.item)
 }
 
+test('goal creation reports success and retries a failed setup review close', async () => {
+  const w = world()
+  w.orca.state.failOn = args => args[2] === 'set' && args.includes('done')
+  const created = await createSwift(w)
+  assert.equal(created.created, `goals/${SLUG}/`)
+  assert.match(created.pending_close, /Retry goal_create with the same arguments/)
+  assert.equal(record(w.home).files, true)
+  const original = readFileSync(join(w.home, 'goals', SLUG, 'GOAL.md'), 'utf8')
+  const retry = w.tools()
+  w.orca.state.failOn = null
+  retry.goal_search({ query: 'swift' })
+  await assert.rejects(retry.goal_create({ ...swift, outcome: 'A different outcome.' }), /already exists/)
+  assert.notEqual(w.orca.state.itemStatuses[swift.item], 'done')
+  const finished = await w.tools().goal_create(swift)
+  assert.equal(finished.created, created.created)
+  assert.equal(finished.pending_close, undefined)
+  assert.equal(w.orca.state.itemStatuses[swift.item], 'done')
+  assert.equal(readFileSync(join(w.home, 'goals', SLUG, 'GOAL.md'), 'utf8'), original)
+})
+
 test('closing a goal removes check-in health and late reports cannot recreate it', async () => {
   const w = world()
   await createSwift(w)
@@ -51,13 +71,16 @@ test('closing a goal removes check-in health and late reports cannot recreate it
 
 const record = (home, slug = SLUG) => readState(home).goals[slug]
 
-test('reconcile preserves a check-in when Orca lists item links only on the item', async () => {
+test('reconcile preserves a named check-in and leaves legacy asks alone', async () => {
   const w = world()
   await enroll(w)
   await createSwift(w)
   await withApproval(() => w.t.goal_checkin_schedule({ slug: SLUG, schedule: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0' }), w.orca, 12)
   const created = w.orca.state.automations.find(a => a.name === `orca-goals: goal-checkin ${SLUG}`)
-  delete created.item // Real Orca stores --item as an item link, not an automation field.
+  created.item = swift.item
+  w.orca.state.itemStatuses[swift.item] = 'needs-you'
+  const legacyAsk = w.orca.comment(swift.item, 'A legacy question', { actor: { kind: 'bot' } })
+  legacyAsk.data.ask = { questions: [{ prompt: 'A legacy question' }] }
   const call = w.orca.call.bind(w.orca)
   w.orca.call = args => {
     if (args[0] === 'automations' && args[1] === 'create' && args.includes('--item')) throw new Error('Only a bot writes items, from one of its own chats')
@@ -68,6 +91,8 @@ test('reconcile preserves a check-in when Orca lists item links only on the item
   assert.equal(p.steps.some(s => s.kind === 'create-automation' && s.job === 'goal-checkin'), false)
   await apply(p, { orca: w.orca, pluginRoot, env: w.env })
   assert.ok(w.orca.state.automations.some(a => a.id === created.id))
+  assert.equal(w.orca.state.itemStatuses[swift.item], 'needs-you')
+  assert.equal(w.orca.calls.some(args => args.slice(0, 3).join(' ') === 'bot item link'), false)
 })
 
 test('check-in scheduling reports failure when create succeeds without a readable automation', async () => {
@@ -85,20 +110,20 @@ test('check-in scheduling reports failure when create succeeds without a readabl
   assert.equal(readState(w.home, w.env).jobSettings?.[`goal-checkin ${SLUG}`], undefined)
 })
 
-test('schedule retry links a job left behind by a failed create-time item link', async () => {
+test('schedule retry finds a job after a lost create response', async () => {
   const w = world()
   await createSwift(w)
   const call = w.orca.call
   w.orca.call = async args => {
     const result = await call(args)
-    if (args[0] === 'automations' && args[1] === 'create') throw new Error('Created automation, but linking it to the item failed')
+    if (args[0] === 'automations' && args[1] === 'create') throw new Error('Automation create response was lost')
     return result
   }
   const args = { slug: SLUG, schedule: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0' }
-  assert.match((await withApproval(() => w.t.goal_checkin_schedule(args), w.orca, 12)).error, /linking.*failed/)
-  assert.equal((await withApproval(() => w.t.goal_checkin_schedule(args), w.orca, 12)).error, undefined)
+  assert.match((await withApproval(() => w.t.goal_checkin_schedule(args), w.orca, 12)).error, /create response was lost/)
+  assert.equal((await w.t.goal_checkin_schedule(args)).error, undefined)
   assert.equal(w.orca.state.automations.length, 1)
-  assert.deepEqual(w.orca.state.automationLinks[12], [`automation:${w.orca.state.automations[0].id}`])
+  assert.equal(w.orca.state.automationLinks, undefined)
 })
 
 for (const failure of ['missing-id', 'wrong-id', 'wrong-bot', 'unreadable-list']) {
@@ -177,13 +202,13 @@ test("a goal folder has GOAL.md, STATUS.md, files/, hidden_files/, notes.md and 
   await assert.rejects(w.t.goal_create(swift), /already exists/)
 })
 
-test('a goal with no item is flagged; linking is one item per goal (R13)', async () => {
+test('a goal can have no setup item; historical links remain unique (R13)', async () => {
   const w = world()
   await createSwift(w)
   assert.deepEqual(listGoals(w.home)[0].flags, [])
-  // A goal recorded before items were required has none: it is flagged.
+  // A goal with no setup item is valid.
   unlink(w)
-  assert.deepEqual(listGoals(w.home)[0].flags, ['no-item'])
+  assert.deepEqual(listGoals(w.home)[0].flags, [])
   await w.t.goal_link_item({ slug: SLUG, item: 12 })
   assert.deepEqual(listGoals(w.home)[0].flags, [])
   w.t.goal_search({ query: 'marathon' })
@@ -272,22 +297,20 @@ test('P2: a close that lands mid check-in is never undone (versioned compare-and
   assert.deepEqual([record(w.home).status, record(w.home).checkpoint], ['closed', null])
 })
 
-test('check-in jobs: scheduled with approval, created with --item, reconciled, paused, closed and removed (R16)', async () => {
+test('check-in jobs: scheduled with approval, created by name, reconciled, paused, closed and removed (R16)', async () => {
   const w = world()
   await enroll(w)
   await createSwift(w)
   unlink(w)
-  await assert.rejects(w.t.goal_checkin_schedule({ slug: SLUG, schedule: 'FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=0' }), /no item yet/)
-  await w.t.goal_link_item({ slug: SLUG, item: 12 })
   await assert.rejects(w.t.goal_checkin_schedule({ slug: SLUG, schedule: 'every monday' }), /RRULE/)
   const first = await w.t.goal_checkin_schedule({ slug: SLUG, schedule: 'FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=0' })
   assert.match(first.phrase, /^approve schedule learn-swift-concurrency /)
   assert.equal(w.orca.state.automations.some((a) => a.name.includes('goal-checkin')), false)
-  w.orca.comment(12, first.phrase)
+  w.orca.comment(first.item, first.phrase)
   const s = await w.t.goal_checkin_schedule({ slug: SLUG, schedule: 'FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=0' })
   assert.deepEqual(s.done, ['create-automation'])
   const created = w.orca.state.automations.find((a) => a.name === `orca-goals: goal-checkin ${SLUG}`)
-  assert.deepEqual([created.item, created.rrule, created.bot.runsIn, created.bot.resultsTo, created.model, created.effort], [12, 'FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=0', 'new', 'none', 'claude-opus-5-5', 'high'])
+  assert.deepEqual([created.item, created.rrule, created.bot.runsIn, created.bot.resultsTo, created.model, created.effort], [null, 'FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=0', 'new', 'none', 'claude-opus-5-5', 'high'])
   assert.match(created.precheck, /--job goal-checkin --goal learn-swift-concurrency$/)
 
   // Reconcile builds the same spec, so it has nothing to do; mirrors appear.
@@ -314,16 +337,18 @@ test('check-in jobs: scheduled with approval, created with --item, reconciled, p
 
 // P2 (round 1): closing right after scheduling, before any precheck or
 // reconcile refreshed cron.d, must still remove the job.
-test('P2: close removes a job created minutes ago (stale mirrors), and a second close is a no-op', async () => {
+test('close removes named goal jobs, preserves unrelated links and is idempotent', async () => {
   const w = world()
   await createSwift(w, { item: 12 })
   await withApproval(() => w.t.goal_checkin_schedule({ slug: SLUG, schedule: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0' }), w.orca, 12)
   // Also a job the owner linked to the goal's item by hand.
   await w.orca.call(['automations', 'create', '--name', 'Swift reading reminder', '--bot', w.bot, '--trigger', 'daily', '--prompt', 'p', '--item', '12'])
+  await w.orca.call(['automations', 'create', '--name', `orca-goals: goal-followup ${SLUG}`, '--bot', w.bot, '--trigger', 'daily', '--prompt', 'p'])
+  await w.orca.call(['automations', 'create', '--name', `orca-goals: goal-followup other-${SLUG}`, '--bot', w.bot, '--trigger', 'daily', '--prompt', 'p'])
   assert.equal(existsSync(join(w.home, 'cron.d')), false)
   const c = await withApproval(() => w.t.goal_close({ slug: SLUG, reason: 'Dropped.' }), w.orca, 12, '2026-11-30T10:06:00')
   assert.equal(c.removed.length, 2)
-  assert.deepEqual(w.orca.state.automations, [])
+  assert.deepEqual(w.orca.state.automations.map(a => a.name), ['Swift reading reminder', `orca-goals: goal-followup other-${SLUG}`])
   const again = await w.t.goal_close({ slug: SLUG, reason: 'Dropped.' })
   assert.deepEqual([again.status, again.removed, again.needs_approval], ['closed', [], undefined])
 })
@@ -343,7 +368,7 @@ test('P2: the scheduled check-in precheck skips a goal with no check-in schedule
   assert.equal(w.orca.state.automations.some((a) => a.name.includes('goal-checkin')), false)
 })
 
-test('a relinked item recreates the check-in job; unenroll removes it', async () => {
+test('changing the historical item leaves the same check-in job; unenroll removes it', async () => {
   const w = world()
   await enroll(w)
   await createSwift(w, { item: 12 })
@@ -351,17 +376,18 @@ test('a relinked item recreates the check-in job; unenroll removes it', async ()
   updateState(w.home, (s) => ({ ...s, goals: { ...s.goals, [SLUG]: { ...s.goals[SLUG], item: 21 } } }))
   await enroll(w)
   const checkins = w.orca.state.automations.filter((a) => a.name.includes('goal-checkin'))
-  assert.deepEqual(checkins.map((a) => a.item), [21])
+  assert.deepEqual(checkins.map((a) => a.item), [null])
   const u = await planUnenroll({ bot: w.bot, orca: w.orca })
   assert.ok(u.steps.some((s) => s.kind === 'remove-automation' && s.id === checkins[0].id))
 })
 
-test('the check-in precheck needs a goal and skips one without an item', async () => {
+test('the check-in precheck needs a goal and never needs an item', async () => {
   const w = world()
   await createSwift(w)
+  await withApproval(() => w.t.goal_checkin_schedule({ slug: SLUG, schedule: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0' }), w.orca, swift.item)
   unlink(w)
   await assert.rejects(runPrecheck({ bot: w.bot, job: 'goal-checkin', home: w.home, orca: w.orca }), /--goal/)
-  assert.equal((await runPrecheck({ bot: w.bot, job: 'goal-checkin', goal: SLUG, home: w.home, orca: w.orca })).reason, `goal ${SLUG} has no item`)
+  assert.equal((await runPrecheck({ bot: w.bot, job: 'goal-checkin', goal: SLUG, home: w.home, orca: w.orca })).run, true)
   assert.equal((await runPrecheck({ bot: w.bot, job: 'goal-checkin', goal: 'nope', home: w.home, orca: w.orca })).reason, 'no goal nope')
 })
 

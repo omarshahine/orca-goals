@@ -153,10 +153,9 @@ export function checkinName(slug) {
   return jobName(`${CHECKIN_JOB} ${slug}`)
 }
 
-// A goal's check-in job: linked to the goal's item with --item (R16).
-export function checkinSpec({ bot, home, nodePath, settings, slug, schedule, item, agent = 'claude', launch = null, platform = HOST.platform }) {
+// A goal's check-in job is identified by its reserved name (R16).
+export function checkinSpec({ bot, home, nodePath, settings, slug, schedule, agent = 'claude', launch = null, platform = HOST.platform }) {
   if (!SLUG.test(slug)) throw new Error(`bad goal slug: ${slug}`)
-  if (!Number.isInteger(item) || item < 1) throw new Error('a check-in job needs the goal item number')
   const l = launch || launchFor(agent, settings, CHECKIN_JOB)
   return {
     job: CHECKIN_JOB,
@@ -167,7 +166,6 @@ export function checkinSpec({ bot, home, nodePath, settings, slug, schedule, ite
     agent,
     model: l.model,
     effort: l.effort,
-    item,
   }
 }
 
@@ -193,7 +191,7 @@ export function recordLaunch(st, key, record, now = Date.now()) {
 export function createArgs(botId, spec, { disabled = false } = {}) {
   const args = ['automations', 'create', '--name', spec.name, ...orcaBotArgs(botId), '--trigger', spec.rrule, '--prompt', spec.prompt, '--precheck', spec.precheck, '--runs-in', 'new', '--results-to', 'none']
   if (spec.model) args.push('--model', spec.model, ...(spec.effort ? ['--effort', spec.effort] : []))
-  if (spec.item != null) args.push('--item', String(spec.item))
+  if (spec.job !== CHECKIN_JOB && spec.item != null) args.push('--item', String(spec.item))
   if (disabled) args.push('--disabled')
   return args
 }
@@ -214,16 +212,6 @@ export async function createJobAutomation(orca, args) {
   return result
 }
 
-// Item linking can fail after create has committed. Retry it idempotently
-// even when reconciliation finds an existing definition and only edits it.
-export async function ensureJobItemLink(orca, { botId, name, item }) {
-  const found = findJob(await orca.listAutomations(), botId, name)
-  if (!found.length) throw new Error('could not verify check-in automation: not found in the bot\'s automations')
-  await orca.call(['bot', 'item', 'link', String(item), `automation:${found[0].id}`])
-}
-
-// Steps that make one named automation match its spec: create it, edit what
-// drifted, or (when the item changed, which edit cannot do) remove and recreate.
 // Orca lists a precheck as {command, timeoutSeconds}; older builds as the
 // command string.
 export function precheckOf(a) {
@@ -286,7 +274,7 @@ export function reconcileJob({ bot, botId, automations, job, spec, applied = {},
   // Only explicit conflicting metadata proves a foreign binding. Treating
   // absence as a mismatch deletes healthy jobs before a background worker
   // (which cannot write item links) attempts to recreate them.
-  if (spec.item != null && item != null && item !== spec.item) {
+  if (job !== CHECKIN_JOB && spec.item != null && item != null && item !== spec.item) {
     steps.push({ kind: 'remove-automation', id: a.id, args: ['automations', 'remove', a.id] })
     steps.push({ kind: 'create-automation', job, spec: settingsOf, args: createArgs(botId, spec, { disabled: paused }) })
   } else {

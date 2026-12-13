@@ -51,7 +51,8 @@ test('completion uses bound buttons, keeps closed compatibility, and leaves chil
  const before = structuredClone(readState(w.home, w.env).goals.child)
  const args = { slug: 'parent', outcome: 'The agreed deliverable is complete.' }
  const ask = await w.t.goal_complete(args); assert.equal(ask.needs_approval, true); assert.match(ask.context, /child/)
- button(w, ask, 1); const result = await w.t.goal_complete(args)
+ button(w, ask, ask.item); const result = await w.t.goal_complete(args)
+ assert.equal(w.orca.state.itemStatuses[ask.item], 'done')
  assert.equal(result.status, 'closed'); assert.equal(result.completion.outcome, args.outcome)
  assert.deepEqual(result.openChildren.map(g => g.slug), ['child'])
  assert.deepEqual(readState(w.home, w.env).goals.child, before)
@@ -72,7 +73,7 @@ test('mute suppresses ordinary goal delivery, continues work, and unmute resumes
  await withApproval(() => w.t.goal_checkin_schedule({ slug: 'example', schedule: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0' }), w.orca, 1, '2026-12-05T10:01:00')
  const pending = enqueueDecision(w.home, { goal: 'example', kind: 'repair', subject: 'Existing card', body: 'Cited next step.' }, w.env, now)
  const args = { slug: 'example', action: 'mute' }; const ask = await w.t.goal_control(args)
- assert.equal(ask.needs_approval, true); button(w, ask, 1); await w.t.goal_control(args)
+ assert.equal(ask.needs_approval, true); button(w, ask, ask.item); await w.t.goal_control(args)
  assert.equal(readState(w.home, w.env).goals.example.status, 'active')
  assert.ok(w.orca.state.automations.some(a => a.name.endsWith(' example')))
  const begin = w.t.goal_checkin_begin({ slug: 'example' })

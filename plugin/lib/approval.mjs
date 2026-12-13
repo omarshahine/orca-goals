@@ -28,10 +28,11 @@
 //    exact typed phrase is still accepted as a fallback. Bot, unknown, stale,
 //    unbound and differently worded replies never approve. Only an interactive
 //    bot chat can consume the challenge; its ask and answer IDs are recorded.
-import { createHash, randomBytes } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { botAgentOf, readJson, writeInHome } from './files.mjs'
+import { orcaBotArgs } from './bot-names.mjs'
 import { createOrca, execRunner, findOrca } from './orca.mjs'
 import { JOB_PREFIX, claudeProjectDir } from './paths.mjs'
 import { readState, updateState } from './state.mjs'
@@ -206,27 +207,100 @@ function newCode() {
   return [...b].map((x) => CODE_CHARS[x % CODE_CHARS.length]).join('')
 }
 
+export const itemClosed = item => ['done', 'canceled'].includes(item?.status)
+
+export async function finishItem(orca, number) {
+  const { item } = await orca.itemShow(number)
+  if (itemClosed(item)) return
+  if (!Number.isInteger(item?.version)) throw new ApprovalError('item version unavailable; refusing to close the item')
+  await orca.call(['bot', 'item', 'set', String(number), '--expected-version', String(item.version), '--status', 'done'])
+}
+
+export async function finishGoalReview(orca, evidence) {
+  if (evidence?.reviewItem) await finishItem(orca, evidence.item)
+}
+
+// Recover a review by its exact context link. An in-flight legacy challenge
+// remains answerable on its original item, which may hold other decisions.
+export async function goalReview({ legacyItem, title, legacyParams, ...args }) {
+  const { home, env, orca, clock, verb, target, params, describe } = args
+  const { sessionId } = await requireChat(home, env, { orca })
+  const now = clock().getTime()
+  const approvals = Object.values(readState(home, env).approvals || {})
+  const old = legacyItem && approvals.find(a => a?.action === `${verb}:${target}` &&
+    a.session === sessionId && a.item === legacyItem && now - a.requestedAt < TTL_MS &&
+    a.digest === digest({ params: legacyParams || params, item: legacyItem }))
+  if (old) return { item: legacyItem, ...await gate({ ...args, item: legacyItem, params: legacyParams || params, guardItem: true }) }
+
+  const botId = readJson(join(home, 'bot.json'), {}).id
+  if (!botId) throw new ApprovalError('bot identity unavailable')
+  const key = digest({ sessionId, verb, target, params })
+  const token = randomUUID()
+  updateState(home, s => {
+    const leases = Object.fromEntries(Object.entries(s.goalReviewLeases || {}).filter(([, lease]) => lease.until > now))
+    if (leases[key]) throw new ApprovalError('this goal review is already running; retry after its lease expires')
+    return { ...s, goalReviewLeases: { ...leases, [key]: { token, until: now + 5 * 60000 } } }
+  }, env)
+  try {
+    // A saved challenge can already have an answer on a done item. Let gate
+    // verify its original events before considering any new item.
+    const pending = Object.values(readState(home, env).approvals || {}).find(a => a?.reviewKey === key && now - a.requestedAt < TTL_MS)
+    const link = writeInHome(home, `mind/approvals/review-${key}.md`, describe + '\n', env)
+    let item = pending?.item
+    if (!item) {
+      const listed = await orca.call(['bot', 'item', 'list', ...orcaBotArgs(botId), '--link', link, '--limit', '2'])
+      const open = listed.items?.filter(row => !itemClosed(row))
+      if (!open || listed.nextCursor || open.length > 1) throw new ApprovalError('could not uniquely recover the goal review item')
+      item = open[0]?.number
+      if (!item) item = (await orca.call(['bot', 'item', 'add', '--title', title.slice(0, 200), '--description-file', link, '--done-means', 'The owner decides on this goal request.', '--link', link])).item?.number
+    }
+    itemNumber(item)
+    const result = await gate({ ...args, item, guardItem: true, reviewKey: key })
+    if (result.deferred) await finishItem(orca, item)
+    return { item, ...result }
+  } finally {
+    updateState(home, s => {
+      if (s.goalReviewLeases?.[key]?.token !== token) return s
+      const { [key]: _current, ...goalReviewLeases } = s.goalReviewLeases
+      return { ...s, goalReviewLeases }
+    }, env)
+  }
+}
+
 // Gate one action. verb and target name it for the owner; params are everything the
 // approval covers (a change in any of them needs a new approval); item is the
 // Orca item the owner answers on. Returns { approved: true, evidence } or
 // { approved: false, phrase, ask }.
-export async function gate({ home, env = process.env, clock = () => new Date(), orca = null, item, verb, target, params, describe, commit = null, pins = [] }) {
+export async function gate({ home, env = process.env, clock = () => new Date(), orca = null, item, verb, target, params, describe, commit = null, pins = [], guardItem = false, reviewKey = null }) {
   const cli = orca || defaultOrca(env)
   const ctx = await requireChat(home, env, { orca: cli })
   const n = itemNumber(item)
   const action = `${verb}:${target}`
   const dg = digest({ params, item: n })
   const now = clock().getTime()
+  const requestFor = (code, phrase, description) => approvalRequest(home, env, n, code, phrase, description)
+  const display = async request => {
+    let version
+    if (guardItem) {
+      const { item } = await cli.itemShow(n)
+      if (itemClosed(item)) throw new ApprovalError('the review item is closed')
+      if (!Number.isInteger(item?.version)) throw new ApprovalError('item version unavailable; refusing an unguarded ask')
+      version = item.version
+    }
+    const { file, question, options, shell, ...rest } = request
+    const command = botCommandLine(['bot', 'item', 'set', String(n), ...(version === undefined ? [] : ['--expected-version', String(version)]), '--status', 'needs-you', '--comment-file', file, '--ask', question, ...options.flatMap(o => ['--option', o])], shell)
+    return { ...rest, question, options, shell, command }
+  }
   const pending = Object.entries(readState(home, env).approvals || {}).find(
     ([, a]) => a && a.action === action && a.digest === dg && a.session === ctx.sessionId && a.item === n && now - a.requestedAt < TTL_MS,
   )
   if (pending) {
     const [code, a] = pending
-    const request = approvalRequest(home, env, n, code, a.phrase, a.describe || describe)
+    const request = requestFor(code, a.phrase, a.describe || describe)
     const hit = await findOwnerApproval(cli, n, a.phrase, a.requestedAt, { ...request, botId: readJson(join(home, 'bot.json'), {})?.id })
     if (hit?.answer === 'Not now') {
       updateState(home, s => s.approvals?.[code] ? ({ ...s, approvals: { ...s.approvals, [code]: { ...s.approvals[code], deferred: true } } }) : s, env)
-      return { approved: false, phrase: a.phrase, ask: 'The owner chose Not now. Do not repeat this approval request today.' }
+      return { approved: false, ...(guardItem ? { deferred: true } : {}), phrase: a.phrase, ask: 'The owner chose Not now. Do not repeat this approval request today.' }
     }
     if (hit) {
       let consumed = false
@@ -237,16 +311,16 @@ export async function gate({ home, env = process.env, clock = () => new Date(), 
           consumed = Object.hasOwn(approvals, code)
           if (consumed) delete approvals[code]
           const next = { ...s, approvals }
-          const evidence = { phrase: a.phrase, item: n, event: hit.event, askEvent: hit.askEvent ?? null, at: hit.at, session: ctx.sessionId }
+          const evidence = { phrase: a.phrase, item: n, event: hit.event, askEvent: hit.askEvent ?? null, at: hit.at, session: ctx.sessionId, ...(reviewKey ? { reviewItem: true } : {}) }
           return consumed && commit ? commit(next, evidence) : next
         },
         env,
       )
       if (!consumed) throw new ApprovalError('that approval was already used; ask again')
-      return { approved: true, evidence: { phrase: a.phrase, item: n, event: hit.event, askEvent: hit.askEvent ?? null, at: hit.at, session: ctx.sessionId } }
+      return { approved: true, evidence: { phrase: a.phrase, item: n, event: hit.event, askEvent: hit.askEvent ?? null, at: hit.at, session: ctx.sessionId, ...(reviewKey ? { reviewItem: true } : {}) } }
     }
-    if (a.deferred) return { approved: false, phrase: a.phrase, ask: 'The owner chose Not now. Do not repeat this approval request today.' }
-    return request
+    if (a.deferred) return { approved: false, ...(guardItem ? { deferred: true } : {}), phrase: a.phrase, ask: 'The owner chose Not now. Do not repeat this approval request today.' }
+    return display(request)
   }
   // The item must be readable before a challenge is issued (fail closed).
   await findOwnerApproval(cli, n, '\u0000no phrase\u0000', now)
@@ -257,12 +331,12 @@ export async function gate({ home, env = process.env, clock = () => new Date(), 
     (s) => {
       const approvals = {}
       for (const [k, a] of Object.entries(s.approvals || {})) if (a && now - a.requestedAt < TTL_MS) approvals[k] = a
-      approvals[code] = { action, digest: dg, session: ctx.sessionId, item: n, phrase, describe, requestedAt: now, ...(pins.length ? { pins: [...new Set(pins)] } : {}) }
+      approvals[code] = { action, digest: dg, session: ctx.sessionId, item: n, phrase, describe, requestedAt: now, ...(reviewKey ? { reviewKey } : {}), ...(pins.length ? { pins: [...new Set(pins)] } : {}) }
       return { ...s, approvals }
     },
     env,
   )
-  return approvalRequest(home, env, n, code, phrase, describe)
+  return display(requestFor(code, phrase, describe))
 }
 
 function approvalRequest(home, env, item, code, phrase, describe) {
@@ -271,6 +345,5 @@ function approvalRequest(home, env, item, code, phrase, describe) {
   const options = ['Approve', 'Not now']
   const shell = botShell()
   const file = writeInHome(home, `mind/approvals/${code}.md`, context + '\n', env)
-  const command = botCommandLine(['bot', 'item', 'set', String(item), '--status', 'needs-you', '--comment-file', file, '--ask', question, ...options.flatMap(o => ['--option', o])], shell)
-  return { approved: false, phrase, question, context, options, command, shell, ask: `Post this item ask with buttons by running the returned command. Then call this tool with the same arguments after the owner answers. Only an owner answer bound to that ask event counts. Typed fallback: comment on item #${item} with exactly this line: ${phrase}. Never answer for the owner.` }
+  return { approved: false, phrase, question, context, options, file, shell, ask: `Post this item ask with buttons by running the returned command. Then call this tool with the same arguments after the owner answers. Only an owner answer bound to that ask event counts. Typed fallback: comment on item #${item} with exactly this line: ${phrase}. Never answer for the owner.` }
 }

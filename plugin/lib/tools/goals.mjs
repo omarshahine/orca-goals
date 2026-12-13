@@ -3,8 +3,7 @@ import { validationError } from '../validation.mjs'
 import { refreshGoalIdeas } from '../idea-lifecycle.mjs'
 // Goal tools (R12 to R16, R30, F3): goal_search, goal_create, goal_link_item,
 // goal_checkin_schedule, goal_checkin_begin, goal_checkin_save_pending, goal_checkin_advance and
-// goal_close. A goal is a folder goals/<slug>/ linked one-to-one to an Orca
-// item of the same bot. The bot creates the item; these tools store the link.
+// goal_close. A goal lives in goals/<slug>/, with its setup item kept as history.
 //
 // Who owns what:
 // - GOAL.md is the owner's file. goal_create writes it once (title, kind,
@@ -16,17 +15,17 @@ import { refreshGoalIdeas } from '../idea-lifecycle.mjs'
 //   each other, and a closed goal can never be reopened by a late check-in.
 //   goals/<slug>/STATUS.md is the readable projection of that record.
 // - goal_create, goal_checkin_schedule and goal_close need the owner's own comment
-//   on the goal's Orca item (lib/approval.mjs) and work only in a chat with them.
+//   on a review item (lib/approval.mjs) and work only in a chat with them.
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, lstatSync, opendirSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { ApprovalError, gate, requireChat } from '../approval.mjs'
+import { ApprovalError, finishGoalReview, finishItem, gate, goalReview, itemClosed, requireChat } from '../approval.mjs'
 import { botAgentOf, appendAtomicInHome, moveExclusiveInHome, createAtomicExclusiveInHome, createExclusiveInHome, ensureDirIn, readJson, readText, removeInHome, writeInHome } from '../files.mjs'
 import { parseDoc, renderDoc } from '../frontmatter.mjs'
-import { CHECKIN_JOB, SLUG, checkSchedule, checkinName, checkinSpec, createJobAutomation, ensureJobItemLink, launchFor, reconcileJob, recordLaunch, launchSettingsKey, stableNode } from '../jobs.mjs'
+import { CHECKIN_JOB, SLUG, checkSchedule, checkinName, checkinSpec, createJobAutomation, launchFor, reconcileJob, recordLaunch, launchSettingsKey, stableNode } from '../jobs.mjs'
 import { createOrca, execRunner, findOrca } from '../orca.mjs'
 import { botCommandLine } from '../platform.mjs'
-import { localDate } from '../paths.mjs'
+import { localDate, JOB_PREFIX } from '../paths.mjs'
 import { publish } from '../projection.mjs'
 import { readState, updateState } from '../state.mjs'
 import { cadenceCompleted, cadenceOccurrence } from '../cadence.mjs'
@@ -99,8 +98,7 @@ function withGoal(state, slug, rec) {
 }
 
 // Every goal: its state record joined with the owner's GOAL.md. Read-only; the
-// panel uses it too. flags: "no-item" when an active goal has no Orca item
-// yet (R13), "unregistered" for a folder with no state record.
+// panel uses it too. An unregistered folder has no state record.
 export function listGoals(home, env = process.env) {
   const state = readState(home, env)
   const recs = records(state)
@@ -121,7 +119,6 @@ export function listGoals(home, env = process.env) {
     const item = Number.isInteger(r?.item) && r.item > 0 ? r.item : null
     const flags = []
     if (!r) flags.push('unregistered')
-    if (!item && status === 'active') flags.push('no-item')
     if (status === 'deleted' || status === 'incomplete') flags.push(status)
     const outcome = /##\s+Outcome\s*\n([\s\S]*?)(?=\n##\s|$)/.exec(body)
     out.push({
@@ -149,11 +146,14 @@ export function readGoal(home, slug, env = process.env) {
   return listGoals(home, env).find((g) => g.slug === slug) || null
 }
 
-// item number -> slug for active goals, for the goals/<slug>/crons/ mirrors.
-export function goalItems(home, env = process.env) {
-  const map = {}
-  for (const g of listGoals(home, env)) if (g.status === 'active' && g.item) map[String(g.item)] = g.slug
-  return map
+// Named check-ins use registered goals. Keep item-based mirrors for older
+// custom automations that owners linked to a goal themselves.
+export function goalMirrorBindings(home, env = process.env) {
+  const active = listGoals(home, env).filter(g => g.status === 'active' && !g.flags.includes('unregistered'))
+  return {
+    goalNames: active.map(g => g.slug),
+    goalItems: Object.fromEntries(active.filter(g => g.item).map(g => [String(g.item), g.slug])),
+  }
 }
 
 function renderStatus(home, slug, state) {
@@ -169,7 +169,7 @@ function renderStatus(home, slug, state) {
     `- Notifications: ${r.muted ? 'muted; work continues' : 'on'}`,
     ...(r.completion ? [`- Completed: ${r.completion.at}: ${r.completion.outcome}`] : []),
     ...hierarchyView(state, slug).openChildren.map(child => `- Remaining child work: ${child.slug} (${child.status}); unchanged by parent lifecycle`),
-    `- Item: ${r.item ? `#${r.item}` : 'none yet (flagged)'}`,
+    `- Setup review: ${r.item ? `#${r.item}` : 'none recorded'}`,
     `- Check-in schedule: ${r.checkin || 'none'}`,
     `- Last check-in: ${r.lastCheckin || 'never'}`,
     `- Checkpoint revision: ${r.checkpointRevision || 0}`,
@@ -388,17 +388,17 @@ export function checkinLaunch(home, env = process.env) {
   return { agent, launch: launchFor(agent, { model: rec.model, effort: rec.effort }, CHECKIN_JOB) }
 }
 
-// Close and retirement share the complete live-list cleanup, including custom
-// automations linked to the goal item. State is already closed before this runs.
-export async function removeGoalAutomations({ home, slug, item, orca }) {
+// Close and retirement share the cleanup of reserved goal job names.
+export async function removeGoalAutomations({ home, slug, orca }) {
+  checkSlug(slug)
+  const reservedName = new RegExp(`^${JOB_PREFIX} [a-z0-9-]+ ${slug}$`)
   const removed = []
   const left = []
   try {
     const botId = botIdOf(home)
     for (const a of await orca.listAutomations()) {
       if (a.bot?.botId !== botId) continue
-      const linkedItem = a.item ?? a.bot?.item ?? null
-      if (a.name !== checkinName(slug) && !(item && linkedItem === item)) continue
+      if (!reservedName.test(a.name)) continue
       try { await orca.call(['automations', 'remove', a.id]); removed.push(a.id) }
       catch { left.push(botCommand(['automations', 'remove', a.id])) }
     }
@@ -418,11 +418,12 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
   // is scheduled, so a host without a findable node still serves every other
   // tool.
   const node = () => nodePath || readState(home, env).nodePath || stableNode()
-  const approval = (item, verb, target, params, describe) => gate({ home, env, clock, orca: cli(), item, verb, target, params, describe })
+  const review = (g, verb, params, describe, legacyParams, commit) => goalReview({ home, env, clock, orca: cli(), legacyItem: g.item, title: `${verb}: ${g.title}`, verb, target: g.slug, params, describe, legacyParams, commit })
+  const approval = (item, verb, target, params, describe) => gate({ home, env, clock, orca: cli(), item, verb, target, params, describe, guardItem: true })
 
   const goal_search = {
     name: 'goal_search',
-    description: 'Search existing goals before creating one. Returns matching goals and every active goal, with flags such as "no-item". Call it in this chat before goal_create.',
+    description: 'Search existing goals before creating one. Returns matching goals and every active goal, with flags for incomplete or unregistered goals. Call it in this chat before goal_create.',
     inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
     handler: ({ query }) => {
       const q = text(query, 'query', 500)
@@ -447,7 +448,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
         parent: { type: 'string', description: 'Optional existing root goal slug. One child level, with separate approval and no inherited action grants.' },
         kind: { type: 'string', enum: GOAL_KINDS },
         outcome: { type: 'string', description: "what done looks like, in the owner's terms" },
-        item: { type: 'integer', description: 'the Orca item number you created for this goal; the owner approves there' },
+        item: { type: 'integer', description: 'the Orca review item number where the owner approves this goal' },
       },
       required: ['title', 'kind', 'outcome', 'item'],
     },
@@ -457,16 +458,39 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       const s = checkSlug(slug ?? slugify(t))
       if (!GOAL_KINDS.includes(kind)) throw validationError(`kind must be one of ${GOAL_KINDS.join(', ')}`)
       const o = text(outcome, 'outcome', 4000)
+      const n = itemNumber(item)
+      const params = { s, t, kind, o, n, ...(parent ? { parent } : {}) }
+      const creationKey = createHash('sha256').update(JSON.stringify(params)).digest('hex')
+      const finishCreation = async () => {
+        const result = {
+          created: `goals/${s}/`,
+          item: n,
+          checkin: 'If the owner wants regular check-ins, agree a schedule with them and call goal_checkin_schedule.',
+        }
+        try {
+          await finishItem(cli(), n)
+          updateState(home, st => {
+            const rec = goalRecord(st, s)
+            if (rec?.creationReview !== creationKey || rec.item !== n) return st
+            const { creationReview, ...finished } = rec
+            return withGoal(st, s, finished)
+          }, env)
+        } catch (error) {
+          return { ...result, pending_close: `Review item closure is pending. Retry goal_create with the same arguments. ${error.message}` }
+        }
+        return result
+      }
+      const existing = goalRecord(readState(home, env), s)
+      if (existing?.files && existing.creationReview === creationKey && existing.item === n) return finishCreation()
       const search = session.lastSearch
       if (!search) throw new Error('call goal_search first: a goal is created only after searching the existing ones')
       if (![...tokens(`${s} ${t}`)].some((x) => search.tokens.has(x))) throw new Error(`your last goal_search ("${search.query}") was not about this goal; search for it first`)
-      const n = itemNumber(item)
       const all = listGoals(home, env)
       if (all.some((g) => g.slug === s) || existsSync(join(home, 'goals', s))) throw new Error(`goal ${s} already exists`)
       validateParent(home, readState(home, env), s, parent)
       if (n && all.some((g) => g.item === n)) throw new Error(`item ${n} already belongs to goal ${all.find((g) => g.item === n).slug}`)
 
-      const ok = await approval(n, 'goal', s, { s, t, kind, o, n, ...(parent ? { parent } : {}) }, `create the ${kind} goal "${t}" linked to item ${n}${parent ? ` as a child of ${parent}, with no inherited action grants` : ''}`)
+      const ok = await approval(n, 'goal', s, params, `create the ${kind} goal "${t}" linked to item ${n}${parent ? ` as a child of ${parent}, with no inherited action grants` : ''}`)
       if (!ok.approved) return needsApproval(ok)
 
       const d = today()
@@ -477,7 +501,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
           validateParent(home, st, s, parent)
           if (goalRecord(st, s)) throw new Error(`goal ${s} already exists`)
           if (n && Object.values(records(st)).some((r) => r.item === n)) throw new Error(`item ${n} already belongs to another goal`)
-          return withGoal(st, s, { title: t, kind, ...(parent ? { parent } : {}), status: 'active', cadenceRevision: 1, files: false, item: n, checkin: null, checkpoint: null, currentState: null, lastCheckin: null, created: d, approvals: { created: ok.evidence } })
+          return withGoal(st, s, { title: t, kind, ...(parent ? { parent } : {}), status: 'active', cadenceRevision: 1, files: false, item: n, checkin: null, checkpoint: null, currentState: null, lastCheckin: null, created: d, creationReview: creationKey, approvals: { created: ok.evidence } })
         },
         env,
       )
@@ -490,18 +514,13 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       updateState(home, (st) => (goalRecord(st, s) ? withGoal(st, s, { ...goalRecord(st, s), files: true }) : st), env)
       publishGoalStatus(home, s, env)
       session.lastSearch = null
-      return {
-        created: `goals/${s}/`,
-        item: n,
-        ...(n ? {} : { next: 'Create the Orca item for this goal, then call goal_link_item. Until then the goal is flagged "no-item".' }),
-        checkin: 'If the owner wants regular check-ins, agree a schedule with them and call goal_checkin_schedule.',
-      }
+      return finishCreation()
     },
   }
 
   const goal_link_item = {
     name: 'goal_link_item',
-    description: 'Record the Orca item number for a goal (R13), in a chat with the owner. One item per goal and one goal per item.',
+    description: 'Record the historical Orca setup item for a goal (R13), in a chat with the owner. Each setup item belongs to one goal.',
     inputSchema: { type: 'object', properties: { slug: { type: 'string' }, item: { type: 'integer' } }, required: ['slug', 'item'] },
     handler: async ({ slug, item }) => {
       await requireChat(home, env, { orca: cli(), bot })
@@ -527,7 +546,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
   const goal_checkin_schedule = {
     name: 'goal_checkin_schedule',
     description:
-      "Set the check-in schedule the owner agreed for a goal and create its background job (linked with --item, precheck, background model, results to none), in a chat with them. The first call returns an item-ask command with Approve and Not now buttons. Post it, then retry after the owner answers. The exact typed phrase remains a fallback. The goal needs an item first.",
+      "Set the check-in schedule the owner agreed for a goal and create its background job (precheck, background model, results to none), in a chat with them. The first call returns an item-ask command with Approve and Not now buttons. Post it, then retry after the owner answers. The exact typed phrase remains a fallback.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -540,21 +559,20 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       await requireChat(home, env, { orca: cli(), bot })
       const g = activeGoal(home, slug, env)
       checkSchedule(schedule)
-      if (!g.item) throw new Error(`goal ${g.slug} has no item yet; create it and call goal_link_item first`)
-      const ok = await approval(g.item, 'schedule', g.slug, { slug: g.slug, schedule, item: g.item }, `check in on "${g.title}" on the schedule ${schedule}`)
-      if (!ok.approved) return needsApproval(ok)
-      updateState(
-        home,
-        (st) => {
+      const saved = goalRecord(readState(home, env), g.slug)
+      const retry = saved.checkin === schedule && saved.approvals?.scheduled?.reviewItem &&
+        !itemClosed((await cli().itemShow(saved.approvals.scheduled.item)).item)
+      const ok = retry ? { approved: true, evidence: saved.approvals.scheduled } : await review(
+        g, 'schedule', { slug: g.slug, schedule }, `check in on "${g.title}" on the schedule ${schedule}`,
+        { slug: g.slug, schedule, item: g.item }, (st, evidence) => {
           const r = goalRecord(st, g.slug)
           if (!r || r.status !== 'active') throw new Error(`goal ${g.slug} is closed`)
-          return withGoal(st, g.slug, { ...r, checkin: schedule, ...(r.checkin !== schedule ? { cadenceRevision: (r.cadenceRevision || 0) + 1, cadenceStartsAt: clock().getTime(), quietCadences: 0, retirementEpoch: (r.retirementEpoch || 0) + 1, checkpointRevision: (r.checkpointRevision || 0) + 1 } : {}), approvals: { ...(r.approvals || {}), scheduled: ok.evidence } })
-        },
-        env,
-      )
+          return withGoal(st, g.slug, { ...r, checkin: schedule, ...(r.checkin !== schedule ? { cadenceRevision: (r.cadenceRevision || 0) + 1, cadenceStartsAt: clock().getTime(), quietCadences: 0, retirementEpoch: (r.retirementEpoch || 0) + 1, checkpointRevision: (r.checkpointRevision || 0) + 1 } : {}), approvals: { ...(r.approvals || {}), scheduled: evidence } })
+        })
+      if (!ok.approved) return needsApproval(ok)
       publishGoalStatus(home, g.slug, env)
       const { agent, launch } = checkinLaunch(home, env)
-      const spec = checkinSpec({ bot, home, nodePath: node(), slug: g.slug, schedule, item: g.item, agent, launch })
+      const spec = checkinSpec({ bot, home, nodePath: node(), slug: g.slug, schedule, agent, launch })
       const steps = []
       try {
         const botId = botIdOf(home)
@@ -586,12 +604,13 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
             await cli().call(['automations', 'remove', a.id])
             removed.push(a.id)
           }
+          await finishGoalReview(cli(), ok.evidence)
           return { slug: g.slug, schedule, automation: spec.name, closed: true, removed, error: `goal ${g.slug} was closed while scheduling; its check-in job was removed` }
         }
-        await ensureJobItemLink(cli(), { botId, name: spec.name, item: g.item })
       } catch (err) {
-        return { slug: g.slug, schedule, automation: spec.name, error: `could not update the automation: ${err.message}`, next: 'The schedule is saved; retry goal_checkin_schedule from the bot\'s owner chat to create and verify the linked job.' }
+        return { slug: g.slug, schedule, automation: spec.name, error: `could not update the automation: ${err.message}`, next: 'The schedule is saved; retry goal_checkin_schedule from the bot\'s owner chat to create and verify the named job.' }
       }
+      await finishGoalReview(cli(), ok.evidence)
       return { slug: g.slug, schedule, automation: spec.name, done: steps }
     },
   }
@@ -825,27 +844,29 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
     // Closing an open goal needs the owner's line. A closed, deleted or incomplete
     // goal only gets its leftover jobs removed.
     const setup = goalRecord(readState(home, env), g.slug)?.setupId
+    let reviewEvidence
     if (['active', 'paused'].includes(g.status) || (setup && g.status !== 'closed')) {
-      if (!g.item) throw new Error(`goal ${g.slug} has no item; link one with goal_link_item so the owner can approve the close there`)
       const children = hierarchyView(readState(home, env), g.slug).openChildren
-      const ok = await approval(g.item, completed ? 'complete' : 'close', g.slug, { slug: g.slug, item: g.item, ...(completed ? { outcome: r } : {}) }, `${completed ? 'complete' : 'close'} the goal "${g.title}" and remove its jobs${completed ? `. Completion outcome: ${r}` : ''}. Children remain unchanged${children.length ? `; remaining child work: ${children.map(c => `${c.slug} (${c.status})`).join(', ')}` : ''}`)
+      const params = { slug: g.slug, ...(completed ? { outcome: r } : { reason: r }) }
+      const verb = completed ? 'complete' : 'close'
+      const describe = `${verb} the goal "${g.title}" and remove its jobs. ${completed ? 'Completion outcome' : 'Reason'}: ${r}.${children.length ? ` Remaining child work: ${children.map(c => `${c.slug} (${c.status})`).join(', ')}` : ''}`
+      const ok = await review(g, verb, params, describe, { slug: g.slug, item: g.item, ...(completed ? { outcome: r } : {}) }, (st, evidence) => {
+        const rec = goalRecord(st, g.slug)
+        if (!rec) throw new Error(`no goal ${g.slug}`)
+        const completion = completed ? { outcome: r, at: today(), approval: evidence } : null
+        if (rec.status === 'closed') {
+          const next = completion && !rec.completion ? withGoal(st, g.slug, { ...rec, completion }) : st
+          return pruneClosedGoalHealth(next)
+        }
+        return pruneClosedGoalHealth(withGoal(st, g.slug, { ...rec, status: 'closed', checkpointRevision: (rec.checkpointRevision || 0) + 1, closed: today(), closedReason: r, ...(completion ? { completion } : {}), checkin: null, approvals: { ...(rec.approvals || {}), closed: evidence } }))
+      })
       if (!ok.approved) return needsApproval(ok)
-      updateState(
-        home,
-        (st) => {
-          const rec = goalRecord(st, g.slug)
-          if (!rec) throw new Error(`no goal ${g.slug}`)
-          if (rec.status === 'closed') {
-            const next = completed && !rec.completion ? withGoal(st, g.slug, { ...rec, completion: { outcome: r, at: today(), approval: ok.evidence } }) : st
-            return pruneClosedGoalHealth(next)
-          }
-          return pruneClosedGoalHealth(withGoal(st, g.slug, { ...rec, status: 'closed', checkpointRevision: (rec.checkpointRevision || 0) + 1, closed: today(), closedReason: r, ...(completed ? { completion: { outcome: r, at: today(), approval: ok.evidence } } : {}), checkin: null, approvals: { ...(rec.approvals || {}), closed: ok.evidence } }))
-        },
-        env,
-      )
+      reviewEvidence = ok.evidence
       publishGoalStatus(home, g.slug, env)
     } else updateState(home, pruneClosedGoalHealth, env)
-    const cleanup = await removeGoalAutomations({ home, slug: g.slug, item: g.item, orca: cli() })
+    const cleanup = await removeGoalAutomations({ home, slug: g.slug, orca: cli() })
+    const closed = goalRecord(readState(home, env), g.slug)
+    await finishGoalReview(cli(), reviewEvidence || (completed ? closed?.completion?.approval : closed?.approvals?.closed))
     const related = { ...refreshGoalIdeas(home, env, clock()), ...hierarchyView(readState(home, env), g.slug) }
     let cleanupWarning
     try { if (!cleanup.error) updateState(home, st => {
