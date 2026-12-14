@@ -1,6 +1,6 @@
 import { rejectedAgentModel } from '../model-health.mjs'
 import { validationError } from '../validation.mjs'
-import { refreshGoalIdeas } from '../idea-lifecycle.mjs'
+import { markGoalIdeasClosed, refreshGoalIdeas } from '../idea-lifecycle.mjs'
 // Goal tools (R12 to R16, R30, F3): goal_search, goal_create, goal_link_item,
 // goal_checkin_schedule, goal_checkin_begin, goal_checkin_save_pending, goal_checkin_advance and
 // goal_close. A goal lives in goals/<slug>/, with its setup item kept as history.
@@ -858,7 +858,8 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
           const next = completion && !rec.completion ? withGoal(st, g.slug, { ...rec, completion }) : st
           return pruneClosedGoalHealth(next)
         }
-        return pruneClosedGoalHealth(withGoal(st, g.slug, { ...rec, status: 'closed', checkpointRevision: (rec.checkpointRevision || 0) + 1, closed: today(), closedReason: r, ...(completion ? { completion } : {}), checkin: null, approvals: { ...(rec.approvals || {}), closed: evidence } }))
+        const closed = withGoal(st, g.slug, { ...rec, status: 'closed', checkpointRevision: (rec.checkpointRevision || 0) + 1, closed: today(), closedReason: r, ...(completion ? { completion } : {}), checkin: null, approvals: { ...(rec.approvals || {}), closed: evidence } })
+        return pruneClosedGoalHealth(markGoalIdeasClosed(closed, g.slug, clock().getTime()))
       })
       if (!ok.approved) return needsApproval(ok)
       reviewEvidence = ok.evidence
@@ -866,7 +867,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
     } else updateState(home, pruneClosedGoalHealth, env)
     const cleanup = await removeGoalAutomations({ home, slug: g.slug, orca: cli() })
     const closed = goalRecord(readState(home, env), g.slug)
-    await finishGoalReview(cli(), reviewEvidence || (completed ? closed?.completion?.approval : closed?.approvals?.closed))
+    if (!cleanup.error) await finishGoalReview(cli(), reviewEvidence || (completed ? closed?.completion?.approval : closed?.approvals?.closed))
     const related = { ...refreshGoalIdeas(home, env, clock()), ...hierarchyView(readState(home, env), g.slug) }
     let cleanupWarning
     try { if (!cleanup.error) updateState(home, st => {

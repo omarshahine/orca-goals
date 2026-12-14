@@ -18,16 +18,23 @@ test('synthetic temp directory lifecycle', async () => {
 const fs = require('node:fs');
 const record = process.env.TEST_DESCENDANT_RECORD;
 fs.writeFileSync(record + '.pid', String(process.pid));
-process.on('SIGTERM', () => setTimeout(() => {
+function finish() {
   const fixture = process.env.TEST_DESCENDANT_FIXTURE;
-  fs.writeFileSync(record, JSON.stringify({ fixtureAvailable: fs.existsSync(fixture) && fs.readFileSync(fixture, 'utf8') === 'Keep the descendant fixture.', finished: Date.now() }));
+  fs.writeFileSync(record + '.partial', JSON.stringify({ fixtureAvailable: fs.existsSync(fixture) && fs.readFileSync(fixture, 'utf8') === 'Keep the descendant fixture.', finished: Date.now() }));
+  fs.renameSync(record + '.partial', record);
   process.exit(0);
-}, ${process.env.TEST_TEMP_MODE === 'delayed-exit' ? 300 : 6500}));
-setInterval(() => {}, 1000);
-if (process.env.TEST_TEMP_MODE === 'normal-retained') setTimeout(() => {
-  fs.writeFileSync(record, JSON.stringify({ fixtureAvailable: fs.existsSync(process.env.TEST_DESCENDANT_FIXTURE) }));
-  process.exit(0);
-}, 6500);
+}
+let stopping = false;
+process.on('SIGTERM', () => {
+  if (stopping) return;
+  stopping = true;
+  if (process.env.TEST_TEMP_MODE === 'delayed-exit') setTimeout(finish, 300);
+});
+// Retained workers outlive teardown until the observing test releases them.
+setInterval(() => {
+  if ((stopping || process.env.TEST_TEMP_MODE === 'normal-retained') && fs.existsSync(record + '.release')) finish();
+}, 25);
+setTimeout(() => process.exit(1), 60000);
 process.send('ready');
 `], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'], env: { ...process.env, TEST_DESCENDANT_FIXTURE: sentinel } })
     await new Promise((resolve, reject) => {

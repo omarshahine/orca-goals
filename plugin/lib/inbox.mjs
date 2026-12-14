@@ -1,4 +1,4 @@
-import { maintainIdeas, lookupIdea, IDEA_RETENTION, ideaAnswerDeadline, refreshGoalIdeas, readArchivedIdeaDecision, ideaRetirementCutoff } from './idea-lifecycle.mjs'
+import { maintainIdeas, lookupIdea, IDEA_RETENTION, ideaAnswerDeadline, markGoalIdeasClosed, refreshGoalIdeas, readArchivedIdeaDecision, ideaRetirementCutoff } from './idea-lifecycle.mjs'
 // Durable owner decisions. Ordinary slots are spent only after Orca confirms
 // the ask. Approval asks have separate receipts; retries recover by file link.
 import { decisionItem, historicalGoalItem } from './decision-items.mjs'
@@ -384,7 +384,7 @@ async function recoverPosts(home, orca, env, now) {
         const dissolve = Boolean(entry.batch) || ids.some(id => !sourceCurrent(home, s, inbox[id], env, now) || mutedForDelivery(s, inbox[id]))
         for (const id of ids) inbox[id] = { ...inbox[id], posting: null, recoveryError: null, ...(dissolve && entry.batch ? { batch: null, presentation: 2, item: null, deliveryKey: `${id}-retry-${hash(spec.context).slice(0, 16)}` } : {}) }
         if (entry.batch && entry.item && !events.some(e => e.data?.ask) &&
-            decisionItem({ ...s, inbox }, { ...entry, batch: null })) inbox[entry.id].itemClose = { item: entry.item }
+            decisionItem({ ...s, inbox }, { ...entry, batch: null })) inbox[entry.id].itemClose = queueClose(entry)
         return { ...s, ...(dissolve && s.deliveryReservation?.token === initial.deliveryReservation?.token && ids.includes(s.deliveryReservation?.id) ? { deliveryReservation: null } : {}), inbox }
       }, env)
     }
@@ -403,29 +403,58 @@ function archivedAnswerScans(home, env, now) {
   return new Set(eligible.map(e => e.id))
 }
 
+function pendingCloses(entry) {
+  if (!entry?.itemClose) return []
+  const { earlier = [], ...current } = entry.itemClose
+  return [current, ...earlier]
+}
+
+function closeRecord([current, ...earlier]) {
+  return earlier.length ? { ...current, earlier } : current ?? null
+}
+
+function queueClose(entry) {
+  return closeRecord([{ item: entry.item }, ...pendingCloses(entry).filter(c => c.item !== entry.item)])
+}
+
 async function closeDecisionItem(home, id, orca, env, now) {
-  const closing = readState(home, env).inbox?.[id]?.itemClose
-  if (!closing || closing.retryAt > now.getTime()) return null
+  const errors = []
+  for (const closing of pendingCloses(readState(home, env).inbox?.[id])) {
+    if (closing.retryAt > now.getTime()) continue
+    const error = await closeOne(home, id, orca, env, now, closing)
+    if (error) errors.push(`#${closing.item}: ${error}`)
+  }
+  return errors.join('; ') || null
+}
+
+async function closeOne(home, id, orca, env, now, closing) {
   let error = null
   try { await finishItem(orca, closing.item) }
   catch (err) { error = String(err.message).slice(0, 1000) }
   try {
     updateState(home, s => {
       const entry = s.inbox?.[id]
-      if (entry?.itemClose?.item !== closing.item) return s
-      return { ...s, inbox: { ...s.inbox, [id]: { ...entry, itemClose: error ? { ...closing, error, retryAt: now.getTime() + RETRY_MS } : null } } }
+      const pending = pendingCloses(entry)
+      if (!pending.some(c => c.item === closing.item)) return s
+      const remaining = pending.filter(c => c.item !== closing.item)
+      if (error) remaining.push({ ...closing, error, retryAt: now.getTime() + RETRY_MS })
+      return { ...s, inbox: { ...s.inbox, [id]: { ...entry, itemClose: closeRecord(remaining) } } }
     }, env)
   } catch (err) { return error || `Could not record decision item closure: ${err.message}` }
   return error
 }
 
-export const inboxItemClosuresDue = (home, env, now) => Object.values(readState(home, env).inbox || {}).some(entry => entry.itemClose && !(entry.itemClose.retryAt > now.getTime()))
+export const inboxItemClosuresDue = (home, env, now) => Object.values(readState(home, env).inbox || {}).some(entry => pendingCloses(entry).some(c => !(c.retryAt > now.getTime())))
 
 export async function recordInboxAnswers({ home, orca, env = process.env, now = new Date(), budgetMs = 15000, closeItems = true }) {
+  const errors = []
   // A killed or failed cleanup leaves its durable marker on the closed goal's
   // decision. Retry it even when there are no new asks to read or deliver.
   for (const entry of Object.values(readState(home, env).inbox || {})) {
-    if (closeItems && entry.itemClose) await closeDecisionItem(home, entry.id, orca, env, now)
+    if (closeItems && entry.itemClose) {
+      const error = await closeDecisionItem(home, entry.id, orca, env, now)
+      if (error) errors.push(error)
+    }
     if (entry.source?.kind === 'retirement' && entry.status === 'confirmed' && (entry.cleanup?.pending || entry.cleanup?.error || entry.cleanupError) && !(entry.cleanup?.retryAt > now.getTime())) {
       try { await cleanupRetirement({ home, entry, orca, env, now }) }
       catch (err) {
@@ -473,7 +502,8 @@ export async function recordInboxAnswers({ home, orca, env = process.env, now = 
       }, env)
       if (!claimed) continue
       try {
-        await resolveDecision({ home, id: entry.id, orca, itemOrca, env, now, closeItems })
+        const result = await resolveDecision({ home, id: entry.id, orca, itemOrca, env, now, closeItems })
+        if (result.item_close_error) errors.push(result.item_close_error)
         updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], ...(archivedScans.has(entry.id) ? { lastAnswerScan: now.getTime() } : {}), answerRetryAt: null } } }), env)
       }
       catch (err) {
@@ -482,12 +512,18 @@ export async function recordInboxAnswers({ home, orca, env = process.env, now = 
       }
     }
   }
+  return errors
 }
 
 export async function deliverInbox({ home, bot, orca, env = process.env, now = new Date(), token = null }) {
   maintainIdeas(home, env, now)
   const recovered = await recoverPosts(home, orca, env, now)
-  await recordInboxAnswers({ home, orca, env, now })
+  const errors = await recordInboxAnswers({ home, orca, env, now })
+  const result = await deliverPending({ home, orca, env, now, token, recovered })
+  return errors.length ? { ...result, item_close_error: errors.join('; ') } : result
+}
+
+async function deliverPending({ home, orca, env, now, token, recovered }) {
   seedLeadInbox(home, env, now)
   seedRetirementInbox(home, env, now)
   // Migrate an old item only after recovery found no uncertain posted ask,
@@ -645,7 +681,7 @@ export async function resolveDecision({ home, id, orca, itemOrca = orca, env = p
     updateState(home, s => {
       const current = s.inbox?.[id]
       if (current?.status !== 'delivered' || current.askEvent !== entry.askEvent || sourceCurrent(home, s, current, env, now)) return s
-      return { ...s, inbox: { ...s.inbox, [id]: { ...current, status: 'stale', ...(decisionItem(s, current) ? { itemClose: { item: current.item } } : {}), staleReason: 'Goal changed after retirement was proposed' } } }
+      return { ...s, inbox: { ...s.inbox, [id]: { ...current, status: 'stale', ...(decisionItem(s, current) ? { itemClose: queueClose(current) } : {}), staleReason: 'Goal changed after retirement was proposed' } } }
     }, env)
     if (readState(home, env).inbox[id].status === 'stale') {
       const error = closeItems ? await closeDecisionItem(home, id, orca, env, now) : null
@@ -664,7 +700,7 @@ export async function resolveDecision({ home, id, orca, itemOrca = orca, env = p
         const current = s.inbox[id]
         if (current?.askEvent !== entry.askEvent || current.item !== entry.item ||
             ideaRetirementCutoff(s, current, now.getTime()) !== ideaCutoff) return s
-        return { ...s, inbox: { ...s.inbox, [id]: { ...current, ideaAskRetired: true, itemClose: { item: current.item } } } }
+        return { ...s, inbox: { ...s.inbox, [id]: { ...current, ideaAskRetired: true, itemClose: queueClose(current) } } }
       }, env).inbox[id]
       const error = closeItems ? await closeDecisionItem(home, id, orca, env, now) : null
       return { id, status: saved?.status ?? entry.status, ...(error ? { item_close_error: error } : {}) }
@@ -677,7 +713,7 @@ export async function resolveDecision({ home, id, orca, itemOrca = orca, env = p
         const current = s.inbox[id]
         if (current?.status !== 'delivered' || current.askEvent !== entry.askEvent ||
             !resolvedExternally(s)) return s
-        return { ...s, inbox: { ...s.inbox, [id]: { ...current, status: 'closed', ...(decisionItem(s, current) ? { itemClose: { item: current.item } } : {}) } } }
+        return { ...s, inbox: { ...s.inbox, [id]: { ...current, status: 'closed', ...(decisionItem(s, current) ? { itemClose: queueClose(current) } : {}) } } }
       }, env)
       if (saved.inbox[id].status === 'closed') {
         const error = closeItems ? await closeDecisionItem(home, id, orca, env, now) : null
@@ -691,7 +727,7 @@ export async function resolveDecision({ home, id, orca, itemOrca = orca, env = p
   updateState(home, s => {
     const current = s.inbox?.[id]
     if (current?.status !== entry.status || current.askEvent !== entry.askEvent) throw new Error('decision changed while reading its answer')
-    const itemClose = decisionItem(s, current) ? { itemClose: { item: current.item } } : {}
+    const itemClose = decisionItem(s, current) ? { itemClose: queueClose(current) } : {}
     const lead = entry.source?.kind === 'lead' && s.leads?.[entry.source.id]
     const identityDecision = lead && lead.status === 'open' && lead.statement === JSON.parse(entry.source.snapshot)[0] && ['No', 'Not now'].includes(answer.answer)
     if (!identityDecision && !sourceCurrent(home, s, entry, env, now, true)) {
@@ -724,7 +760,7 @@ export async function resolveDecision({ home, id, orca, itemOrca = orca, env = p
       const slug = entry.source.slug
       const goal = s.goals[slug]
       next.goals = { ...s.goals, [slug]: { ...goal, status: 'closed', checkpointRevision: (goal.checkpointRevision || 0) + 1, closed: localDate(now), closedReason: 'Owner approved retirement after quiet check-ins', checkin: null, approvals: { ...goal.approvals, retired: { ...answer, item: entry.item } } } }
-      return pruneClosedGoalHealth(next)
+      return pruneClosedGoalHealth(markGoalIdeasClosed(next, slug, now.getTime()))
     }
     return next
   }, env)

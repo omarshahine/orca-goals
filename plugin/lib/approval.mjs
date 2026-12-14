@@ -45,6 +45,7 @@ const MAX_PAGES = 1000
 const APPROVAL_KINDS = new Set(['commented', 'answered'])
 
 export class ApprovalError extends Error {}
+class ClosedReviewError extends ApprovalError {}
 
 function readLines(path) {
   try {
@@ -245,20 +246,32 @@ export async function goalReview({ legacyItem, title, legacyParams, ...args }) {
   try {
     // A saved challenge can already have an answer on a done item. Let gate
     // verify its original events before considering any new item.
-    const pending = Object.values(readState(home, env).approvals || {}).find(a => a?.reviewKey === key && now - a.requestedAt < TTL_MS)
+    const pending = Object.entries(readState(home, env).approvals || {}).find(([, a]) => a?.reviewKey === key && now - a.requestedAt < TTL_MS)
     const link = writeInHome(home, `mind/approvals/review-${key}.md`, describe + '\n', env)
-    let item = pending?.item
-    if (!item) {
-      const listed = await orca.call(['bot', 'item', 'list', ...orcaBotArgs(botId), '--link', link, '--limit', '2'])
-      const open = listed.items?.filter(row => !itemClosed(row))
-      if (!open || listed.nextCursor || open.length > 1) throw new ApprovalError('could not uniquely recover the goal review item')
-      item = open[0]?.number
-      if (!item) item = (await orca.call(['bot', 'item', 'add', '--title', title.slice(0, 200), '--description-file', link, '--done-means', 'The owner decides on this goal request.', '--link', link])).item?.number
+    let item = pending?.[1].item
+    const request = async () => {
+      itemNumber(item)
+      const result = await gate({ ...args, item, guardItem: true, reviewKey: key })
+      if (result.deferred) await finishItem(orca, item)
+      return { item, ...result }
     }
-    itemNumber(item)
-    const result = await gate({ ...args, item, guardItem: true, reviewKey: key })
-    if (result.deferred) await finishItem(orca, item)
-    return { item, ...result }
+    if (pending) {
+      try { return await request() }
+      catch (error) {
+        if (!(error instanceof ClosedReviewError)) throw error
+        updateState(home, s => {
+          const { [pending[0]]: abandoned, ...approvals } = s.approvals || {}
+          if (abandoned?.reviewKey !== key || abandoned.item !== item) throw new ApprovalError('the goal review changed; retry')
+          return { ...s, approvals }
+        }, env)
+      }
+    }
+    const listed = await orca.call(['bot', 'item', 'list', ...orcaBotArgs(botId), '--link', link, '--limit', '2'])
+    const open = listed.items?.filter(row => !itemClosed(row))
+    if (!open || listed.nextCursor || open.length > 1) throw new ApprovalError('could not uniquely recover the goal review item')
+    item = open[0]?.number
+    if (!item) item = (await orca.call(['bot', 'item', 'add', '--title', title.slice(0, 200), '--description-file', link, '--done-means', 'The owner decides on this goal request.', '--link', link])).item?.number
+    return await request()
   } finally {
     updateState(home, s => {
       if (s.goalReviewLeases?.[key]?.token !== token) return s
@@ -284,7 +297,7 @@ export async function gate({ home, env = process.env, clock = () => new Date(), 
     let version
     if (guardItem) {
       const { item } = await cli.itemShow(n)
-      if (itemClosed(item)) throw new ApprovalError('the review item is closed')
+      if (itemClosed(item)) throw new ClosedReviewError('the review item is closed')
       if (!Number.isInteger(item?.version)) throw new ApprovalError('item version unavailable; refusing an unguarded ask')
       version = item.version
     }

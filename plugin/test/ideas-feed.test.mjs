@@ -642,6 +642,39 @@ for (const mode of ['goal closure', 'archive deadline', 'changed snapshot']) tes
   assert.equal(readState(w.home, w.env).inbox[card.decision].itemClose, null)
 })
 
+test('capacity eviction retains dedicated Ideas for background answers', async () => {
+  const { maintainIdeas, IDEA_RETENTION, lookupIdea } = await import('../lib/idea-lifecycle.mjs')
+  const w = world()
+  const card = write(w, idea()).ideas[0]
+  const posted = await deliverInbox({ ...w, now })
+  const expired = new Date(now.getTime() + 31 * 86400000)
+  const limit = IDEA_RETENTION.maxArchive
+  try {
+    IDEA_RETENTION.maxArchive = 0
+    maintainIdeas(w.home, w.env, expired)
+  } finally { IDEA_RETENTION.maxArchive = limit }
+  assert.equal(existsSync(join(w.home, `mind/ideas/archive/${card.id}.json`)), false)
+  answer(w, posted, 'No', { at: expired.toISOString() })
+  await deliverInbox({ ...w, now: new Date(expired.getTime() + 60000) })
+  assert.equal(lookupIdea(w.home, readState(w.home, w.env), card.id).status, 'rejected')
+  assert.equal(w.orca.state.itemStatuses[posted.item], 'done')
+})
+
+test('expired Ideas reject answers after goal closure, not the later scan', async () => {
+  const { maintainIdeas, markGoalIdeasClosed } = await import('../lib/idea-lifecycle.mjs')
+  const w = world()
+  updateState(w.home, s => ({ ...s, goals: { example: { status: 'active' } } }), w.env)
+  const card = write(w, { ...idea(), goal: 'example' }).ideas[0]
+  const posted = await deliverInbox({ ...w, now })
+  const closed = now.getTime() + 31 * 86400000
+  maintainIdeas(w.home, w.env, new Date(closed - 60000))
+  updateState(w.home, s => markGoalIdeasClosed({ ...s, goals: { example: { status: 'closed' } } }, 'example', closed), w.env)
+  answer(w, posted, 'No', { at: new Date(closed + 1000).toISOString() })
+  await deliverInbox({ ...w, now: new Date(closed + 60000) })
+  assert.equal(readState(w.home, w.env).inbox[card.decision].status, 'expired')
+  assert.equal(w.orca.state.itemStatuses[posted.item], 'done')
+})
+
 test('the final archive scan preserves an in-window answer despite a newer late answer', async () => {
   const { maintainIdeas } = await import('../lib/idea-lifecycle.mjs')
   const w = world()

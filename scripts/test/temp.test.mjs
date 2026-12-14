@@ -31,6 +31,14 @@ test('nested active roots protect their containing fixtures until the group stop
   assert.equal(groupAlive(child.pid), false)
 })
 
+async function releaseDescendant(record) {
+  assert.equal(existsSync(record), false)
+  writeFileSync(record + '.release', '')
+  const deadline = performance.now() + 8000
+  while (!existsSync(record) && performance.now() < deadline) await delay(30)
+  assert.equal(JSON.parse(readFileSync(record, 'utf8')).fixtureAvailable, true)
+}
+
 test('a normal test exit that leaves a descendant retains the suite fixtures', { skip: process.platform === 'win32', timeout: 15000 }, async () => {
   const { existing, sibling, env } = setup('normal-retained')
   const record = join(sibling, 'normal-descendant.json')
@@ -43,9 +51,7 @@ test('a normal test exit that leaves a descendant retains the suite fixtures', {
   try {
     assert.equal(status, 1, output)
     assert.match(output, /process group still exists after 5 seconds/)
-    const deadline = performance.now() + 8000
-    while (!existsSync(record) && performance.now() < deadline) await delay(30)
-    assert.equal(JSON.parse(readFileSync(record, 'utf8')).fixtureAvailable, true)
+    await releaseDescendant(record)
   } finally {
     if (existsSync(record + '.pid') && !existsSync(record)) {
       try { process.kill(Number(readFileSync(record + '.pid', 'utf8')), 'SIGKILL') } catch (err) { if (err.code !== 'ESRCH') throw err }
@@ -120,9 +126,7 @@ test('standalone fixture owner', async () => {
     assert.equal(status, 0)
     assert.equal(existsSync(record), false, 'the descendant must still be running at standalone teardown')
     assert.ok(existsSync(root), 'standalone teardown must retain the parent fixtures')
-    const deadline = Date.now() + 8000
-    while (!existsSync(record) && Date.now() < deadline) await delay(20)
-    assert.equal(JSON.parse(readFileSync(record, 'utf8')).fixtureAvailable, true)
+    await releaseDescendant(record)
   } finally {
     if (existsSync(record + '.pid') && !existsSync(record)) try { process.kill(Number(readFileSync(record + '.pid', 'utf8')), 'SIGKILL') } catch (err) { if (err.code !== 'ESRCH') throw err }
     if (existsSync(record + '.pid')) {
@@ -274,9 +278,7 @@ for (const mode of ['delayed-exit', 'retained-exit']) {
       assert.equal(result.code, 1, output)
       assert.match(output, /process group still exists after 5 seconds; temporary root retained/)
       assert.equal(readdirSync(existing).filter(name => name.startsWith('orca-goals-suite-')).length, 1)
-      const deadline = performance.now() + 15000
-      while (!existsSync(record) && performance.now() < deadline) await delay(50)
-      assert.equal(JSON.parse(readFileSync(record, 'utf8')).fixtureAvailable, true)
+      await releaseDescendant(record)
       assert.equal(readFileSync(join(sibling, 'sentinel.txt'), 'utf8'), 'Keep this older fixture.')
     }
   })
