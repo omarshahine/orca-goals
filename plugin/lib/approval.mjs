@@ -31,6 +31,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { botAgentOf, readJson, writeInHome } from './files.mjs'
 import { orcaBotArgs } from './bot-names.mjs'
 import { createOrca, execRunner, findOrca } from './orca.mjs'
@@ -222,17 +223,31 @@ export async function finishGoalReview(orca, evidence) {
   if (evidence?.reviewItem) await finishItem(orca, evidence.item)
 }
 
+function abandonReview(home, env, [code, expected]) {
+  updateState(home, s => {
+    const { [code]: current, ...approvals } = s.approvals || {}
+    if (!isDeepStrictEqual(current, expected)) throw new ApprovalError('the goal review changed; retry')
+    return { ...s, approvals }
+  }, env)
+}
+
 // Recover a review by its exact context link. An in-flight legacy challenge
 // remains answerable on its original item, which may hold other decisions.
 export async function goalReview({ legacyItem, title, legacyParams, ...args }) {
   const { home, env, orca, clock, verb, target, params, describe } = args
   const { sessionId } = await requireChat(home, env, { orca })
   const now = clock().getTime()
-  const approvals = Object.values(readState(home, env).approvals || {})
-  const old = legacyItem && approvals.find(a => a?.action === `${verb}:${target}` &&
+  const approvals = Object.entries(readState(home, env).approvals || {})
+  const old = legacyItem && approvals.find(([, a]) => a?.action === `${verb}:${target}` &&
     a.session === sessionId && a.item === legacyItem && now - a.requestedAt < TTL_MS &&
     a.digest === digest({ params: legacyParams || params, item: legacyItem }))
-  if (old) return { item: legacyItem, ...await gate({ ...args, item: legacyItem, params: legacyParams || params, guardItem: true }) }
+  if (old) {
+    try { return { item: legacyItem, ...await gate({ ...args, item: legacyItem, params: legacyParams || params, guardItem: true }) } }
+    catch (error) {
+      if (!(error instanceof ClosedReviewError)) throw error
+      abandonReview(home, env, old)
+    }
+  }
 
   const botId = readJson(join(home, 'bot.json'), {}).id
   if (!botId) throw new ApprovalError('bot identity unavailable')
@@ -259,11 +274,7 @@ export async function goalReview({ legacyItem, title, legacyParams, ...args }) {
       try { return await request() }
       catch (error) {
         if (!(error instanceof ClosedReviewError)) throw error
-        updateState(home, s => {
-          const { [pending[0]]: abandoned, ...approvals } = s.approvals || {}
-          if (abandoned?.reviewKey !== key || abandoned.item !== item) throw new ApprovalError('the goal review changed; retry')
-          return { ...s, approvals }
-        }, env)
+        abandonReview(home, env, pending)
       }
     }
     const listed = await orca.call(['bot', 'item', 'list', ...orcaBotArgs(botId), '--link', link, '--limit', '2'])
