@@ -71,6 +71,19 @@ test('a deferred button challenge still accepts its exact owner typed fallback',
   assert.ok((await w.tools.goal_create(w.args)).created)
 })
 
+test('expiry explanation survives unrelated challenge pruning', async () => {
+  let now = new Date('2026-12-04T10:00:00Z')
+  const w = await setup(() => now)
+  now = new Date(w.first.expires_at)
+  const other = await w.tools.goal_create({ ...w.args, item: 13 })
+  assert.equal(other.reason, undefined)
+  w.orca.comment(12, w.first.phrase, { at: now })
+  const next = await w.tools.goal_create(w.args)
+  assert.ok(next.reason.includes(w.first.phrase.split(' ').at(-1)))
+  assert.ok(next.reason.includes(w.first.expires_at))
+  assert.notEqual(next.phrase, w.first.phrase)
+})
+
 test('expired item approval names the earlier code and requires a new owner answer', async () => {
   let now = new Date('2026-12-04T10:00:00Z')
   const w = await setup(() => now)

@@ -291,9 +291,9 @@ export async function gate({ home, env = process.env, clock = () => new Date(), 
     const command = botCommandLine(['bot', 'item', 'set', String(n), ...(version === undefined ? [] : ['--expected-version', String(version)]), '--status', 'needs-you', '--comment-file', file, '--ask', question, ...options.flatMap(o => ['--option', o])], shell)
     return { ...rest, question, options, shell, command }
   }
-  const matching = Object.entries(readState(home, env).approvals || {}).filter(
-    ([, a]) => a && a.action === action && a.digest === dg && a.session === ctx.sessionId && a.item === n,
-  )
+  const state = readState(home, env)
+  const matches = a => a && a.action === action && a.digest === dg && a.session === ctx.sessionId && a.item === n
+  const matching = Object.entries(state.approvals || {}).filter(([, a]) => matches(a))
   const pending = matching.find(([, a]) => now - a.requestedAt < TTL_MS)
   if (pending) {
     const [code, a] = pending
@@ -326,7 +326,8 @@ export async function gate({ home, env = process.env, clock = () => new Date(), 
     if (a.deferred) return { approved: false, ...(guardItem ? { deferred: true } : {}), phrase: a.phrase, ask: 'The owner chose Not now. Do not repeat this approval request today.' }
     return display(request)
   }
-  const expired = matching.findLast(([, a]) => now - a.requestedAt >= TTL_MS)
+  const expired = matching.findLast(([, a]) => now - a.requestedAt >= TTL_MS) ||
+    state.expiredApprovals?.findLast(([, a]) => matches(a))
   const reason = expired && `The earlier approval (${expired[0]}) expired at ${approvalExpiry(expired[1].requestedAt)}. The owner must approve again.`
   // The item must be readable before a challenge is issued (fail closed).
   await findOwnerApproval(cli, n, '\u0000no phrase\u0000', now)
@@ -337,9 +338,18 @@ export async function gate({ home, env = process.env, clock = () => new Date(), 
       do { code = newCode() } while (Object.hasOwn(s.approvals || {}, code) || code === expired?.[0])
       phrase = `approve ${verb} ${target} ${code}`
       const approvals = {}
-      for (const [k, a] of Object.entries(s.approvals || {})) if (a && now - a.requestedAt < TTL_MS) approvals[k] = a
+      // Explanations only. Never retain phrases, pins or authority to approve.
+      const history = [...(s.expiredApprovals || [])]
+      for (const [k, a] of Object.entries(s.approvals || {})) {
+        if (!a) continue
+        if (now - a.requestedAt < TTL_MS) approvals[k] = a
+        else if (Number.isFinite(a.requestedAt)) {
+          const { action, digest, session, item, requestedAt } = a
+          history.push([k, { action, digest, session, item, requestedAt }])
+        }
+      }
       approvals[code] = { action, digest: dg, session: ctx.sessionId, item: n, phrase, describe, requestedAt: now, ...(reviewKey ? { reviewKey } : {}), ...(pins.length ? { pins: [...new Set(pins)] } : {}) }
-      return { ...s, approvals }
+      return { ...s, approvals, expiredApprovals: history.filter(([, a]) => !matches(a)).slice(-64) }
     },
     env,
   )
