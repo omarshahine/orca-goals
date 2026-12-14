@@ -210,7 +210,12 @@ export function saveDayReport(home, { base, job, section, prior = null, env = pr
     const mine = { id, text }
     if (previous !== null) {
       const rel = `${folder}/${latest.file}`
-      writeInHome(home, rel, markedReport(job, joinSections([mine, ...parseSections(previous)])), env)
+      const sections = parseSections(previous)
+      if (job === 'inbox-delivery' && text.includes('\n## Deferred suggestions\n')) {
+        const withoutTime = run => run.replace(/^- finished: .*$/m, '').trim()
+        if (sections.length && withoutTime(sections[0].text) === withoutTime(text)) return { rel, id: sections[0].id }
+      }
+      writeInHome(home, rel, markedReport(job, joinSections([mine, ...sections])), env)
       return { rel, id }
     }
     let rel = top > 0 ? `${base}~${top + 1}.md` : `${base}.md`

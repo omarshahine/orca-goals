@@ -43,6 +43,7 @@ test('gated tools return an item ask with buttons and accept its owner-bound ans
   const w = await setup()
   assert.match(w.first.command, /bot item set 12 --expected-version \d+ --status needs-you/)
   assert.deepEqual(w.first.options, ['Approve', 'Not now'])
+  assert.equal(w.first.question, 'Approve this action?')
   w.orca.comment(12, 'Context without an ask', { actor: { kind: 'bot', botId: BOT_ID }, at: '2026-12-04T10:00:30Z' })
   const ask = postAsk(w)
   const answer = w.orca.comment(12, 'Approve', { at: '2026-12-04T10:02:00Z' })
@@ -69,6 +70,19 @@ test('a deferred button challenge still accepts its exact owner typed fallback',
   assert.equal((await w.tools.goal_create(w.args)).needs_approval, true)
   w.orca.comment(12, w.first.phrase, { at: '2026-12-04T10:03:00Z' })
   assert.ok((await w.tools.goal_create(w.args)).created)
+})
+
+test('expiry explanation survives unrelated challenge pruning', async () => {
+  let now = new Date('2026-12-04T10:00:00Z')
+  const w = await setup(() => now)
+  now = new Date(w.first.expires_at)
+  const other = await w.tools.goal_create({ ...w.args, item: 13 })
+  assert.equal(other.reason, undefined)
+  w.orca.comment(12, w.first.phrase, { at: now })
+  const next = await w.tools.goal_create(w.args)
+  assert.ok(next.reason.includes(w.first.phrase.split(' ').at(-1)))
+  assert.ok(next.reason.includes(w.first.expires_at))
+  assert.notEqual(next.phrase, w.first.phrase)
 })
 
 test('expired item approval names the earlier code and requires a new owner answer', async () => {
@@ -110,6 +124,7 @@ test('item approvals posted before the context showed expiry still work within t
   const w = await setup(() => now)
   const ask = postAsk(w)
   ask.data.ask.context = w.first.context.split('\n\nThis approval expires at ')[0]
+  ask.data.ask.questions[0].prompt = `Approve this action (${w.first.phrase.split(' ').at(-1)})?`
   now = new Date('2026-12-04T10:06:00Z')
   const answer = w.orca.comment(12, 'Approve', { at: '2026-12-04T10:05:00Z' })
   answer.data.answers = ask.id

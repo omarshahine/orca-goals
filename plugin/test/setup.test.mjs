@@ -325,6 +325,37 @@ test('concurrent setup calls share one leased item and one owner challenge', asy
   assert.equal(Object.keys(w.orca.state.items).length, 1)
 })
 
+test('an unanswered closed review gets a fresh item and challenge', async () => {
+  const w = world()
+  const { candidate } = await approved(w)
+  await w.t.goal_setup({ id: candidate.id })
+  const args = { slug: candidate.plan.slug, action: 'pause' }
+  const first = await w.t.goal_control(args)
+  w.orca.state.itemStatuses[first.item] = 'canceled'
+  const next = await w.t.goal_control(args)
+  assert.notEqual(next.item, first.item)
+  assert.notEqual(next.phrase, first.phrase)
+  answer(w, first)
+  assert.equal((await w.t.goal_control(args)).phrase, next.phrase)
+  answer(w, next)
+  assert.equal((await w.t.goal_control(args)).status, 'paused')
+})
+
+test('goal close keeps its review open until automation cleanup succeeds', async () => {
+  const w = world()
+  const { candidate } = await approved(w)
+  await w.t.goal_setup({ id: candidate.id })
+  const args = { slug: candidate.plan.slug, reason: 'Finished.' }
+  const request = await w.t.goal_close(args)
+  answer(w, request)
+  w.orca.state.failOn = args => args[1] === 'remove'
+  assert.match((await w.t.goal_close(args)).error, /remove/)
+  assert.notEqual(w.orca.state.itemStatuses[request.item], 'done')
+  w.orca.state.failOn = null
+  assert.equal((await w.t.goal_close(args)).error, undefined)
+  assert.equal(w.orca.state.itemStatuses[request.item], 'done')
+})
+
 for (const label of ['Approve', 'Not now']) test(`goal control recovers ${label} from a review item already marked done`, async () => {
   const w = world()
   const { candidate } = await approved(w)

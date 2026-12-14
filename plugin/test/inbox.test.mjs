@@ -39,6 +39,28 @@ test('a goal decision leaves its historical item alone and closes each delivery 
   assert.equal(w.orca.calls.some(args => args[2] === 'set' && Number(args[3]) === historical), false)
 })
 
+test('redelivery retains both failed closes and closure-only runs report failures', async () => {
+  const w = world()
+  const entry = enqueueDecision(w.home, { kind: 'repair', subject: 'Review a change', body: 'Evidence.' }, w.env, early)
+  w.orca.state.failOn = args => args[2] === 'set' && args.includes('done')
+  const items = []
+  for (const [day, label] of [[0, 'Not now'], [8, 'Review']]) {
+    const now = new Date(morning.getTime() + day * 86400000)
+    w.orca.state.now = now.getTime()
+    const d = await deliverInbox({ ...w, now })
+    items.push(d.item)
+    w.orca.comment(d.item, label, { at: new Date(now.getTime() + 60000) }).data.answers = d.askEvent
+    await resolveDecision({ ...w, id: entry.id, now })
+  }
+  assert.notEqual(items[0], items[1])
+  const retry = new Date(morning.getTime() + 9 * 86400000)
+  const result = await deliverInbox({ ...w, now: retry })
+  assert.match(result.item_close_error, /failed bot item set/)
+  w.orca.state.failOn = null
+  await deliverInbox({ ...w, now: new Date(retry.getTime() + 3600000) })
+  for (const item of items) assert.equal(w.orca.state.itemStatuses[item], 'done')
+})
+
 test('a decision answer survives a failed close, which a later inbox precheck retries', async () => {
   const w = world()
   const entry = enqueueDecision(w.home, { kind: 'repair', subject: 'Track a decision', body: 'Cited evidence.' }, w.env, early)

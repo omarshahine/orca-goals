@@ -45,6 +45,7 @@ const MAX_PAGES = 1000
 const APPROVAL_KINDS = new Set(['commented', 'answered'])
 
 export class ApprovalError extends Error {}
+class ClosedReviewError extends ApprovalError {}
 
 function readLines(path) {
   try {
@@ -150,14 +151,15 @@ export async function itemEvents(orca, item) {
   throw new ApprovalError(`item #${item} has more events than can be verified; approval refused`)
 }
 
-export function itemAsk(events, { question, context, legacyContext, options, botId, sinceMs = 0, askId = null }) {
+export function itemAsk(events, { question, legacyQuestion, context, legacyContext, options, botId, sinceMs = 0, askId = null }) {
   if (typeof botId !== 'string' || !botId) return null
   const asks = events.filter(e => {
     const ask = e?.data?.ask
     const q = ask?.questions?.[0]
     return e?.actor?.kind === 'bot' && e.actor.botId === botId && e.kind === 'commented' &&
       Number(e.at) > sinceMs && typeof e.id === 'string' && (!askId || e.id === askId) &&
-      ask && typeof ask.context === 'string' && [context.trim(), legacyContext?.trim()].includes(ask.context.trim()) && ask.questions?.length === 1 && q?.prompt === question && !q.multi &&
+      ask && typeof ask.context === 'string' && [context.trim(), legacyContext?.trim()].includes(ask.context.trim()) && ask.questions?.length === 1 &&
+      (q?.prompt === question || (legacyQuestion && q?.prompt === legacyQuestion)) && !q.multi &&
       JSON.stringify(q.options?.map(o => o.label)) === JSON.stringify(options)
   })
   return asks.at(-1) || null
@@ -244,20 +246,32 @@ export async function goalReview({ legacyItem, title, legacyParams, ...args }) {
   try {
     // A saved challenge can already have an answer on a done item. Let gate
     // verify its original events before considering any new item.
-    const pending = Object.values(readState(home, env).approvals || {}).find(a => a?.reviewKey === key && now - a.requestedAt < TTL_MS)
+    const pending = Object.entries(readState(home, env).approvals || {}).find(([, a]) => a?.reviewKey === key && now - a.requestedAt < TTL_MS)
     const link = writeInHome(home, `mind/approvals/review-${key}.md`, describe + '\n', env)
-    let item = pending?.item
-    if (!item) {
-      const listed = await orca.call(['bot', 'item', 'list', ...orcaBotArgs(botId), '--link', link, '--limit', '2'])
-      const open = listed.items?.filter(row => !itemClosed(row))
-      if (!open || listed.nextCursor || open.length > 1) throw new ApprovalError('could not uniquely recover the goal review item')
-      item = open[0]?.number
-      if (!item) item = (await orca.call(['bot', 'item', 'add', '--title', title.slice(0, 200), '--description-file', link, '--done-means', 'The owner decides on this goal request.', '--link', link])).item?.number
+    let item = pending?.[1].item
+    const request = async () => {
+      itemNumber(item)
+      const result = await gate({ ...args, item, guardItem: true, reviewKey: key })
+      if (result.deferred) await finishItem(orca, item)
+      return { item, ...result }
     }
-    itemNumber(item)
-    const result = await gate({ ...args, item, guardItem: true, reviewKey: key })
-    if (result.deferred) await finishItem(orca, item)
-    return { item, ...result }
+    if (pending) {
+      try { return await request() }
+      catch (error) {
+        if (!(error instanceof ClosedReviewError)) throw error
+        updateState(home, s => {
+          const { [pending[0]]: abandoned, ...approvals } = s.approvals || {}
+          if (abandoned?.reviewKey !== key || abandoned.item !== item) throw new ApprovalError('the goal review changed; retry')
+          return { ...s, approvals }
+        }, env)
+      }
+    }
+    const listed = await orca.call(['bot', 'item', 'list', ...orcaBotArgs(botId), '--link', link, '--limit', '2'])
+    const open = listed.items?.filter(row => !itemClosed(row))
+    if (!open || listed.nextCursor || open.length > 1) throw new ApprovalError('could not uniquely recover the goal review item')
+    item = open[0]?.number
+    if (!item) item = (await orca.call(['bot', 'item', 'add', '--title', title.slice(0, 200), '--description-file', link, '--done-means', 'The owner decides on this goal request.', '--link', link])).item?.number
+    return await request()
   } finally {
     updateState(home, s => {
       if (s.goalReviewLeases?.[key]?.token !== token) return s
@@ -283,7 +297,7 @@ export async function gate({ home, env = process.env, clock = () => new Date(), 
     let version
     if (guardItem) {
       const { item } = await cli.itemShow(n)
-      if (itemClosed(item)) throw new ApprovalError('the review item is closed')
+      if (itemClosed(item)) throw new ClosedReviewError('the review item is closed')
       if (!Number.isInteger(item?.version)) throw new ApprovalError('item version unavailable; refusing an unguarded ask')
       version = item.version
     }
@@ -291,9 +305,9 @@ export async function gate({ home, env = process.env, clock = () => new Date(), 
     const command = botCommandLine(['bot', 'item', 'set', String(n), ...(version === undefined ? [] : ['--expected-version', String(version)]), '--status', 'needs-you', '--comment-file', file, '--ask', question, ...options.flatMap(o => ['--option', o])], shell)
     return { ...rest, question, options, shell, command }
   }
-  const matching = Object.entries(readState(home, env).approvals || {}).filter(
-    ([, a]) => a && a.action === action && a.digest === dg && a.session === ctx.sessionId && a.item === n,
-  )
+  const state = readState(home, env)
+  const matches = a => a && a.action === action && a.digest === dg && a.session === ctx.sessionId && a.item === n
+  const matching = Object.entries(state.approvals || {}).filter(([, a]) => matches(a))
   const pending = matching.find(([, a]) => now - a.requestedAt < TTL_MS)
   if (pending) {
     const [code, a] = pending
@@ -301,7 +315,7 @@ export async function gate({ home, env = process.env, clock = () => new Date(), 
     const request = requestFor(code, a.phrase, description, a.requestedAt)
     // An in-flight ask posted before expiry was shown still binds to its code.
     const legacyContext = approvalContext(code, description)
-    const hit = await findOwnerApproval(cli, n, a.phrase, a.requestedAt, { ...request, legacyContext, botId: readJson(join(home, 'bot.json'), {})?.id })
+    const hit = await findOwnerApproval(cli, n, a.phrase, a.requestedAt, { ...request, legacyQuestion: `Approve this action (${code})?`, legacyContext, botId: readJson(join(home, 'bot.json'), {})?.id })
     if (hit?.answer === 'Not now') {
       updateState(home, s => s.approvals?.[code] ? ({ ...s, approvals: { ...s.approvals, [code]: { ...s.approvals[code], deferred: true } } }) : s, env)
       return { approved: false, ...(guardItem ? { deferred: true } : {}), phrase: a.phrase, ask: 'The owner chose Not now. Do not repeat this approval request today.' }
@@ -326,7 +340,8 @@ export async function gate({ home, env = process.env, clock = () => new Date(), 
     if (a.deferred) return { approved: false, ...(guardItem ? { deferred: true } : {}), phrase: a.phrase, ask: 'The owner chose Not now. Do not repeat this approval request today.' }
     return display(request)
   }
-  const expired = matching.findLast(([, a]) => now - a.requestedAt >= TTL_MS)
+  const expired = matching.findLast(([, a]) => now - a.requestedAt >= TTL_MS) ||
+    state.expiredApprovals?.findLast(([, a]) => matches(a))
   const reason = expired && `The earlier approval (${expired[0]}) expired at ${approvalExpiry(expired[1].requestedAt)}. The owner must approve again.`
   // The item must be readable before a challenge is issued (fail closed).
   await findOwnerApproval(cli, n, '\u0000no phrase\u0000', now)
@@ -337,9 +352,18 @@ export async function gate({ home, env = process.env, clock = () => new Date(), 
       do { code = newCode() } while (Object.hasOwn(s.approvals || {}, code) || code === expired?.[0])
       phrase = `approve ${verb} ${target} ${code}`
       const approvals = {}
-      for (const [k, a] of Object.entries(s.approvals || {})) if (a && now - a.requestedAt < TTL_MS) approvals[k] = a
+      // Explanations only. Never retain phrases, pins or authority to approve.
+      const history = [...(s.expiredApprovals || [])]
+      for (const [k, a] of Object.entries(s.approvals || {})) {
+        if (!a) continue
+        if (now - a.requestedAt < TTL_MS) approvals[k] = a
+        else if (Number.isFinite(a.requestedAt)) {
+          const { action, digest, session, item, requestedAt } = a
+          history.push([k, { action, digest, session, item, requestedAt }])
+        }
+      }
       approvals[code] = { action, digest: dg, session: ctx.sessionId, item: n, phrase, describe, requestedAt: now, ...(reviewKey ? { reviewKey } : {}), ...(pins.length ? { pins: [...new Set(pins)] } : {}) }
-      return { ...s, approvals }
+      return { ...s, approvals, expiredApprovals: history.filter(([, a]) => !matches(a)).slice(-64) }
     },
     env,
   )
@@ -355,7 +379,7 @@ function approvalContext(code, describe) {
 }
 
 function approvalRequest(home, env, item, code, phrase, describe, requestedAt) {
-  const question = `Approve this action (${code})?`
+  const question = 'Approve this action?'
   const expires_at = approvalExpiry(requestedAt)
   const context = `${approvalContext(code, describe)}\n\nThis approval expires at ${expires_at} (UTC).`
   const options = ['Approve', 'Not now']
