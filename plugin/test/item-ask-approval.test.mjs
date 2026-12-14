@@ -3,11 +3,11 @@ import { test } from 'node:test'
 import { allTools } from '../lib/tools/index.mjs'
 import { BOT_ID, fakeWorld, fakeOrca, fakeSession } from './helpers.mjs'
 
-async function setup() {
+async function setup(clock = () => new Date('2026-12-04T10:00:00Z')) {
   const w = fakeWorld()
   const orca = fakeOrca()
   const chat = fakeSession(w)
-  const tools = Object.fromEntries(allTools({ ...w, env: chat.env, orca, clock: () => new Date('2026-12-04T10:00:00') }).map(t => [t.name, t.handler]))
+  const tools = Object.fromEntries(allTools({ ...w, env: chat.env, orca, clock }).map(t => [t.name, t.handler]))
   tools.goal_search({ query: 'example goal' })
   const args = { title: 'Example goal', kind: 'project', outcome: 'Finish example work', item: 12 }
   const first = await tools.goal_create(args)
@@ -15,16 +15,16 @@ async function setup() {
 }
 
 function postAsk(w) {
-  const ask = w.orca.comment(12, w.first.question, { actor: { kind: 'bot', botId: BOT_ID }, at: '2026-12-04T10:01:00' })
+  const ask = w.orca.comment(12, w.first.question, { actor: { kind: 'bot', botId: BOT_ID }, at: '2026-12-04T10:01:00Z' })
   ask.data.ask = { context: w.first.context, questions: [{ prompt: w.first.question, options: w.first.options.map(label => ({ label })) }] }
   return ask
 }
 
 test('the latest bound owner answer supersedes Not now, regardless of event order', async () => {
   const w = await setup(); const ask = postAsk(w)
-  const deferred = w.orca.comment(12, 'Not now', { at: '2026-12-04T10:02:00' }); deferred.data.answers = ask.id
+  const deferred = w.orca.comment(12, 'Not now', { at: '2026-12-04T10:02:00Z' }); deferred.data.answers = ask.id
   assert.equal((await w.tools.goal_create(w.args)).needs_approval, true)
-  const approved = w.orca.comment(12, 'Approve', { at: '2026-12-04T10:03:00' }); approved.data.answers = ask.id
+  const approved = w.orca.comment(12, 'Approve', { at: '2026-12-04T10:03:00Z' }); approved.data.answers = ask.id
   assert.ok((await w.tools.goal_create(w.args)).created)
 })
 
@@ -43,9 +43,9 @@ test('gated tools return an item ask with buttons and accept its owner-bound ans
   const w = await setup()
   assert.match(w.first.command, /bot item set 12 --expected-version \d+ --status needs-you/)
   assert.deepEqual(w.first.options, ['Approve', 'Not now'])
-  w.orca.comment(12, 'Context without an ask', { actor: { kind: 'bot', botId: BOT_ID }, at: '2026-12-04T10:00:30' })
+  w.orca.comment(12, 'Context without an ask', { actor: { kind: 'bot', botId: BOT_ID }, at: '2026-12-04T10:00:30Z' })
   const ask = postAsk(w)
-  const answer = w.orca.comment(12, 'Approve', { at: '2026-12-04T10:02:00' })
+  const answer = w.orca.comment(12, 'Approve', { at: '2026-12-04T10:02:00Z' })
   answer.data.answers = ask.id
   assert.ok((await w.tools.goal_create(w.args)).created)
 })
@@ -53,7 +53,7 @@ test('gated tools return an item ask with buttons and accept its owner-bound ans
 for (const invalid of ['bot', 'unbound', 'wrong-ask', 'not-now']) test(`item approval fails closed: ${invalid}`, async () => {
   const w = await setup()
   const ask = postAsk(w)
-  const answer = w.orca.comment(12, invalid === 'not-now' ? 'Not now' : 'Approve', { actor: { kind: invalid === 'bot' ? 'bot' : 'owner' }, at: '2026-12-04T10:02:00' })
+  const answer = w.orca.comment(12, invalid === 'not-now' ? 'Not now' : 'Approve', { actor: { kind: invalid === 'bot' ? 'bot' : 'owner' }, at: '2026-12-04T10:02:00Z' })
   if (invalid !== 'unbound') answer.data.answers = invalid === 'wrong-ask' ? 'other-event' : ask.id
   const result = await w.tools.goal_create(w.args)
   assert.equal(result.needs_approval, true)
@@ -64,9 +64,54 @@ test('a deferred button challenge still accepts its exact owner typed fallback',
   const w = await setup()
   const ask = postAsk(w)
   ask.data.ask.context += '\n  '
-  const answer = w.orca.comment(12, 'Not now', { at: '2026-12-04T10:02:00' })
+  const answer = w.orca.comment(12, 'Not now', { at: '2026-12-04T10:02:00Z' })
   answer.data.answers = ask.id
   assert.equal((await w.tools.goal_create(w.args)).needs_approval, true)
-  w.orca.comment(12, w.first.phrase, { at: '2026-12-04T10:03:00' })
+  w.orca.comment(12, w.first.phrase, { at: '2026-12-04T10:03:00Z' })
+  assert.ok((await w.tools.goal_create(w.args)).created)
+})
+
+test('expired item approval names the earlier code and requires a new owner answer', async () => {
+  let now = new Date('2026-12-04T10:00:00Z')
+  const w = await setup(() => now)
+  assert.equal(w.first.expires_at, '2026-12-05T10:00:00.000Z')
+  assert.ok(w.first.context.includes(w.first.expires_at))
+
+  const ask = postAsk(w)
+  now = new Date('2026-12-05T09:59:00Z')
+  const pending = await w.tools.goal_create(w.args)
+  assert.equal(pending.phrase, w.first.phrase)
+  assert.equal(pending.expires_at, w.first.expires_at)
+
+  now = new Date('2026-12-07T13:00:00Z')
+  const lateAnswer = w.orca.comment(12, 'Approve', { at: now })
+  lateAnswer.data.answers = ask.id
+  const replacement = await w.tools.goal_create(w.args)
+  assert.equal(replacement.needs_approval, true)
+  assert.ok(replacement.command)
+  assert.notEqual(replacement.phrase, w.first.phrase)
+  assert.equal(replacement.expires_at, '2026-12-08T13:00:00.000Z')
+  assert.ok(replacement.context.includes(replacement.expires_at))
+  assert.ok(replacement.reason.includes(w.first.phrase.split(' ').at(-1)))
+  assert.ok(replacement.reason.includes(w.first.expires_at))
+  assert.match(replacement.reason, /The owner must approve again/)
+
+  const newAsk = w.orca.comment(12, replacement.question, { actor: { kind: 'bot', botId: BOT_ID }, at: '2026-12-07T13:01:00Z' })
+  newAsk.data.ask = { context: replacement.context, questions: [{ prompt: replacement.question, options: replacement.options.map(label => ({ label })) }] }
+  now = new Date('2026-12-07T13:03:00Z')
+  assert.equal((await w.tools.goal_create(w.args)).phrase, replacement.phrase)
+  const answer = w.orca.comment(12, 'Approve', { at: '2026-12-07T13:02:00Z' })
+  answer.data.answers = newAsk.id
+  assert.ok((await w.tools.goal_create(w.args)).created)
+})
+
+test('item approvals posted before the context showed expiry still work within the deadline', async () => {
+  let now = new Date('2026-12-04T10:00:00Z')
+  const w = await setup(() => now)
+  const ask = postAsk(w)
+  ask.data.ask.context = w.first.context.split('\n\nThis approval expires at ')[0]
+  now = new Date('2026-12-04T10:06:00Z')
+  const answer = w.orca.comment(12, 'Approve', { at: '2026-12-04T10:05:00Z' })
+  answer.data.answers = ask.id
   assert.ok((await w.tools.goal_create(w.args)).created)
 })
