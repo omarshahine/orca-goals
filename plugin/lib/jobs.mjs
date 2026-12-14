@@ -205,7 +205,7 @@ export function findJob(automations, botId, name) {
 export async function createJobAutomation(orca, args) {
   const result = await orca.call(args)
   const id = result?.automation?.id
-  const value = flag => args[args.indexOf(flag) + 1]
+  const value = flag => args.includes(flag) ? args[args.indexOf(flag) + 1] : args.find(arg => arg.startsWith(`${flag}=`))?.slice(flag.length + 1)
   if (typeof id !== 'string' || !id) throw new Error('could not verify automation creation: no automation ID returned')
   const found = findJob(await orca.listAutomations(), value('--bot'), value('--name'))
   if (!found.some(a => a.id === id)) throw new Error(`could not verify automation creation: ${id} was not found in the bot's automations`)

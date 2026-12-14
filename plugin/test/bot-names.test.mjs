@@ -11,8 +11,16 @@ import { parseArgs } from 'node:util'
 import { botArgs, botFolder, formatBotList, parseBotList } from '../lib/bot-names.mjs'
 import { apply, mcpArgv, mcpCommand, plan } from '../lib/enroll.mjs'
 import { deliveryCommand } from '../lib/inbox.mjs'
-import { precheckCommand } from '../lib/jobs.mjs'
+import { createJobAutomation, precheckCommand } from '../lib/jobs.mjs'
 import { HOST, psq } from '../lib/platform.mjs'
+
+test('automation readback verifies equals-form bot IDs', async () => {
+  const automation = { id: 'job', name: 'check-in', bot: { botId: '--fixture' } }
+  const cli = { call: async () => ({ automation }), listAutomations: async () => [automation] }
+  const args = ['automations', 'create', '--name', automation.name, ...botArgs('--fixture')]
+  assert.equal((await createJobAutomation(cli, args)).automation, automation)
+  await assert.rejects(createJobAutomation(cli, [...args.slice(0, -1), '--bot=other']), /not found/)
+})
 import { flagFromSetting, knowledgeFlag } from '../lib/knowledge/host.mjs'
 import { botHome } from '../lib/paths.mjs'
 import { parseFrontmatter, renderFrontmatter } from '../lib/tools/proposals.mjs'
