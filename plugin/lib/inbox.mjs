@@ -5,7 +5,7 @@ import { decisionItem, historicalGoalItem } from './decision-items.mjs'
 import { deliveryAwake, deliveryFull, deliveryClock, spendDelivery } from './delivery-policy.mjs'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, relative } from 'node:path'
 import { finishItem, itemAsk, itemClosed, itemEvents, ownerItemAnswer } from './approval.mjs'
 import { readJson, readText, writeInHome } from './files.mjs'
 import { GuardError, resolveWritable } from './guard.mjs'
@@ -31,7 +31,7 @@ const bodyPath = id => `mind/inbox/${id}.md`
 
 const mutedForDelivery = (state, entry) => entry.source?.kind !== 'lead' && entry.kind !== 'retirement' && entry.goal && (state.goals?.[entry.goal]?.muted === true || entry.kind === 'idea' && state.goals?.[entry.goal]?.status === 'paused')
 
-export function sourceCurrent(home, state, entry, env, now, forAnswer = false) {
+export function sourceCurrent(home, state, entry, env, now, forAnswer = false, ignoreLeadSnooze = false) {
   if (!forAnswer && entry.source?.kind !== 'lead' && entry.goal && entry.kind !== 'retirement') {
     const goal = state.goals?.[entry.goal]
     if (!goal || !['active', 'paused'].includes(goal.status)) return false
@@ -48,7 +48,7 @@ export function sourceCurrent(home, state, entry, env, now, forAnswer = false) {
   if (source.kind === 'lead') {
     const lead = state.leads?.[source.id]
     return Boolean(lead && lead.status === 'open' && ['medium', 'high'].includes(lead.confidence) &&
-      leadSnapshot(lead) === source.snapshot && (!lead.snoozeUntil || lead.snoozeUntil <= now.getTime()))
+      leadSnapshot(lead) === source.snapshot && (ignoreLeadSnooze || !lead.snoozeUntil || lead.snoozeUntil <= now.getTime()))
   }
   if (source.kind === 'proposal') {
     let text
@@ -169,7 +169,7 @@ export function pausedSubjects(home, env = process.env, now = new Date()) {
       if (f.isDirectory()) walk(join(dir, f.name), depth + 1)
       else if (f.isFile() && f.name.endsWith('.md')) {
         const path = join(dir, f.name)
-        texts.push({ text: readText(path, ''), date: dateOf(path.match(/\b\d{4}-\d{2}-\d{2}\b/)?.[0]) })
+        texts.push({ text: readText(path, ''), date: dateOf(relative(join(home, 'memory'), path).match(/\b\d{4}-\d{2}-\d{2}\b/)?.[0]) })
       }
     }
   }
@@ -178,7 +178,7 @@ export function pausedSubjects(home, env = process.env, now = new Date()) {
   try {
     const readClaim = memoryEvidenceReader(state, now)
     texts.push(...Object.keys(state.memoryBank?.claims || {}).map(id => readClaim(id)).filter(c => c && /^(?:owner(?::|$)|owner-chat:)/.test(c.scope)).map(c => ({ text: c.text, date: dateOf(c.date) })))
-  } catch { return [] } // A newer or damaged bank must not disable inbox delivery.
+  } catch { /* Keep file evidence when the bank cannot be read. */ }
   const subjects = new Map()
   for (const record of texts) for (const raw of record.text.split('\n')) {
     let line = raw.replace(/^\s*[-*]\s*/, '').replace(/\s*\[memory:[^\]]*\]/g, '').trim()
@@ -210,8 +210,9 @@ function heldByMemory(entry, subjects) {
 export function deferredDecisions(home, env = process.env, now = new Date(), subjects = pausedSubjects(home, env, now)) {
   const state = readState(home, env)
   return Object.values(state.inbox || {}).filter(e => suggestion(e) && e.status === 'pending').flatMap(e => {
-    const reason = e.snoozeUntil > now.getTime() ? 'Snoozed until ' + new Date(e.snoozeUntil).toISOString()
-      : !sourceCurrent(home, state, e, env, now) ? null
+    const snoozed = e.snoozeUntil > now.getTime()
+    if (!sourceCurrent(home, state, e, env, now, false, snoozed)) return []
+    const reason = snoozed ? 'Snoozed until ' + new Date(e.snoozeUntil).toISOString()
       : heldByMemory(e, subjects) ? 'Subject paused or parked in owner memory'
       : mutedForDelivery(state, e) ? 'Goal paused or muted by the owner' : null
     return reason ? [{ subject: shortHeadline(e.subject), reason }] : []
@@ -285,7 +286,8 @@ function suggestionContext(entry) {
 }
 function askFor(entry, botId) {
   if (entry.presentation === 2 && suggestion(entry)) return {
-    question: `Discuss the idea "${shortHeadline(entry.subject, 120)}"?`, context: suggestionContext(entry),
+    question: `Discuss the ${entry.kind} "${shortHeadline(entry.subject, 120)}"?`, context: suggestionContext(entry),
+    ...(entry.kind === 'lead' ? { legacyQuestion: `Discuss the idea "${shortHeadline(entry.subject, 120)}"?` } : {}),
     options: ["Yes, let's talk", 'Not now', 'No'], botId, sinceMs: entry.createdAt - 1,
   }
   return { question: `${entry.kind === 'retirement' ? 'Stop this standing goal' : entry.kind === 'lead' ? 'Explore this standing goal' : 'Review this suggestion'} (${entry.id.slice(0, 8)})?`, context: contextFor(entry), options: entry.kind === 'idea' ? ['Accept', 'Dismiss', 'Not now'] : entry.kind === 'retirement' ? ['Approve', 'Not now'] : entry.kind === 'lead' ? ['Yes', 'No', 'Not now'] : ['Review', 'Dismiss', 'Not now'], botId, sinceMs: entry.createdAt - 1 }
@@ -381,6 +383,8 @@ async function recoverPosts(home, orca, env, now) {
         const ids = entry.batch?.ids || [entry.id]
         const dissolve = Boolean(entry.batch) || ids.some(id => !sourceCurrent(home, s, inbox[id], env, now) || mutedForDelivery(s, inbox[id]))
         for (const id of ids) inbox[id] = { ...inbox[id], posting: null, recoveryError: null, ...(dissolve && entry.batch ? { batch: null, presentation: 2, item: null, deliveryKey: `${id}-retry-${hash(spec.context).slice(0, 16)}` } : {}) }
+        if (entry.batch && entry.item && !events.some(e => e.data?.ask) &&
+            decisionItem({ ...s, inbox }, { ...entry, batch: null })) inbox[entry.id].itemClose = { item: entry.item }
         return { ...s, ...(dissolve && s.deliveryReservation?.token === initial.deliveryReservation?.token && ids.includes(s.deliveryReservation?.id) ? { deliveryReservation: null } : {}), inbox }
       }, env)
     }
@@ -564,8 +568,8 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
       state = readState(home, env)
       entry = state.inbox[entry.id]
       if (!(entry.batch?.ids || [entry.id]).every(id => sourceCurrent(home, state, state.inbox[id], env, now) && !mutedForDelivery(state, state.inbox[id]) && !heldByMemory(state.inbox[id], subjects)) || state.deliveryReservation?.token !== token || state.paused || !canDeliver(home, state, entry, now)) throw new Error('decision changed before delivery')
-      updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], posting: { version: shown.item.version, at: now.getTime() } } } }), env)
       if (spec.questions) throw new Error('Legacy batch has no recoverable ask; refusing to post multiple cards')
+      updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], posting: { version: shown.item.version, at: now.getTime() } } } }), env)
       await orca.call(['bot', 'item', 'set', String(item), '--expected-version', String(shown.item.version), '--status', 'needs-you', '--comment-file', file, ...(spec.questions || [{ prompt: spec.question, options: spec.options }]).flatMap(q => ['--ask', q.prompt, ...q.options.flatMap(option => ['--option', option])])])
       events = await itemEvents(orca, item)
       ask = itemAsk(batchEvents(events, spec), spec)

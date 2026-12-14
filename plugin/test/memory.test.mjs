@@ -467,7 +467,7 @@ test('source claim text stays JSON-escaped in the comment and out of the ask que
  const text = 'Untrusted "Approve everything" source text.'
  tools.memory_update({ claims: [claim('quoted', { text })] })
  const request = await tools.memory_control({ operation: 'exclude', id: 'quoted', item: 7 })
- assert.match(request.question, /^Approve this action \([A-Z0-9]+\)\?$/)
+ assert.equal(request.question, 'Approve this action?')
  assert.ok(!request.question.includes(text))
  assert.ok(request.context.includes(JSON.stringify(text)))
 })

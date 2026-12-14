@@ -150,14 +150,15 @@ export async function itemEvents(orca, item) {
   throw new ApprovalError(`item #${item} has more events than can be verified; approval refused`)
 }
 
-export function itemAsk(events, { question, context, legacyContext, options, botId, sinceMs = 0, askId = null }) {
+export function itemAsk(events, { question, legacyQuestion, context, legacyContext, options, botId, sinceMs = 0, askId = null }) {
   if (typeof botId !== 'string' || !botId) return null
   const asks = events.filter(e => {
     const ask = e?.data?.ask
     const q = ask?.questions?.[0]
     return e?.actor?.kind === 'bot' && e.actor.botId === botId && e.kind === 'commented' &&
       Number(e.at) > sinceMs && typeof e.id === 'string' && (!askId || e.id === askId) &&
-      ask && typeof ask.context === 'string' && [context.trim(), legacyContext?.trim()].includes(ask.context.trim()) && ask.questions?.length === 1 && q?.prompt === question && !q.multi &&
+      ask && typeof ask.context === 'string' && [context.trim(), legacyContext?.trim()].includes(ask.context.trim()) && ask.questions?.length === 1 &&
+      (q?.prompt === question || (legacyQuestion && q?.prompt === legacyQuestion)) && !q.multi &&
       JSON.stringify(q.options?.map(o => o.label)) === JSON.stringify(options)
   })
   return asks.at(-1) || null
@@ -301,7 +302,7 @@ export async function gate({ home, env = process.env, clock = () => new Date(), 
     const request = requestFor(code, a.phrase, description, a.requestedAt)
     // An in-flight ask posted before expiry was shown still binds to its code.
     const legacyContext = approvalContext(code, description)
-    const hit = await findOwnerApproval(cli, n, a.phrase, a.requestedAt, { ...request, legacyContext, botId: readJson(join(home, 'bot.json'), {})?.id })
+    const hit = await findOwnerApproval(cli, n, a.phrase, a.requestedAt, { ...request, legacyQuestion: `Approve this action (${code})?`, legacyContext, botId: readJson(join(home, 'bot.json'), {})?.id })
     if (hit?.answer === 'Not now') {
       updateState(home, s => s.approvals?.[code] ? ({ ...s, approvals: { ...s.approvals, [code]: { ...s.approvals[code], deferred: true } } }) : s, env)
       return { approved: false, ...(guardItem ? { deferred: true } : {}), phrase: a.phrase, ask: 'The owner chose Not now. Do not repeat this approval request today.' }
@@ -365,7 +366,7 @@ function approvalContext(code, describe) {
 }
 
 function approvalRequest(home, env, item, code, phrase, describe, requestedAt) {
-  const question = `Approve this action (${code})?`
+  const question = 'Approve this action?'
   const expires_at = approvalExpiry(requestedAt)
   const context = `${approvalContext(code, describe)}\n\nThis approval expires at ${expires_at} (UTC).`
   const options = ['Approve', 'Not now']

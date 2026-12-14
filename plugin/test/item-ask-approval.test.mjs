@@ -43,6 +43,7 @@ test('gated tools return an item ask with buttons and accept its owner-bound ans
   const w = await setup()
   assert.match(w.first.command, /bot item set 12 --expected-version \d+ --status needs-you/)
   assert.deepEqual(w.first.options, ['Approve', 'Not now'])
+  assert.equal(w.first.question, 'Approve this action?')
   w.orca.comment(12, 'Context without an ask', { actor: { kind: 'bot', botId: BOT_ID }, at: '2026-12-04T10:00:30Z' })
   const ask = postAsk(w)
   const answer = w.orca.comment(12, 'Approve', { at: '2026-12-04T10:02:00Z' })
@@ -123,6 +124,7 @@ test('item approvals posted before the context showed expiry still work within t
   const w = await setup(() => now)
   const ask = postAsk(w)
   ask.data.ask.context = w.first.context.split('\n\nThis approval expires at ')[0]
+  ask.data.ask.questions[0].prompt = `Approve this action (${w.first.phrase.split(' ').at(-1)})?`
   now = new Date('2026-12-04T10:06:00Z')
   const answer = w.orca.comment(12, 'Approve', { at: '2026-12-04T10:05:00Z' })
   answer.data.answers = ask.id

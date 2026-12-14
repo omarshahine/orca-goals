@@ -1,4 +1,5 @@
 import { signalDue } from './source-signals.mjs'
+import { deliveryClock } from './delivery-policy.mjs'
 import { relationshipInput } from './relationship-input.mjs'
 import { createHash } from 'node:crypto'
 import { pruneUpkeepReports, saveDayReport, reportBase } from './reports.mjs'
@@ -146,7 +147,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
     let report
     const pendingCount = Object.values(readState(home, env).inbox || {}).filter(e => e.status === 'pending').length
     if (!run && pendingCount > 0 && deferred.length === pendingCount) {
-      const day = localDate(now)
+      const { day } = deliveryClock(state, now)
       report = saveDayReport(home, { base: reportBase(day, job), job, env, section: `# ${job} run ${day}\n\n- status: ok\n- no_change: true\n- finished: ${now.toISOString()}\n- message: hold\n\n## Summary\n\nNo suggestion was delivered. The delivery precheck deferred these cards.\n\n## Deferred suggestions\n\n${deferred.map(e => `- ${e.subject}: ${e.reason}`).join('\n')}\n` }).rel
     }
     return { run, ...(deferred.length ? { deferred } : {}), ...(report ? { report } : {}), reason: delivery ? 'owner decisions ready for delivery' : closeItems ? 'resolved decision items ready to close' : 'no deliverable owner decisions in this window', ...(run ? {} : { nothingToDeliver: true }), mirrors }
