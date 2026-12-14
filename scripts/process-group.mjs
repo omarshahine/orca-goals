@@ -18,7 +18,12 @@ export function liveGroup(rows, pgid) {
 
 export function groupAlive(pgid) {
   try { process.kill(-pgid, 0) }
-  catch (err) { if (err.code === 'ESRCH') return false; throw err }
+  catch (err) {
+    if (err.code === 'ESRCH') return false
+    // macOS can report EPERM as the last group member exits. Verify with
+    // the process table rather than treating a denied probe as proof of exit.
+    if (err.code !== 'EPERM') throw err
+  }
   const result = spawnSync('ps', ['-axo', 'pgid=,stat='], { encoding: 'utf8' })
   if (result.error || result.status !== 0) throw new Error('Could not verify test process group; temporary root retained.')
   return liveGroup(result.stdout, pgid)

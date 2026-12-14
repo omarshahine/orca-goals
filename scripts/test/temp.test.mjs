@@ -13,6 +13,22 @@ test('process group verification ignores zombie-only groups', () => {
   assert.equal(liveGroup('42 Z\n42 S', 42), true)
 })
 
+test('a denied group probe still distinguishes live workers from a departed group', { skip: process.platform === 'win32' }, async t => {
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' })
+  const kill = process.kill
+  t.mock.method(process, 'kill', (pid, signal) => {
+    if (pid === -child.pid && signal === 0) throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' })
+    return kill(pid, signal)
+  })
+  try {
+    assert.equal(groupAlive(child.pid), true)
+  } finally {
+    child.kill('SIGKILL')
+    await new Promise(resolve => child.once('close', resolve))
+  }
+  assert.equal(groupAlive(child.pid), false)
+})
+
 test('nested active roots protect their containing fixtures until the group stops', { skip: process.platform === 'win32' }, async () => {
   const root = testTempDir('orca-goals-suite-nested-')
   const middle = join(root, 'fixtures'), nested = join(middle, 'orca-goals-suite-inner')

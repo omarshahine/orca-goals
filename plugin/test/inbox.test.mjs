@@ -39,6 +39,18 @@ test('a goal decision leaves its historical item alone and closes each delivery 
   assert.equal(w.orca.calls.some(args => args[2] === 'set' && Number(args[3]) === historical), false)
 })
 
+test('an answered archived Idea reports a failed item close retry without replaying the answer', async () => {
+  const w = world()
+  const item = w.orca.addItem(20)
+  const entry = { id: 'archived', kind: 'idea', status: 'expired', item, askEvent: 'ask', answer: { askEvent: 'ask', answer: 'No' }, itemClose: { item, retryAt: early.getTime() } }
+  updateState(w.home, s => ({ ...s, inbox: { [entry.id]: entry } }), w.env)
+  w.orca.state.failOn = args => args[2] === 'set' && args.includes('done')
+  const result = await resolveDecision({ ...w, id: entry.id, now: morning })
+  assert.equal(result.status, 'expired')
+  assert.match(result.item_close_error, /failed bot item set/)
+  assert.deepEqual(readState(w.home, w.env).inbox[entry.id].answer, entry.answer)
+})
+
 test('redelivery retains both failed closes and closure-only runs report failures', async () => {
   const w = world()
   const entry = enqueueDecision(w.home, { kind: 'repair', subject: 'Review a change', body: 'Evidence.' }, w.env, early)

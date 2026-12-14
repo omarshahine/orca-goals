@@ -680,7 +680,7 @@ export async function resolveDecision({ home, id, orca, itemOrca = orca, env = p
   const ideaCutoff = ideaRetirementCutoff(readState(home, env), entry, now.getTime())
   const closeError = closeItems && entry.itemClose ? await closeDecisionItem(home, id, orca, env, now) : null
   const archivedIdea = entry.kind === 'idea' && entry.askEvent && !entry.ideaAskRetired && ['expired', 'closed'].includes(entry.status)
-  if (archivedIdea && entry.answer?.askEvent === entry.askEvent) return { id, status: entry.status }
+  if (archivedIdea && entry.answer?.askEvent === entry.askEvent) return { id, status: entry.status, ...(closeError ? { item_close_error: closeError } : {}) }
   if (entry.status !== 'delivered' && !archivedIdea && ideaCutoff === null) return { id, status: entry.status, ...(closeError ? { item_close_error: closeError } : {}), ...(entry.source?.kind === 'retirement' && entry.status === 'confirmed' ? { goal: entry.source.slug, goal_status: 'closed', cleanup: entry.cleanup } : {}) }
   const proposalRef = entry.source?.kind === 'proposal' ? proposalStatusFile(entry.source.path) : null
   if (proposalRef && proposalRef.key !== entry.source.key) throw new Error('Proposal key and path disagree; inspect the saved decision before resolving it')

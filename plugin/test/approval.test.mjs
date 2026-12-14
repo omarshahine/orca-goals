@@ -6,6 +6,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createOrca } from '../lib/orca.mjs'
+import { gate, goalReview } from '../lib/approval.mjs'
 import { readState } from '../lib/state.mjs'
 import { allTools } from '../lib/tools/index.mjs'
 import { fakeOrca, fakeSession, fakeWorld } from './helpers.mjs'
@@ -32,6 +33,26 @@ async function challenge(w) {
 }
 
 const created = (w) => existsSync(join(w.home, 'goals', SLUG))
+
+test('an unanswered closed legacy review requires a new item and fresh approval', async () => {
+  const w = world()
+  const args = { home: w.home, env: w.chat.env, orca: w.orca, clock, verb: 'close', target: SLUG, describe: 'Close the goal.' }
+  const legacyParams = { reason: 'Finished' }
+  const old = await gate({ ...args, item: ITEM, params: legacyParams })
+  const other = await gate({ ...args, item: ITEM, params: { reason: 'Paused' } })
+  w.orca.state.itemStatuses[ITEM] = 'done'
+  const review = () => goalReview({ ...args, legacyItem: ITEM, legacyParams, params: { ...legacyParams, revision: 2 }, title: 'Review closure' })
+  const fresh = await review()
+  assert.equal(fresh.approved, false)
+  assert.notEqual(fresh.item, ITEM)
+  assert.notEqual(fresh.phrase, old.phrase)
+  const pending = Object.values(readState(w.home, w.chat.env).approvals)
+  assert.deepEqual(pending.map(a => a.phrase).sort(), [other.phrase, fresh.phrase].sort())
+  w.orca.comment(fresh.item, old.phrase, { at: '2026-11-30T10:01:00' })
+  assert.equal((await review()).approved, false)
+  w.orca.comment(fresh.item, fresh.phrase, { at: '2026-11-30T10:02:00' })
+  assert.equal((await review()).approved, true)
+})
 
 test("an owner comment on the item, after the challenge, with the phrase approves; the event id is recorded", async () => {
   const w = world()
