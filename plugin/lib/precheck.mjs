@@ -20,7 +20,7 @@ import { readState, updateState } from './state.mjs'
 import { goalMirrorBindings, publishAllGoalStatus, listGoals, readGoal, recoverCheckin } from './tools/goals.mjs'
 import { leadRecords, publishLeads, renderStudying } from './tools/study.mjs'
 import { trackedPrecheck } from './health.mjs'
-import { deliveryDue, inboxItemClosuresDue, recordInboxAnswers, pausedSubjects, deferredDecisions } from './inbox.mjs'
+import { deliveryDue, inboxItemClosuresDue, recordInboxAnswers, pausedSubjects, deferredSummary } from './inbox.mjs'
 import { researchDue, reuseResearch, researchProgress, RESEARCH_PROBE_MAX_AGE, researchNeedsRefresh, researchProbeCurrent } from './research.mjs'
 import { changeTopics, publishLearning } from './topics.mjs'
 import { studyInputs } from './study-inputs.mjs'
@@ -143,10 +143,9 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
     const delivery = deliveryDue(home, env, now, subjects)
     const closeItems = inboxItemClosuresDue(home, env, now)
     const run = delivery || closeItems
-    const deferred = deferredDecisions(home, env, now, subjects)
+    const { deferred, allHeld } = deferredSummary(home, env, now, subjects)
     let report
-    const pendingCount = Object.values(readState(home, env).inbox || {}).filter(e => e.status === 'pending').length
-    if (!run && pendingCount > 0 && deferred.length === pendingCount) {
+    if (!run && allHeld) {
       const { day } = deliveryClock(state, now)
       report = saveDayReport(home, { base: reportBase(day, job), job, env, section: `# ${job} run ${day}\n\n- status: ok\n- no_change: true\n- finished: ${now.toISOString()}\n- message: hold\n\n## Summary\n\nNo suggestion was delivered. The delivery precheck deferred these cards.\n\n## Deferred suggestions\n\n${deferred.map(e => `- ${e.subject}: ${e.reason}`).join('\n')}\n` }).rel
     }

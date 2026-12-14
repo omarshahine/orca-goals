@@ -208,20 +208,26 @@ function heldByMemory(entry, subjects) {
 
 // Only pending cards that can become eligible again belong in a deferred report.
 export function deferredDecisions(home, env = process.env, now = new Date(), subjects = pausedSubjects(home, env, now)) {
+  return deferredSummary(home, env, now, subjects).deferred
+}
+
+export function deferredSummary(home, env, now, subjects) {
   const state = readState(home, env)
-  return Object.values(state.inbox || {}).filter(e => suggestion(e) && e.status === 'pending').flatMap(e => {
+  const pending = Object.values(state.inbox || {}).filter(e => e.status === 'pending' &&
+    sourceCurrent(home, state, e, env, now, false, e.snoozeUntil > now.getTime()))
+  const deferred = pending.filter(suggestion).flatMap(e => {
     const snoozed = e.snoozeUntil > now.getTime()
-    if (!sourceCurrent(home, state, e, env, now, false, snoozed)) return []
     const reason = snoozed ? 'Snoozed until ' + new Date(e.snoozeUntil).toISOString()
       : heldByMemory(e, subjects) ? 'Subject paused or parked in owner memory'
       : mutedForDelivery(state, e) ? 'Goal paused or muted by the owner' : null
     return reason ? [{ subject: shortHeadline(e.subject), reason }] : []
   })
+  return { deferred, allHeld: pending.length > 0 && deferred.length === pending.length }
 }
 
 export function pendingDecisions(home, env = process.env, now = new Date(), subjects = pausedSubjects(home, env, now)) {
   const state = readState(home, env)
-  return Object.values(state.inbox || {}).filter(entry => entry.status === 'pending' && !heldByMemory(entry, subjects) && !entry.posting &&
+  return Object.values(state.inbox || {}).filter(entry => entry.status === 'pending' && !heldByMemory(entry, subjects) && !entry.posting && !(entry.recoveryError?.retryAt > now.getTime()) &&
     (!entry.snoozeUntil || entry.snoozeUntil <= now.getTime()) && sourceCurrent(home, state, entry, env, now) && !mutedForDelivery(state, entry))
     .sort(byPriority)
 }
@@ -256,7 +262,7 @@ export function prepareDelivery(home, env = process.env, now = new Date(), subje
     for (const [id, entry] of Object.entries(inbox)) {
       if (entry.status === 'pending' && (!entry.snoozeUntil || entry.snoozeUntil <= now.getTime()) && !sourceCurrent(home, s, entry, env, now)) inbox[id] = { ...entry, status: 'stale' }
     }
-    const entry = Object.values(inbox).filter(e => e.status === 'pending' && !heldByMemory(e, subjects) && (!e.posting || !e.recoveryError) && (!e.snoozeUntil || e.snoozeUntil <= now.getTime()) && sourceCurrent(home, s, e, env, now) && !mutedForDelivery(s, e) && canDeliver(home, s, e, now))
+    const entry = Object.values(inbox).filter(e => e.status === 'pending' && !heldByMemory(e, subjects) && !e.recoveryError && (!e.snoozeUntil || e.snoozeUntil <= now.getTime()) && sourceCurrent(home, s, e, env, now) && !mutedForDelivery(s, e) && canDeliver(home, s, e, now))
       .sort(byPriority)[0]
     if (!entry) return { ...s, inbox }
     // Existing posted batches remain verifiable, but no new post can bundle cards.
@@ -341,11 +347,9 @@ async function recoverPosts(home, orca, env, now) {
   const scanned = new Set()
   for (const entry of Object.values(initial.inbox || {})) {
     const ids = entry.batch?.ids || [entry.id]
-    const invalidBatch = entry.status === 'pending' && entry.batch && (!entry.askEvent || ids.some(id => {
-      const e = initial.inbox[id]
-      return e?.status !== 'pending' || e.snoozeUntil > now.getTime() || !sourceCurrent(home, initial, e, env, now) || mutedForDelivery(initial, e)
-    }))
-    if ((!entry.posting && !invalidBatch) || !['pending', 'stale'].includes(entry.status) || scanned.has(ids[0])) continue
+    // A retained ask may be from an earlier delivery, not a new batch post.
+    const pendingBatch = entry.status === 'pending' && entry.batch
+    if ((!entry.posting && !pendingBatch) || !['pending', 'stale'].includes(entry.status) || scanned.has(ids[0])) continue
     scanned.add(ids[0])
     if (entry.recoveryError?.retryAt > now.getTime()) continue
     const spec = deliverySpec(initial, entry, botId)
@@ -365,7 +369,7 @@ async function recoverPosts(home, orca, env, now) {
         const base = { ...s, ...(s.deliveryReservation?.token === initial.deliveryReservation?.token && ids.includes(s.deliveryReservation?.id) ? { deliveryReservation: null } : {}) }
         if (terminal) return closePost(base, ids, entry.item, { status: 'unrecoverable', recoveryError })
         const inbox = { ...s.inbox }
-        for (const id of ids) if (inbox[id]?.posting && ['pending', 'stale'].includes(inbox[id].status)) inbox[id] = { ...inbox[id], recoveryError }
+        for (const id of ids) if ((inbox[id]?.posting || inbox[id]?.batch) && ['pending', 'stale'].includes(inbox[id].status)) inbox[id] = { ...inbox[id], recoveryError }
         return { ...base, inbox }
       }, env)
       continue
@@ -382,7 +386,10 @@ async function recoverPosts(home, orca, env, now) {
         const inbox = { ...s.inbox }
         const ids = entry.batch?.ids || [entry.id]
         const dissolve = Boolean(entry.batch) || ids.some(id => !sourceCurrent(home, s, inbox[id], env, now) || mutedForDelivery(s, inbox[id]))
-        for (const id of ids) inbox[id] = { ...inbox[id], posting: null, recoveryError: null, ...(dissolve && entry.batch ? { batch: null, presentation: 2, item: null, deliveryKey: `${id}-retry-${hash(spec.context).slice(0, 16)}` } : {}) }
+        for (const id of ids) {
+          if (!['pending', 'stale'].includes(inbox[id]?.status) || inbox[id].item !== entry.item) continue
+          inbox[id] = { ...inbox[id], posting: null, recoveryError: null, ...(entry.batch ? { batch: null, presentation: 2, item: null, askEvent: null, deliveryKey: `${id}-retry-${hash(spec.context).slice(0, 16)}` } : {}) }
+        }
         if (entry.batch && entry.item && !events.some(e => e.data?.ask) &&
             decisionItem({ ...s, inbox }, { ...entry, batch: null })) inbox[entry.id].itemClose = queueClose(entry)
         return { ...s, ...(dissolve && s.deliveryReservation?.token === initial.deliveryReservation?.token && ids.includes(s.deliveryReservation?.id) ? { deliveryReservation: null } : {}), inbox }

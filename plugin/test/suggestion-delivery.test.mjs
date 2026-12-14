@@ -137,11 +137,36 @@ test('unposted batch cleanup closes only its abandoned item', async () => {
   assert.equal(d.ids.length, 1)
 })
 
-test('legacy guard refuses a new batch without recording a posting attempt', async () => {
+test('a pending legacy batch with a retained ask recovers for single delivery', async () => {
   const w = world(); const c = entry(w); const item = w.orca.addItem(10)
   updateState(w.home, s => ({ ...s, inbox: { [c.id]: { ...c, item, askEvent: 'previous', batch: { ids: [c.id] } } } }), w.env)
-  await assert.rejects(deliverInbox({ ...w, now }), /Legacy batch/)
-  assert.ok(!readState(w.home, w.env).inbox[c.id].posting)
+  const { token } = prepareDelivery(w.home, w.env, now)
+  assert.equal((await deliverInbox({ ...w, now, token })).status, 'hold')
+  const pending = readState(w.home, w.env).inbox[c.id]
+  assert.ok(!pending.posting && !pending.batch && !pending.item && !pending.askEvent)
+  const d = await deliverInbox({ ...w, now })
+  assert.equal(d.status, 'delivered')
+  assert.deepEqual(d.ids, [c.id])
+  assert.notEqual(d.item, item)
+  assert.equal(w.orca.state.items[d.item].find(e => e.data.ask).data.ask.questions.length, 1)
+})
+
+test('an unreadable pending batch backs off without blocking another card', async () => {
+  const w = world(); const c = entry(w); const item = w.orca.addItem(10)
+  const other = entry(w, 'Another discussion')
+  updateState(w.home, s => ({ ...s, inbox: { ...s.inbox, [c.id]: {
+    ...c, priority: 3, item, askEvent: 'previous', batch: { ids: [c.id] },
+  } } }), w.env)
+  const show = w.orca.itemShow.bind(w.orca)
+  w.orca.itemShow = async (number, after) => {
+    if (number === item) throw new Error('unavailable')
+    return show(number, after)
+  }
+  assert.equal((await deliverInbox({ ...w, now })).id, other.id)
+  const pending = readState(w.home, w.env).inbox[c.id]
+  assert.ok(pending.recoveryError.retryAt > now.getTime())
+  assert.equal(pending.item, item)
+  assert.ok(!pending.posting)
 })
 
 test('an unposted legacy batch dissolves before a single-card delivery', async () => {
@@ -297,6 +322,22 @@ test('an old stale card alone writes no deferred report', async () => {
   assert.equal(result.deferred, undefined)
   const delivered = await deliverInbox({ ...w, now })
   assert.deepEqual(delivered.deferred, [])
+})
+
+test('an outdated snoozed source does not suppress the report for a held card', async () => {
+  const w = world(); const held = entry(w, 'Improve the example project')
+  const old = entry(w, 'Obsolete discussion')
+  writeFileSync(join(w.home, 'MEMORY.md'), 'Example project is paused.')
+  updateState(w.home, s => ({ ...s, inbox: { ...s.inbox, [old.id]: {
+    ...old, snoozeUntil: now.getTime() + 86400000, source: { kind: 'idea', id: '0'.repeat(32), snapshot: 'missing' },
+  } } }), w.env)
+  const result = await runPrecheck({ ...w, job: 'inbox-delivery', now })
+  assert.equal(result.run, false)
+  assert.deepEqual(result.deferred.map(e => e.subject), [held.subject])
+  assert.ok(result.report)
+  const report = readFileSync(join(w.home, result.report), 'utf8')
+  assert.ok(report.includes(held.subject))
+  assert.ok(!report.includes(old.subject))
 })
 
 test('a deferred report requires every pending card to be held', async () => {
