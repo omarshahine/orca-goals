@@ -212,11 +212,11 @@ function newCode() {
 
 export const itemClosed = item => ['done', 'canceled'].includes(item?.status)
 
-export async function finishItem(orca, number) {
+export async function finishItem(orca, number, note) {
   const { item } = await orca.itemShow(number)
   if (itemClosed(item)) return
   if (!Number.isInteger(item?.version)) throw new ApprovalError('item version unavailable; refusing to close the item')
-  await orca.call(['bot', 'item', 'set', String(number), '--expected-version', String(item.version), '--status', 'done'])
+  await orca.call(['bot', 'item', 'set', String(number), '--expected-version', String(item.version), '--status', 'done', ...(note ? ['--comment', note] : [])])
 }
 
 export async function finishGoalReview(orca, evidence) {

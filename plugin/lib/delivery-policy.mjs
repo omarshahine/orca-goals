@@ -5,10 +5,11 @@ import { join } from 'node:path'
 import { localDate } from './paths.mjs'
 export function deliveryPolicy(state) {
   const p = state.deliveryPolicy || {}
-  return { limit: p.limit ?? 1, start: p.start ?? '08:00', end: p.end ?? '20:00', timezone: p.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone }
+  return { limit: p.limit ?? 1, unansweredDays: p.unansweredDays ?? 7, start: p.start ?? '08:00', end: p.end ?? '20:00', timezone: p.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone }
 }
 export function validatePolicy(value) {
   if (!Number.isInteger(value.limit) || value.limit < 0 || value.limit > 2) throw new Error('ordinary delivery limit must be 0, 1 or 2')
+  if (value.unansweredDays !== undefined && (!Number.isInteger(value.unansweredDays) || value.unansweredDays < 1 || value.unansweredDays > 365)) throw new Error('unansweredDays must be an integer from 1 to 365')
   for (const key of ['start', 'end']) if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(value[key])) throw new Error('waking hours must use HH:MM')
   const minutes = text => Number(text.slice(0, 2)) * 60 + Number(text.slice(3))
   if ((minutes(value.end) - minutes(value.start) + 1440) % 1440 < 60) throw new Error('waking window must last at least one hour')

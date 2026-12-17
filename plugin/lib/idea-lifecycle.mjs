@@ -102,7 +102,7 @@ function maintainOwnedIdeas(home, env, now, token) {
       const lastOwner = Date.parse(card?.answer?.at || '') || 0
       let status = card && terminal(card.status) && card.status !== 'stale' ? card.status : null
       if (!status && idea.goal && (!goal || ['closed', 'deleted'].includes(goal.status))) status = 'closed'
-      if (!status && time - Math.max(idea.createdAt, lastOwner) >= IDEA_RETENTION.unansweredMs) status = 'expired'
+      if (!status && !(card?.status === 'delivered' && card.deliveredAt && decisionItem(state, card)) && time - Math.max(idea.createdAt, lastOwner) >= IDEA_RETENTION.unansweredMs) status = 'expired'
       if (!status && card?.source?.snapshot !== undefined && card.source.snapshot !== idea.snapshot) status = 'stale'
       if (status) {
         ideas[id] = { ...idea, status, archivedAt: time }; changed = true
@@ -118,7 +118,7 @@ function maintainOwnedIdeas(home, env, now, token) {
       if (card.kind !== 'idea' || ideas[card.source?.id] || !['pending', 'delivered'].includes(card.status) || card.answer?.answer !== 'Not now') continue
       const goal = card.goal && state.goals?.[card.goal]
       const closed = card.goal && (!goal || ['closed', 'deleted'].includes(goal.status))
-      const expired = time - Math.max(card.createdAt, Date.parse(card.answer.at) || 0) >= IDEA_RETENTION.unansweredMs
+      const expired = !(card.status === 'delivered' && card.deliveredAt && decisionItem(state, card)) && time - Math.max(card.createdAt, Date.parse(card.answer.at) || 0) >= IDEA_RETENTION.unansweredMs
       const status = closed ? 'closed' : expired ? 'expired' : card.status
       const held = !closed && !expired && goal?.status === 'paused'
       if (status !== card.status || Boolean(card.ideaHeld) !== held) { inbox[cardId] = { ...card, status, ideaArchivedAt: status !== card.status ? time : card.ideaArchivedAt, ideaHeld: held }; changed = true }

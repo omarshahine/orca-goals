@@ -30,6 +30,7 @@ import { resolveWritable } from '../guard.mjs'
 import { workEvidence } from '../work.mjs'
 import { localDate } from '../paths.mjs'
 import { readState, updateState } from '../state.mjs'
+import { hasNewEvidence } from '../suggestion-state.mjs'
 import { enqueueProposal } from '../inbox.mjs'
 
 const hash = text => createHash('sha256').update(text).digest('hex')
@@ -341,7 +342,13 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
       const baseHash = liveText === null ? null : hash(liveText)
       // Repair a projection an earlier crash left behind before deciding.
       if (recordOf(home, ref, env)) materialize(home, ref, env)
-      terminal(proposalStatus(home, ref, readState(home, env)), name, payloadHash, baseHash)
+      const state = readState(home, env)
+      terminal(proposalStatus(home, ref, state), name, payloadHash, baseHash)
+      const retired = state.retiredSuggestions?.[ref.key]
+      if (!hasNewEvidence(retired, lines, clock())) {
+        session.lastProposalId = retired.decision
+        return { written: [], decision: retired.decision, repeated: true }
+      }
       // Claim this revision in the versioned state first. A decision that
       // committed before this read makes the update throw; one that commits
       // after it gets a higher revision and wins in materialize below.
@@ -435,10 +442,14 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
     const payload = renderFrontmatter({ name: args.name, description: args.description.trim() }) + '\n' + nl(body)
     // Recheck evidence on repeats too; a creator never supplies its own authority.
     checkEvidence(args.work_ids === undefined ? args.evidence : workEvidence(home, args.work_ids, env, clock()), localDate(clock()))
-    const current = readState(home, env).proposals?.[`skills/${args.name}`]
+    const state = readState(home, env)
+    const current = state.proposals?.[`skills/${args.name}`]
     const live = readText(join(home, 'skills', args.name, 'SKILL.md'), null)
     const same = current?.status === 'proposed' && current.payloadHash === hash(payload) && current.baseHash === (live === null ? null : hash(live))
-    const result = same ? { written: [], decision: enqueueProposal(home, skillRef(args.name).rel, skillRef(args.name).key, env, clock()).id, repeated: true } : proposal_write.handler({ ...args, markdown: body, kind: 'skill' })
+    const ref = skillRef(args.name)
+    const retired = state.retiredSuggestions?.[ref.key]
+    const existing = same ? enqueueProposal(home, ref.rel, ref.key, env, clock()) : null
+    const result = existing && existing.id !== retired?.decision ? { written: [], decision: existing.id, repeated: true } : proposal_write.handler({ ...args, markdown: body, kind: 'skill' })
     const finish=result=>{session.lastProposalId=result.decision;return {...result,stage:'owner-review',validation}}
     return result?.then ? result.then(finish) : finish(result)
   } }

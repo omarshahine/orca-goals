@@ -19,7 +19,7 @@ const entry = (w, subject = 'Add a check for a blocked prompt') => enqueueDecisi
 
 test('one card, word-bounded title, short named ask and three-line context without decision codes', async () => {
   const w = world()
-  const c = entry(w, 'Add a check for a blocked prompt with a helpful explanation that gives the owner useful next steps')
+  const c = entry(w, 'Add a check for a blocked prompt with a helpful explanation that gives you useful next steps')
   entry(w, 'An unrelated idea'); entry(w, 'Another unrelated idea')
   const delivered = await deliverInbox({ ...w, now })
   const add = w.orca.calls.find(a => a[2] === 'add')
