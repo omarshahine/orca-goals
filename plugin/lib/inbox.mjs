@@ -18,7 +18,7 @@ import { botArgs, botIdArgs, orcaBotArgs } from './bot-names.mjs'
 import { memoryEvidenceReader } from './memory.mjs'
 import { reportBase, saveDayReport } from './reports.mjs'
 import { collectWork } from './work.mjs'
-import { hasNewEvidence, retirementEvidence, suggestionConflict, suggestionKey, usesOwnerVoice } from './suggestion-state.mjs'
+import { hasNewEvidence, readSuggestionItems, retirementEvidence, suggestionConflict, suggestionKey, usesOwnerVoice } from './suggestion-state.mjs'
 import { DECISIONS, materialize, proposalStatus, proposalStatusFile } from './tools/proposals.mjs'
 
 const LEASE_MS = 5 * 60000
@@ -138,12 +138,19 @@ export function enqueueProposal(home, path, key, env = process.env, now = new Da
   const body = text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').trim()
   const skill = key.startsWith('skills/') ? key.slice(7) : null
   const evidence = skill && /^## Evidence it repeats\s*\n([\s\S]*?)(?=^## |(?![\s\S]))/m.exec(body)?.[1]
+  const snapshot = hash(text)
+  const payloadHash = skill && parseDoc(text).data.payload_hash
+  const legacyIdentity = `proposal:${hash(body)}`
+  const state = skill ? readState(home, env) : null
+  const legacy = state?.inbox?.[hash(legacyIdentity).slice(0, 32)]
+  const identity = payloadHash ? `proposal:${key}:${payloadHash}:${snapshot}` : legacyIdentity
+  if (legacy?.source?.snapshot === snapshot && legacy.status !== 'unrecoverable') return legacy
   return enqueueDecision(home, {
     kind: 'proposal',
     subject: skill ? `Review the ${skill} skill` : 'Review a proposed change',
     body: body.slice(0, 3900) || 'Review the proposed change.',
-    identity: `proposal:${hash(body)}`,
-    source: { kind: 'proposal', path, key, snapshot: hash(text), ...(evidence ? { evidence: evidence.trim().split('\n') } : {}) },
+    identity,
+    source: { kind: 'proposal', path, key, snapshot, ...(payloadHash ? { payloadHash } : {}), ...(evidence ? { evidence: evidence.trim().split('\n') } : {}) },
   }, env, now)
 }
 
@@ -554,12 +561,24 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
   const recovered = await recoverPosts(home, orca, env, now)
   const errors = await recordInboxAnswers({ home, orca, env, now })
   const skipped = []
+  const warnings = new Set()
+  let itemScan
+  let workEvidence
+  const check = async (state, entry, botId) => {
+    if (approvalDecision(entry)) return null
+    workEvidence ??= collectWork(home, [], env, now)
+    return suggestionConflict({ home, state, entry, now, workEvidence, readItems: async () => {
+      itemScan ??= await readSuggestionItems(orca, botId, now)
+      if (itemScan.warning) warnings.add(itemScan.warning)
+      return itemScan.items
+    } })
+  }
   let result
   let report
   let reportWarning
   try {
     for (let count = 0; count < 10; count++) {
-      const attempt = await deliverPending({ home, orca, env, now, token, recovered })
+      const attempt = await deliverPending({ home, orca, env, now, token, recovered, check, warnings })
       if (!attempt.skip) {
         result = skipped.length ? { ...attempt, deferred: [...skipped, ...(attempt.deferred || [])] } : attempt
         break
@@ -569,29 +588,24 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
     }
     result ||= { status: 'hold', deferred: [...skipped, ...deferredDecisions(home, env, now)] }
   } finally {
-    if (skipped.length) {
+    if (skipped.length || warnings.size) {
       const job = 'inbox-delivery'
       const { day } = deliveryClock(readState(home, env), now)
       const section = [
         `# ${job} run ${day}`, '', `- status: ${result && !errors.length ? 'ok' : 'failed'}`,
         `- no_change: ${result?.status !== 'delivered'}`, `- finished: ${now.toISOString()}`,
         '', '## Summary', '', 'Checked your suggestions against current work and delivery rules.',
-        '', '## Deferred suggestions', '', ...skipped.map(e => `- ${e.subject}: ${e.reason}`), '',
+        ...(warnings.size ? ['', '## Delivery notes', '', ...[...warnings].map(warning => `- ${warning}`)] : []),
+        ...(skipped.length ? ['', '## Deferred suggestions', '', ...skipped.map(e => `- ${e.subject}: ${e.reason}`)] : []), '',
       ].join('\n')
       try { report = saveDayReport(home, { base: reportBase(day, job), job, section, env }).rel }
       catch (error) { reportWarning = `Could not save the delivery report: ${error.message}` }
     }
   }
-  return { ...result, ...(report ? { report } : {}), ...(reportWarning ? { report_warning: reportWarning } : {}), ...(errors.length ? { item_close_error: errors.join('; ') } : {}) }
+  return { ...result, ...(report ? { report } : {}), ...(warnings.size ? { warnings: [...warnings] } : {}), ...(reportWarning ? { report_warning: reportWarning } : {}), ...(errors.length ? { item_close_error: errors.join('; ') } : {}) }
 }
 
-async function checkSuggestionState({ home, state, entry, orca, botId, env, now }) {
-  if (approvalDecision(entry)) return null
-  const workEvidence = collectWork(home, [], env, now)
-  return suggestionConflict({ home, state, entry, orca, botId, now, workEvidence })
-}
-
-async function deliverPending({ home, orca, env, now, token, recovered }) {
+async function deliverPending({ home, orca, env, now, token, recovered, check, warnings }) {
   seedLeadInbox(home, env, now)
   seedRetirementInbox(home, env, now)
   // Migrate an old item only after recovery found no uncertain posted ask,
@@ -643,18 +657,23 @@ async function deliverPending({ home, orca, env, now, token, recovered }) {
     const headline = title && entry.kind !== 'retirement' ? `${shortHeadline(title, 28)}: ${shortHeadline(entry.subject, 40)}` : shortHeadline(entry.subject)
     if (!entry.batch && !entry.posting) {
       const retired = state.retiredSuggestions?.[suggestionKey(entry)]
-      const invalidVoice = [title, headline, description, spec.context, spec.question].some(usesOwnerVoice)
-      const reason = invalidVoice ? 'Use second person in the title, question and body.' :
-        !hasNewEvidence(retired, citations, now) ? 'This suggestion needs newer cited evidence before it can return.' :
-        await checkSuggestionState({ home, state, entry, orca, botId, env, now })
+      if ([headline, entry.subject, spec.question, source?.why_now, source?.expected_value].some(usesOwnerVoice)) {
+        warnings.add('A saved suggestion uses third-person wording. Its original wording was preserved.')
+      }
+      // Skill writers distinguish re-inference from an explicit request or a changed payload.
+      const needsEvidence = !entry.source?.key?.startsWith('skills/') && !hasNewEvidence(retired, citations, now)
+      const reason = needsEvidence ? 'This suggestion needs newer cited evidence before it can return.' : await check(state, entry, botId)
       if (reason) {
-        const skip = { subject: invalidVoice ? 'Suggestion with third-person wording' : shortHeadline(entry.subject), reason }
+        const skip = { subject: shortHeadline(entry.subject), reason }
+        let closed = false
         updateState(home, s => {
+          closed = false
           const current = s.inbox[entry.id]
           if (s.deliveryReservation?.token !== token || current?.status !== 'pending' || current.posting) return s
+          closed = true
           return { ...s, inbox: { ...s.inbox, [entry.id]: { ...current, status: 'closed', deliverySkip: { ...skip, at: now.getTime() }, ...(decisionItem(s, current) ? { itemClose: queueClose(current) } : {}) } } }
         }, env)
-        return { skip }
+        return closed ? { skip } : { status: 'hold', deferred }
       }
     }
     const file = writeInHome(home, bodyPath(entry.deliveryKey || entry.batch?.ids[0] || entry.id), spec.context + '\n', env)
@@ -690,7 +709,6 @@ async function deliverPending({ home, orca, env, now, token, recovered }) {
       state = readState(home, env)
       entry = state.inbox[entry.id]
       if (!(entry.batch?.ids || [entry.id]).every(id => sourceCurrent(home, state, state.inbox[id], env, now) && !mutedForDelivery(state, state.inbox[id]) && !heldByMemory(state.inbox[id], subjects)) || state.deliveryReservation?.token !== token || state.paused || !canDeliver(home, state, entry, now)) throw new Error('decision changed before delivery')
-      if ([shown.item.title, headline, description, spec.context, spec.question].some(usesOwnerVoice)) throw new Error('Use second person in the title, question and body.')
       if (spec.questions) throw new Error('Legacy batch has no recoverable ask; refusing to post multiple cards')
       updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], posting: { version: shown.item.version, at: now.getTime() } } } }), env)
       await orca.call(['bot', 'item', 'set', String(item), '--expected-version', String(shown.item.version), '--status', 'needs-you', '--comment-file', file, ...(spec.questions || [{ prompt: spec.question, options: spec.options }]).flatMap(q => ['--ask', q.prompt, ...q.options.flatMap(option => ['--option', option])])])
@@ -792,9 +810,13 @@ export async function resolveDecision({ home, id, orca, itemOrca = orca, env = p
         if (current?.status !== entry.status || current.askEvent !== entry.askEvent ||
             suggestionExpiration(s, current, now) !== expiration) return s
         const key = suggestionKey(current)
+        const payloadHash = current.source?.payloadHash || (key.startsWith('skills/') && s.proposals?.[key]?.payloadHash)
+        const retired = { ...s.retiredSuggestions }
+        delete retired[key]
+        retired[key] = { ...retirementEvidence(evidence, now.getTime()), decision: id, ...(payloadHash ? { payloadHash } : {}) }
         return {
           ...s,
-          retiredSuggestions: { ...s.retiredSuggestions, [key]: { ...retirementEvidence(evidence, now.getTime()), decision: id } },
+          retiredSuggestions: Object.fromEntries(Object.entries(retired).slice(-1000)),
           inbox: { ...s.inbox, [id]: {
             ...current, status: 'expired', suggestionRetiredAt: now.getTime(),
             ...(current.kind === 'idea' ? { ideaAskRetired: true } : {}),

@@ -416,7 +416,7 @@ test('Ideas cannot claim an exempt approval category through caller fields or ru
 for (const phase of ['list', 'show']) test(`a pre-post ${phase} failure repairs an ineligible batch member and still delivers eligible siblings`, async () => {
   const w = world(); const cards = write(w, idea('First'), idea('Second')).ideas
   const call = w.orca.call; let fail = true
-  w.orca.call = async args => { if (fail && args[2] === phase) { fail = false; throw new Error('offline before posting') }; return call(args) }
+  w.orca.call = async args => { if (fail && args[2] === phase && (phase !== 'list' || args.includes('--link'))) { fail = false; throw new Error('offline before posting') }; return call(args) }
   await assert.rejects(deliverInbox({ ...w, now }), /offline before posting/)
   updateState(w.home, s => ({ ...s, ideas: { ...s.ideas, [cards[0].id]: { ...s.ideas[cards[0].id], snapshot: 'changed' } } }), w.env)
   const delivered = await deliverInbox({ ...w, now })

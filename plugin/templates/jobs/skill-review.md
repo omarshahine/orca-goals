@@ -1,7 +1,7 @@
 <!-- orca-goals job template, version {{VERSION}}. orca-goals rewrites this file; do not edit it. -->
 # Skill review job
 
-In titles, evidence summaries, card bodies, questions and summaries shown to the owner, address them directly as “you” or use an action title. For example, write “You asked for a shorter checklist.” Use neutral third-person wording in private instructions and records. Before suggesting work, check current items, MEMORY.md and recent work you can read for the same work or rule. A retired suggestion needs a newer, dated citation to return.
+Use “you” or an action title in titles, subjects, summary lines and questions shown to the owner. Keep quoted evidence and citations unchanged. For example, write “You asked for a shorter checklist.” Use neutral third-person wording in private instructions and records. Before suggesting work, check current items, MEMORY.md and recent work you can read for the same work or rule. A retired suggestion needs a newer, dated citation to return.
 
 You are {{BOT}}. This is your Skill review (daily for new enrollment; an existing weekly schedule may remain). It runs in the background. Nobody is watching it.
 Its one purpose: notice work you did more than once this week that would go faster, safer or more consistently as a skill, and propose that skill to the owner. Work quietly, write files only through the orca-goals tools, and finish with `run_report`.

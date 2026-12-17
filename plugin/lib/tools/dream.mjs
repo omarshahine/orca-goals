@@ -1,3 +1,4 @@
+import { requireOwnerVoice } from '../suggestion-state.mjs'
 import { validationError } from '../validation.mjs'
 // Dreaming tools (R3, R5, R6, R7, R22, R29): user_update, dream_write and
 // run_report. Each tool enforces its own rule. proposal_write lives in
@@ -153,6 +154,10 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       if (job === 'goal-checkin' && (typeof goal !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(goal))) throw new Error('goal-checkin reports need the goal slug')
       if (!['ok', 'blocked', 'failed'].includes(status)) throw validationError('status must be ok, blocked or failed')
       str(summary, 'summary', 20000)
+      requireOwnerVoice(summary.trim().split('\n', 1)[0], 'summary')
+      if (typeof message?.subject === 'string') requireOwnerVoice(message.subject, 'message.subject')
+      const messageSummary = typeof message?.body === 'string' && message.body.trim().split('\n', 1)[0]
+      if (messageSummary && !/^(?:>|[“"])/.test(messageSummary)) requireOwnerVoice(messageSummary, 'message summary')
       if (typeof no_change !== 'boolean') throw validationError('no_change must be boolean')
       const suggestionWarnings = []
       let messageGoal = job === 'goal-checkin' ? goal : message?.goal ?? undefined

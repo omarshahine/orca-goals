@@ -1,3 +1,4 @@
+import { validationError } from './validation.mjs'
 import { readText } from './files.mjs'
 import { join } from 'node:path'
 import { orcaBotArgs } from './bot-names.mjs'
@@ -8,6 +9,12 @@ const thirdPerson = /\bthe[\s*_~`]+owner\b/iu
 
 export function usesOwnerVoice(text) {
   return thirdPerson.test(String(text).normalize('NFKC').replace(/[*_~`]/g, ''))
+}
+
+export function requireOwnerVoice(text, field) {
+  if (usesOwnerVoice(text.replace(/\[[a-z]+:[^\]\n]+\]/gi, ''))) {
+    throw validationError(`${field}: address the reader as “you” or use an action title. Rewrite “the owner”.`)
+  }
 }
 
 export function suggestionKey(entry) {
@@ -76,7 +83,7 @@ function timestamp(value) {
   return typeof value === 'number' ? value : Date.parse(value)
 }
 
-export async function suggestionConflict({ home, state, entry, orca, botId, now, workEvidence }) {
+export async function suggestionConflict({ home, state, entry, now, workEvidence, readItems }) {
   const key = suggestionKey(entry)
   const skill = key?.startsWith('skills/') ? key.slice(7) : null
   const description = skill && entry.body.split('\n').find(line => line.trim() && !line.startsWith('#'))
@@ -94,29 +101,46 @@ export async function suggestionConflict({ home, state, entry, orca, botId, now,
       timestamp(work.date) <= now.getTime() && ['bot-outcome', 'reported-outcome'].includes(work.provenance) &&
       matchesStatement(work.summary))) return 'Recent work records already show this work done or under way.'
 
-  const inboxItems = new Set(Object.values(state.inbox || {}).filter(card => !card.batch).map(card => Number(card.item)))
+  const inboxItems = new Set(Object.values(state.inbox || {}).map(card => Number(card.item)))
+  for (const item of await readItems()) {
+    const number = Number(item.number ?? item.id)
+    if (!Number.isInteger(number) || inboxItems.has(number) || !matches(item.title)) continue
+    if (item.status === 'done') {
+      const at = timestamp(item.closedAt ?? item.updatedAt ?? item.updated_at)
+      if (at >= cutoff && at <= now.getTime()) return `Item #${number} recently completed this work.`
+    } else if (item.status !== 'canceled') return `Item #${number} already tracks this work.`
+  }
+  return null
+}
+
+export async function readSuggestionItems(orca, botId, now) {
+  const items = []
+  let warning = null
+  let failed = false
+  const cutoff = now.getTime() - recentDays * DAY
   for (const args of [[], ['--status', 'done']]) {
     const cursors = new Set()
     let cursor = null
     do {
-      const page = await orca.call(['bot', 'item', 'list', ...orcaBotArgs(botId), ...args, '--limit', '100', ...(cursor ? ['--cursor', cursor] : [])])
-      if (!Array.isArray(page.items)) throw new Error('Current items could not be verified before delivery')
-      for (const item of page.items) {
-        const number = Number(item.number ?? item.id)
-        if (!Number.isInteger(number) || inboxItems.has(number) || !matches(item.title)) continue
-        if (['done', 'canceled'].includes(item.status)) {
-          const at = timestamp(item.closedAt ?? item.updatedAt ?? item.updated_at)
-          if (item.status === 'done' && at >= cutoff && at <= now.getTime()) return `Item #${number} recently completed this work.`
-        } else if (!args.length) return `Item #${number} already tracks this work.`
+      let page
+      try {
+        page = await orca.call(['bot', 'item', 'list', ...orcaBotArgs(botId), ...args, '--limit', '100', ...(cursor ? ['--cursor', cursor] : [])])
+        if (!Array.isArray(page.items)) throw new Error('unreadable item list')
+      } catch {
+        failed = true
+        warning = 'The current item list could not be fully read. Delivery continued without item matching.'
+        break
       }
+      items.push(...page.items)
       cursor = page.nextCursor
-      if (cursor && (cursors.has(cursor) || cursors.size >= 9)) throw new Error('Current item scan exceeded its pagination budget before delivery')
-      cursors.add(cursor)
-      // Lists are ordered by newest change. Older completed items are outside
-      // the comparison window, while open items are relevant regardless of age.
       const last = page.items.at(-1)
       if (args.length && timestamp(last?.updatedAt ?? last?.updated_at) < cutoff) break
+      if (cursor && (cursors.has(cursor) || cursors.size >= 9)) {
+        warning ||= 'The current item list exceeded the scan limit. Delivery continued using the available evidence.'
+        break
+      }
+      cursors.add(cursor)
     } while (cursor)
   }
-  return null
+  return { items: failed ? [] : items, warning }
 }

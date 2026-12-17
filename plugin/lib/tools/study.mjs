@@ -1,3 +1,4 @@
+import { requireOwnerVoice } from '../suggestion-state.mjs'
 import { validationError } from '../validation.mjs'
 // Studying tools (R9, R10, R11, R25, R30): study_write, lead_upsert and
 // lead_decide. STUDYING.md and LEADS.md are projections the tools render;
@@ -31,7 +32,7 @@ function cited(v, name) {
   return t
 }
 
-const normal = (s) => slugify(s)
+const normal = (s) => slugify(s).replace(/^the-owner-is-/, 'you-are-')
 const STATUSES = ['open', 'confirmed', 'rejected']
 const isStr = (v) => typeof v === 'string' && v.length > 0
 
@@ -194,7 +195,7 @@ export function studyTools({ home, env = process.env, clock = () => new Date(), 
       type: 'object',
       properties: {
         id: { type: 'string', description: 'kebab-case; default from the statement' },
-        statement: { type: 'string', description: 'e.g. "the owner is learning Swift concurrency"' },
+        statement: { type: 'string', description: 'e.g. "You are learning concurrent programming"' },
         kind: { type: 'string', enum: ['learning', 'project', 'habit'] },
         confidence: { type: 'string', enum: CONFIDENCE },
         evidence: { type: 'array', items: { type: 'string' }, description: 'each line cites its source' },
@@ -205,6 +206,7 @@ export function studyTools({ home, env = process.env, clock = () => new Date(), 
     },
     handler: ({ id, statement, kind, confidence, evidence, confirm_if, reject_if }) => {
       const st = text(statement, 'statement', 300)
+      requireOwnerVoice(st, 'statement')
       const leadId = id === undefined ? slugify(st) : id
       if (typeof leadId !== 'string' || !SLUG.test(leadId)) throw validationError('id must be kebab-case')
       if (!['learning', 'project', 'habit'].includes(kind)) throw validationError('kind must be learning, project or habit')
