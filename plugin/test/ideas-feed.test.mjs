@@ -23,7 +23,7 @@ function world() {
   updateState(w.home, s => ({ ...s, deliveryPolicy: { limit: 2, start: '08:00', end: '20:00', timezone: 'UTC' } }), w.env)
   return w
 }
-const idea = (title = 'Discuss the example') => ({ title, why_now: 'The owner raised the example today.', expected_value: 'A small useful next discussion.', evidence: ['[chat:example 2026-12-05]'] })
+const idea = (title = 'Discuss the example') => ({ title, why_now: 'You raised the example today.', expected_value: 'A small useful next discussion.', evidence: ['[chat:example 2026-12-05]'] })
 const tools = w => Object.fromEntries(allTools({ ...w, clock: () => now }).map(t => [t.name, t.handler]))
 const write = (w, ...ideas) => writeIdeas(w.home, { ideas }, w.env, now)
 function answer(w, d, text, options = {}) { const e = w.orca.comment(d.item, text, { at: later.toISOString(), ...options }); e.data.answers = d.askEvent; return e }
@@ -416,7 +416,7 @@ test('Ideas cannot claim an exempt approval category through caller fields or ru
 for (const phase of ['list', 'show']) test(`a pre-post ${phase} failure repairs an ineligible batch member and still delivers eligible siblings`, async () => {
   const w = world(); const cards = write(w, idea('First'), idea('Second')).ideas
   const call = w.orca.call; let fail = true
-  w.orca.call = async args => { if (fail && args[2] === phase) { fail = false; throw new Error('offline before posting') }; return call(args) }
+  w.orca.call = async args => { if (fail && args[2] === phase && (phase !== 'list' || args.includes('--link'))) { fail = false; throw new Error('offline before posting') }; return call(args) }
   await assert.rejects(deliverInbox({ ...w, now }), /offline before posting/)
   updateState(w.home, s => ({ ...s, ideas: { ...s.ideas, [cards[0].id]: { ...s.ideas[cards[0].id], snapshot: 'changed' } } }), w.env)
   const delivered = await deliverInbox({ ...w, now })
@@ -611,12 +611,17 @@ test('closed goal Ideas leave the live bank and enter the cited archive', async 
   assert.equal(write(w, idea()).ideas[0].status, 'closed')
 })
 
+function useLegacyIdeaReceipt(w, id) {
+  updateState(w.home, s => ({ ...s, inbox: { ...s.inbox, [id]: { ...s.inbox[id], deliveredAt: null } } }), w.env)
+}
+
 for (const mode of ['goal closure', 'archive deadline', 'changed snapshot']) test(`retired Idea closes its dedicated item after ${mode}`, async () => {
   const { maintainIdeas } = await import('../lib/idea-lifecycle.mjs')
   const w = world()
   updateState(w.home, s => ({ ...s, goals: { example: { status: 'active' } } }), w.env)
   const card = write(w, { ...idea(), goal: 'example' }).ideas[0]
   const posted = await deliverInbox({ ...w, now })
+  useLegacyIdeaReceipt(w, card.decision)
   if (mode === 'goal closure') updateState(w.home, s => ({ ...s, goals: { example: { status: 'closed' } } }), w.env)
   if (mode === 'changed snapshot') updateState(w.home, s => ({ ...s, ideas: { ...s.ideas, [card.id]: { ...s.ideas[card.id], snapshot: 'updated' } } }), w.env)
   const archivedAt = mode === 'archive deadline' ? new Date(now.getTime() + 30 * 86400000) : later
@@ -647,6 +652,7 @@ test('capacity eviction retains dedicated Ideas for background answers', async (
   const w = world()
   const card = write(w, idea()).ideas[0]
   const posted = await deliverInbox({ ...w, now })
+  useLegacyIdeaReceipt(w, card.decision)
   const expired = new Date(now.getTime() + 31 * 86400000)
   const limit = IDEA_RETENTION.maxArchive
   try {
@@ -666,6 +672,7 @@ test('expired Ideas reject answers after goal closure, not the later scan', asyn
   updateState(w.home, s => ({ ...s, goals: { example: { status: 'active' } } }), w.env)
   const card = write(w, { ...idea(), goal: 'example' }).ideas[0]
   const posted = await deliverInbox({ ...w, now })
+  useLegacyIdeaReceipt(w, card.decision)
   const closed = now.getTime() + 31 * 86400000
   maintainIdeas(w.home, w.env, new Date(closed - 60000))
   updateState(w.home, s => markGoalIdeasClosed({ ...s, goals: { example: { status: 'closed' } } }, 'example', closed), w.env)
@@ -680,6 +687,7 @@ test('the final archive scan preserves an in-window answer despite a newer late 
   const w = world()
   const card = write(w, idea('Answer before the archive deadline')).ideas[0]
   const posted = await deliverInbox({ ...w, now })
+  useLegacyIdeaReceipt(w, card.decision)
   const archived = new Date(now.getTime() + 30 * 86400000)
   const deadline = new Date(archived.getTime() + 30 * 86400000)
   maintainIdeas(w.home, w.env, archived)
@@ -835,6 +843,7 @@ test('a late owner deferral during archive grace still snoozes the original Idea
   const { maintainIdeas } = await import('../lib/idea-lifecycle.mjs')
   const w = world(); const c = write(w, idea('Late deferral')).ideas[0]
   const d = await deliverInbox({ ...w, now })
+  useLegacyIdeaReceipt(w, c.decision)
   maintainIdeas(w.home, w.env, new Date(now.getTime() + 31 * 86400000))
   const lateTime = new Date(now.getTime() + 45 * 86400000)
   maintainIdeas(w.home, w.env, lateTime)
@@ -854,6 +863,7 @@ test('a late owner deferral during archive grace still snoozes the original Idea
 test('archived Idea answer polling has a per-run cap, daily spacing and a deadline', async () => {
   const w = world(); const c = write(w, idea('Bounded archived scan')).ideas[0]
   const posted = await deliverInbox({ ...w, now })
+  useLegacyIdeaReceipt(w, c.decision)
   const at = new Date(now.getTime() + 31 * 86400000)
   const { maintainIdeas } = await import('../lib/idea-lifecycle.mjs')
   maintainIdeas(w.home, w.env, at)

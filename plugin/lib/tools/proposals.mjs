@@ -30,6 +30,7 @@ import { resolveWritable } from '../guard.mjs'
 import { workEvidence } from '../work.mjs'
 import { localDate } from '../paths.mjs'
 import { readState, updateState } from '../state.mjs'
+import { hasNewEvidence, requireOwnerVoice } from '../suggestion-state.mjs'
 import { enqueueProposal } from '../inbox.mjs'
 
 const hash = text => createHash('sha256').update(text).digest('hex')
@@ -324,6 +325,8 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
       const md = str(markdown, 'markdown')
       const d = localDate(clock())
       if (kind === 'soul' || kind === 'user-core') {
+        const title = /^#{1,6}\s+([^\r\n]+)/.exec(md.trim())?.[1]
+        if (title) requireOwnerVoice(title, 'proposal title')
         const rel = uniqueRel(home, `proposals/${kind}/${d}`, '.md', env)
         writeInHome(home, rel, renderFrontmatter({ status: 'proposed', kind, date: d, bot }) + '\n' + nl(md), env)
         session.lastProposalId = enqueueProposal(home, rel, proposalStatusFile(rel).key, env, clock()).id
@@ -332,6 +335,7 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
       if (kind !== 'skill') throw new Error('kind must be soul, user-core or skill')
       if (typeof name !== 'string' || !SKILL_NAME.test(name)) throw new Error('skill name must be kebab-case: lowercase letters, digits and dashes')
       const desc = str(description, 'description', 1000).trim().replace(/\s*\n\s*/g, ' ')
+      requireOwnerVoice(desc, 'description')
       const lines = checkEvidence(work_ids === undefined ? evidence : workEvidence(home, work_ids, env, clock()), d)
       const ref = skillRef(name)
       const body = md.replace(/^---\n[\s\S]*?\n---\n?/, '').replace(/^\n+/, '')
@@ -341,7 +345,28 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
       const baseHash = liveText === null ? null : hash(liveText)
       // Repair a projection an earlier crash left behind before deciding.
       if (recordOf(home, ref, env)) materialize(home, ref, env)
-      terminal(proposalStatus(home, ref, readState(home, env)), name, payloadHash, baseHash)
+      const state = readState(home, env)
+      const current = proposalStatus(home, ref, state)
+      terminal(current, name, payloadHash, baseHash)
+      const retired = state.retiredSuggestions?.[ref.key]
+      const retiredPayload = retired?.payloadHash || current?.payloadHash
+      if (!ownerChat && payloadHash === retiredPayload && !hasNewEvidence(retired, lines, clock())) {
+        session.lastProposalId = retired.decision
+        return { written: [], decision: retired.decision, repeated: true }
+      }
+      const live = isDir(join(home, 'skills', name))
+      const preview = { name, desc, lines, live, bot }
+      const dir = `proposals/skills/${name}`
+      const saved = readText(join(home, ref.rel), null)
+      if (current?.status === 'proposed' && current.payloadHash === payloadHash && current.baseHash === baseHash &&
+          saved !== null && readText(join(home, dir, 'SKILL.md'), null) === skillMarkdown &&
+          parseFrontmatter(saved).body === parseFrontmatter(renderSkillProposal({ ...preview, meta: { status: 'proposed' } })).body) {
+        const entry = enqueueProposal(home, ref.rel, ref.key, env, clock())
+        if (entry.id !== retired?.decision) {
+          session.lastProposalId = entry.id
+          return { written: [], decision: entry.id, repeated: true }
+        }
+      }
       // Claim this revision in the versioned state first. A decision that
       // committed before this read makes the update throw; one that commits
       // after it gets a higher revision and wins in materialize below.
@@ -364,14 +389,12 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
         },
         env,
       )
-      const dir = `proposals/skills/${name}`
-      const live = isDir(join(home, 'skills', name))
       if (recordOf(home, ref, env)?.rev !== rev) return { superseded: true, written: [] }
       createAtomicExclusiveInHome(home, `${dir}/history/${rev}/SKILL.md`, skillMarkdown, env)
       writeInHome(home, `${dir}/SKILL.md`, skillMarkdown, env)
       const meta = { status: 'proposed', kind: 'skill', name, date: d, bot, rev, base_hash: baseHash, payload_hash: payloadHash }
       if (live) meta.replaces = `skills/${name}`
-      writeInHome(home, ref.rel, renderSkillProposal({ name, desc, meta, lines, live, bot }), env)
+      writeInHome(home, ref.rel, renderSkillProposal({ ...preview, meta }), env)
       materialize(home, ref, env)
       if (recordOf(home, ref, env)?.rev !== rev) return { superseded: true, written: [] }
       session.lastProposalId = enqueueProposal(home, ref.rel, ref.key, env, clock()).id
@@ -431,14 +454,19 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
   const skill_draft = { name: 'skill_draft', description: 'Validate a skill-creator draft backed by repeated work, then queue it for owner review through the existing proposal inbox. Never applies or publishes a skill.', inputSchema: draftSchema, handler: args => {
     const validation = validateSkillDraft(args)
     if (!validation.valid) throw new Error(`invalid skill draft: ${validation.errors.join('; ')}`)
+    requireOwnerVoice(args.description, 'description')
     const body = args.markdown.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').replace(/^\n+/, '')
     const payload = renderFrontmatter({ name: args.name, description: args.description.trim() }) + '\n' + nl(body)
     // Recheck evidence on repeats too; a creator never supplies its own authority.
     checkEvidence(args.work_ids === undefined ? args.evidence : workEvidence(home, args.work_ids, env, clock()), localDate(clock()))
-    const current = readState(home, env).proposals?.[`skills/${args.name}`]
+    const state = readState(home, env)
+    const current = state.proposals?.[`skills/${args.name}`]
     const live = readText(join(home, 'skills', args.name, 'SKILL.md'), null)
     const same = current?.status === 'proposed' && current.payloadHash === hash(payload) && current.baseHash === (live === null ? null : hash(live))
-    const result = same ? { written: [], decision: enqueueProposal(home, skillRef(args.name).rel, skillRef(args.name).key, env, clock()).id, repeated: true } : proposal_write.handler({ ...args, markdown: body, kind: 'skill' })
+    const ref = skillRef(args.name)
+    const retired = state.retiredSuggestions?.[ref.key]
+    const existing = same ? enqueueProposal(home, ref.rel, ref.key, env, clock()) : null
+    const result = existing && existing.id !== retired?.decision ? { written: [], decision: existing.id, repeated: true } : proposal_write.handler({ ...args, markdown: body, kind: 'skill' })
     const finish=result=>{session.lastProposalId=result.decision;return {...result,stage:'owner-review',validation}}
     return result?.then ? result.then(finish) : finish(result)
   } }

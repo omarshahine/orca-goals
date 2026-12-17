@@ -32,14 +32,14 @@ async function goal(w, item = 12) {
 }
 
 
-const lead = { statement: 'the owner is learning Swift 6', kind: 'learning', confidence: 'medium', evidence: ['Asked twice [digest:2026-11-29]'], confirm_if: 'He says so', reject_if: 'He says no' }
-const LEAD_ID = 'the-owner-is-learning-swift-6'
+const lead = { statement: 'You are learning Swift 6', kind: 'learning', confidence: 'medium', evidence: ['Asked twice [digest:2026-11-29]'], confirm_if: 'He says so', reject_if: 'He says no' }
+const LEAD_ID = 'you-are-learning-swift-6'
 
 test('R2 P2: a lead changed after the challenge needs a new approval', async () => {
   const w = world()
   w.run().lead_upsert(lead)
   const first = await w.t.lead_decide({ id: LEAD_ID, decision: 'yes', item: 40 })
-  w.run().lead_upsert({ ...lead, id: LEAD_ID, statement: 'the owner is learning Swift 6 and Kotlin', confidence: 'high' })
+  w.run().lead_upsert({ ...lead, id: LEAD_ID, statement: 'You are learning Swift 6 and Kotlin', confidence: 'high' })
   w.orca.comment(40, first.phrase)
   const again = await w.t.lead_decide({ id: LEAD_ID, decision: 'yes', item: 40 })
   assert.equal(again.needs_approval, true)

@@ -28,8 +28,8 @@ async function makeGoal(w, { slug = 'learn-swift-concurrency', title = 'Learn Sw
 
 const topic = (over = {}) => ({ topic: 'Actors', band: 'learning', last_evidence: 'Asked how actor reentrancy works [chat:c1 2026-11-29]', next_review: '2026-12-03', prompts: ['What does reentrancy mean for an actor?', 'When does an await suspend?'], ...over })
 
-const swiftLead = { statement: 'the owner is learning Swift concurrency', kind: 'learning', confidence: 'medium', evidence: ['Asked about actors twice [digest:2026-11-29]'], confirm_if: 'He says he is taking a course', reject_if: 'He says it was a one-off question' }
-const runLead = { ...swiftLead, statement: 'the owner is training for a marathon', kind: 'habit', evidence: ['Logged three runs [chat:c2 2026-11-28]'] }
+const swiftLead = { statement: 'You are learning Swift concurrency', kind: 'learning', confidence: 'medium', evidence: ['Asked about actors twice [digest:2026-11-29]'], confirm_if: 'He says he is taking a course', reject_if: 'He says it was a one-off question' }
+const runLead = { ...swiftLead, statement: 'You are training for a marathon', kind: 'habit', evidence: ['Logged three runs [chat:c2 2026-11-28]'] }
 const leadsMd = (home) => readFileSync(join(home, 'goals/LEADS.md'), 'utf8')
 
 async function decide(w, id, decision) {
@@ -86,9 +86,9 @@ test('Study has no quizzing, even for a legacy GOAL.md that still says quiz: on'
 test('AE3: a medium-confidence lead lands in LEADS.md and creates no goal and no item (R10, R11)', () => {
   const w = world()
   const r = w.runTools().lead_upsert(swiftLead)
-  assert.deepEqual([r.id, r.status], ['the-owner-is-learning-swift-concurrency', 'open'])
+  assert.deepEqual([r.id, r.status], ['you-are-learning-swift-concurrency', 'open'])
   const md = leadsMd(w.home)
-  assert.match(md, /## Awaiting the owner\n\n### the owner is learning Swift concurrency/)
+  assert.match(md, /## Awaiting the owner\n\n### You are learning Swift concurrency/)
   for (const s of ['Confidence: medium', 'Would confirm it: He says he is taking a course', 'Would reject it: He says it was a one-off question', '[digest:2026-11-29]']) assert.ok(md.includes(s), s)
   assert.deepEqual(readdirSync(join(w.home, 'goals')), ['LEADS.md'])
   assert.equal(readState(w.home).goals, undefined)
@@ -107,19 +107,19 @@ test('a lead needs confidence, cited evidence, confirm-if and reject-if', () => 
 test('a rejected lead re-inferred by the job is kept rejected, under any id (R11)', async () => {
   const w = world()
   w.runTools().lead_upsert(swiftLead)
-  const r = await decide(w, 'the-owner-is-learning-swift-concurrency', 'no')
+  const r = await decide(w, 'you-are-learning-swift-concurrency', 'no')
   assert.equal(r.status, 'rejected')
   const again = w.runTools().lead_upsert({ ...swiftLead, confidence: 'high' })
   assert.deepEqual([again.status, again.kept], ['rejected', true])
-  const other = w.runTools().lead_upsert({ ...swiftLead, id: 'swift-concurrency', statement: 'the owner is learning Swift concurrency.' })
-  assert.deepEqual([other.id, other.status], ['the-owner-is-learning-swift-concurrency', 'rejected'])
+  const other = w.runTools().lead_upsert({ ...swiftLead, id: 'swift-concurrency', statement: 'You are learning Swift concurrency.' })
+  assert.deepEqual([other.id, other.status], ['you-are-learning-swift-concurrency', 'rejected'])
   const leads = readLeads(w.home)
   assert.equal(leads.length, 1)
   assert.deepEqual([leads[0].status, leads[0].confidence, leads[0].reinferred], ['rejected', 'medium', 2])
   const md = leadsMd(w.home)
   assert.match(md, /## Awaiting the owner\n\n- None\./)
-  assert.match(md, /## Rejected\n\n### the owner is learning Swift concurrency/)
-  assert.match(md, /The owner decided 2026-11-30: "approve lead-no the-owner-is-learning-swift-concurrency [A-Z0-9]{6}"/)
+  assert.match(md, /## Rejected\n\n### You are learning Swift concurrency/)
+  assert.match(md, /The owner decided 2026-11-30: "approve lead-no you-are-learning-swift-concurrency [A-Z0-9]{6}"/)
 })
 
 // P2 (round 1): an open lead's id must not reopen a rejected statement.
@@ -143,7 +143,7 @@ test('P2: reusing an open lead id for a rejected statement keeps it rejected', a
 test('P2: an older LEADS.md copy that lands late is replaced by the newest state', () => {
   const w = world()
   w.runTools().lead_upsert(swiftLead)
-  const id = 'the-owner-is-learning-swift-concurrency'
+  const id = 'you-are-learning-swift-concurrency'
   publishLeads(w.home, process.env, '2026-11-30', {
     beforeWrite: (version, attempt) => {
       if (attempt !== 0) return
@@ -155,7 +155,7 @@ test('P2: an older LEADS.md copy that lands late is replaced by the newest state
   })
   const md = leadsMd(w.home)
   assert.match(md, /## Awaiting the owner\n\n- None\./)
-  assert.match(md, /## Rejected\n\n### the owner is learning Swift concurrency/)
+  assert.match(md, /## Rejected\n\n### You are learning Swift concurrency/)
   assert.equal(Number(/state version (\d+)/.exec(md)[1]), readStateVersion(w.home))
 })
 
@@ -173,8 +173,8 @@ test('P2: "constructor" and other inherited keys are not leads; damaged records 
   updateState(w.home, (s) => ({ ...s, leads: { broken: { id: 'broken' }, 'not-a-lead': 'x' } }))
   const r = w.runTools().lead_upsert(runLead)
   assert.equal(r.status, 'open')
-  assert.deepEqual(readLeads(w.home).map((l) => l.id), ['the-owner-is-training-for-a-marathon'])
-  assert.match(leadsMd(w.home), /the owner is training for a marathon/)
+  assert.deepEqual(readLeads(w.home).map((l) => l.id), ['you-are-training-for-a-marathon'])
+  assert.match(leadsMd(w.home), /You are training for a marathon/)
   await assert.rejects(w.chatTools().lead_decide({ id: 'broken', decision: 'no', item: 40 }), /no lead/)
 })
 
@@ -182,7 +182,7 @@ test('lead_decide: needs the owner\'s comment on the item, is refused in a backg
   const w = world()
   const run = w.runTools()
   run.lead_upsert(swiftLead)
-  const id = 'the-owner-is-learning-swift-concurrency'
+  const id = 'you-are-learning-swift-concurrency'
   await assert.rejects(run.lead_decide({ id, decision: 'yes', item: 40 }), /background run/)
   const chat = w.chatTools()
   const first = await chat.lead_decide({ id, decision: 'yes', item: 40 })
@@ -239,5 +239,5 @@ test('the study precheck gates on its own watermark, writes its own digest and r
   t.lead_upsert(swiftLead)
   writeFileSync(join(home, 'goals/LEADS.md'), 'stale\n')
   await runPrecheck({ bot, job: 'study', home, orca, now })
-  assert.match(leadsMd(home), /the owner is learning Swift concurrency/)
+  assert.match(leadsMd(home), /You are learning Swift concurrency/)
 })

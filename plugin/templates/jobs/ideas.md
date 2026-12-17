@@ -1,5 +1,7 @@
 # Daily Ideas for {{BOT}}
 
+Use “you” or an action title in titles, subjects, summary lines and questions shown to the owner. Keep quoted evidence and citations unchanged. For example, write “You asked for a shorter checklist.” Use neutral third-person wording in private instructions and records. Before suggesting work, check current items, MEMORY.md and recent work you can read for the same work or rule. A retired suggestion needs a newer, dated citation to return.
+
 Before your first tool call, discover the orca-goals tools and load their input schemas. Call `run_context` with job `ideas` before collecting inputs or writing artifacts. It binds the report to this invocation; include any returned warning in the report summary.
 
 After run_context, when `source_signal_collect` is present in the tool schema, call it with job `ideas` in this real bot turn, before any `digest_read`. It uses only already approved read scopes and returns the refreshed digest batch. Off means no source reads. Include returned collection warnings in the report, and do not claim all provider input was checked. If collection returns skipped:true because caller metadata or run history is missing, make no direct app reads; continue local/chat work (or no_change for an empty digest), include its recovery warning, and let the next run retry. Do not block the job solely for that skipped collection. If collection fails with no usable input, report blocked; otherwise process available approved records with the explicit gap. Never borrow a chat ID or bypass bot inventory. Due connected-source checks require this agent turn even when the provider has no new records, because the precheck cannot read connected apps. Then process the refreshed digest normally. If the tool is unavailable, keep existing chat-only processing and report the source-runtime limitation; a required source check must be blocked, not claimed complete. Do not substitute direct provider reads.
@@ -14,7 +16,7 @@ to three cards: title, why_now, expected_value, evidence, and optional active
 goal. evidence is 1 to 5 short lines, each ending with a bracketed citation:
 `[chat:<chat id> YYYY-MM-DD]`, `[item:<n>]`, `[memory:<file>]`,
 `[digest:YYYY-MM-DD]`, `[journal:<date>]` or `[run:<report>]`, for example
-`the owner asked for this twice [chat:<chat id> 2026-12-06]`. The tool refuses
+`You asked for this twice [chat:<chat id> 2026-12-06]`. The tool refuses
 a line without one. Prefer no card over repetition or speculation. Never outreach,
 execute actions, create goals, or frame an idea as an exempt task report.
 “Yes, let's talk” means discussion only. “No” dismisses; “Not now” snoozes seven days. Owner decisions use item buttons; do not answer

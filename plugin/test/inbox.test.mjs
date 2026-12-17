@@ -92,15 +92,23 @@ test('a decision answer survives a failed close, which a later inbox precheck re
   assert.equal(readState(w.home, w.env).inbox[entry.id].itemClose, null)
 })
 
-test('an independently resolved proposal closes its decision item without a second answer', async () => {
+for (const kind of ['skill', 'soul']) test(`an independently resolved ${kind} proposal closes normally after the answer window`, async () => {
   const w = world()
   const t = Object.fromEntries(allTools({ ...w, clock: () => early }).map(t => [t.name, t.handler]))
-  t.proposal_write({ kind: 'soul', markdown: '# Example\n\nA proposed convention.' })
+  t.proposal_write({
+    kind,
+    markdown: '# Example\n\nA proposed convention.',
+    ...(kind === 'skill' ? {
+      name: 'review-checks', description: 'Review saved checks.',
+      evidence: ['2026-12-01 reviewed checks [chat:example 2026-12-01]', '2026-12-02 reviewed checks [chat:example 2026-12-02]'],
+    } : {}),
+  })
   const posted = await deliverInbox({ ...w, now: morning })
   const entry = readState(w.home, w.env).inbox[posted.id]
   updateState(w.home, s => ({ ...s, proposals: { ...s.proposals, [entry.source.key]: { ...s.proposals?.[entry.source.key], status: 'applied' } } }), w.env)
-  assert.equal((await resolveDecision({ ...w, id: entry.id, now: morning })).status, 'closed')
+  assert.equal((await resolveDecision({ ...w, id: entry.id, now: new Date(morning.getTime() + 7 * 86400000) })).status, 'closed')
   assert.equal(w.orca.state.itemStatuses[posted.item], 'done')
+  assert.equal(readState(w.home, w.env).retiredSuggestions, undefined)
 })
 
 for (const decision of ['yes', 'no']) test(`lead_decide ${decision} closes the delivered lead card without a second answer`, async () => {
@@ -111,16 +119,18 @@ for (const decision of ['yes', 'no']) test(`lead_decide ${decision} closes the d
   const posted = await deliverInbox({ ...w, now: morning })
   assert.equal(posted.status, 'delivered')
 
+  const expiry = new Date(morning.getTime() + 7 * 86400000)
   const chat = fakeSession(w)
-  const t = Object.fromEntries(allTools({ ...w, env: chat.env, clock: () => morning }).map(tool => [tool.name, tool.handler]))
+  const t = Object.fromEntries(allTools({ ...w, env: chat.env, clock: () => expiry }).map(tool => [tool.name, tool.handler]))
   const review = w.orca.addItem(20)
-  const decided = await withApproval(() => t.lead_decide({ id: lead.id, decision, item: review }), w.orca, review, '2026-12-04T08:06:00')
+  const decided = await withApproval(() => t.lead_decide({ id: lead.id, decision, item: review }), w.orca, review, new Date(expiry.getTime() + 60000).toISOString())
   assert.equal(decided.status, decision === 'yes' ? 'confirmed' : 'rejected')
-  const checked = new Date('2026-12-04T08:07:00')
+  const checked = new Date(expiry.getTime() + 120000)
   assert.equal((await runPrecheck({ ...w, job: 'inbox-delivery', now: checked })).reason, 'resolved decision items ready to close')
   await deliverInbox({ ...w, now: checked })
   assert.equal(readState(w.home, w.env).inbox[posted.id].status, 'closed')
   assert.equal(w.orca.state.itemStatuses[posted.item], 'done')
+  assert.equal(readState(w.home, w.env).retiredSuggestions, undefined)
 })
 
 test('a budget-limited owner answer retries in minutes instead of waiting a day', async t => {

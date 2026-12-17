@@ -170,6 +170,6 @@ test('the Ideas job template, tool schema and error show the citation format', (
   assert.equal(evidence.maxItems, 5)
   assert.throws(() => writeIdeas(w.home, { ideas: [{ title: 'Fixture idea', why_now: 'Fixture.', expected_value: 'Fixture.', evidence: ['the owner asked twice'] }] }, w.env, now), /\[chat:<chat id> YYYY-MM-DD\]/)
   // The example in the template is accepted as written.
-  const example = /`(the owner asked for this twice \[chat:<chat id> 2026-12-06\])`/.exec(template)[1].replace('<chat id>', 'fixture-chat')
+  const example = /`(You asked for this twice \[chat:<chat id> 2026-12-06\])`/.exec(template)[1].replace('<chat id>', 'fixture-chat')
   assert.equal(writeIdeas(w.home, { ideas: [{ title: 'Fixture idea', why_now: 'Fixture.', expected_value: 'Fixture.', evidence: [example] }] }, w.env, now).ideas.length, 1)
 })
