@@ -5,7 +5,7 @@ import { orcaBotArgs } from './bot-names.mjs'
 
 const DAY = 86400000
 const recentDays = 30
-const thirdPerson = /\bthe[\s*_~`]+owner\b/iu
+const thirdPerson = /\bthe\s+owner(?:\s+(?:is|was|has|had|wants?|wanted|asked|asks?|prefers?|preferred|said|says?|needs?|needed|plans?|planned|requested|requests?|raised|suggested|decided|agreed)|['’]s\s+(?:goals?|priorit(?:y|ies)|objectives?|preferences?|plans?|requests?))\b/iu
 
 export function usesOwnerVoice(text) {
   return thirdPerson.test(String(text).normalize('NFKC').replace(/[*_~`]/g, ''))

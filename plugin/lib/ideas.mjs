@@ -29,7 +29,7 @@ export function writeIdeas(home, { ideas }, env = process.env, now = new Date())
     const idea = { ...input, id, snapshot: id }
     let current = lookupIdea(home, state, id)
     if (!current && !hasNewEvidence(retired, input.evidence, now)) {
-      results.push({ id: input.family, decision: retired.decision, status: 'expired', repeated: true })
+      results.push({ id: input.family, decision: retired.decision, status: retired.status || 'expired', repeated: true })
       continue
     }
     if (!current) {

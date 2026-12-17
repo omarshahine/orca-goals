@@ -131,6 +131,36 @@ test('a skipped higher priority suggestion does not spend the delivery allowance
   assert.match(asked.data.ask.context, /You review releases every week/)
 })
 
+test('a freshness-skipped Idea can return with newer evidence after the matching item is canceled', async () => {
+  const w = world()
+  let status = 'in-progress'
+  const call = w.orca.call.bind(w.orca)
+  w.orca.call = async args => {
+    if (args[2] === 'list' && !args.includes('--link') && !args.includes('done')) {
+      return { items: status === 'in-progress' ? [{ number: 21, title: idea.title, status }] : [] }
+    }
+    return call(args)
+  }
+  const original = write(w)
+  assert.match((await delivery(w)).deferred[0].reason, /already tracks/)
+  assert.equal(state(w).inbox[original.decision].status, 'closed')
+  status = 'canceled'
+  assert.equal(write(w, idea, date(2)).decision, original.decision)
+  const fresh = write(w, { ...idea, evidence: ['A later release needs it [chat:second 2026-12-06]'] }, date(2))
+  assert.notEqual(fresh.decision, original.decision)
+  assert.equal((await delivery(w, date(2))).id, fresh.decision)
+})
+
+test('voice validation distinguishes third-person goals from ownership references', () => {
+  const w = world()
+  for (const title of ['The owner is reviewing releases', 'The owner’s goal is to review releases']) {
+    assert.throws(() => write(w, { ...idea, title }), /address the reader/)
+  }
+  for (const title of ['Contact the owner of the cabin', "Read the owner's manual"]) {
+    assert.equal(write(w, { ...idea, title }).status, 'pending')
+  }
+})
+
 test('an Idea closes at seven days, and only a newer cited source creates a new card', async () => {
   const w = world()
   const original = write(w)
@@ -232,8 +262,8 @@ test('the write tools check presentation fields and leave private proposal bodie
   assert.throws(() => t.lead_upsert({ kind: 'project', statement: 'The owner wants a checklist' }), /address the reader/)
   assert.throws(() => t.run_report({ job: 'ideas', status: 'ok', summary: 'The owner wanted a checklist' }), /address the reader/)
   assert.throws(() => t.run_report({ job: 'ideas', status: 'ok', summary: 'Reviewed input.', message: { subject: 'The owner wanted a checklist' } }), /address the reader/)
-  assert.throws(() => t.run_report({ job: 'ideas', status: 'ok', summary: 'Reviewed input.', message: { subject: 'Review results', body: 'Tell the owner about the result.' } }), /address the reader/)
-  assert.throws(() => t.skill_draft({ ...draft, description: 'Tell the owner about the checks.' }), /address the reader/)
+  assert.throws(() => t.run_report({ job: 'ideas', status: 'ok', summary: 'Reviewed input.', message: { subject: 'Review results', body: 'The owner said to review the result.' } }), /address the reader/)
+  assert.throws(() => t.skill_draft({ ...draft, description: 'The owner prefers a summary of the checks.' }), /address the reader/)
   assert.throws(() => t.proposal_write({ kind: 'soul', markdown: '# The owner wants a checklist' }), /address the reader/)
   for (const kind of ['soul', 'user-core']) {
     assert.ok(t.proposal_write({ kind, markdown: '# Release checks\n\nAsk the owner before changing this rule.' }).decision)

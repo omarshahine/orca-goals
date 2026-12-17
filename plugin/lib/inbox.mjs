@@ -301,6 +301,15 @@ function suggestionEvidence(home, state, entry) {
   return entry.source?.evidence || entry.body.split('\n')
 }
 
+function retiredSuggestionsAfter(state, card, evidence, now, status) {
+  const key = suggestionKey(card)
+  const payloadHash = card.source?.payloadHash || (key.startsWith('skills/') && state.proposals?.[key]?.payloadHash)
+  const retired = { ...state.retiredSuggestions }
+  delete retired[key]
+  retired[key] = { ...retirementEvidence(evidence, now.getTime()), decision: card.id, status, ...(payloadHash ? { payloadHash } : {}) }
+  return Object.fromEntries(Object.entries(retired).slice(-1000))
+}
+
 function suggestionExpiration(state, entry, now) {
   if (!suggestionKey(entry) || !decisionItem(state, entry) || !entry.askEvent || !Number.isFinite(entry.deliveredAt) || entry.suggestionRetiredAt ||
       entry.answer?.askEvent === entry.askEvent || !['delivered', 'expired'].includes(entry.status)) return null
@@ -671,7 +680,12 @@ async function deliverPending({ home, orca, env, now, token, recovered, check, w
           const current = s.inbox[entry.id]
           if (s.deliveryReservation?.token !== token || current?.status !== 'pending' || current.posting) return s
           closed = true
-          return { ...s, inbox: { ...s.inbox, [entry.id]: { ...current, status: 'closed', deliverySkip: { ...skip, at: now.getTime() }, ...(decisionItem(s, current) ? { itemClose: queueClose(current) } : {}) } } }
+          const key = suggestionKey(current)
+          return {
+            ...s,
+            ...(!needsEvidence && key ? { retiredSuggestions: retiredSuggestionsAfter(s, current, citations, now, 'closed') } : {}),
+            inbox: { ...s.inbox, [entry.id]: { ...current, status: 'closed', deliverySkip: { ...skip, at: now.getTime() }, ...(decisionItem(s, current) ? { itemClose: queueClose(current) } : {}) } },
+          }
         }, env)
         return closed ? { skip } : { status: 'hold', deferred }
       }
@@ -803,6 +817,21 @@ export async function resolveDecision({ home, id, orca, itemOrca = orca, env = p
   const answer = ownerItemAnswer(batchEvents(eligibleEvents, spec), { ...spec, askId: entry.askEvent })
   if (answer && entry.batch) answer.answer = answer.answer.replace(/ \([a-f0-9]{8}\)$/, '')
   if (!answer) {
+    const resolvedExternally = state => proposalRef
+      ? DECISIONS.includes(proposalStatus(home, proposalRef, state)?.status)
+      : entry.source?.kind === 'lead' && ['confirmed', 'rejected'].includes(state.leads?.[entry.source.id]?.status)
+    if (resolvedExternally(readState(home, env))) {
+      const saved = updateState(home, s => {
+        const current = s.inbox[id]
+        if (current?.status !== 'delivered' || current.askEvent !== entry.askEvent ||
+            !resolvedExternally(s)) return s
+        return { ...s, inbox: { ...s.inbox, [id]: { ...current, status: 'closed', ...(decisionItem(s, current) ? { itemClose: queueClose(current) } : {}) } } }
+      }, env)
+      if (saved.inbox[id].status === 'closed') {
+        const error = closeItems ? await closeDecisionItem(home, id, orca, env, now) : null
+        return { id, status: 'closed', ...(error ? { item_close_error: error } : {}) }
+      }
+    }
     if (expiration !== null) {
       const evidence = suggestionEvidence(home, answerState, entry)
       const saved = updateState(home, s => {
@@ -836,21 +865,6 @@ export async function resolveDecision({ home, id, orca, itemOrca = orca, env = p
       }, env).inbox[id]
       const error = closeItems ? await closeDecisionItem(home, id, orca, env, now) : null
       return { id, status: saved?.status ?? entry.status, ...(error ? { item_close_error: error } : {}) }
-    }
-    const resolvedExternally = state => proposalRef
-      ? DECISIONS.includes(proposalStatus(home, proposalRef, state)?.status)
-      : entry.source?.kind === 'lead' && ['confirmed', 'rejected'].includes(state.leads?.[entry.source.id]?.status)
-    if (resolvedExternally(readState(home, env))) {
-      const saved = updateState(home, s => {
-        const current = s.inbox[id]
-        if (current?.status !== 'delivered' || current.askEvent !== entry.askEvent ||
-            !resolvedExternally(s)) return s
-        return { ...s, inbox: { ...s.inbox, [id]: { ...current, status: 'closed', ...(decisionItem(s, current) ? { itemClose: queueClose(current) } : {}) } } }
-      }, env)
-      if (saved.inbox[id].status === 'closed') {
-        const error = closeItems ? await closeDecisionItem(home, id, orca, env, now) : null
-        return { id, status: 'closed', ...(error ? { item_close_error: error } : {}) }
-      }
     }
     return { id, status: 'awaiting-owner' }
   }
