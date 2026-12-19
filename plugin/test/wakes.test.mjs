@@ -77,7 +77,7 @@ test('unknown GitHub discovery preserves matching watches, defers new ones and s
   const [watch] = opts.orca.state.automations
   const call = opts.orca.call
   opts.goals.push({ ...goal, slug: 'missing' })
-  for (const response of [null, {}, { connected: ['github'] }]) {
+  for (const response of [null, {}, { connected: ['github'] }, { connected: ['github'], events: { github: ['review', 'pr_pushed'] } }]) {
     opts.orca.call = async args => {
       if (args[1] !== 'trigger-options') return call(args)
       if (!response) throw new Error('discovery timed out')

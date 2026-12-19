@@ -264,7 +264,10 @@ export function reconcileJob({ bot, botId, automations, job, spec, applied = {},
     applied = { ...applied, ownerOverride: true }
   }
   const requested = launchRecord(spec)
-  const changed = previousRequest && JSON.stringify(previousRequest) !== JSON.stringify(requested)
+  // Legacy requests have no origin. Migrating them alone must preserve direct edits.
+  const originChanged = typeof previousRequest?.explicitLaunch === 'boolean' &&
+    typeof spec.explicitLaunch === 'boolean' && previousRequest.explicitLaunch !== spec.explicitLaunch
+  const changed = previousRequest && (originChanged || JSON.stringify(launchRecord(previousRequest)) !== JSON.stringify(requested))
   // Preserve owner pins, including direct Orca edits, until the setting changes.
   // Only the old plain sonnet default is automatically upgraded.
   const knownLaunch = foundLaunch && (foundLaunch.model != null || foundLaunch.effort != null || applied?.agent || previousRequest)

@@ -333,8 +333,9 @@ One event job listens for PR pushes, reviews and merges in the approved scope.
 Reconcile checks the bot's own `automations trigger-options --bot` response.
 A confirmed disconnect removes the watch while the scheduled check-in continues.
 If discovery times out or returns incomplete data, reconcile keeps matching
-watches, defers creation and reports the discovery gap for retry. A close or
-pause during creation removes only the new automation by its verified ID.
+watches, defers creation and reports the discovery gap for retry. After creation,
+enrollment verifies that the goal still approves that target or deadline.
+A close, pause or scope change removes only the stale automation by its verified ID.
 
 An event or deadline job explicitly begins an ad hoc, read-only check-in.
 This works even after Orca deletes a wait and its launch cannot be looked up.
@@ -355,5 +356,7 @@ even when the precheck consumes the answer before a delivery run.
 Supplemental jobs inherit the bot launch. Orca stores an explicit model as a
 bot agent setup. When the bot changes agents, reconcile drops a stale setup
 and respects jobs already following the bot. An explicit setting for the new
-agent can still select a model, even when its ID and effort equal the job defaults. A later model change on the bot needs no edit
+agent can still select a model, even when its ID and effort equal the job defaults.
+Each launch request records whether the owner selected it so a later explicit
+choice takes effect after an inherited switch. A later model change on the bot needs no edit
 to an inherited job.

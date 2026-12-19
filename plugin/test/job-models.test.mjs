@@ -84,7 +84,7 @@ test('enroll reconcile preserves direct owner edits and applies per-job changes 
   await enroll(w, orca, { dreamModel: 'new-choice', dreamEffort: 'low', goalCheckinModel: 'checkin-choice', goalCheckinEffort: 'medium' })
   assert.equal(orca.state.automations[0].model, 'new-choice')
   assert.equal(orca.state.automations[1].model, 'claude-opus-5-5')
-  assert.deepEqual(checkinLaunch(w.home, w.env), { agent: 'claude', launch: { model: 'checkin-choice', effort: 'medium' } })
+  assert.deepEqual(checkinLaunch(w.home, w.env), { agent: 'claude', launch: { model: 'checkin-choice', effort: 'medium', explicitLaunch: true } })
   const p = await enroll(w, orca, { dreamModel: 'new-choice', dreamEffort: 'low', goalCheckinModel: 'checkin-choice', goalCheckinEffort: 'medium' })
   assert.equal(p.steps.some(s => s.kind === 'edit-automation'), false)
   assert.equal(p.steps.some(s=>s.kind==='record-skill-schedule'),false,'unchanged skill schedules do not write another state revision')
@@ -141,7 +141,7 @@ test('activation with host-materialized defaults keeps saved global overrides on
   await requests['mind.overview']({})
   const created = cli.state.automations.find(a => a.name === 'orca-goals: relationships')
   assert.deepEqual([created.model, created.effort], ['owner-global', 'low'])
-  assert.deepEqual(checkinLaunch(w.home, w.env), { agent: 'claude', launch: { model: 'owner-global', effort: 'low' } })
+  assert.deepEqual(checkinLaunch(w.home, w.env), { agent: 'claude', launch: { model: 'owner-global', effort: 'low', explicitLaunch: true } })
 })
 
 test('Codex and Copilot activation and reconcile preserve owner pins until agentModels changes', async () => {
@@ -297,16 +297,23 @@ test('model holds cannot transfer a stale Claude model onto Codex', () => {
   assert.deepEqual(steps.map(s => s.args), [['automations', 'edit', 'job', '--agent', 'bot']])
 })
 
-for (const activation of [true, false]) test(`explicit pins equal to job defaults survive a switch to Claude during ${activation ? 'activation' : 'enrollment'}`, async () => {
+for (const delayed of [true, false]) for (const activation of [true, false]) test(`explicit pins equal to job defaults apply ${delayed ? "after" : "during"} a switch to Claude via ${activation ? 'activation' : 'enrollment'}`, async () => {
   const w = fakeWorld()
   const cli = fakeOrca({ tools: { agent: 'codex', own: [] } })
   await enroll(w, cli)
   cli.state.tools.agent = 'claude'
   for (const a of cli.state.automations) a.agentId = 'claude'
-  const settings = { agentModels: 'claude=claude-opus-5-5:high' }
+  const settings = {}
   const reconcile = () => activation ? reconcileLaunches({ ...w, orca: cli, settings }) : enroll(w, cli, settings)
-  await reconcile()
   const dream = cli.state.automations.find(a => a.name === 'orca-goals: dream')
+  if (delayed) {
+    await reconcile()
+    assert.ok(!dream.model && !dream.bot.agentSetup)
+    assert.equal(readState(w.home, w.env).jobLaunchRequests.dream.explicitLaunch, false)
+  }
+  settings.agentModels = 'claude=claude-opus-5-5:high'
+  await reconcile()
+  assert.equal(readState(w.home, w.env).jobLaunchRequests.dream.explicitLaunch, true)
   assert.deepEqual([dream.model, dream.effort], ['claude-opus-5-5', 'high'])
   const count = cli.calls.length
   await reconcile()

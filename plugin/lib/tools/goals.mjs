@@ -386,7 +386,7 @@ export function checkinLaunch(home, env = process.env) {
   const js = state.jobSettings || {}
   const agent = botAgentOf(home) || 'claude'
   const requested = state.jobLaunchRequests?.[CHECKIN_JOB]
-  if (requested?.agent === agent) return { agent, launch: { model: requested.model, effort: requested.effort } }
+  if (requested?.agent === agent) return { agent, launch: { model: requested.model, effort: requested.effort, explicitLaunch: requested.explicitLaunch } }
   const rec = [js[CHECKIN_JOB], js.dream].find((r) => r && typeof r === 'object' && (r.agent ?? 'claude') === agent)
   if (!rec) return { agent, launch: launchFor(agent, state.upkeepSettings || {}, CHECKIN_JOB) }
   if (rec.agent === agent) return { agent, launch: { model: rec.model ?? null, effort: rec.effort ?? null } }
@@ -603,7 +603,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
           // Record what was applied, as reconcile does, so a pinned effort
           // can be cleared later when the setting drops it.
           if (st.spec && ['create-automation', 'edit-automation', 'record-job-launch'].includes(st.kind)) {
-            updateState(home, (x) => ({ ...recordLaunch(x, settingsKey, st.spec), jobLaunchRequests: { ...x.jobLaunchRequests, [settingsKey]: { agent: spec.agent, model: spec.model, effort: spec.effort } } }), env)
+            updateState(home, (x) => ({ ...recordLaunch(x, settingsKey, st.spec), jobLaunchRequests: { ...x.jobLaunchRequests, [settingsKey]: { agent: spec.agent, model: spec.model, effort: spec.effort, explicitLaunch: spec.explicitLaunch } } }), env)
           }
           steps.push(st.kind)
         }

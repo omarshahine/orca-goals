@@ -35,7 +35,7 @@ async function githubDiscovery(orca, botId) {
     if (!Array.isArray(result?.connected)) return 'unknown'
     if (!result.connected.includes('github')) return 'disconnected'
     if (!Array.isArray(result.events?.github)) return 'unknown'
-    return EVENTS.every(e => result.events.github.includes(e)) ? 'connected' : 'disconnected'
+    return EVENTS.every(e => result.events.github.includes(e)) ? 'connected' : 'unknown'
   } catch (error) {
     return ['unknown_command', 'unknown_option', 'unsupported'].includes(error?.code) ? 'unsupported' : 'unknown'
   }
@@ -117,7 +117,7 @@ export async function planWakes({ orca, botId, automations, goals, snoozes, slug
   for (const spec of desired.values()) {
     if (spec.github && githubStatus !== 'connected') continue
     if ('by' in spec && (!(spec.by > now.getTime()) || !(waits ??= await supportsWait(orca)))) continue
-    steps.push({ kind: 'create-wake', name: spec.name, slug: spec.slug, args: wakeArgs(botId, spec, paused) })
+    steps.push({ kind: 'create-wake', name: spec.name, slug: spec.slug, scope: spec.github ?? spec.by, args: wakeArgs(botId, spec, paused) })
   }
   return steps
 }
