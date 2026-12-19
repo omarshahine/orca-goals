@@ -193,6 +193,8 @@ test('bin/mcp.mjs answers tools/list over stdio for an enrolled bot', async () =
     'memory_get',
     'memory_search',
     'memory_update',
+    'owner_away_setup',
+    'owner_away_status',
     'proposal_decide',
     'proposal_write',
     'reflection_update',
