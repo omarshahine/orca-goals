@@ -36,6 +36,8 @@ const bodyPath = id => `mind/inbox/${id}.md`
 const mutedForDelivery = (state, entry) => entry.source?.kind !== 'lead' && entry.kind !== 'retirement' && entry.goal && (state.goals?.[entry.goal]?.muted === true || entry.kind === 'idea' && state.goals?.[entry.goal]?.status === 'paused')
 
 export function sourceCurrent(home, state, entry, env, now, forAnswer = false, ignoreLeadSnooze = false) {
+  // Legacy unlinked Ideas can still receive answers to already-posted asks.
+  if (!forAnswer && (entry.kind === 'idea' || entry.source?.kind === 'idea') && !entry.goal) return false
   if (!forAnswer && entry.source?.kind !== 'lead' && entry.goal && entry.kind !== 'retirement') {
     const goal = state.goals?.[entry.goal]
     if (!goal || !['active', 'paused'].includes(goal.status)) return false
