@@ -617,7 +617,7 @@ export async function applyUnenroll(p, { orca, env = process.env }) {
   // holds the bot. It ends when the worker sees the bot leave the Bots
   // selection, or on the next enrollment (Apply settings, or enroll.mjs
   // --apply).
-  updateState(p.home, state => ({ ...state, autoApplyHold: { at: new Date().toISOString() } }), env)
+  updateState(p.home, state => ({ ...state, dreamForgetCommands: false, autoApplyHold: { at: new Date().toISOString() } }), env)
   for (const s of p.steps) {
     if (s.kind === 'remove-automation' || s.kind === 'remove-mcp') await orca.call(s.args)
     else if (s.kind === 'remove-runtime') removeInHome(p.home, s.rel, env)

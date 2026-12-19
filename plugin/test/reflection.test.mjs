@@ -15,11 +15,15 @@ import { collectWork, workEvidence } from '../lib/work.mjs'
 import { readSession } from '../lib/digest.mjs'
 import { reflectionHash, writeReflection } from '../lib/reflection.mjs'
 import { updateState, readState } from '../lib/state.mjs'
-import { BOT_ID, fakeWorld, fakeOrca, fakeSession } from './helpers.mjs'
+import { BOT_ID, fakeWorld, fakeOrca, fakeSession, saveFixtureSettings } from './helpers.mjs'
 
 function world({ dreamForgetCommands = false } = {}) {
-  const w = fakeWorld(); const chat = fakeSession(w); const orca = fakeOrca(); orca.addItem(7)
-  if (dreamForgetCommands) updateState(w.home, s => ({ ...s, dreamForgetCommands }), w.env)
+  const w = fakeWorld()
+  if (dreamForgetCommands) {
+    saveFixtureSettings(w)
+    updateState(w.home, s => ({ ...s, dreamForgetCommands }), w.env)
+  }
+  const chat = fakeSession(w); const orca = fakeOrca(); orca.addItem(7)
   let now = new Date('2026-12-05T10:00:00')
   const tools = () => Object.fromEntries(allTools({ ...w, env: chat.env, orca, clock: () => now }).map(t => [t.name, t.handler]))
   return { ...w, orca, tools, setTime: value => { now = new Date(value) } }
@@ -811,3 +815,25 @@ for (const initial of ['unknown', 'revoked']) test(`Dream stores private notes w
   assert.equal(readFileSync(join(w.home, 'MEMORY.md'), 'utf8'), fact + '\n')
   assert.deepEqual(Object.keys(readState(w.home, w.env).inbox || {}), [])
 })
+
+
+for (const change of ['managed bots', 'forget bots', 'malformed list', 'unreadable file']) {
+  test(`Dream rechecks the saved profile at report time after a change to ${change}`, async () => {
+    const w = world({ dreamForgetCommands: true }), dream = w.tools()
+    const file = saveFixtureSettings(w)
+    assert.equal((await dream.run_context({ job: 'dream' })).memory_removal_mode, 'commands')
+    const changed = {
+      'managed bots': { bots: '', dreamForgetBots: w.bot },
+      'forget bots': { bots: w.bot, dreamForgetBots: '' },
+      'malformed list': { bots: w.bot, dreamForgetBots: [w.bot] },
+    }
+    if (change === 'unreadable file') writeFileSync(file, '{')
+    else saveFixtureSettings(w, changed[change])
+    assert.equal(readState(w.home, w.env).dreamForgetCommands, true, 'worker has not applied the change')
+    const result = dream.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Reviewed a fixture.', forget: ['A synthetic stale fact.'] })
+    assert.deepEqual(result.forget, [])
+    const text = readFileSync(join(w.home, result.report), 'utf8')
+    assert.match(text, /MEMORY.md review notes/)
+    assert.doesNotMatch(text, /bot memory forget|Command \(/)
+  })
+}

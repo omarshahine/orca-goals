@@ -981,3 +981,52 @@ test('saving Dream forget commands applies the opt-in and clearing it restores n
   assert.match((await w.nextAuto()).plain.join('\n'), /Dream set to memory review notes/)
   assert.equal(readState(w.home, w.env).dreamForgetCommands, false)
 })
+
+
+test('leaving Managed bots revokes Dream commands while retaining the existing Dream job', async (t) => {
+  t.after(deactivate)
+  const settings = { bots: '', dreamForgetBots: '' }
+  const w = world(settings)
+  w.start()
+  settings.bots = w.bot
+  settings.dreamForgetBots = w.bot
+  w.change()
+  assert.equal((await w.nextAuto()).ok, true)
+  assert.equal(readState(w.home, w.env).dreamForgetCommands, true)
+  const dreamJob = () => w.cli.state.automations.find(job => job.name === 'orca-goals: dream')
+  const jobId = dreamJob().id
+
+  settings.bots = ''
+  settings.dreamForgetBots = ''
+  w.change()
+  assert.equal((await w.nextAuto()).ok, true)
+  assert.equal(readState(w.home, w.env).dreamForgetCommands, false)
+  assert.equal(dreamJob().id, jobId)
+
+  settings.bots = w.bot
+  settings.dreamForgetBots = w.bot
+  w.change()
+  assert.equal((await w.nextAuto()).ok, true)
+  assert.equal(readState(w.home, w.env).dreamForgetCommands, true)
+  assert.equal(dreamJob().id, jobId)
+})
+
+test('invalid Dream forget settings are reported and do not reconcile any bot', async (t) => {
+  t.after(deactivate)
+  const settings = { bots: '', dreamForgetBots: '' }
+  const w = world(settings)
+  w.start()
+  settings.bots = w.bot
+  for (const malformed of [42, '"unterminated']) {
+    settings.dreamForgetBots = malformed
+    w.change()
+    const result = await w.nextAuto()
+    assert.equal(result.ok, false)
+    assert.match(result.error, /Dream forget commands setting: bad bot list/)
+    assert.equal(w.reconciles, 0)
+    assert.ok(!enrolled(w.home))
+  }
+  const manual = await w.requests['mind.apply']()
+  assert.equal(manual.ok, false)
+  assert.match(manual.summary, /Dream forget commands setting/)
+})

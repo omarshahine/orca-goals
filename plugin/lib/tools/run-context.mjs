@@ -1,3 +1,4 @@
+import { dreamForgetEnabled } from '../enroll-settings.mjs'
 import { forgetFactIssue } from '../platform.mjs'
 import { botIdIn } from '../paths.mjs'
 import { readdirSync, statSync } from 'node:fs'
@@ -28,7 +29,7 @@ export function runContextTools({ bot, home, env = process.env, session = {}, or
       const suggestionState = job === 'dream' ? readState(home, env) : {}
       const suggestions = [...(suggestionState.forgetSuggestions || [])]
       if (job === 'dream') { session.forgetSuggestions = suggestions; session.forgetSuggestionTokens = { ...suggestionState.forgetSuggestionTokens } }
-      const dreamCommands = suggestionState.dreamForgetCommands === true
+      const dreamCommands = job === 'dream' && dreamForgetEnabled(bot, home, env, suggestionState)
       const unavailable = (dreamCommands ? suggestions : []).map(fact => ({ fact, reason: forgetFactIssue(fact, botIdIn(home), suggestionState.nodePath || process.execPath) })).filter(entry => entry.reason)
       const usable = suggestions.filter(fact => !unavailable.some(entry => entry.fact === fact))
       const unavailableNote = unavailable.length ? 'Facts listed in forget_unavailable cannot produce a bounded command: review them separately, omit them from run_report forget, and acknowledge dropping them with the successful snapshot review. ' : ''

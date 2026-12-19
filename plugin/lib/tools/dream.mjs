@@ -1,3 +1,4 @@
+import { dreamForgetEnabled } from '../enroll-settings.mjs'
 import { requireOwnerVoice } from '../suggestion-state.mjs'
 import { validationError } from '../validation.mjs'
 // Dreaming tools (R3, R5, R6, R7, R22, R29): user_update, dream_write and
@@ -179,7 +180,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       }
       if (job === 'ideas' && message) throw validationError('Ideas does not accept a report message of any kind; use idea_write for active-goal proposals')
       const state = readState(home, env)
-      const dreamCommands = job === 'dream' && state.dreamForgetCommands === true
+      const dreamCommands = job === 'dream' && dreamForgetEnabled(bot, home, env, state)
       // Repeats ignore new removals; fresh reports validate before any cleanup.
       if (dreamCommands) for (const fact of Array.isArray(forget) ? forget : []) {
         if (typeof fact !== 'string' || !fact.trim()) continue
