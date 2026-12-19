@@ -117,13 +117,13 @@ test('reconciling copies phone delivery and preserves consent without adding a j
   const enrollment = await plan(opts)
   await apply(enrollment, opts)
   assert.match(readFileSync(join(w.home, 'mind/lib/owner-away.mjs'), 'utf8'), /export async function runOwnerDigest/)
-  assert.match(readFileSync(join(w.home, 'mind/jobs/inbox-delivery.md'), 'utf8'), /precheck handles any approved phone digest/)
+  assert.match(readFileSync(join(w.home, 'mind/jobs/inbox-delivery.md'), 'utf8'), /After `run_report`, call `owner_away_deliver/)
   assert.equal((await w.tools.owner_away_status({})).digest_enabled, true)
   assert.equal(w.orca.state.automations.filter(row => row.name === 'orca-goals: inbox-delivery').length, 1)
   assert.equal(w.orca.state.automations.some(row => row.name.includes('digest')), false)
 })
 
-test('scheduled precheck sends counts and goal labels, with one attempt per period', async () => {
+test('phone digests send counts and goal labels with one attempt per period', async () => {
   const w = fixture()
   await approve(w)
   writeInHome(w.home, 'goals/learn/GOAL.md', '---\ntitle: File title\n---\n## Outcome\nPrivate goal notes\n', w.env)
@@ -145,7 +145,6 @@ test('scheduled precheck sends counts and goal labels, with one attempt per peri
   await runOwnerDigest({ ...w, botId: OTHER_ID })
   await runOwnerDigest({ ...w, now: new Date('2026-11-30T02:00:00Z') })
   assert.deepEqual(w.posts, [])
-  await runPrecheck(opts)
   await runOwnerDigest(w)
   assert.deepEqual(w.posts, [{ botId: BOT_ID, payload: '1 decision waiting\n\nWeekly summary: 2 active goals\n• example\n• Learn about maps' }])
   await Promise.all([1, 2].map(() => runOwnerDigest({ ...w, now: new Date('2026-12-01T10:00:00Z') })))
@@ -153,6 +152,44 @@ test('scheduled precheck sends counts and goal labels, with one attempt per peri
   assert.equal(w.posts[1].payload, '1 decision waiting')
   await runOwnerDigest({ ...w, now: new Date('2026-12-07T10:00:00Z') })
   assert.match(w.posts[2].payload, /Weekly summary/)
+})
+
+test('prechecks never discover or send phone digests, including when delivery is ready', async () => {
+  const w = fixture()
+  await approve(w)
+  let discovery = 0
+  w.orca.commandSchema = async () => { discovery++; throw new Error('connector slow') }
+  const opts = { ...w, job: 'inbox-delivery' }
+  assert.equal((await runPrecheck({ ...opts, force: true })).run, false)
+  assert.equal((await runPrecheck({ ...opts, backfill: { sinceMs: now.getTime() - 86400000 } })).run, false)
+  assert.equal((await runPrecheck(opts)).reason, 'owner phone digest due')
+  updateState(w.home, state => ({ ...state, inbox: {
+    pending: { id: 'pending', status: 'pending', kind: 'idea', subject: 'Draw a map', body: 'Try a new color.' },
+  } }), w.env)
+  assert.equal((await runPrecheck(opts)).reason, 'owner decisions ready for delivery')
+  assert.equal(discovery, 0)
+  assert.deepEqual(w.posts, [])
+  assert.equal(readState(w.home, w.env).ownerAway.lastDigestDay, undefined)
+})
+
+test('only a live scheduled Inbox delivery run can invoke phone delivery', async () => {
+  const w = fixture()
+  await approve(w)
+  const automationId = 'inbox-job'
+  const chatSessionId = 'delivery-session'
+  w.orca.state.automations = [{ id: automationId, name: 'orca-goals: inbox-delivery', bot: { botId: BOT_ID } }]
+  w.env.ORCA_AGENT_SESSION_ID = chatSessionId
+  const active = { automationId, chatSessionId, status: 'dispatched', trigger: 'scheduled' }
+  for (const row of [{ ...active, trigger: 'manual' }, { ...active, status: 'completed' }, { ...active, chatSessionId: 'another-session' }]) {
+    w.orca.automationRuns = async () => [row]
+    assert.deepEqual(await w.tools.owner_away_deliver({}), { checked: false })
+  }
+  assert.deepEqual(w.posts, [])
+  w.orca.automationRuns = async () => [active]
+  assert.deepEqual(await w.tools.owner_away_deliver({}), { checked: true })
+  assert.match(w.posts[0].payload, /^0 decisions waiting/)
+  assert.deepEqual(await w.tools.owner_away_deliver({}), { checked: false })
+  assert.equal(w.posts.length, 1)
 })
 
 test('a phone digest includes current delivered and eligible pending decisions only', async () => {
@@ -185,8 +222,31 @@ test('waking hours are checked again before claiming a digest slot and before po
     const clock = () => ++reads === 1 && expiresDuring === 'claim' ? awake : asleep
     await runOwnerDigest({ ...w, now: new Date(awake), clock })
     assert.deepEqual(w.posts, [])
-    assert.equal(readState(w.home, w.env).ownerAway.lastDigestDay, expiresDuring === 'claim' ? '2026-11-30' : undefined)
+    const { lastDigestDay, lastSummaryWeek } = readState(w.home, w.env).ownerAway
+    assert.equal(lastDigestDay, undefined)
+    assert.equal(lastSummaryWeek, undefined)
+    await runOwnerDigest({ ...w, now: new Date('2026-12-01T10:00:00Z') })
+    assert.match(w.posts[0].payload, /Weekly summary/)
   }
+})
+
+test('an aborted digest leaves a newer day claim intact', async () => {
+  const w = fixture()
+  await approve(w)
+  let reads = 0
+  const clock = () => {
+    if (++reads === 1) return now.getTime()
+    updateState(w.home, state => ({
+      ...state, ownerAway: { ...state.ownerAway, lastDigestDay: '2026-12-01', digestDayClaim: 'newer-claim' },
+    }), w.env)
+    return Date.parse('2026-11-30T20:00:00Z')
+  }
+  await runOwnerDigest({ ...w, clock })
+  assert.deepEqual(w.posts, [])
+  const away = readState(w.home, w.env).ownerAway
+  assert.equal(away.lastDigestDay, '2026-12-01')
+  assert.equal(away.digestDayClaim, 'newer-claim')
+  assert.equal(away.lastSummaryWeek, undefined)
 })
 
 test('discovery failures stay quiet and uncertain posts are not retried in the same day', async () => {
@@ -219,8 +279,8 @@ test('the owner post pins the local bot and sends the payload only through stdin
   assert.equal(output.stdout, 'synthetic digest')
 })
 
-test('templates assign phone delivery to the precheck and setup to owner chat', () => {
+test('templates schedule phone delivery after the run report and setup in owner chat', () => {
   const template = rel => readFileSync(new URL(`../templates/${rel}`, import.meta.url), 'utf8')
-  assert.match(template('jobs/inbox-delivery.md'), /precheck handles any approved phone digest/)
+  assert.match(template('jobs/inbox-delivery.md'), /After `run_report`, call `owner_away_deliver/)
   assert.match(template('GOAL-CAPTURE.md'), /owner_away_setup/)
 })

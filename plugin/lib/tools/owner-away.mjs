@@ -1,11 +1,34 @@
 import { defaultOrca, finishGoalReview, goalReview, requireChat } from '../approval.mjs'
-import { botIdIn } from '../paths.mjs'
-import { ownerAwayCapabilities, ownerDigestEnabled } from '../owner-away.mjs'
+import { findJob } from '../jobs.mjs'
+import { botIdIn, jobName } from '../paths.mjs'
+import { ownerAwayCapabilities, ownerDigestDue, ownerDigestEnabled, runOwnerDigest } from '../owner-away.mjs'
+import { isLiveRun } from '../run-status.mjs'
 import { readState } from '../state.mjs'
 
 export function ownerAwayTools({ home, env = process.env, clock = () => new Date(), orca = null }) {
   const cli = () => orca || (orca = defaultOrca(env))
   return [{
+    name: 'owner_away_deliver',
+    description: 'Check the optional phone digest after reporting an Inbox delivery run. Only a verified scheduled run can send. Takes no content or destination.',
+    inputSchema: { type: 'object', properties: {} },
+    handler: async () => {
+      const botId = botIdIn(home)
+      const sessionId = env.ORCA_AGENT_SESSION_ID
+      const opts = { home, env, botId, now: clock() }
+      if (!sessionId || !ownerDigestDue(opts)) return { checked: false }
+      try {
+        const [job, duplicate] = findJob(await cli().listAutomations(), botId, jobName('inbox-delivery'))
+        if (!job?.id || duplicate) return { checked: false }
+        const runs = await cli().automationRuns(job.id)
+        if (!runs?.some(run => run.automationId === job.id && run.chatSessionId === sessionId &&
+            run.trigger === 'scheduled' && isLiveRun(run))) return { checked: false }
+      } catch {
+        return { checked: false }
+      }
+      await runOwnerDigest({ ...opts, orca: cli(), now: clock(), clock })
+      return { checked: true }
+    },
+  }, {
     name: 'owner_away_status',
     description: 'Check the optional phone digest and private goal overview capabilities for this bot.',
     inputSchema: { type: 'object', properties: {} },

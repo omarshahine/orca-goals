@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { deliveryClock } from './delivery-policy.mjs'
@@ -32,12 +33,29 @@ function monday(day) {
   return date.toISOString().slice(0, 10)
 }
 
-function digestPayload(home, env, state, now, weekly) {
+function waitingDecisionCount(home, env, state, now, subjects) {
   const delivered = Object.values(state.inbox || {}).filter(entry =>
     entry.status === 'delivered' && !entry.recoveryError &&
     !(entry.snoozeUntil > now.getTime()) && sourceCurrent(home, state, entry, env, now)
   )
-  const waiting = delivered.length + pendingDecisionsFromState(home, state, env, now).length
+  return delivered.length + pendingDecisionsFromState(home, state, env, now, subjects).length
+}
+
+export function ownerDigestDue({ home, env, now, botId, subjects }) {
+  try {
+    const state = readState(home, env)
+    if (!eligible(home, state, botId, now)) return false
+    const { day } = deliveryClock(state, now)
+    const { lastDigestDay, lastSummaryWeek } = state.ownerAway
+    if (lastDigestDay >= day) return false
+    return !lastSummaryWeek || lastSummaryWeek < monday(day) || waitingDecisionCount(home, env, state, now, subjects) > 0
+  } catch {
+    return false
+  }
+}
+
+function digestPayload(home, env, state, now, weekly) {
+  const waiting = waitingDecisionCount(home, env, state, now)
   if (!weekly && !waiting) return null
   const count = `${waiting} decision${waiting === 1 ? '' : 's'} waiting`
   if (!weekly) return count
@@ -55,15 +73,15 @@ function digestPayload(home, env, state, now, weekly) {
 // Orca assigns a fresh post ID on every CLI invocation. Claim the calendar
 // slot before posting so a crash or lost response cannot queue it twice.
 export async function runOwnerDigest({ home, env, orca, now, botId, clock = Date.now }) {
+  let claim
+  let attempted = false
   try {
-    const initial = readState(home, env)
-    if (!eligible(home, initial, botId, now)) return
-    const { day } = deliveryClock(initial, now)
-    if (initial.ownerAway.lastDigestDay >= day) return
+    if (!ownerDigestDue({ home, env, now, botId })) return
     if (!(await ownerAwayCapabilities(orca)).digest) return
-    let payload, claimedDay
+    const token = randomUUID()
+    let payload
     updateState(home, state => {
-      payload = null
+      claim = null
       const current = new Date(clock())
       if (!eligible(home, state, botId, current)) return state
       const away = state.ownerAway
@@ -73,16 +91,34 @@ export async function runOwnerDigest({ home, env, orca, now, botId, clock = Date
       const weekly = !away.lastSummaryWeek || away.lastSummaryWeek < week
       payload = digestPayload(home, env, state, current, weekly)
       if (!payload) return state
-      claimedDay = day
-      return { ...state, ownerAway: { ...away, lastDigestDay: day, ...(weekly ? { lastSummaryWeek: week } : {}) } }
+      claim = { token, day, away }
+      return { ...state, ownerAway: {
+        ...away, lastDigestDay: day, digestDayClaim: token,
+        ...(weekly ? { lastSummaryWeek: week, digestWeekClaim: token } : {}),
+      } }
     }, env)
-    if (!payload) return
+    if (!claim) return
     const latest = readState(home, env)
     const beforePost = new Date(clock())
-    if (!eligible(home, latest, botId, beforePost) || deliveryClock(latest, beforePost).day !== claimedDay) return
+    if (!eligible(home, latest, botId, beforePost) || latest.ownerAway.digestDayClaim !== claim.token ||
+        latest.ownerAway.digest.revision !== claim.away.digest.revision || deliveryClock(latest, beforePost).day !== claim.day) return
+    attempted = true
     await orca.postOwnerDigest(botId, payload)
   } catch {
-    // A missing connector or uncertain queue result cannot interrupt inbox
-    // delivery. Never print transport errors, which can contain private data.
+    // Never expose connector errors. An attempted post may already be queued.
+  } finally {
+    if (claim && !attempted) {
+      try {
+        updateState(home, state => {
+          const away = state.ownerAway
+          if (away?.digestDayClaim !== claim.token && away?.digestWeekClaim !== claim.token) return state
+          return { ...state, ownerAway: {
+            ...away,
+            ...(away.digestDayClaim === claim.token ? { lastDigestDay: claim.away.lastDigestDay, digestDayClaim: claim.away.digestDayClaim } : {}),
+            ...(away.digestWeekClaim === claim.token ? { lastSummaryWeek: claim.away.lastSummaryWeek, digestWeekClaim: claim.away.digestWeekClaim } : {}),
+          } }
+        }, env)
+      } catch { /* Preserve a conservative claim if state is no longer writable. */ }
+    }
   }
 }
