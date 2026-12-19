@@ -127,6 +127,7 @@ test('proposal decisions require an exact owner button in an owner chat', async 
   const decide = allTools({ ...w, env: background.env }).find(tool => tool.name === 'proposal_decide').handler
   await assert.rejects(decide(args), /background run/)
   const first = await w.rawDecide(args)
+  assert.match(first.context, /history\/1\/SKILL\.md/)
   const time = +w.clock()
   const ask = w.orca.comment(args.item, first.question, { actor: { kind: 'bot', botId: BOT_ID }, at: time + 1 })
   ask.data.ask = { context: first.context, questions: [{ prompt: first.question, options: first.options.map(label => ({ label })) }] }

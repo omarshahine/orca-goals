@@ -481,7 +481,7 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
           home, env, clock, orca: cli, item, guardItem: true, buttonsOnly: true,
           verb: decision === 'applied' ? 'apply' : 'reject', target: ref.key,
           params: { revision: current.rev, payload, decision },
-          describe: `${decision === 'applied' ? 'Apply' : 'Reject'} the reviewed proposal at ${proposalFile} (revision ${current.rev}).`,
+          describe: `${decision === 'applied' ? 'Apply' : 'Reject'} the reviewed proposal at ${copyPath} (revision ${current.rev}).`,
           commit: (state, approval) => transition(state, checked(state), approval, ready()),
         })
         if (!result.approved) {
