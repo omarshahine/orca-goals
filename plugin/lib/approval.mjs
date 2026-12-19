@@ -296,14 +296,14 @@ export async function goalReview({ legacyItem, title, legacyParams, ...args }) {
 // approval covers (a change in any of them needs a new approval); item is the
 // Orca item the owner answers on. Returns { approved: true, evidence } or
 // { approved: false, phrase, expires_at, ask } for a challenge.
-export async function gate({ home, env = process.env, clock = () => new Date(), orca = null, item, verb, target, params, describe, commit = null, pins = [], guardItem = false, reviewKey = null }) {
+export async function gate({ home, env = process.env, clock = () => new Date(), orca = null, item, verb, target, params, describe, commit = null, pins = [], guardItem = false, reviewKey = null, buttonOnly = false }) {
   const cli = orca || defaultOrca(env)
   const ctx = await requireChat(home, env, { orca: cli })
   const n = itemNumber(item)
   const action = `${verb}:${target}`
   const dg = digest({ params, item: n })
   const now = clock().getTime()
-  const requestFor = (code, phrase, description, requestedAt) => approvalRequest(home, env, n, code, phrase, description, requestedAt)
+  const requestFor = (code, phrase, description, requestedAt) => approvalRequest(home, env, n, code, phrase, description, requestedAt, buttonOnly)
   const display = async request => {
     let version
     if (guardItem) {
@@ -326,10 +326,13 @@ export async function gate({ home, env = process.env, clock = () => new Date(), 
     const request = requestFor(code, a.phrase, description, a.requestedAt)
     // An in-flight ask posted before expiry was shown still binds to its code.
     const legacyContext = approvalContext(code, description)
-    const hit = await findOwnerApproval(cli, n, a.phrase, a.requestedAt, { ...request, legacyQuestion: `Approve this action (${code})?`, legacyContext, botId: readJson(join(home, 'bot.json'), {})?.id })
+    const spec = { ...request, botId: readJson(join(home, 'bot.json'), {})?.id, sinceMs: a.requestedAt }
+    const hit = buttonOnly
+      ? ownerItemAnswer(await itemEvents(cli, n), spec)
+      : await findOwnerApproval(cli, n, a.phrase, a.requestedAt, { ...spec, legacyQuestion: `Approve this action (${code})?`, legacyContext })
     if (hit?.answer === 'Not now') {
       updateState(home, s => s.approvals?.[code] ? ({ ...s, approvals: { ...s.approvals, [code]: { ...s.approvals[code], deferred: true } } }) : s, env)
-      return { approved: false, ...(guardItem ? { deferred: true } : {}), phrase: a.phrase, ask: 'The owner chose Not now. Do not repeat this approval request today.' }
+      return { approved: false, ...(guardItem ? { deferred: true } : {}), ...(buttonOnly ? {} : { phrase: a.phrase }), ask: 'The owner chose Not now. Do not repeat this approval request today.' }
     }
     if (hit) {
       let consumed = false
@@ -348,7 +351,7 @@ export async function gate({ home, env = process.env, clock = () => new Date(), 
       if (!consumed) throw new ApprovalError('that approval was already used; ask again')
       return { approved: true, evidence: { phrase: a.phrase, item: n, event: hit.event, askEvent: hit.askEvent ?? null, at: hit.at, session: ctx.sessionId, ...(reviewKey ? { reviewItem: true } : {}) } }
     }
-    if (a.deferred) return { approved: false, ...(guardItem ? { deferred: true } : {}), phrase: a.phrase, ask: 'The owner chose Not now. Do not repeat this approval request today.' }
+    if (a.deferred) return { approved: false, ...(guardItem ? { deferred: true } : {}), ...(buttonOnly ? {} : { phrase: a.phrase }), ask: 'The owner chose Not now. Do not repeat this approval request today.' }
     return display(request)
   }
   const expired = matching.findLast(([, a]) => now - a.requestedAt >= TTL_MS) ||
@@ -389,12 +392,13 @@ function approvalContext(code, describe) {
   return `Approval ${code}: ${describe}`
 }
 
-function approvalRequest(home, env, item, code, phrase, describe, requestedAt) {
+function approvalRequest(home, env, item, code, phrase, describe, requestedAt, buttonOnly) {
   const question = 'Approve this action?'
   const expires_at = approvalExpiry(requestedAt)
   const context = `${approvalContext(code, describe)}\n\nThis approval expires at ${expires_at} (UTC).`
   const options = ['Approve', 'Not now']
   const shell = botShell()
   const file = writeInHome(home, `mind/approvals/${code}.md`, context + '\n', env)
-  return { approved: false, phrase, question, context, expires_at, options, file, shell, ask: `Post this item ask with buttons by running the returned command. Then call this tool with the same arguments after the owner answers. Only an owner answer bound to that ask event counts. Typed fallback: comment on item #${item} with exactly this line: ${phrase}. Never answer for the owner.` }
+  const fallback = buttonOnly ? '' : ` Typed fallback: comment on item #${item} with exactly this line: ${phrase}.`
+  return { approved: false, ...(buttonOnly ? {} : { phrase }), question, context, expires_at, options, file, shell, ask: `Post this item ask with buttons by running the returned command. Then call this tool with the same arguments after the owner answers. Only an owner answer bound to that ask event counts.${fallback} Never answer for the owner.` }
 }
