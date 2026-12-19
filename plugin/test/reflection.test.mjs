@@ -15,7 +15,7 @@ import { collectWork, workEvidence } from '../lib/work.mjs'
 import { readSession } from '../lib/digest.mjs'
 import { reflectionHash, writeReflection } from '../lib/reflection.mjs'
 import { updateState, readState } from '../lib/state.mjs'
-import { BOT_ID, fakeWorld, fakeOrca, fakeSession, saveFixtureSettings } from './helpers.mjs'
+import { BOT_ID, fakeWorld, fakeOrca, fakeSession, approveProposal, saveFixtureSettings } from './helpers.mjs'
 
 function world({ dreamForgetCommands = false } = {}) {
   const w = fakeWorld()
@@ -25,7 +25,11 @@ function world({ dreamForgetCommands = false } = {}) {
   }
   const chat = fakeSession(w); const orca = fakeOrca(); orca.addItem(7)
   let now = new Date('2026-12-05T10:00:00')
-  const tools = () => Object.fromEntries(allTools({ ...w, env: chat.env, orca, clock: () => now }).map(t => [t.name, t.handler]))
+  const clock = () => now
+  const tools = () => {
+    const t = Object.fromEntries(allTools({ ...w, env: chat.env, orca, clock }).map(t => [t.name, t.handler]))
+    return { ...t, proposal_decide: args => approveProposal(t.proposal_decide, orca, args, clock) }
+  }
   return { ...w, orca, tools, setTime: value => { now = new Date(value) } }
 }
 const fact = (over = {}) => ({ text: 'Prefers concise updates.', date: '2026-12-04', source: '[chat:fixture 2026-12-04]', speaker: 'owner', ...over })
@@ -58,13 +62,13 @@ test('owner corrections survive both structured and legacy Markdown updates', ()
   assert.ok(t.run_report({ job: 'dream', status: 'ok', summary: 'Owner correction retained.', no_change: true }).report)
 })
 
-test('an applied skill can receive a new same-name proposal bound to its live content', () => {
+test('an applied skill can receive a new same-name proposal bound to its live content', async () => {
   const w = world(); const t = w.tools()
   const args = { kind: 'skill', name: 'fixture-review', description: 'Review fixture outcomes.', markdown: '# Fixture\n\nRead the fixture.\n', evidence: ['2026-12-03 Reviewed fixtures [run:first 2026-12-03]', '2026-12-04 Reviewed fixtures again [run:second 2026-12-04]'] }
   t.proposal_write(args)
   mkdirSync(join(w.home, 'skills/fixture-review'))
   writeFileSync(join(w.home, 'skills/fixture-review/SKILL.md'), readFileSync(join(w.home, 'proposals/skills/fixture-review/SKILL.md')))
-  t.proposal_decide({ path: 'proposals/skills/fixture-review', decision: 'applied', owner_words: 'Owner applied it.' })
+  await t.proposal_decide({ path: 'proposals/skills/fixture-review', decision: 'applied' })
   const result = t.proposal_write({ ...args, markdown: '# Fixture\n\nRead and verify the fixture.\n' })
   assert.ok(result.written)
   const record = readState(w.home, w.env).proposals['skills/fixture-review']
@@ -163,14 +167,14 @@ test('a saved reflection write intent repairs a crash without overwriting a late
   assert.match(readFileSync(join(w.home, 'USER.md'), 'utf8'), /Owner changed it/)
 })
 
-test('live skill edits invalidate a pending replacement and applied requires the reviewed payload', () => {
+test('live skill edits invalidate a pending replacement and applied requires the reviewed payload', async () => {
   const w = world(); const t = w.tools()
   const args = { kind: 'skill', name: 'example', description: 'Review fixture.', markdown: '# Fixture\n\nVerify fixture.', evidence: ['2026-12-03 Tested fixture [run:a]', '2026-12-04 Tested fixture again [run:b]'] }
   const proposed = t.proposal_write(args)
   writeFileSync(join(w.home, 'skills/example/SKILL.md'), '# Owner edited this skill.\n')
   const s = readState(w.home, w.env)
   assert.equal(sourceCurrent(w.home, s, s.inbox[proposed.decision], w.env, new Date('2026-12-05T10:00:00')), false)
-  assert.throws(() => t.proposal_decide({ path: 'proposals/skills/example', decision: 'applied', owner_words: 'Use it.' }), /exact reviewed/)
+  await assert.rejects(t.proposal_decide({ path: 'proposals/skills/example', decision: 'applied' }), /exact reviewed/)
   assert.equal(readFileSync(join(w.home, 'skills/example/SKILL.md'), 'utf8'), '# Owner edited this skill.\n')
 })
 
@@ -215,13 +219,13 @@ test('weekly precheck through work_read produces a same-name live-skill revision
   const args = { kind: 'skill', name: 'example', description: 'Verify synthetic fixtures.', markdown: '# Fixture\n\nVerify the synthetic fixture.', work_ids: entries.map(e => e.id) }
   t.proposal_write(args)
   writeFileSync(join(w.home, 'skills/example/SKILL.md'), readFileSync(join(w.home, 'proposals/skills/example/SKILL.md')))
-  t.proposal_decide({ path: 'proposals/skills/example', decision: 'applied', owner_words: 'Apply the reviewed fixture skill.' })
+  await t.proposal_decide({ path: 'proposals/skills/example', decision: 'applied' })
   const applied = readFileSync(join(w.home, 'skills/example/SKILL.md'), 'utf8')
   t.proposal_write({ ...args, markdown: '# Fixture\n\nVerify and record the synthetic fixture.' })
   const rec = readState(w.home, w.env).proposals['skills/example']
   assert.equal(rec.status, 'proposed')
   assert.equal(rec.baseHash, reflectionHash(applied))
-  assert.equal(rec.history[0].owner_words, 'Apply the reviewed fixture skill.')
+  assert.equal(rec.history[0].owner_words, 'Approve')
   assert.equal(readFileSync(join(w.home, 'skills/example/SKILL.md'), 'utf8'), applied)
 })
 

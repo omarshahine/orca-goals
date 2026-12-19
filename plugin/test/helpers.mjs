@@ -290,6 +290,19 @@ export async function withApproval(call, orca, item, at) {
   return call()
 }
 
+export async function approveProposal(handler, orca, args, clock) {
+  let item = 30
+  while (['done', 'canceled'].includes(orca.state.itemStatuses[item])) item++
+  const input = { item, ...args }
+  const first = await handler(input)
+  if (!first.needs_approval) return first
+  const at = clock().getTime() + 1
+  const ask = orca.comment(input.item, first.question, { actor: { kind: 'bot', botId: BOT_ID }, at })
+  ask.data.ask = { context: first.context, questions: [{ prompt: first.question, options: first.options.map(label => ({ label })) }] }
+  orca.comment(input.item, 'Approve', { at: at + 1 }).data.answers = ask.id
+  return handler(input)
+}
+
 // Why the symlink tests cannot run here, or false when they can. Windows
 // creates symlinks only with the symlink privilege (Developer Mode, or an
 // elevated shell); without it fs.symlinkSync fails with EPERM, and the

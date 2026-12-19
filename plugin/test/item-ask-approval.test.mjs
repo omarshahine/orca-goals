@@ -130,3 +130,107 @@ test('item approvals posted before the context showed expiry still work within t
   answer.data.answers = ask.id
   assert.ok((await w.tools.goal_create(w.args)).created)
 })
+
+for (const accountId of ['example-member', 'slack:example-member']) {
+  test(`owner-kind actor with person cannot use buttons or the typed fallback (${accountId})`, async () => {
+    const w = await setup()
+    const ask = postAsk(w)
+    const actor = { kind: 'owner', person: { accountId, name: 'Example member' } }
+    w.orca.comment(12, 'Approve', { actor, at: '2026-12-04T10:02:00Z' }).data.answers = ask.id
+    w.orca.comment(12, w.first.phrase, { actor, at: '2026-12-04T10:03:00Z' })
+    assert.equal((await w.tools.goal_create(w.args)).needs_approval, true)
+    w.orca.comment(12, 'Approve', { at: '2026-12-04T10:04:00Z' }).data.answers = ask.id
+    assert.ok((await w.tools.goal_create(w.args)).created)
+  })
+}
+
+for (const reconcile of [false, true]) test(`chat-moved approval is restored with buttons (reconcile: ${reconcile})`, async () => {
+  const w = await setup()
+  const ask = postAsk(w)
+  const now = new Date('2026-12-04T10:03:00Z')
+  w.orca.state.now = now.getTime()
+  w.orca.state.itemStatuses[12] = reconcile ? 'working' : 'in_progress'
+  w.orca.comment(12, 'You said in chat: yes', { actor: { kind: 'bot', botId: BOT_ID }, at: '2026-12-04T10:02:00Z' })
+  w.orca.supportsFlag = async (_command, flag) => flag === 'recommended'
+  if (reconcile) {
+    const { recordInboxAnswers } = await import('../lib/inbox.mjs')
+    await recordInboxAnswers({ ...w, now })
+  } else {
+    assert.equal((await w.tools.goal_create(w.args)).needs_approval, true)
+  }
+  assert.equal(w.orca.state.itemStatuses[12], 'needs-you')
+  const posted = w.orca.state.items[12].at(-1)
+  assert.notEqual(posted.id, ask.id)
+  assert.match(posted.data.ask.context, /Use the buttons on this card/)
+  const call = w.orca.calls.find(args => args[2] === 'set')
+  assert.equal(call[call.indexOf('--recommended') + 1], '1')
+  w.orca.comment(12, 'Approve', { at: '2026-12-04T10:04:00Z' }).data.answers = posted.id
+  assert.ok((await w.tools.goal_create(w.args)).created)
+})
+
+test('approval restoration runs after precheck and reports a refused item write', async () => {
+  const { deliverInbox } = await import('../lib/inbox.mjs')
+  const { runPrecheck } = await import('../lib/precheck.mjs')
+  const w = await setup()
+  postAsk(w)
+  const now = new Date('2026-12-04T10:03:00Z')
+  w.orca.state.itemStatuses[12] = 'in_progress'
+  w.orca.state.now = +now
+  w.orca.state.failOn = args => args[2] === 'set'
+  assert.equal((await runPrecheck({ ...w, job: 'inbox-delivery', now })).reason, 'unanswered item cards ready to restore')
+  assert.ok(!w.orca.calls.some(args => args[2] === 'set'))
+  assert.match((await deliverInbox({ ...w, now })).item_restore_error, /Could not restore approval item #12/)
+  w.orca.state.failOn = null
+  await deliverInbox({ ...w, now })
+  assert.equal(w.orca.state.itemStatuses[12], 'needs-you')
+})
+
+test('a slow earlier approval cannot starve later approval cards', async t => {
+  const { recordInboxAnswers } = await import('../lib/inbox.mjs')
+  const w = await setup()
+  postAsk(w)
+  const next = await w.tools.goal_create({ ...w.args, item: 13 })
+  const date = new Date('2026-12-04T10:03:00Z')
+  const ask = w.orca.comment(13, next.question, { actor: { kind: 'bot', botId: BOT_ID }, at: new Date(+date - 60000) })
+  ask.data.ask = { context: next.context, questions: [{ prompt: next.question, options: next.options.map(label => ({ label })) }] }
+  w.orca.state.itemStatuses[13] = 'in_progress'
+  w.orca.state.now = +date
+  let elapsed = 0
+  t.mock.method(performance, 'now', () => elapsed)
+  const show = w.orca.itemShow
+  w.orca.itemShow = async (item, after) => {
+    if (item === 12) elapsed += 40
+    return show(item, after)
+  }
+  await recordInboxAnswers({ ...w, now: date, budgetMs: 90 })
+  assert.equal(w.orca.state.itemStatuses[13], 'in_progress')
+  await recordInboxAnswers({ ...w, now: date, budgetMs: 90 })
+  assert.equal(w.orca.state.itemStatuses[13], 'needs-you')
+})
+
+test('only the trailing button guidance is omitted for legacy approval contexts', async () => {
+  const { gate, ITEM_BUTTON_GUIDANCE } = await import('../lib/approval.mjs')
+  const w = fakeWorld()
+  const { env } = fakeSession(w)
+  const orca = fakeOrca()
+  const clock = () => new Date('2026-12-04T10:00:00Z')
+  const args = {
+    ...w, orca, env, clock, item: 7, verb: 'test', target: 'example',
+    describe: `An item description.\n\n${ITEM_BUTTON_GUIDANCE}\n\nThe exact change to review.`,
+    params: {},
+  }
+  const first = await gate(args)
+  const suffix = `\n\n${ITEM_BUTTON_GUIDANCE}`
+  const legacy = first.context.slice(0, -suffix.length)
+  const truncated = first.context.slice(0, first.context.indexOf(suffix))
+  function answer(context, offset) {
+    const ask = orca.comment(7, first.question, { actor: { kind: 'bot', botId: BOT_ID }, at: +clock() + offset })
+    ask.data.ask = { context, questions: [{ prompt: first.question, options: first.options.map(label => ({ label })) }] }
+    orca.comment(7, 'Approve', { at: +clock() + offset + 1 }).data.answers = ask.id
+  }
+
+  answer(truncated, 1)
+  assert.equal((await gate(args)).approved, false)
+  answer(legacy, 3)
+  assert.equal((await gate(args)).approved, true)
+})

@@ -1,5 +1,5 @@
 import { researchProbeGaps } from './research.mjs'
-import { isLiveRun } from './run-status.mjs'
+import { isLiveRun, RUN_TIMEOUT_MS } from './run-status.mjs'
 import { signalWarning, signalFailure } from './source-signals.mjs'
 // Local run facts supplement Orca history; a report from yesterday is not
 // evidence that today's automation completed its contract.
@@ -204,7 +204,7 @@ function runHealth(home, key, run, env, now) {
     if (status === 'skipped_precheck' && runAt > facts.started + 60000) return { started: runAt, status: 'unknown_skip', reason: 'Orca skipped the precheck; no matching local outcome' }
     if (['completed', 'succeeded', 'success'].includes(status) && (!facts?.finished || facts.finished < runAt)) return { started: runAt, status: 'missing_report', reason: 'Automation finished without run_report' }
   }
-  if (facts?.status === 'awaiting_report' && now - facts.started > 3600000) return { ...facts, status: 'missing_report', reason: 'No final report after one hour; inspect Orca run history' }
+  if (facts?.status === 'awaiting_report' && now - facts.started > RUN_TIMEOUT_MS) return { ...facts, status: 'missing_report', reason: 'No final report after one hour; inspect Orca run history' }
   if (facts?.status === 'prechecking' && now - facts.started > 60000) return { ...facts, status: 'timeout', reason: 'Precheck did not finish within one minute' }
   if (['ok', 'no_change', 'quiet_skip', 'unread_backlog'].includes(facts?.status)) {
     if (key === 'memory-upkeep' && readState(home, env).memoryBank?.capacityWarning) return { ...facts, status: 'blocked', reason: 'Owner corrections, exclusions, live relationship citations or pending decisions exceed the normal memory budget; retained in full. Inferred claims compact to immutable archives.' }

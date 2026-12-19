@@ -475,3 +475,128 @@ test('Run now exposes a successful dispatch when both correlation writes fail', 
  assert.equal(dispatches, 1)
  assert.equal(existsSync(join(w.home, runCorrelationPath('pending:study-job'))), false, 'failed post-dispatch correlation must release its pending marker')
 })
+
+test('the run watchdog only cancels dispatched runs past the timeout on a supported host', async () => {
+  const { cancelOverdueRuns, RUN_TIMEOUT_MS } = await import('../lib/run-status.mjs')
+  const now = Date.parse('2026-12-04T10:00:00Z')
+  const start = now - RUN_TIMEOUT_MS - 1
+  const runs = [
+    { id: 'old', automationId: 'one', status: 'dispatched', startedAt: start },
+    { id: 'at-limit', status: 'dispatched', startedAt: start + 1 },
+    { id: 'slow-start', status: 'dispatched', startedAt: start, dispatchedAt: now - 5 },
+    { id: 'dispatching', status: 'dispatching', startedAt: start },
+    { id: 'failed', status: 'failed', startedAt: start },
+    { id: 'other-job', automationId: 'two', status: 'dispatched', startedAt: start },
+    { id: 'no-timestamp', status: 'dispatched' },
+  ]
+  for (const supported of [false, true]) {
+    const calls = []
+    const cli = createOrca(async args => {
+      calls.push(args)
+      if (args.includes('--help')) return { code: supported ? 0 : 1, stdout: supported ? '  --run <run-id>\n' : '' }
+      return { code: 0, stdout: '{"ok":true,"result":{}}' }
+    })
+    await cancelOverdueRuns(cli, 'one', runs, now)
+    assert.deepEqual(calls, [
+      ['automations', 'cancel-run', '--help'],
+      ...(supported ? [['automations', 'cancel-run', 'one', '--run', 'old', '--json']] : []),
+    ])
+  }
+})
+
+test('failed Orca runs appear in health without a plugin notification', async () => {
+  const { createArgs, jobSpec } = await import('../lib/jobs.mjs')
+  const w = fakeWorld()
+  const now = Date.parse('2026-12-04T10:00:00Z')
+  mkdirSync(join(w.home, 'mind'), { recursive: true })
+  writeFileSync(join(w.home, 'mind/VERSION'), '0.4.1')
+  const spec = jobSpec('dream', { ...w, settings: {}, nodePath: process.execPath })
+  const args = createArgs(BOT_ID, spec)
+  assert.equal(args[args.indexOf('--results-to') + 1], 'none')
+  const cli = fakeOrca({ automations: [{ id: 'dream', name: spec.name, bot: { botId: BOT_ID }, enabled: true }] })
+  cli.automationRuns = async () => [{ id: 'failed', status: 'failed', startedAt: now, error: 'Example failure' }]
+  recordPrecheck(w.home, 'dream', null, { started: now, status: 'awaiting_report' }, w.env)
+  const { host, requests } = fakeHost({ bots: w.bot })
+  const methods = []
+  const call = host.host.call
+  host.host.call = (...args) => { methods.push(args[0]); return call(...args) }
+  activate(host, { cli, env: w.env, autoApply: false })
+  try {
+    for (let i = 0; i < 2; i++) {
+      const overview = await requests['mind.overview']({})
+      assert.equal(overview.bots[0].jobs.find(job => job.id === 'dream').health.status, 'failed_run')
+    }
+    assert.ok(methods.every(method => ['settings.get', 'statusBar.update'].includes(method)))
+  } finally { deactivate() }
+})
+
+test('the worker watchdog scans only selected enrolled bots’ plugin automations', async t => {
+  const w = fakeWorld()
+  const now = Date.parse('2026-12-04T10:00:00Z')
+  mkdirSync(join(w.home, 'mind'), { recursive: true })
+  writeFileSync(join(w.home, 'mind/VERSION'), '0.4.1')
+  const cli = fakeOrca({ automations: [
+    { id: 'plugin', name: 'orca-goals: dream', bot: { botId: BOT_ID } },
+    { id: 'unrelated', name: 'Another automation', bot: { botId: BOT_ID } },
+    { id: 'other-bot', name: 'orca-goals: dream', bot: { botId: 'example-other-bot' } },
+  ] })
+  cli.supportsFlag = async (_command, flag) => flag === 'run'
+  const history = []
+  cli.automationRuns = async id => {
+    history.push(id)
+    return [{ id: 'stuck', status: 'dispatched', startedAt: now - 3600001 }]
+  }
+  const collision = join(w.env.ORCA_GOALS_BOTS_ROOT, 'missing-bot')
+  mkdirSync(collision)
+  writeFileSync(join(collision, 'bot.json'), '{"id":"example-other-bot","name":"A different bot"}')
+  const { host } = fakeHost({ bots: `Missing bot,${w.bot}` })
+  const logs = []
+  host.log = line => logs.push(line)
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  activate(host, { cli, env: w.env, now: () => now, autoApply: false })
+  try {
+    t.mock.timers.tick(15 * 60 * 1000)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(history, ['plugin'])
+    assert.ok(logs.some(line => line.includes('run watchdog: no bot home')))
+    assert.deepEqual(cli.calls.find(args => args[1] === 'cancel-run'), ['automations', 'cancel-run', 'plugin', '--run', 'stuck'])
+  } finally { deactivate() }
+})
+
+test('the run watchdog cancels nothing when settings cannot be read', async t => {
+  const w = fakeWorld()
+  mkdirSync(join(w.home, 'mind'), { recursive: true })
+  writeFileSync(join(w.home, 'mind/VERSION'), '0.4.1')
+  const cli = fakeOrca({ automations: [{ id: 'plugin', name: 'orca-goals: dream', bot: { botId: BOT_ID } }] })
+  cli.supportsFlag = async () => true
+  const now = Date.parse('2026-12-04T10:00:00Z')
+  let reads = 0
+  cli.automationRuns = async () => {
+    reads++
+    return [{ id: 'stuck', status: 'dispatched', startedAt: now - 3600001 }]
+  }
+  // A non-strict read would fall back to every enrolled bot.
+  const { host } = fakeHost({ bots: null })
+  const logs = []
+  host.log = line => logs.push(line)
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  activate(host, { cli, env: w.env, autoApply: false, now: () => now })
+  try {
+    t.mock.timers.tick(15 * 60 * 1000)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.ok(logs.some(line => line.startsWith('run watchdog:')))
+    assert.equal(reads, 0)
+    assert.ok(!cli.calls.some(args => args[1] === 'cancel-run'))
+  } finally { deactivate() }
+})
+
+test('a failed CLI help probe is retried and a successful probe is shared', async () => {
+  let calls = 0
+  const cli = createOrca(async () => ++calls === 1
+    ? { code: 1, stdout: '' } : { code: 0, stdout: '  --recommended <n>\n' })
+  const probe = () => cli.supportsFlag(['bot', 'item', 'set'], 'recommended')
+  assert.deepEqual(await Promise.all([probe(), probe()]), [false, false])
+  assert.deepEqual(await Promise.all([probe(), probe()]), [true, true])
+  assert.equal(await probe(), true)
+  assert.equal(calls, 2)
+})

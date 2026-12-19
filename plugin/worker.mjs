@@ -21,6 +21,8 @@ import { botIdOf } from './lib/precheck.mjs'
 import { readStateFields, updateState } from './lib/state.mjs'
 import { repairProposals } from './lib/tools/proposals.mjs'
 import { jobHealth } from './lib/health.mjs'
+import { keyFromAutomationName } from './lib/reports.mjs'
+import { cancelOverdueRuns } from './lib/run-status.mjs'
 import { REMOTE_BUDGET_MS, hostsFrom, limitCalls, readRemoteHost } from './lib/hosts.mjs'
 
 const pluginRoot = dirname(fileURLToPath(import.meta.url))
@@ -794,8 +796,38 @@ export default function activate(orca, deps = {}) {
     return { paused, automations: ids.length }
   })
 
+  let watchingRuns = false
+  async function watchRuns() {
+    if (watchingRuns || stopped) return
+    watchingRuns = true
+    try {
+      if (!await cli.supportsFlag?.(['automations', 'cancel-run'], 'run')) return
+      const settings = await readSettings(orca, env, true)
+      const botIds = new Set(resolveBots(parseBots(settings.bots), env).flatMap(({ bot, home }) => {
+        if (!home || !existsSync(home)) {
+          orca.log(`run watchdog: no bot home for ${bot}`)
+          return []
+        }
+        const id = botIdOf(home)
+        return id && existsSync(join(home, 'mind', 'VERSION')) ? [id] : []
+      }))
+      if (!botIds.size || stopped) return
+      for (const automation of await cli.listAutomations()) {
+        if (stopped) break
+        if (!automation?.id || !botIds.has(automation.bot?.botId) || !keyFromAutomationName(automation.name)) continue
+        try {
+          await cancelOverdueRuns(cli, automation.id, await historyFor(automation.id), now(), () => !stopped)
+        } catch (err) { orca.log(`run watchdog: ${err.message}`) }
+      }
+    } catch (err) { orca.log(`run watchdog: ${err.message}`) }
+    finally { watchingRuns = false }
+  }
+
   void refreshStatus()
-  const timer = setInterval(() => void refreshStatus(), STATUS_EVERY_MS)
+  const timer = setInterval(() => {
+    void refreshStatus()
+    void watchRuns()
+  }, STATUS_EVERY_MS)
   if (timer.unref) timer.unref()
   // Apply saved settings: straight after activation's runtime refresh and
   // before its upkeep (runtimeReady above), when Orca reports a settings

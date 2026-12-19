@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { createAtomicExclusiveInHome, readJson, readText, removeInHome } from './files.mjs'
-import { decisionItem } from './decision-items.mjs'
+import { answeredDecisionAsk, decisionItem } from './decision-items.mjs'
 import { readState, updateState } from './state.mjs'
 export const IDEA_RETENTION = { unansweredMs: 30 * 86400000, answerGraceMs: 30 * 86400000, archiveMs: 90 * 86400000, maxArchive: 500 }
 export function ideaAnswerDeadline(card) {
@@ -13,7 +13,7 @@ export function ideaAnswerDeadline(card) {
 }
 function needsFinalScan(state, card) {
   return card?.kind === 'idea' && card.askEvent && !card.ideaAskRetired &&
-    card.answer?.askEvent !== card.askEvent && ['closed', 'expired', 'stale'].includes(card.status) && decisionItem(state, card)
+    !answeredDecisionAsk(card) && ['closed', 'expired', 'stale'].includes(card.status) && decisionItem(state, card)
 }
 export function markGoalIdeasClosed(state, slug, time) {
   const inbox = { ...state.inbox }

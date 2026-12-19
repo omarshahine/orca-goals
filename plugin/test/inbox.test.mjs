@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { enqueueDecision, prepareDelivery, deliverInbox, enqueueLead, resolveDecision, pendingDecisions, deliveryDue, recordInboxAnswers } from '../lib/inbox.mjs'
 import { readState, updateState } from '../lib/state.mjs'
-import { fakeWorld, fakeOrca, fakeSession, withApproval } from './helpers.mjs'
+import { BOT_ID, fakeWorld, fakeOrca, fakeSession, withApproval } from './helpers.mjs'
 import { allTools } from '../lib/tools/index.mjs'
 import { runPrecheck } from '../lib/precheck.mjs'
 const morning = new Date('2026-12-04T08:05:00')
@@ -609,6 +609,110 @@ test('legacy forget cards with delayed retries retire during scans and stay out 
   const list = allTools({ ...w, clock: () => morning }).find(t => t.name === 'decision_list').handler({})
   assert.deepEqual(list.decisions, [])
   assert.equal(readState(w.home, w.env).inbox[legacy.id].status, 'stale')
+})
+
+test('a chat-moved decision is restored once and accepts a bound owner button on the replacement', async () => {
+  const w = world()
+  const entry = enqueueDecision(w.home, { kind: 'repair', subject: 'Track a decision', body: 'Cited evidence.' }, w.env, early)
+  const posted = await deliverInbox({ ...w, now: morning })
+  const { item } = posted
+  const joined = { kind: 'owner', person: { accountId: 'slack:example', name: 'Example member' } }
+  w.orca.comment(item, 'Review', { actor: joined, at: '2026-12-04T08:06:00' }).data.answers = posted.askEvent
+  w.orca.comment(item, 'You said in chat: review it', { actor: { kind: 'bot', botId: BOT_ID }, at: '2026-12-04T08:07:00' })
+  w.orca.state.itemStatuses[item] = 'in_progress'
+  const now = new Date('2026-12-04T08:08:00')
+  w.orca.state.now = now.getTime()
+  await recordInboxAnswers({ ...w, now })
+  const restored = w.orca.state.items[item].at(-1)
+  assert.match(restored.data.ask.context, /Use the buttons on this card/)
+  assert.equal(w.orca.state.itemStatuses[item], 'needs-you')
+  await recordInboxAnswers({ ...w, now })
+  assert.equal(w.orca.state.items[item].at(-1).id, restored.id)
+  assert.equal(readState(w.home, w.env).inbox[entry.id].askEvent, posted.askEvent)
+  w.orca.comment(item, 'Review', { at: '2026-12-04T08:09:00' }).data.answers = restored.id
+  const result = await resolveDecision({ ...w, id: entry.id, now })
+  assert.equal(result.status, 'confirmed')
+  assert.equal(result.answer.askEvent, restored.id)
+  assert.equal(result.answer.originalAskEvent, posted.askEvent)
+})
+
+test('a teammate does not acknowledge a quarantined decision as the owner', async () => {
+  const w = world()
+  const item = w.orca.addItem(20)
+  updateState(w.home, s => ({ ...s, inbox: { example: { id: 'example', item, status: 'unrecoverable', recoveryError: { at: early.getTime() } } } }), w.env)
+  const chat = fakeSession(w)
+  const run = allTools({ ...w, env: chat.env, orca: w.orca }).find(tool => tool.name === 'decision_resolve').handler
+  w.orca.comment(item, 'Saw this', { actor: { kind: 'owner', person: { accountId: 'example-member', name: 'Example member' } }, at: morning })
+  assert.equal((await run({ id: 'example' })).recovery_acknowledged, false)
+  w.orca.comment(item, 'Saw this', { at: morning })
+  assert.equal((await run({ id: 'example' })).recovery_acknowledged, true)
+})
+
+for (const supported of [false, true]) test(`lead recommendation keeps original buttons (supported: ${supported})`, async () => {
+  const w = world()
+  w.orca.supportsFlag = async (_command, flag) => supported && flag === 'recommended'
+  const lead = { id: 'example', statement: 'Explore an example', kind: 'project', confidence: 'medium', evidence: ['[chat:example 2026-12-04]'], status: 'open' }
+  updateState(w.home, s => ({ ...s, leads: { example: lead } }), w.env)
+  enqueueLead(w.home, lead, w.env, early)
+  const posted = await deliverInbox({ ...w, now: morning })
+  assert.equal(posted.status, 'delivered')
+  const set = w.orca.calls.find(args => args[2] === 'set')
+  assert.equal(set.includes('--recommended'), supported)
+  if (supported) assert.equal(set[set.indexOf('--recommended') + 1], '2')
+  const ask = w.orca.state.items[posted.item].at(-1).data.ask
+  assert.deepEqual(ask.questions[0].options.map(option => option.label), ["Yes, let's talk", 'Not now', 'No'])
+})
+
+test('restoring a legacy grouped decision preserves an answered sibling and asks only the pending question', async () => {
+  const w = world()
+  const a = enqueueDecision(w.home, { kind: 'repair', subject: 'First change', body: 'First evidence.' }, w.env, early)
+  const b = enqueueDecision(w.home, { kind: 'repair', subject: 'Second change', body: 'Second evidence.' }, w.env, early)
+  const item = w.orca.addItem(10)
+  const questions = [a, b].map(e => ({
+    prompt: `Review this suggestion (${e.id.slice(0, 8)})?`,
+    options: ['Review', 'Dismiss', 'Not now'].map(label => ({ label: `${label} (${e.id.slice(0, 8)})` })),
+  }))
+  const context = [a, b].map(e => `${e.subject}\n\n${e.body}\n\nDecision ${e.id}`).join('\n\n---\n\n')
+  const original = w.orca.comment(item, context, { actor: { kind: 'bot', botId: BOT_ID }, at: morning })
+  original.data.ask = { context, questions }
+  const ids = [a.id, b.id]
+  updateState(w.home, s => ({ ...s, inbox: Object.fromEntries([a, b].map(e => [e.id, {
+    ...e, batch: { ids }, item, status: 'delivered', askEvent: original.id, deliveredAt: +morning,
+  }])) }), w.env)
+  w.orca.comment(item, `${questions[1].prompt} → ${questions[1].options[0].label}`, { at: '2026-12-04T08:06:00' }).data.answers = original.id
+  w.orca.state.itemStatuses[item] = 'in_progress'
+  const now = new Date('2026-12-04T08:07:00')
+  w.orca.state.now = +now
+  await recordInboxAnswers({ ...w, now })
+  const restored = w.orca.state.items[item].at(-1)
+  assert.deepEqual(restored.data.ask.questions, [questions[0]])
+  assert.equal(readState(w.home, w.env).inbox[b.id].status, 'confirmed')
+  w.orca.comment(item, questions[0].options[0].label, { at: '2026-12-04T08:08:00' }).data.answers = restored.id
+  const result = await resolveDecision({ ...w, id: a.id, now })
+  assert.equal(result.status, 'confirmed')
+  assert.equal(result.answer.askEvent, restored.id)
+})
+
+test('a quiet precheck detects a moved card without writing and the real turn reports retryable restore errors', async () => {
+  const w = world()
+  const entry = enqueueDecision(w.home, { kind: 'repair', subject: 'Track a decision', body: 'Cited evidence.' }, w.env, early)
+  const { item } = await deliverInbox({ ...w, now: morning })
+  const now = new Date(+morning + 60000)
+  w.orca.state.now = +now
+  w.orca.state.itemStatuses[item] = 'in_progress'
+  w.orca.calls.length = 0
+  w.orca.state.failOn = args => args[2] === 'set'
+  const precheck = await runPrecheck({ ...w, job: 'inbox-delivery', now })
+  assert.equal(precheck.reason, 'unanswered item cards ready to restore')
+  assert.ok(!w.orca.calls.some(args => args[2] === 'set'))
+  const failure = await deliverInbox({ ...w, now })
+  assert.match(failure.item_restore_error, /Could not restore decision item/)
+  const retryAt = readState(w.home, w.env).inbox[entry.id].answerRetryAt
+  assert.equal(retryAt, +now + 5 * 60000)
+  w.orca.state.failOn = null
+  w.orca.state.now = retryAt
+  await deliverInbox({ ...w, now: new Date(retryAt) })
+  assert.equal(w.orca.state.itemStatuses[item], 'needs-you')
 })
 
 for (const precheck of [true, false]) test(`automatic snooze reports failed wake creation during ${precheck ? 'precheck' : 'delivery'}`, async () => {

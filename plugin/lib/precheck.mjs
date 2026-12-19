@@ -139,13 +139,13 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   const mirrors = writeMirrors(home, botId, automations, { ...goalMirrorBindings(home, env), env })
   if (job === 'inbox-delivery') {
     const warnings = new Set()
-    await recordInboxAnswers({ home, orca, env, now, budgetMs: answerBudgetMs, closeItems: false, warnings })
+    const { restoreDue } = await recordInboxAnswers({ home, orca, env, now, budgetMs: answerBudgetMs, closeItems: false, warnings })
     seedDecisionInbox(home, env, now)
     const subjects = pausedSubjects(home, env, now)
     const delivery = deliveryDue(home, env, now, subjects)
     const closeItems = inboxItemClosuresDue(home, env, now)
-    const digest = !delivery && !closeItems && !force && !backfill && ownerDigestDue({ home, env, now, botId, subjects })
-    const run = delivery || closeItems || digest
+    const digest = !delivery && !closeItems && !restoreDue && !force && !backfill && ownerDigestDue({ home, env, now, botId, subjects })
+    const run = delivery || closeItems || restoreDue || digest
     const { deferred, allHeld } = deferredSummary(home, env, now, subjects)
     let report
     if (warnings.size || !run && allHeld) {
@@ -158,7 +158,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
       ].join('\n')
       report = saveDayReport(home, { base: reportBase(day, job), job, env, section }).rel
     }
-    return { run, ...(warnings.size ? { warnings: [...warnings] } : {}), ...(deferred.length ? { deferred } : {}), ...(report ? { report } : {}), reason: delivery ? 'owner decisions ready for delivery' : closeItems ? 'resolved decision items ready to close' : digest ? 'owner phone digest due' : 'no deliverable owner decisions in this window', ...(run ? {} : { nothingToDeliver: true }), mirrors }
+    return { run, ...(warnings.size ? { warnings: [...warnings] } : {}), ...(deferred.length ? { deferred } : {}), ...(report ? { report } : {}), reason: delivery ? 'owner decisions ready for delivery' : closeItems ? 'resolved decision items ready to close' : restoreDue ? 'unanswered item cards ready to restore' : digest ? 'owner phone digest due' : 'no deliverable owner decisions in this window', ...(run ? {} : { nothingToDeliver: true }), mirrors }
   }
   // Re-render the projections from the newest state, so a copy left stale by
   // a crashed writer is repaired at the next run.

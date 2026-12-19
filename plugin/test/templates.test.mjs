@@ -106,6 +106,15 @@ test('background job templates bind report context before collecting inputs', ()
  }
 })
 
+test('goal and setup items name the wake condition when waiting on outside work', () => {
+  const guide = read('GOAL-CAPTURE.md')
+  assert.match(guide, /--status waiting --note '<what will wake it>'/)
+  assert.match(guide, /owner questions in Needs you/)
+  assert.match(guide, /workers are doing in In progress/)
+  assert.match(guide, /call the same approval tool to restore the buttons/)
+  assert.match(read('jobs/inbox-delivery.md'), /restores unanswered cards moved to In progress/)
+})
+
 test('supplemental prompts keep ad hoc checks read-only and snoozes subject to delivery rules', () => {
   assert.match(read('jobs/goal-checkin.md'), /ad_hoc: true.*cadence: false.*skip all action dispatches/)
   assert.match(read('jobs/inbox-delivery.md'), /one-time snooze wake.*Never force a delivery/)
