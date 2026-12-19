@@ -342,11 +342,11 @@ export default function activate(orca, deps = {}) {
     started?.()
     const done = await apply(p, { orca: cli, pluginRoot, env })
     delete runtimeErrors[bot]
-    // A held model change (a rejected agentModels value) skipped some launch
+    // A model hold or a transient connector discovery failure skipped some
     // updates, so these settings are not fully applied yet: leave the
     // fingerprint unrecorded (clearing an earlier one, which may match these
     // same settings) and let the caller retry after the backoff.
-    const held = p.steps.filter(x => x.kind === 'model-warning').map(x => x.note)
+    const held = p.steps.filter(x => x.kind === 'model-warning' || x.kind === 'wake-warning').map(x => x.note)
     updateState(home, s => {
       const next = { ...s, memoryUpkeepError: null, relationshipUpkeepError: null }
       if (held.length) delete next.appliedSettings

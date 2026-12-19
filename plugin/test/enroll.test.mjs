@@ -236,7 +236,7 @@ test('a stale create reconciles changed launch requests and replaces a foreign i
   const current = orca.state.automations.find(a => a.name === previous.name)
   assert.notEqual(current.id, oldId); assert.equal(current.item, 42)
   assert.equal(current.model, 'synthetic-model'); assert.equal(current.effort, 'low')
-  assert.deepEqual(readState(w.home, w.env).jobLaunchRequests.dream, step.spec)
+  assert.deepEqual(readState(w.home, w.env).jobLaunchRequests.dream, { ...step.spec, explicitLaunch: step.explicitLaunch })
   assert.ok(orca.calls.some(a => a[1] === 'remove' && a[2] === oldId))
 })
 
@@ -278,7 +278,7 @@ test('stale creates save reconciled owner pins, separately from the requested la
     const state = readState(w.home, w.env)
     assert.equal(state.jobSettings.dream.model, live.model)
     assert.equal(state.jobSettings.dream.effort, live.effort)
-    assert.deepEqual(state.jobLaunchRequests.dream, step.spec)
+    assert.deepEqual(state.jobLaunchRequests.dream, { ...step.spec, explicitLaunch: step.explicitLaunch })
     assert.notEqual(state.jobSettings.dream.model, step.spec.model)
     if (drift) assert.notEqual(live.prompt, 'Outdated prompt')
   }
@@ -584,4 +584,40 @@ test('independent create and check-in edit failures retain requests while succes
   assert.equal(orca.state.automations.find(a => a.id === alpha.id).model, 'haiku')
   assert.equal(readState(home).jobLaunchRequests['inbox-delivery'].model, 'haiku')
   assert.deepEqual((await plan({ bot, orca, pluginRoot, nodePath: '/usr/local/bin/node', settings: { agentModels: 'claude=haiku:low' } })).steps, [])
+})
+
+for (const [reason, change] of [
+  ['pause', { status: 'paused' }],
+  ['close', { status: 'closed' }],
+  ['deadline removal', { followUpAt: null }],
+  ['deadline change', { followUpAt: '2026-12-03T12:00:00Z' }],
+  ['watch removal', { github: null }],
+  ['watch change', { github: 'example/project#2' }],
+]) test(`a goal ${reason} during wake creation leaves no stale automation`, async () => {
+  const w = fakeWorld()
+  const orca = fakeOrca()
+  const now = new Date('2026-12-01T12:00:00Z')
+  const goal = { status: 'active', checkin: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0', followUpAt: '2026-12-02T12:00:00Z' }
+  if ('github' in change) {
+    delete goal.followUpAt
+    goal.github = 'example/project#1'
+  }
+  cpSync(join(pluginRoot, 'templates/GOAL.md'), join(w.home, 'goals/example/GOAL.md'), { recursive: true })
+  updateState(w.home, s => ({ ...s, goals: { example: goal } }), w.env)
+  orca.commandSchema = async () => ({ commands: [{ command: 'automations create', usage: '--once --by' }] })
+  const options = { ...w, orca, pluginRoot, now, nodePath: process.execPath }
+  const call = orca.call
+  orca.call = async args => {
+    if (args[1] === 'trigger-options') return { connected: ['github'], events: { github: ['review', 'pr_pushed', 'pr_merged'] } }
+    if (args[1] === 'create' && args.includes(step.name)) {
+      updateState(w.home, s => ({ ...s, goals: { example: { ...goal, ...change } } }), w.env)
+      orca.state.automations.push({ id: 'foreign', name: step.name, bot: { botId: 'another' } })
+    }
+    return call(args)
+  }
+  const preview = await plan(options)
+  const step = preview.steps.find(s => s.kind === 'create-wake')
+  await apply({ ...preview, steps: [step] }, options)
+  assert.deepEqual(orca.state.automations.map(a => a.id), ['foreign'])
+  if (change.github || change.followUpAt) assert.equal(step.kind, 'wake-warning')
 })

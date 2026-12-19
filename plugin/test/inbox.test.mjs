@@ -17,6 +17,7 @@ function world() {
 
 test('a goal decision leaves its historical item alone and closes each delivery after an answer', async () => {
   const w = world()
+  w.orca.commandSchema = async () => ({ commands: [{ command: 'automations create', usage: '--once --by' }] })
   const historical = w.orca.addItem(20)
   w.orca.state.itemStatuses[historical] = 'done'
   updateState(w.home, s => ({ ...s, goals: { sample: { title: 'Sample goal', status: 'active', item: historical } } }), w.env)
@@ -31,6 +32,10 @@ test('a goal decision leaves its historical item alone and closes each delivery 
   answer.data.answers = first.askEvent
   assert.equal((await resolveDecision({ ...w, id: entry.id, now: morning })).status, 'snoozed')
   assert.equal(w.orca.state.itemStatuses[first.item], 'done')
+  const [wake] = w.orca.state.automations
+  assert.equal(wake.once.by, morning.getTime() + 7 * 86400000)
+  assert.match(wake.prompt, /inbox-delivery/)
+  assert.equal(wake.bot.resultsTo, 'none')
   const later = new Date(morning.getTime() + 8 * 86400000)
   w.orca.state.now = later.getTime()
   const second = await deliverInbox({ ...w, now: later })
@@ -708,4 +713,21 @@ test('a quiet precheck detects a moved card without writing and the real turn re
   w.orca.state.now = retryAt
   await deliverInbox({ ...w, now: new Date(retryAt) })
   assert.equal(w.orca.state.itemStatuses[item], 'needs-you')
+})
+
+for (const precheck of [true, false]) test(`automatic snooze reports failed wake creation during ${precheck ? 'precheck' : 'delivery'}`, async () => {
+  const { readFileSync } = await import('node:fs')
+  const { join } = await import('node:path')
+  const w = world()
+  const entry = enqueueDecision(w.home, { kind: 'repair', subject: 'Choose a next step', body: 'Cited evidence.' }, w.env, early)
+  const first = await deliverInbox({ ...w, now: morning })
+  const answer = w.orca.comment(first.item, 'Not now', { at: '2026-12-04T08:06:00' })
+  answer.data.answers = first.askEvent
+  w.orca.commandSchema = async () => ({ commands: [{ command: 'automations create', usage: '--once --by' }] })
+  w.orca.state.failOn = args => args.includes('--once')
+  const now = new Date('2026-12-04T08:06:01')
+  const result = precheck ? await runPrecheck({ ...w, job: 'inbox-delivery', now }) : await deliverInbox({ ...w, now })
+  assert.match(result.warnings.join(' '), /Reconcile to retry the exact wake/)
+  assert.match(readFileSync(join(w.home, result.report), 'utf8'), /Reconcile to retry the exact wake/)
+  assert.equal(readState(w.home, w.env).inbox[entry.id].snoozeUntil, now.getTime() + 7 * 86400000)
 })

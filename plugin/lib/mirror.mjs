@@ -7,6 +7,7 @@ const HEADER = '# Read-only mirror written by orca-goals from `orca automations 
 
 function schedule(a) {
   if (a.once) return { once_by: a.once.by ? new Date(a.once.by).toISOString() : null }
+  if (a.on?.length) return { events: a.on.map(rule => [`${rule.source}.${rule.event}`, rule.subject || rule.in?.join(',')].filter(Boolean).join(' ')).join(', ') }
   return { rrule: a.rrule ?? null }
 }
 
@@ -35,7 +36,7 @@ function safeId(id) {
 }
 
 function goalSlug(a, goalItems, goalNames) {
-  const slug = /^orca-goals: goal-checkin ([a-z0-9][a-z0-9-]{0,63})$/.exec(a.name || '')?.[1]
+  const slug = /^orca-goals: goal-(?:checkin|event|followup) ([a-z0-9][a-z0-9-]{0,63})$/.exec(a.name || '')?.[1]
   if (slug) return goalNames.includes(slug) ? slug : null
   const item = a.item ?? a.bot?.item
   return item == null ? null : goalItems[String(item)] ?? null

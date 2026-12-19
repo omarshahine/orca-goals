@@ -138,7 +138,8 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   const ownAutomations = automations.filter((a) => !a || !a.bot || !a.bot.botId || a.bot.botId === botId)
   const mirrors = writeMirrors(home, botId, automations, { ...goalMirrorBindings(home, env), env })
   if (job === 'inbox-delivery') {
-    const { restoreDue } = await recordInboxAnswers({ home, orca, env, now, budgetMs: answerBudgetMs, closeItems: false })
+    const warnings = new Set()
+    const { restoreDue } = await recordInboxAnswers({ home, orca, env, now, budgetMs: answerBudgetMs, closeItems: false, warnings })
     seedDecisionInbox(home, env, now)
     const subjects = pausedSubjects(home, env, now)
     const delivery = deliveryDue(home, env, now, subjects)
@@ -147,11 +148,17 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
     const run = delivery || closeItems || restoreDue || digest
     const { deferred, allHeld } = deferredSummary(home, env, now, subjects)
     let report
-    if (!run && allHeld) {
+    if (warnings.size || !run && allHeld) {
       const { day } = deliveryClock(state, now)
-      report = saveDayReport(home, { base: reportBase(day, job), job, env, section: `# ${job} run ${day}\n\n- status: ok\n- no_change: true\n- finished: ${now.toISOString()}\n- message: hold\n\n## Summary\n\nNo suggestion was delivered. The delivery precheck deferred these cards.\n\n## Deferred suggestions\n\n${deferred.map(e => `- ${e.subject}: ${e.reason}`).join('\n')}\n` }).rel
+      const section = [
+        `# ${job} run ${day}`, '', '- status: ok', '- no_change: true', `- finished: ${now.toISOString()}`, '- message: hold', '',
+        '## Summary', '', run ? 'Checked owner answers before delivery.' : 'No suggestion was delivered. The delivery precheck deferred these cards.',
+        ...(warnings.size ? ['', '## Delivery notes', '', ...[...warnings].map(warning => `- ${warning}`)] : []),
+        ...(deferred.length ? ['', '## Deferred suggestions', '', ...deferred.map(e => `- ${e.subject}: ${e.reason}`)] : []), '',
+      ].join('\n')
+      report = saveDayReport(home, { base: reportBase(day, job), job, env, section }).rel
     }
-    return { run, ...(deferred.length ? { deferred } : {}), ...(report ? { report } : {}), reason: delivery ? 'owner decisions ready for delivery' : closeItems ? 'resolved decision items ready to close' : restoreDue ? 'unanswered item cards ready to restore' : digest ? 'owner phone digest due' : 'no deliverable owner decisions in this window', ...(run ? {} : { nothingToDeliver: true }), mirrors }
+    return { run, ...(warnings.size ? { warnings: [...warnings] } : {}), ...(deferred.length ? { deferred } : {}), ...(report ? { report } : {}), reason: delivery ? 'owner decisions ready for delivery' : closeItems ? 'resolved decision items ready to close' : restoreDue ? 'unanswered item cards ready to restore' : digest ? 'owner phone digest due' : 'no deliverable owner decisions in this window', ...(run ? {} : { nothingToDeliver: true }), mirrors }
   }
   // Re-render the projections from the newest state, so a copy left stale by
   // a crashed writer is repaired at the next run.
