@@ -20,10 +20,10 @@ const later = new Date(now.getTime() + 60000)
 function world() {
   const w = { ...fakeWorld(), orca: fakeOrca() }
   w.orca.state.now = now.getTime()
-  updateState(w.home, s => ({ ...s, deliveryPolicy: { limit: 2, start: '08:00', end: '20:00', timezone: 'UTC' } }), w.env)
+  updateState(w.home, s => ({ ...s, goals: { fixture: { status: 'active' } }, deliveryPolicy: { limit: 2, start: '08:00', end: '20:00', timezone: 'UTC' } }), w.env)
   return w
 }
-const idea = (title = 'Discuss the example') => ({ title, why_now: 'You raised the example today.', expected_value: 'A small useful next discussion.', evidence: ['[chat:example 2026-12-05]'] })
+const idea = (title = 'Discuss the example') => ({ title, goal: 'fixture', why_now: 'You raised the example today.', expected_value: 'A small useful next discussion.', evidence: ['[chat:example 2026-12-05]'] })
 const tools = w => Object.fromEntries(allTools({ ...w, clock: () => now }).map(t => [t.name, t.handler]))
 const write = (w, ...ideas) => writeIdeas(w.home, { ideas }, w.env, now)
 function answer(w, d, text, options = {}) { const e = w.orca.comment(d.item, text, { at: later.toISOString(), ...options }); e.data.answers = d.askEvent; return e }
@@ -42,7 +42,7 @@ async function legacyBatch(w) {
 
 test('source-qualified Ideas dedupe punctuation, retain why/value/goal, and acceptance grants no action', async () => {
   const w = world()
-  updateState(w.home, s => ({ ...s, goals: { example: { status: 'active' } } }), w.env)
+  updateState(w.home, s => ({ ...s, goals: { ...s.goals, example: { status: 'active' } } }), w.env)
   const card = write(w, { ...idea(), goal: 'example' }).ideas[0]
   assert.equal(write(w, idea('Discuss the example!')).ideas[0].decision, card.decision)
   const entry = readState(w.home, w.env).inbox[card.decision]
@@ -107,7 +107,7 @@ test('repairs, proposals, retirements and different goals never share an Ideas a
 
 test('muted, stale and rejected cards never enter a new batch or post', async () => {
   const w = world()
-  updateState(w.home, s => ({ ...s, goals: { muted: { status: 'active', muted: true } } }), w.env)
+  updateState(w.home, s => ({ ...s, goals: { ...s.goals, muted: { status: 'active', muted: true } } }), w.env)
   const cards = write(w, { ...idea('Muted idea'), goal: 'muted' }, idea('Stale idea'), idea('Rejected idea')).ideas
   updateState(w.home, s => ({ ...s, ideas: { ...s.ideas, [cards[1].id]: { ...s.ideas[cards[1].id], snapshot: 'changed' } }, inbox: { ...s.inbox, [cards[2].decision]: { ...s.inbox[cards[2].decision], status: 'rejected' } } }), w.env)
   assert.equal((await deliverInbox({ ...w, now })).status, 'hold')
@@ -334,7 +334,7 @@ test('idea identity preserves meaningful punctuation and non-ASCII names', () =>
 
 test('maximum-length Ideas fit the inbox and retain every full field and citation in the linked file', () => {
   const w = world()
-  const maximum = { title: 'T'.repeat(160), why_now: 'W'.repeat(800), expected_value: 'V'.repeat(800), evidence: Array.from({ length: 5 }, (_, i) => `[chat:source-${i} 2026-12-05] ` + 'E'.repeat(473)) }
+  const maximum = { goal: 'fixture', title: 'T'.repeat(160), why_now: 'W'.repeat(800), expected_value: 'V'.repeat(800), evidence: Array.from({ length: 5 }, (_, i) => `[chat:source-${i} 2026-12-05] ` + 'E'.repeat(473)) }
   assert.ok(maximum.evidence.every(e => e.length === 500))
   const result = write(w, maximum).ideas[0]
   const entry = readState(w.home, w.env).inbox[result.decision]
@@ -564,9 +564,9 @@ test('empty Ideas control is read-only and zero-limit approval names every proac
 
 test('an idea created for a goal is already fenced when that goal closes before delivery', async () => {
   const w = world()
-  updateState(w.home, s => ({ ...s, goals: { example: { status: 'active' } } }), w.env)
+  updateState(w.home, s => ({ ...s, goals: { ...s.goals, example: { status: 'active' } } }), w.env)
   const c = write(w, { ...idea(), goal: 'example' }).ideas[0]
-  updateState(w.home, s => ({ ...s, goals: { example: { status: 'closed' } } }), w.env)
+  updateState(w.home, s => ({ ...s, goals: { ...s.goals, example: { status: 'closed' } } }), w.env)
   assert.equal((await deliverInbox({ ...w, now })).status, 'hold')
   assert.equal(readState(w.home, w.env).inbox[c.decision].status, 'closed')
   assert.equal(w.orca.calls.length, 0)
@@ -584,15 +584,15 @@ test('an unrecoverable post warning cannot hide a newer failed automation or mis
 
 test('paused goal Ideas are held, including an old stale card, and deliver after resume', async () => {
   const w = world()
-  updateState(w.home, s => ({ ...s, goals: { example: { status: 'active' } } }), w.env)
+  updateState(w.home, s => ({ ...s, goals: { ...s.goals, example: { status: 'active' } } }), w.env)
   const c = write(w, { ...idea(), goal: 'example' }).ideas[0]
-  updateState(w.home, s => ({ ...s, goals: { example: { status: 'paused' } }, inbox: { ...s.inbox, [c.decision]: { ...s.inbox[c.decision], status: 'stale' } } }), w.env)
+  updateState(w.home, s => ({ ...s, goals: { ...s.goals, example: { status: 'paused' } }, inbox: { ...s.inbox, [c.decision]: { ...s.inbox[c.decision], status: 'stale' } } }), w.env)
   assert.equal((await deliverInbox({ ...w, now: later })).status, 'hold')
   let state = readState(w.home, w.env)
   assert.equal(state.ideas[c.id].status, 'open')
   assert.equal(state.inbox[c.decision].status, 'pending')
   assert.equal(state.inbox[c.decision].ideaHeld, true)
-  updateState(w.home, s => ({ ...s, goals: { example: { status: 'active' } } }), w.env)
+  updateState(w.home, s => ({ ...s, goals: { ...s.goals, example: { status: 'active' } } }), w.env)
   w.orca.state.now = later.getTime()
   assert.equal((await deliverInbox({ ...w, now: later })).status, 'delivered')
   state = readState(w.home, w.env)
@@ -601,9 +601,9 @@ test('paused goal Ideas are held, including an old stale card, and deliver after
 
 test('closed goal Ideas leave the live bank and enter the cited archive', async () => {
   const w = world()
-  updateState(w.home, s => ({ ...s, goals: { example: { status: 'active' } } }), w.env)
+  updateState(w.home, s => ({ ...s, goals: { ...s.goals, example: { status: 'active' } } }), w.env)
   const c = write(w, { ...idea(), goal: 'example' }).ideas[0]
-  updateState(w.home, s => ({ ...s, goals: { example: { status: 'closed' } } }), w.env)
+  updateState(w.home, s => ({ ...s, goals: { ...s.goals, example: { status: 'closed' } } }), w.env)
   await deliverInbox({ ...w, now: later })
   assert.equal(readState(w.home, w.env).ideas[c.id], undefined)
   const record = JSON.parse(readFileSync(join(w.home, `mind/ideas/archive/${c.id}.json`)))
@@ -618,11 +618,11 @@ function useLegacyIdeaReceipt(w, id) {
 for (const mode of ['goal closure', 'archive deadline', 'changed snapshot']) test(`retired Idea closes its dedicated item after ${mode}`, async () => {
   const { maintainIdeas } = await import('../lib/idea-lifecycle.mjs')
   const w = world()
-  updateState(w.home, s => ({ ...s, goals: { example: { status: 'active' } } }), w.env)
+  updateState(w.home, s => ({ ...s, goals: { ...s.goals, example: { status: 'active' } } }), w.env)
   const card = write(w, { ...idea(), goal: 'example' }).ideas[0]
   const posted = await deliverInbox({ ...w, now })
   useLegacyIdeaReceipt(w, card.decision)
-  if (mode === 'goal closure') updateState(w.home, s => ({ ...s, goals: { example: { status: 'closed' } } }), w.env)
+  if (mode === 'goal closure') updateState(w.home, s => ({ ...s, goals: { ...s.goals, example: { status: 'closed' } } }), w.env)
   if (mode === 'changed snapshot') updateState(w.home, s => ({ ...s, ideas: { ...s.ideas, [card.id]: { ...s.ideas[card.id], snapshot: 'updated' } } }), w.env)
   const archivedAt = mode === 'archive deadline' ? new Date(now.getTime() + 30 * 86400000) : later
   const deadline = mode === 'goal closure' ? archivedAt : new Date(archivedAt.getTime() + 30 * 86400000)
@@ -669,13 +669,13 @@ test('capacity eviction retains dedicated Ideas for background answers', async (
 test('expired Ideas reject answers after goal closure, not the later scan', async () => {
   const { maintainIdeas, markGoalIdeasClosed } = await import('../lib/idea-lifecycle.mjs')
   const w = world()
-  updateState(w.home, s => ({ ...s, goals: { example: { status: 'active' } } }), w.env)
+  updateState(w.home, s => ({ ...s, goals: { ...s.goals, example: { status: 'active' } } }), w.env)
   const card = write(w, { ...idea(), goal: 'example' }).ideas[0]
   const posted = await deliverInbox({ ...w, now })
   useLegacyIdeaReceipt(w, card.decision)
   const closed = now.getTime() + 31 * 86400000
   maintainIdeas(w.home, w.env, new Date(closed - 60000))
-  updateState(w.home, s => markGoalIdeasClosed({ ...s, goals: { example: { status: 'closed' } } }, 'example', closed), w.env)
+  updateState(w.home, s => markGoalIdeasClosed({ ...s, goals: { ...s.goals, example: { status: 'closed' } } }, 'example', closed), w.env)
   answer(w, posted, 'No', { at: new Date(closed + 1000).toISOString() })
   await deliverInbox({ ...w, now: new Date(closed + 60000) })
   assert.equal(readState(w.home, w.env).inbox[card.decision].status, 'expired')
@@ -739,7 +739,7 @@ test('500 stranded Ideas plus 100 later writes never block; archive count and ag
     const input = idea(`Stranded ${n}`); const id = ideaIdentity(input.title)
     return { ...input, id, goal: 'closed-goal', status: 'open', createdAt: old, snapshot: id }
   })
-  updateState(w.home, s => ({ ...s, goals: { 'closed-goal': { status: 'closed' } }, ideas: Object.fromEntries(records.map(i => [i.id, i])), inbox: Object.fromEntries(records.map(i => { const id = ideaDecisionId(i.id); return [id, { id, kind: 'idea', goal: i.goal, source: { kind: 'idea', id: i.id, snapshot: i.id }, subject: i.title, body: 'A cited legacy discussion card.', status: 'stale', createdAt: old }] })) }), w.env)
+  updateState(w.home, s => ({ ...s, goals: { ...s.goals, 'closed-goal': { status: 'closed' } }, ideas: Object.fromEntries(records.map(i => [i.id, i])), inbox: Object.fromEntries(records.map(i => { const id = ideaDecisionId(i.id); return [id, { id, kind: 'idea', goal: i.goal, source: { kind: 'idea', id: i.id, snapshot: i.id }, subject: i.title, body: 'A cited legacy discussion card.', status: 'stale', createdAt: old }] })) }), w.env)
   for (let day = 0; day < 100; day++) {
     writeIdeas(w.home, { ideas: [idea(`Later ${day}`)] }, w.env, new Date(now.getTime() + day * 86400000))
     assert.ok(Object.values(readState(w.home, w.env).ideas).filter(i => i.status === 'open').length <= 30)
@@ -804,7 +804,7 @@ test('owner pause/resume and close tools reconcile Idea lifecycle immediately', 
   const w = world(); const session = fakeSession(w)
   mkdirSync(join(w.home, 'goals/example'), { recursive: true })
   writeFileSync(join(w.home, 'goals/example/GOAL.md'), '---\ntitle: Example\nkind: project\n---\nRead only.\n')
-  updateState(w.home, s => ({ ...s, goals: { example: { status: 'active', item: 7, title: 'Example', kind: 'project', files: true, checkin: null } } }), w.env)
+  updateState(w.home, s => ({ ...s, goals: { ...s.goals, example: { status: 'active', item: 7, title: 'Example', kind: 'project', files: true, checkin: null } } }), w.env)
   w.orca.addItem(7)
   const c = write(w, { ...idea(), goal: 'example' }).ideas[0]
   const t = Object.fromEntries(allTools({ ...w, env: session.env, clock: () => now }).map(t => [t.name, t.handler]))
@@ -887,7 +887,7 @@ test('archived Idea answer polling has a per-run cap, daily spacing and a deadli
 
 test('held Ideas do not fill deliverable capacity', () => {
   const w = world()
-  updateState(w.home, s => ({ ...s, goals: { paused: { status: 'paused' } }, ideas: Object.fromEntries(Array.from({ length: 500 }, (_, i) => [`held-${i}`, { id: `held-${i}`, title: `Held ${i}`, status: 'open', goal: 'paused', createdAt: now.getTime(), snapshot: 'held' }])) }), w.env)
+  updateState(w.home, s => ({ ...s, goals: { ...s.goals, paused: { status: 'paused' } }, ideas: Object.fromEntries(Array.from({ length: 500 }, (_, i) => [`held-${i}`, { id: `held-${i}`, title: `Held ${i}`, status: 'open', goal: 'paused', createdAt: now.getTime(), snapshot: 'held' }])) }), w.env)
   assert.equal(write(w, idea('Deliverable despite held bank')).ideas[0].status, 'pending')
   assert.equal(Object.values(readState(w.home, w.env).ideas).filter(i => i.goal === 'paused').length, 500)
 })
@@ -990,4 +990,57 @@ test('Feed suppresses legacy forget deliveries and answers by kind or source bef
   const cards = feedPage(w.home, {}, w.env).cards
   assert.equal(cards.length, 2)
   assert.ok(cards.every(card => card.decision === 'repair'))
+})
+
+test('Ideas require an active goal and cannot use report messages as another delivery path', () => {
+  const w = world()
+  updateState(w.home, s => ({ ...s, goals: { ...s.goals, paused: { status: 'paused' }, closed: { status: 'closed' } } }), w.env)
+  for (const goal of [undefined, 'unknown', 'paused', 'closed']) {
+    assert.throws(() => write(w, { ...idea(), goal }), /active goal/)
+  }
+  assert.throws(() => tools(w).run_report({
+    job: 'ideas', status: 'ok', no_change: true, summary: 'Checked for new proposals.',
+    message: { kind: 'repair', subject: 'Review the open change', body: 'This review is waiting.' },
+  }), /use idea_write/)
+  assert.deepEqual(Object.keys(readState(w.home, w.env).inbox || {}), [])
+  assert.equal(write(w, idea()).ideas[0].status, 'pending')
+})
+
+test('unlinked legacy Ideas stay out of delivery while already posted asks keep their owner buttons', async () => {
+  const w = world()
+  const posted = write(w, idea('Discuss the prior design')).ideas[0]
+  const ask = await deliverInbox({ ...w, now })
+  const reminder = write(w, idea('Review the open change')).ideas[0]
+  const proposal = write(w, idea('Try a faster verification step')).ideas[0]
+  updateState(w.home, s => {
+    const ideas = { ...s.ideas }
+    const inbox = { ...s.inbox }
+    for (const { id, decision } of [posted, reminder]) {
+      ideas[id] = { ...ideas[id], goal: null }
+      inbox[decision] = { ...inbox[decision], goal: null }
+    }
+    return { ...s, ideas, inbox }
+  }, w.env)
+  answer(w, ask, "Yes, let's talk")
+  assert.equal((await resolveDecision({ ...w, id: posted.decision, now: later })).status, 'confirmed')
+  assert.equal((await deliverInbox({ ...w, now: later })).id, proposal.decision)
+  assert.notEqual(readState(w.home, w.env).inbox[reminder.decision].status, 'delivered')
+})
+
+test('enrollment refreshes the job split and applies or revokes the Dream forget opt-in', async () => {
+  const w = world()
+  const preview = settings => plan({ ...w, pluginRoot, nodePath: process.execPath, settings, now })
+  const reconcile = async settings => apply(await preview(settings), { ...w, pluginRoot, now })
+  await reconcile({})
+  assert.notEqual(readState(w.home, w.env).dreamForgetCommands, true)
+  const ideas = readFileSync(join(w.home, 'mind/jobs/ideas.md'), 'utf8')
+  const delivery = readFileSync(join(w.home, 'mind/jobs/inbox-delivery.md'), 'utf8')
+  assert.match(ideas, /failing checks, and open reviews/)
+  assert.match(delivery, /Orca Look around/)
+  assert.match(readFileSync(join(w.home, 'mind/jobs/dream.md'), 'utf8'), /Tidy-up on or unknown, the report records review notes only/)
+  await reconcile({ dreamForgetBots: w.bot })
+  assert.equal(readState(w.home, w.env).dreamForgetCommands, true)
+  assert.ok(!(await preview({ dreamForgetBots: w.bot })).steps.some(s => s.kind === 'record-dream-forget'))
+  await reconcile({ dreamForgetBots: '' })
+  assert.equal(readState(w.home, w.env).dreamForgetCommands, false)
 })

@@ -107,7 +107,7 @@ function maintainOwnedIdeas(home, env, now, token) {
       if (status) {
         ideas[id] = { ...idea, status, archivedAt: time }; changed = true
         if (card && !['confirmed', 'rejected', 'unrecoverable'].includes(card.status)) inbox[cardId] = { ...card, status, ideaArchivedAt: card.ideaArchivedAt || time, ideaHeld: false }
-      } else if (card && ['pending', 'stale'].includes(card.status)) {
+      } else if (idea.goal && card && ['pending', 'stale'].includes(card.status)) {
         const held = goal?.status === 'paused'
         if (card.status !== 'pending' || Boolean(card.ideaHeld) !== held) { inbox[cardId] = { ...card, status: 'pending', ideaHeld: held }; changed = true }
       }

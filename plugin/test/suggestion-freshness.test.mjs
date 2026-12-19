@@ -14,6 +14,7 @@ const start = new Date('2026-12-05T10:00:00Z')
 const date = days => new Date(start.getTime() + days * day)
 const idea = {
   title: 'Add a release checklist',
+  goal: 'fixture',
   why_now: 'You review releases every week.',
   expected_value: 'You can reuse the same checks.',
   evidence: ['You repeated the checks [chat:example 2026-12-04]'],
@@ -21,7 +22,7 @@ const idea = {
 function world() {
   const w = { ...fakeWorld(), orca: fakeOrca() }
   w.orca.state.now = start.getTime()
-  updateState(w.home, s => ({ ...s, deliveryPolicy: { timezone: 'UTC' } }), w.env)
+  updateState(w.home, s => ({ ...s, goals: { fixture: { status: 'active' } }, deliveryPolicy: { timezone: 'UTC' } }), w.env)
   return w
 }
 const write = (w, input = idea, now = start) => writeIdeas(w.home, { ideas: [input] }, w.env, now).ideas[0]
