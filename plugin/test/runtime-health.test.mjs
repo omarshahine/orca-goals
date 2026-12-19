@@ -546,13 +546,57 @@ test('the worker watchdog scans only selected enrolled bots’ plugin automation
     history.push(id)
     return [{ id: 'stuck', status: 'dispatched', startedAt: now - 3600001 }]
   }
-  const { host } = fakeHost({ bots: w.bot })
+  const collision = join(w.env.ORCA_GOALS_BOTS_ROOT, 'missing-bot')
+  mkdirSync(collision)
+  writeFileSync(join(collision, 'bot.json'), '{"id":"example-other-bot","name":"A different bot"}')
+  const { host } = fakeHost({ bots: `Missing bot,${w.bot}` })
+  const logs = []
+  host.log = line => logs.push(line)
   t.mock.timers.enable({ apis: ['setInterval'] })
   activate(host, { cli, env: w.env, now: () => now, autoApply: false })
   try {
     t.mock.timers.tick(15 * 60 * 1000)
     await new Promise(resolve => setImmediate(resolve))
     assert.deepEqual(history, ['plugin'])
+    assert.ok(logs.some(line => line.includes('run watchdog: no bot home')))
     assert.deepEqual(cli.calls.find(args => args[1] === 'cancel-run'), ['automations', 'cancel-run', 'plugin', '--run', 'stuck'])
   } finally { deactivate() }
+})
+
+test('the run watchdog cancels nothing when settings cannot be read', async t => {
+  const w = fakeWorld()
+  mkdirSync(join(w.home, 'mind'), { recursive: true })
+  writeFileSync(join(w.home, 'mind/VERSION'), '0.4.1')
+  const cli = fakeOrca({ automations: [{ id: 'plugin', name: 'orca-goals: dream', bot: { botId: BOT_ID } }] })
+  cli.supportsFlag = async () => true
+  const now = Date.parse('2026-12-04T10:00:00Z')
+  let reads = 0
+  cli.automationRuns = async () => {
+    reads++
+    return [{ id: 'stuck', status: 'dispatched', startedAt: now - 3600001 }]
+  }
+  // A non-strict read would fall back to every enrolled bot.
+  const { host } = fakeHost({ bots: null })
+  const logs = []
+  host.log = line => logs.push(line)
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  activate(host, { cli, env: w.env, autoApply: false, now: () => now })
+  try {
+    t.mock.timers.tick(15 * 60 * 1000)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.ok(logs.some(line => line.startsWith('run watchdog:')))
+    assert.equal(reads, 0)
+    assert.ok(!cli.calls.some(args => args[1] === 'cancel-run'))
+  } finally { deactivate() }
+})
+
+test('a failed CLI help probe is retried and a successful probe is shared', async () => {
+  let calls = 0
+  const cli = createOrca(async () => ++calls === 1
+    ? { code: 1, stdout: '' } : { code: 0, stdout: '  --recommended <n>\n' })
+  const probe = () => cli.supportsFlag(['bot', 'item', 'set'], 'recommended')
+  assert.deepEqual(await Promise.all([probe(), probe()]), [false, false])
+  assert.deepEqual(await Promise.all([probe(), probe()]), [true, true])
+  assert.equal(await probe(), true)
+  assert.equal(calls, 2)
 })

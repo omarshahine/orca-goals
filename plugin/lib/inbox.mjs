@@ -390,7 +390,7 @@ function decisionAnswer(events, entry, spec) {
   return ownerItemAnswer(original, bound) || ownerItemAnswer(batchEvents(events, spec, true), replacementSpec(entry, spec))
 }
 
-async function restoreDecisionAsk(home, orca, env, now, entry, spec, version, events) {
+async function restoreDecisionAsk(home, orca, env, now, entry, spec, version, events, write) {
   const currentAsk = latestItemAsk(events)
   if (!currentAsk) return
   const state = readState(home, env)
@@ -408,11 +408,13 @@ async function restoreDecisionAsk(home, orca, env, now, entry, spec, version, ev
   const known = currentAsk.id === original?.id ||
     pending.some(q => itemAsk(batchEvents(events, { ...spec, question: q.prompt }, true),
       { ...replacement, question: q.prompt, options: q.options, askId: currentAsk.id }))
-  if (!known) return
+  if (!known) return false
+  if (!write) return true
   const file = writeInHome(home, `mind/inbox/${entry.id}-reopened.md`, replacement.context + '\n', env)
   const args = await itemQuestionArgs(orca, pending)
   await orca.call(['bot', 'item', 'set', String(entry.item), '--expected-version', String(version),
     '--status', 'needs-you', '--comment-file', file, ...args])
+  return true
 }
 
 // A closed/unknown post must never be silently re-created. Preserve its
@@ -546,6 +548,8 @@ export const inboxItemClosuresDue = (home, env, now) => Object.values(readState(
 
 export async function recordInboxAnswers({ home, orca, env = process.env, now = new Date(), budgetMs = 15000, closeItems = true }) {
   const errors = []
+  const restoreErrors = []
+  let restoreDue = false
   // A killed or failed cleanup leaves its durable marker on the closed goal's
   // decision. Retry it even when there are no new asks to read or deliver.
   for (const entry of Object.values(readState(home, env).inbox || {})) {
@@ -563,8 +567,9 @@ export async function recordInboxAnswers({ home, orca, env = process.env, now = 
     }
   }
   const deadline = performance.now() + Math.max(0, Math.min(budgetMs, 15000))
-  // Only owner-answer reads share this deadline. Retirement cleanup keeps the
-  // real client, after the closed state and pending marker are committed.
+  // Item scans and restorations share this deadline. Precheck detects pending
+  // item writes but leaves them to the delivery turn. Retirement cleanup
+  // keeps the real client after committing the closed state and pending marker.
   let budgetExceeded = false
   const budgetError = () => { budgetExceeded = true; return new Error('Inbox answer scan budget exceeded') }
   const withinBudget = async operation => {
@@ -605,7 +610,9 @@ export async function recordInboxAnswers({ home, orca, env = process.env, now = 
       try {
         const result = await resolveDecision({ home, id: entry.id, orca, itemOrca, env, now, closeItems })
         if (result.item_close_error) errors.push(result.item_close_error)
-        updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], ...(archivedScans.has(entry.id) ? { lastAnswerScan: now.getTime() } : {}), answerRetryAt: null } } }), env)
+        if (result.item_restore_error) restoreErrors.push(result.item_restore_error)
+        restoreDue ||= Boolean(result.item_restore_due)
+        updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], ...(archivedScans.has(entry.id) ? { lastAnswerScan: now.getTime() } : {}), answerRetryAt: result.item_restore_error ? now.getTime() + RETRY_MS : null } } }), env)
       }
       catch (err) {
         // One inaccessible or changed suggestion must not block unrelated work.
@@ -613,14 +620,14 @@ export async function recordInboxAnswers({ home, orca, env = process.env, now = 
       }
     }
   }
-  await restoreApprovalCards(home, itemOrca, env, now.getTime(), () => performance.now() < deadline)
-  return errors
+  const approvals = await restoreApprovalCards(home, itemOrca, env, now.getTime(), () => performance.now() < deadline, closeItems)
+  return { errors, restoreErrors: [...restoreErrors, ...approvals.errors], restoreDue: restoreDue || approvals.due }
 }
 
 export async function deliverInbox({ home, bot, orca, env = process.env, now = new Date(), token = null }) {
   maintainIdeas(home, env, now)
   const recovered = await recoverPosts(home, orca, env, now)
-  const errors = await recordInboxAnswers({ home, orca, env, now })
+  const { errors, restoreErrors } = await recordInboxAnswers({ home, orca, env, now })
   const skipped = []
   const warnings = new Set()
   let itemScan
@@ -653,7 +660,7 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
       const job = 'inbox-delivery'
       const { day } = deliveryClock(readState(home, env), now)
       const section = [
-        `# ${job} run ${day}`, '', `- status: ${result && !errors.length ? 'ok' : 'failed'}`,
+        `# ${job} run ${day}`, '', `- status: ${result && !errors.length && !restoreErrors.length ? 'ok' : 'failed'}`,
         `- no_change: ${result?.status !== 'delivered'}`, `- finished: ${now.toISOString()}`,
         '', '## Summary', '', 'Checked your suggestions against current work and delivery rules.',
         ...(warnings.size ? ['', '## Delivery notes', '', ...[...warnings].map(warning => `- ${warning}`)] : []),
@@ -663,7 +670,7 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
       catch (error) { reportWarning = `Could not save the delivery report: ${error.message}` }
     }
   }
-  return { ...result, ...(report ? { report } : {}), ...(warnings.size ? { warnings: [...warnings] } : {}), ...(reportWarning ? { report_warning: reportWarning } : {}), ...(errors.length ? { item_close_error: errors.join('; ') } : {}) }
+  return { ...result, ...(report ? { report } : {}), ...(warnings.size ? { warnings: [...warnings] } : {}), ...(reportWarning ? { report_warning: reportWarning } : {}), ...(errors.length ? { item_close_error: errors.join('; ') } : {}), ...(restoreErrors.length ? { item_restore_error: restoreErrors.join('; ') } : {}) }
 }
 
 async function deliverPending({ home, orca, env, now, token, recovered, check, warnings }) {
@@ -919,7 +926,12 @@ export async function resolveDecision({ home, id, orca, itemOrca = orca, env = p
       return { id, status: saved?.status ?? entry.status, ...(error ? { item_close_error: error } : {}) }
     }
     if (entry.status === 'delivered' && itemInProgress(item) && Number.isInteger(item.version)) {
-      await restoreDecisionAsk(home, itemOrca, env, now, entry, spec, item.version, events)
+      try {
+        const due = await restoreDecisionAsk(home, itemOrca, env, now, entry, spec, item.version, events, closeItems)
+        if (due && !closeItems) return { id, status: 'awaiting-owner', item_restore_due: true }
+      } catch (error) {
+        return { id, status: 'awaiting-owner', item_restore_error: `Could not restore decision item #${entry.item}: ${error.message}` }
+      }
     }
     return { id, status: 'awaiting-owner' }
   }

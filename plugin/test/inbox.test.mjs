@@ -687,3 +687,25 @@ test('restoring a legacy grouped decision preserves an answered sibling and asks
   assert.equal(result.status, 'confirmed')
   assert.equal(result.answer.askEvent, restored.id)
 })
+
+test('a quiet precheck detects a moved card without writing and the real turn reports retryable restore errors', async () => {
+  const w = world()
+  const entry = enqueueDecision(w.home, { kind: 'repair', subject: 'Track a decision', body: 'Cited evidence.' }, w.env, early)
+  const { item } = await deliverInbox({ ...w, now: morning })
+  const now = new Date(+morning + 60000)
+  w.orca.state.now = +now
+  w.orca.state.itemStatuses[item] = 'in_progress'
+  w.orca.calls.length = 0
+  w.orca.state.failOn = args => args[2] === 'set'
+  const precheck = await runPrecheck({ ...w, job: 'inbox-delivery', now })
+  assert.equal(precheck.reason, 'unanswered item cards ready to restore')
+  assert.ok(!w.orca.calls.some(args => args[2] === 'set'))
+  const failure = await deliverInbox({ ...w, now })
+  assert.match(failure.item_restore_error, /Could not restore decision item/)
+  const retryAt = readState(w.home, w.env).inbox[entry.id].answerRetryAt
+  assert.equal(retryAt, +now + 5 * 60000)
+  w.orca.state.failOn = null
+  w.orca.state.now = retryAt
+  await deliverInbox({ ...w, now: new Date(retryAt) })
+  assert.equal(w.orca.state.itemStatuses[item], 'needs-you')
+})

@@ -801,9 +801,12 @@ export default function activate(orca, deps = {}) {
     watchingRuns = true
     try {
       if (!await cli.supportsFlag?.(['automations', 'cancel-run'], 'run')) return
-      const settings = await readSettings(orca, env)
-      const botIds = new Set(resolveBots(parseBots(settings.bots), env).flatMap(({ bot }) => {
-        const home = botHome(bot, env)
+      const settings = await readSettings(orca, env, true)
+      const botIds = new Set(resolveBots(parseBots(settings.bots), env).flatMap(({ bot, home }) => {
+        if (!home || !existsSync(home)) {
+          orca.log(`run watchdog: no bot home for ${bot}`)
+          return []
+        }
         const id = botIdOf(home)
         return id && existsSync(join(home, 'mind', 'VERSION')) ? [id] : []
       }))

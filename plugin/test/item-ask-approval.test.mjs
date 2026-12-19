@@ -167,3 +167,20 @@ for (const reconcile of [false, true]) test(`chat-moved approval is restored wit
   w.orca.comment(12, 'Approve', { at: '2026-12-04T10:04:00Z' }).data.answers = posted.id
   assert.ok((await w.tools.goal_create(w.args)).created)
 })
+
+test('approval restoration runs after precheck and reports a refused item write', async () => {
+  const { deliverInbox } = await import('../lib/inbox.mjs')
+  const { runPrecheck } = await import('../lib/precheck.mjs')
+  const w = await setup()
+  postAsk(w)
+  const now = new Date('2026-12-04T10:03:00Z')
+  w.orca.state.itemStatuses[12] = 'in_progress'
+  w.orca.state.now = +now
+  w.orca.state.failOn = args => args[2] === 'set'
+  assert.equal((await runPrecheck({ ...w, job: 'inbox-delivery', now })).reason, 'unanswered item cards ready to restore')
+  assert.ok(!w.orca.calls.some(args => args[2] === 'set'))
+  assert.match((await deliverInbox({ ...w, now })).item_restore_error, /Could not restore approval item #12/)
+  w.orca.state.failOn = null
+  await deliverInbox({ ...w, now })
+  assert.equal(w.orca.state.itemStatuses[12], 'needs-you')
+})

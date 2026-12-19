@@ -137,6 +137,8 @@ Every gated step is an item question with **Approve** and **Not now** buttons. O
 
 Only the owner can approve, including on bots shared with teammates or available through Slack's Who can ask list. Use the card's buttons for a decision. If a chat reply moves an unanswered card to In progress, the plugin restores its buttons in Needs you when it next checks the card. A recommendation appears where the plugin has one and Orca supports it.
 
+Applying or rejecting a proposal also requires an owner button press on an approval card for that revision. For a skill, the copy must match the approved payload before the plugin records it as applied.
+
 Approval gates cover goal setup, pause, stop, completion and retirement; action grants and revocation; memory and relationship corrections; connected-source scopes; and job switches. Background jobs cannot approve on their own. The delivery job only records your answer to a question it posted.
 
 ## Panel and Run now

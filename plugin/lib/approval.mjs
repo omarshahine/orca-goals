@@ -205,7 +205,7 @@ export async function findOwnerApproval(orca, item, phrase, sinceMs, challenge =
 
 function approvalAnswer(events, phrase, sinceMs, challenge) {
   const answer = challenge && ownerItemAnswer(events, { ...challenge, sinceMs })
-  if (answer?.answer === 'Approve') return answer
+  if (answer?.answer === 'Approve' || challenge?.buttonsOnly) return answer
   for (const e of events) {
     if (!isOwnerActor(e?.actor) || !APPROVAL_KINDS.has(e.kind) || typeof e.id !== 'string') continue
     const at = Number(e.at)
@@ -331,39 +331,48 @@ function needsApprovalRestore(history, challenge) {
   return posted && latestItemAsk(history.events)?.id === posted.id
 }
 
-export async function restoreApprovalCards(home, orca, env, now, hasTime) {
+export async function restoreApprovalCards(home, orca, env, now, hasTime, write) {
+  const errors = []
+  let due = false
   const botId = readJson(join(home, 'bot.json'), {})?.id
   for (const [code, a] of Object.entries(readState(home, env).approvals || {})) {
     if (!hasTime()) break
     if (!a?.describe || a.deferred || now - a.requestedAt >= TTL_MS) continue
     // Only re-display an existing approval. This path cannot consume it.
+    let restoring = false
     try {
       const history = await itemHistory(orca, a.item)
       if (!itemInProgress(history.item) || !Number.isInteger(history.item.version)) continue
       const request = approvalRequest(home, env, a.item, code, a.phrase, a.describe, a.requestedAt, false)
-      const challenge = approvalChallenge(request, code, a.describe, a.requestedAt, botId)
+      const challenge = { ...approvalChallenge(request, code, a.describe, a.requestedAt, botId), buttonsOnly: a.buttonsOnly }
       if (!needsApprovalRestore(history, challenge) || approvalAnswer(history.events, a.phrase, a.requestedAt, challenge)) continue
+      due = true
+      if (!write) return { due, errors }
+      restoring = true
       const args = await itemQuestionArgs(orca, [{ prompt: request.question, options: request.options, recommended: 1 }])
       if (!isDeepStrictEqual(readState(home, env).approvals?.[code], a)) continue
       const file = writeInHome(home, `mind/approvals/${code}.md`, request.context + '\n', env)
       await orca.call(['bot', 'item', 'set', String(a.item), '--expected-version', String(history.item.version),
         '--status', 'needs-you', '--comment-file', file, ...args])
-    } catch { /* Inaccessible, changed or closed items remain for the next chat/scan. */ }
+    } catch (error) {
+      if (restoring) errors.push(`Could not restore approval item #${a.item}: ${error.message}`)
+    }
   }
+  return { due, errors }
 }
 
 // Gate one action. verb and target name it for the owner; params are everything the
 // approval covers (a change in any of them needs a new approval); item is the
 // Orca item the owner answers on. Returns { approved: true, evidence } or
 // { approved: false, phrase, expires_at, ask } for a challenge.
-export async function gate({ home, env = process.env, clock = () => new Date(), orca = null, item, verb, target, params, describe, commit = null, pins = [], guardItem = false, reviewKey = null }) {
+export async function gate({ home, env = process.env, clock = () => new Date(), orca = null, item, verb, target, params, describe, commit = null, pins = [], guardItem = false, reviewKey = null, buttonsOnly = false }) {
   const cli = orca || defaultOrca(env)
   const ctx = await requireChat(home, env, { orca: cli })
   const n = itemNumber(item)
   const action = `${verb}:${target}`
   const dg = digest({ params, item: n })
   const now = clock().getTime()
-  const requestFor = (code, phrase, description, requestedAt) => approvalRequest(home, env, n, code, phrase, description, requestedAt)
+  const requestFor = (code, phrase, description, requestedAt) => approvalRequest(home, env, n, code, phrase, description, requestedAt, true, buttonsOnly)
   const display = async (request, shown = null, repost = false) => {
     let version
     if (guardItem || repost) {
@@ -390,7 +399,7 @@ export async function gate({ home, env = process.env, clock = () => new Date(), 
     const description = a.describe || describe
     const request = requestFor(code, a.phrase, description, a.requestedAt)
     // An in-flight ask posted before expiry was shown still binds to its code.
-    const challenge = approvalChallenge(request, code, description, a.requestedAt, readJson(join(home, 'bot.json'), {})?.id)
+    const challenge = { ...approvalChallenge(request, code, description, a.requestedAt, readJson(join(home, 'bot.json'), {})?.id), buttonsOnly }
     const history = await itemHistory(cli, n)
     const hit = approvalAnswer(history.events, a.phrase, a.requestedAt, challenge)
     if (hit?.answer === 'Not now') {
@@ -442,7 +451,7 @@ export async function gate({ home, env = process.env, clock = () => new Date(), 
           history.push([k, { action, digest, session, item, requestedAt }])
         }
       }
-      approvals[code] = { action, digest: dg, session: ctx.sessionId, item: n, phrase, describe, requestedAt: now, ...(reviewKey ? { reviewKey } : {}), ...(pins.length ? { pins: [...new Set(pins)] } : {}) }
+      approvals[code] = { action, digest: dg, session: ctx.sessionId, item: n, phrase, describe, requestedAt: now, ...(buttonsOnly ? { buttonsOnly } : {}), ...(reviewKey ? { reviewKey } : {}), ...(pins.length ? { pins: [...new Set(pins)] } : {}) }
       return { ...s, approvals, expiredApprovals: history.filter(([, a]) => !matches(a)).slice(-64) }
     },
     env,
@@ -458,12 +467,12 @@ function approvalContext(code, describe) {
   return `Approval ${code}: ${describe}`
 }
 
-function approvalRequest(home, env, item, code, phrase, describe, requestedAt, write = true) {
+function approvalRequest(home, env, item, code, phrase, describe, requestedAt, write = true, buttonsOnly = false) {
   const question = 'Approve this action?'
   const expires_at = approvalExpiry(requestedAt)
   const context = `${approvalContext(code, describe)}\n\nThis approval expires at ${expires_at} (UTC).\n\n${ITEM_BUTTON_GUIDANCE}`
   const options = ['Approve', 'Not now']
   const shell = botShell()
   const file = write ? writeInHome(home, `mind/approvals/${code}.md`, context + '\n', env) : null
-  return { approved: false, phrase, question, context, expires_at, options, file, shell, ask: `Post this item ask with buttons by running the returned command. Then call this tool with the same arguments after the owner answers. The card takes answers through its buttons. If a chat reply moves it out of Needs you, call this tool again to restore it. Typed fallback: comment on item #${item} with exactly this line: ${phrase}. Never answer for the owner.` }
+  return { approved: false, phrase, question, context, expires_at, options, file, shell, ask: `Post this item ask with buttons by running the returned command. Then call this tool with the same arguments after the owner answers. The card takes answers through its buttons. If a chat reply moves it out of Needs you, call this tool again to restore it. ${buttonsOnly ? '' : `Typed fallback: comment on item #${item} with exactly this line: ${phrase}. `}Never answer for the owner.` }
 }

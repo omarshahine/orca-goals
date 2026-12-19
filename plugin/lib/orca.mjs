@@ -108,7 +108,12 @@ export function createOrca(runner = execRunner(), { local = false } = {}) {
       const key = command.join(' ')
       if (!help.has(key)) {
         const probe = Promise.resolve().then(() => runner([...command, '--help']))
-          .then(result => result.code === 0 ? result.stdout : '').catch(() => '')
+          .then(result => result.code === 0 && result.stdout.trim() ? result.stdout : null)
+          .catch(() => null)
+          .then(output => {
+            if (output === null) help.delete(key)
+            return output || ''
+          })
         help.set(key, probe)
       }
       const output = await help.get(key)

@@ -2,12 +2,17 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { existsSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { BOT_ID, fakeWorld, fakeSession, fakeOrca } from './helpers.mjs'
+import { BOT_ID, fakeWorld, fakeSession, fakeOrca, approveProposal } from './helpers.mjs'
 import { allTools } from '../lib/tools/index.mjs'
 import { readState, updateState } from '../lib/state.mjs'
 const clock = () => new Date('2026-12-06T10:00:00Z')
 const draft = { name: 'repeat-check', description: 'Review the saved build results when asked.', markdown: '# Review builds\n\n1. Read saved results.\n2. Report changes with citations.\n\nNever publish or apply without owner approval.', evidence: ['2026-12-03 reviewed results [chat:first 2026-12-03]', '2026-12-05 repeated the review [chat:second 2026-12-05]'] }
-function world() { const w = fakeWorld(); return { ...w, t: Object.fromEntries(allTools({ ...w, clock }).map(t => [t.name, t.handler])) } }
+function world() {
+ const w = fakeWorld(); const orca = fakeOrca(); const env = fakeSession(w).env
+ const t = Object.fromEntries(allTools({ ...w, clock }).map(t => [t.name, t.handler]))
+ const decide = allTools({ ...w, env, orca, clock }).find(tool => tool.name === 'proposal_decide').handler
+ return { ...w, t: { ...t, proposal_decide: args => approveProposal(decide, orca, args, clock) } }
+}
 test('two-day work yields one validated draft and no live skill; one-off work yields none', () => {
  const { t, home, env } = world()
  assert.throws(() => t.skill_draft({ ...draft, evidence: draft.evidence.slice(0, 1) }), /two dated/)
@@ -35,7 +40,7 @@ test('a same-name creator revision binds the live hash and cannot apply over own
  const result = t.skill_draft(draft)
  assert.equal(readState(home, env).proposals['skills/repeat-check'].baseHash.length, 64)
  writeFileSync(join(home, 'skills/repeat-check/SKILL.md'), 'New owner edit')
- assert.throws(() => t.proposal_decide({ path: 'proposals/skills/repeat-check', decision: 'applied', owner_words: 'Approved the earlier draft.' }), /exact reviewed/)
+ await assert.rejects(t.proposal_decide({ path: 'proposals/skills/repeat-check', decision: 'applied' }), /exact reviewed/)
  assert.equal(readFileSync(join(home, 'skills/repeat-check/SKILL.md'), 'utf8'), 'New owner edit')
  assert.equal(result.stage, 'owner-review')
 })

@@ -6,12 +6,16 @@ import { test } from 'node:test'
 import { writeInHome } from '../lib/files.mjs'
 import { allTools } from '../lib/tools/index.mjs'
 import { parseFrontmatter, pendingProposals, proposalStatusFile } from '../lib/tools/proposals.mjs'
-import { fakeWorld } from './helpers.mjs'
+import { BOT_ID, fakeWorld, fakeOrca, fakeSession, approveProposal } from './helpers.mjs'
 
 function tools() {
   const w = fakeWorld()
-  const t = Object.fromEntries(allTools({ bot: w.bot, home: w.home, clock: () => new Date('2026-11-30T10:00:00') }).map((x) => [x.name, x.handler]))
-  return { ...w, t }
+  const clock = () => new Date('2026-11-30T10:00:00')
+  const orca = fakeOrca()
+  const env = fakeSession(w).env
+  const t = Object.fromEntries(allTools({ ...w, clock, env, orca }).map(x => [x.name, x.handler]))
+  const decide = t.proposal_decide
+  return { ...w, orca, env, clock, rawDecide: decide, t: { ...t, proposal_decide: args => approveProposal(decide, orca, args, clock) } }
 }
 
 const ev = ['2026-11-24 the owner asked for the build results [chat:c1 2026-11-24]', '2026-11-28 the same refresh again [chat:c2 2026-11-28]']
@@ -64,35 +68,35 @@ test('proposing over a live skill says it would replace it', () => {
   assert.equal(readFileSync(join(home, 'skills/example/SKILL.md'), 'utf8'), '---\nname: example\n---\n')
 })
 
-test('proposal_decide: applied needs the live copy, rejected is never proposed again (F4)', () => {
+test('proposal_decide: applied needs the live copy, rejected is never proposed again (F4)', async () => {
   const { t, home } = tools()
   t.proposal_write(skill())
-  assert.throws(() => t.proposal_decide({ path: 'proposals/skills/build-refresh', decision: 'applied', owner_words: 'yes' }), /copy .* first/)
-  assert.throws(() => t.proposal_decide({ path: 'proposals/skills/build-refresh', decision: 'applied', owner_words: '  ' }), /owner_words/)
+  assert.equal((await t.proposal_decide({ path: 'proposals/skills/build-refresh', decision: 'applied' })).status, 'apply_authorized')
+  assert.equal(pendingProposals(home)[0].path, 'proposals/skills/build-refresh')
   // The bot copies it into skills/ itself, at the owner's request (the plugin never does).
   mkdirSync(join(home, 'skills/build-refresh'))
   writeFileSync(join(home, 'skills/build-refresh/SKILL.md'), readFileSync(join(home, 'proposals/skills/build-refresh/SKILL.md')))
-  t.proposal_decide({ path: 'proposals/skills/build-refresh/SKILL.md', decision: 'applied', owner_words: 'Yes, add it.' })
+  await t.proposal_decide({ path: 'proposals/skills/build-refresh/SKILL.md', decision: 'applied' })
   const data = parseFrontmatter(readFileSync(join(home, 'proposals/skills/build-refresh/PROPOSAL.md'), 'utf8')).data
-  assert.deepEqual([data.status, data.decided, data.owner_words], ['applied', '2026-11-30', 'Yes, add it.'])
-  assert.throws(() => t.proposal_decide({ path: 'proposals/skills/build-refresh', decision: 'rejected', owner_words: 'no' }), /already applied/)
+  assert.deepEqual([data.status, data.decided, data.owner_words], ['applied', '2026-11-30', 'Approve'])
+  await assert.rejects(t.proposal_decide({ path: 'proposals/skills/build-refresh', decision: 'rejected' }), /already applied/)
   assert.throws(() => t.proposal_write(skill()), /already applied/)
   assert.deepEqual(pendingProposals(home), [])
 
   t.proposal_write(skill({ name: 'inbox-sweep' }))
-  t.proposal_decide({ path: 'proposals/skills/inbox-sweep', decision: 'rejected', owner_words: 'No thanks.' })
+  await t.proposal_decide({ path: 'proposals/skills/inbox-sweep', decision: 'rejected' })
   assert.throws(() => t.proposal_write(skill({ name: 'inbox-sweep' })), /rejected/)
 })
 
-test('proposal_decide accepts only paths under proposals/, and soul proposals too', () => {
+test('proposal_decide accepts only paths under proposals/, and soul proposals too', async () => {
   const { t, home } = tools()
   for (const path of ['SOUL.md', 'skills/example', 'proposals/../SOUL.md', 'proposals/skills/../../SOUL.md', '/etc/passwd', 'proposals/soul/x.md']) {
     assert.throws(() => proposalStatusFile(path), /path must be a proposal/, path)
-    assert.throws(() => t.proposal_decide({ path, decision: 'rejected', owner_words: 'no' }), /path must be a proposal/, path)
+    await assert.rejects(t.proposal_decide({ path, decision: 'rejected' }), /path must be a proposal/, path)
   }
   const { written } = t.proposal_write({ kind: 'soul', markdown: '# Add a line\n\nSay less.\n' })
   assert.equal(pendingProposals(home)[0].title, 'Add a line')
-  t.proposal_decide({ path: written, decision: 'rejected', owner_words: 'Not now.' })
+  await t.proposal_decide({ path: written, decision: 'rejected' })
   assert.equal(parseFrontmatter(readFileSync(join(home, written), 'utf8')).data.status, 'rejected')
   assert.match(readFileSync(join(home, written), 'utf8'), /Say less\./)
   assert.equal(readFileSync(join(home, 'SOUL.md'), 'utf8'), 'I am a test bot.\n')
@@ -113,4 +117,29 @@ test('run_report accepts the skill-review job', () => {
   const r = t.run_report({ job: 'skill-review', status: 'ok', summary: 'Proposed build-refresh.' })
   assert.equal(r.report, 'mind/reports/2026-11-30-skill-review.md')
   assert.ok(existsSync(join(home, r.report)))
+})
+
+test('proposal decisions require an exact owner button in an owner chat', async () => {
+  const w = tools()
+  w.t.proposal_write(skill())
+  const args = { path: 'proposals/skills/build-refresh', decision: 'rejected', item: 12, owner_words: 'I approve the rejection.' }
+  const background = fakeSession(w, { title: 'orca-goals: skill-review' })
+  const decide = allTools({ ...w, env: background.env }).find(tool => tool.name === 'proposal_decide').handler
+  await assert.rejects(decide(args), /background run/)
+  const first = await w.rawDecide(args)
+  const time = +w.clock()
+  const ask = w.orca.comment(args.item, first.question, { actor: { kind: 'bot', botId: BOT_ID }, at: time + 1 })
+  ask.data.ask = { context: first.context, questions: [{ prompt: first.question, options: first.options.map(label => ({ label })) }] }
+  for (const accountId of ['example-member', 'slack:example-member']) {
+    const actor = { kind: 'owner', person: { accountId, name: 'Example member' } }
+    w.orca.comment(args.item, 'Approve', { actor, at: time + 2 }).data.answers = ask.id
+    assert.equal((await w.rawDecide(args)).needs_approval, true)
+  }
+  w.orca.comment(args.item, 'Approve', { at: time + 3 })
+  assert.equal((await w.rawDecide(args)).needs_approval, true)
+  assert.equal(pendingProposals(w.home).length, 1)
+  const answer = w.orca.comment(args.item, 'Approve', { at: time + 4 })
+  answer.data.answers = ask.id
+  assert.equal((await w.rawDecide(args)).status, 'rejected')
+  assert.equal(pendingProposals(w.home).length, 0)
 })

@@ -1,5 +1,5 @@
 // Proposal tools (R4, R17, R18, R29): proposal_write and proposal_decide.
-// A proposal is a file the owner reads and approves in chat. Nothing here ever writes
+// A proposal is a file the owner reads and approves from an Orca item. Nothing here ever writes
 // SOUL.md, skills/ or ~/.orca-goals/USER-CORE.md: the bot applies an approved
 // proposal itself, at the owner's request, and then records it with proposal_decide.
 //
@@ -20,7 +20,7 @@
 // Phase 1 kept a skill proposal's status and evidence inside SKILL.md, with no
 // PROPOSAL.md. Those are read as proposals too, and migrated to the two-file
 // layout when they are refreshed or decided.
-import { claudeSessionContext, sessionContext } from '../approval.mjs'
+import { claudeSessionContext, defaultOrca, gate, requireChat, sessionContext } from '../approval.mjs'
 import { validateSkillDraft } from '../skill-pipeline.mjs'
 import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, readdirSync } from 'node:fs'
@@ -208,7 +208,7 @@ function renderSkillProposal({ name, desc, meta, lines, live, bot }) {
     '',
     '## To apply',
     '',
-    `Say yes in ${bot}'s chat. ${bot} copies \`${dir}/SKILL.md\` to \`skills/${name}/SKILL.md\` and records it with \`proposal_decide\`. Say no and it is marked rejected and never proposed again.`,
+    `In ${bot}'s chat, use \`proposal_decide\` to get an approval card. Approve the exact change before the bot copies \`${dir}/SKILL.md\` to \`skills/${name}/SKILL.md\`. Approving a rejection marks it rejected.`,
     '',
   ]
     .filter((l) => l !== null)
@@ -308,7 +308,7 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
   const proposal_write = {
     name: 'proposal_write',
     description:
-      'Write a proposal for the owner to approve. kind "soul" proposes a SOUL.md change, "user-core" a change to ~/.orca-goals/USER-CORE.md. kind "skill" proposes a new skill crystallized from repeated work: give name (kebab-case), description (one line, when to use it), markdown (the SKILL.md body) and at least two evidence lines, each dated YYYY-MM-DD with a citation, on at least two different days. It writes proposals/skills/<name>/SKILL.md and PROPOSAL.md, never skills/. Nothing is applied until the owner says yes in chat.',
+      'Write a proposal for the owner to approve. kind "soul" proposes a SOUL.md change, "user-core" a change to ~/.orca-goals/USER-CORE.md. kind "skill" proposes a new skill crystallized from repeated work: give name (kebab-case), description (one line, when to use it), markdown (the SKILL.md body) and at least two evidence lines, each dated YYYY-MM-DD with a citation, on at least two different days. It writes proposals/skills/<name>/SKILL.md and PROPOSAL.md, never skills/. Use proposal_decide to get an owner item approval before applying a proposal.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -404,48 +404,96 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
 
   const proposal_decide = {
     name: 'proposal_decide',
-    description:
-      'Record the owner\'s decision on a proposal, only after they said yes or no in chat. path is the proposal (for a skill, proposals/skills/<name>). decision "applied" means you already made the change at their request (for a skill, skills/<name>/SKILL.md must exist); "rejected" keeps the proposal as rejected so it is never proposed again. owner_words quotes what the owner said.',
+    description: 'In an owner chat, request an item approval to apply or reject an exact proposal revision. Use a dedicated Orca review item and post the returned command. Only the owner’s bound button answer authorizes the decision. If the tool returns apply_authorized, apply the reviewed change and call again with the same path and item. A skill must match the reviewed payload before it is recorded as applied.',
     inputSchema: {
       type: 'object',
       properties: {
         path: { type: 'string' },
         decision: { type: 'string', enum: DECISIONS },
-        owner_words: { type: 'string', description: "the owner's words, quoted from the chat" },
+        item: { type: 'integer', minimum: 1, description: 'Orca item where the owner approves the requested decision' },
       },
-      required: ['path', 'decision', 'owner_words'],
+      required: ['path', 'decision', 'item'],
     },
-    handler: ({ path, decision, owner_words }) => {
+    handler: async ({ path, decision, item }) => {
       if (!DECISIONS.includes(decision)) throw new Error('decision must be applied or rejected')
-      const words = str(owner_words, 'owner_words', 2000).trim()
       const ref = proposalStatusFile(path)
-      if (decision === 'applied' && ref.kind === 'skill' && !existsSync(join(home, 'skills', ref.name, 'SKILL.md'))) {
-        throw new Error(`copy proposals/skills/${ref.name}/SKILL.md to skills/${ref.name}/SKILL.md first, at the owner's request, then record it`)
+      if (!Number.isInteger(item) || item < 1) throw new Error('an Orca item number is required for proposal approval')
+      const cli = orca || defaultOrca(env)
+      await requireChat(home, env, { orca: cli })
+      const now = clock()
+      const decided = localDate(now)
+      const current = proposalStatus(home, ref, readState(home, env))
+      if (!current) throw new Error(`no proposal at ${ref.rel}`)
+      if (current.status === decision) {
+        materialize(home, ref, env)
+        return { updated: ref.rel, status: decision, repeated: true }
       }
-      const decided = localDate(clock())
-      let repeat = false
-      updateState(
-        home,
-        (s) => {
-          repeat = false
-          const cur = proposalStatus(home, ref, s)
-          if (!cur) throw new Error(`no proposal at ${ref.rel}`)
-          // The same decision again commits nothing; it only finishes the
-          // files below (a crash after the commit leaves them behind).
-          if (cur.status === decision) {
-            repeat = true
-            return s
-          }
-          if (cur.status !== 'proposed') throw new Error(`this proposal is already ${cur.status}`)
-          const proposals = { ...(s.proposals || {}) }
-          if (decision === 'applied' && ref.kind === 'skill' && cur.payloadHash && hash(readText(join(home, 'skills', ref.name, 'SKILL.md'), '')) !== cur.payloadHash) throw new Error('live skill must match the exact reviewed proposal before recording applied')
-          proposals[ref.key] = { ...cur, status: decision, rev: cur.rev + 1, date: cur.date, decided, owner_words: words }
-          return { ...s, proposals }
-        },
-        env,
-      )
+      if (current.status !== 'proposed') throw new Error(`this proposal is already ${current.status}`)
+      const proposalFile = ref.kind === 'skill' ? `proposals/skills/${ref.name}/SKILL.md` : ref.rel
+      const identity = record => record.payloadHash || hash(readText(join(home, proposalFile), ''))
+      const payload = identity(current)
+      const copyPath = current.payloadHash && ref.kind === 'skill'
+        ? `proposals/skills/${ref.name}/history/${current.rev}/SKILL.md` : proposalFile
+      const checkCopy = () => {
+        if (decision === 'applied' && ref.kind === 'skill' && current.payloadHash &&
+            hash(readText(join(home, copyPath), '')) !== payload) throw new Error('reviewed proposal payload is missing or changed')
+      }
+      checkCopy()
+      const checked = state => {
+        const record = proposalStatus(home, ref, state)
+        if (record?.status !== 'proposed' || record.rev !== current.rev || identity(record) !== payload) {
+          throw new Error('the proposal changed before the decision was recorded; review the current revision')
+        }
+        checkCopy()
+        return record
+      }
+      const transition = (state, record, approval, applied) => {
+        const { pendingApply, ...rest } = record
+        const next = applied
+          ? { ...rest, status: decision, rev: record.rev + 1, decided, owner_words: 'Approve', approval }
+          : { ...rest, pendingApply: { payload, approval } }
+        return { ...state, proposals: { ...state.proposals, [ref.key]: next } }
+      }
+      const live = () => ref.kind === 'skill' ? readText(join(home, 'skills', ref.name, 'SKILL.md'), null) : null
+      const ready = () => {
+        if (decision === 'rejected') return true
+        const content = live()
+        const liveHash = content === null ? null : hash(content)
+        if (current.payloadHash && liveHash !== payload && liveHash !== current.baseHash) {
+          throw new Error('live skill must match the exact reviewed base or approved payload')
+        }
+        return content !== null && (!current.payloadHash || liveHash === payload)
+      }
+      ready()
+      const authorized = decision === 'applied' && current.pendingApply?.payload === payload &&
+        current.pendingApply.approval.item === item && Date.parse(current.pendingApply.approval.at) + 86400000 > now.getTime()
+      if (authorized) {
+        if (ref.kind === 'skill' && !ready()) {
+          return { status: 'apply_authorized', path: copyPath, item }
+        }
+        updateState(home, state => {
+          const record = checked(state)
+          if (record.pendingApply?.approval.event !== current.pendingApply.approval.event) throw new Error('proposal application approval changed; retry')
+          return transition(state, record, record.pendingApply.approval, true)
+        }, env)
+      } else {
+        const result = await gate({
+          home, env, clock, orca: cli, item, guardItem: true, buttonsOnly: true,
+          verb: decision === 'applied' ? 'apply' : 'reject', target: ref.key,
+          params: { revision: current.rev, payload, decision },
+          describe: `${decision === 'applied' ? 'Apply' : 'Reject'} the reviewed proposal at ${proposalFile} (revision ${current.rev}).`,
+          commit: (state, approval) => transition(state, checked(state), approval, ready()),
+        })
+        if (!result.approved) {
+          const { approved, phrase, ...request } = result
+          return { needs_approval: true, item, ...request }
+        }
+        if (proposalStatus(home, ref, readState(home, env))?.status === 'proposed') {
+          return { status: 'apply_authorized', path: copyPath, item }
+        }
+      }
       materialize(home, ref, env)
-      return { updated: ref.rel, status: decision, ...(repeat ? { repeated: true } : {}) }
+      return { updated: ref.rel, status: decision }
     },
   }
 
