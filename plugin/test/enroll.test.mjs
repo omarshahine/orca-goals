@@ -585,3 +585,26 @@ test('independent create and check-in edit failures retain requests while succes
   assert.equal(readState(home).jobLaunchRequests['inbox-delivery'].model, 'haiku')
   assert.deepEqual((await plan({ bot, orca, pluginRoot, nodePath: '/usr/local/bin/node', settings: { agentModels: 'claude=haiku:low' } })).steps, [])
 })
+
+for (const status of ['paused', 'closed']) test(`a goal ${status} during wake creation leaves no new automation`, async () => {
+  const w = fakeWorld()
+  const orca = fakeOrca()
+  const now = new Date('2026-12-01T12:00:00Z')
+  const goal = { status: 'active', checkin: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0', followUpAt: '2026-12-02T12:00:00Z' }
+  cpSync(join(pluginRoot, 'templates/GOAL.md'), join(w.home, 'goals/example/GOAL.md'), { recursive: true })
+  updateState(w.home, s => ({ ...s, goals: { example: goal } }), w.env)
+  orca.commandSchema = async () => ({ commands: [{ command: 'automations create', usage: '--once --by' }] })
+  const options = { ...w, orca, pluginRoot, now, nodePath: process.execPath }
+  const preview = await plan(options)
+  const step = preview.steps.find(s => s.kind === 'create-wake')
+  const call = orca.call
+  orca.call = async args => {
+    if (args[1] === 'create' && args.includes('--once')) {
+      updateState(w.home, s => ({ ...s, goals: { example: { ...goal, status } } }), w.env)
+      orca.state.automations.push({ id: 'foreign', name: step.name, bot: { botId: 'another' } })
+    }
+    return call(args)
+  }
+  await apply({ ...preview, steps: [step] }, options)
+  assert.deepEqual(orca.state.automations.map(a => a.id), ['foreign'])
+})

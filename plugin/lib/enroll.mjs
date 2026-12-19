@@ -7,7 +7,7 @@ import { atomicWriteAbs, botAgentOf, ensureDirIn, readJson, readText, removeInHo
 import { planWakes, createWake } from './wakes.mjs'
 import { pendingSnoozes } from './inbox.mjs'
 import { mirrorChanges, writeMirrors } from './mirror.mjs'
-import { CHECKIN_JOB, DEFAULTS, LAUNCH_SETTING_KEYS, launchRecord, SYSTEM_JOBS, WEEKDAYS, checkinName, checkinSpec, createArgs, createJobAutomation, findJob, jobSpec, launchFor, launchOf, launchSettingsKey, parseAgentModels, recordLaunch, reconcileJob, rrule, stableNode } from './jobs.mjs'
+import { CHECKIN_JOB, DEFAULTS, LAUNCH_SETTING_KEYS, launchRecord, SYSTEM_JOBS, WEEKDAYS, checkinName, checkinSpec, createArgs, createJobAutomation, findJob, jobSpec, launchFor, launchOf, launchSettingsKey, parseAgentModels, recordLaunch, reconcileJob, resolveLaunch, rrule, stableNode } from './jobs.mjs'
 import { commandLine } from './orca.mjs'
 import { botArgs, botIdArgs, orcaBotArgs } from './bot-names.mjs'
 import { HOST, commandString, pathFor } from './platform.mjs'
@@ -377,7 +377,23 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
       case 'create-wake': {
         const state = readState(home, env)
         const fresh = await planWakes({ orca, botId: p.botId, automations: [], goals: listGoals(home, env), snoozes: pendingSnoozes(home, state, env, now), paused: state.paused, now })
-        if (fresh.some(step => sameJson(step.args, s.args))) await viaOrca(() => createWake(orca, p.botId, s))
+        const warning = fresh.find(step => step.kind === 'wake-warning')
+        if (s.args.includes('--on') && warning) {
+          Object.assign(s, warning)
+          delete s.args
+          break
+        }
+        if (!fresh.some(step => sameJson(step.args, s.args))) break
+        const id = await viaOrca(() => createWake(orca, p.botId, s))
+        if (id && s.slug) {
+          // A concurrent close or pause can finish its own cleanup before
+          // creation commits. Only clean up the exact ID we just created.
+          const goal = listGoals(home, env).find(g => g.slug === s.slug)
+          if (goal?.status !== 'active' || !goal.checkin) {
+            const live = await viaOrca(() => orca.listAutomations())
+            if (findJob(live, p.botId, s.name).some(a => a.id === id)) await orcaCall(['automations', 'remove', id])
+          }
+        }
         break
       }
       case 'toggle-wake':
@@ -394,7 +410,7 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
         }
         if (found.length) {
           const value = flag => s.args.includes(flag) ? s.args[s.args.indexOf(flag) + 1] : null
-          const spec = { ...s.spec, name, rrule: value('--trigger'), prompt: value('--prompt'), precheck: value('--precheck'), item: value('--item') ? Number(value('--item')) : null }
+          const spec = { ...s.spec, explicitLaunch: s.explicitLaunch, name, rrule: value('--trigger'), prompt: value('--prompt'), precheck: value('--precheck'), item: value('--item') ? Number(value('--item')) : null }
           const steps = reconcileJob({ bot, botId: p.botId, automations: found, job: s.job, spec, applied: readState(home, env).jobSettings?.[s.settingsKey || s.job], paused: readState(home, env).paused, previousRequest: readState(home, env).jobLaunchRequests?.[s.settingsKey || s.job] ?? readState(home, env).jobLaunchRequests?.[s.job] })
           // Duplicates found now block only this automation: nothing was written.
           if (steps.some(step => step.kind === 'duplicate-automation')) throw new OrcaStepError(new Error('duplicate automations need reconciliation'))
@@ -487,6 +503,7 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
         updateState(home, (st) => ({ ...st, nodePath: s.nodePath }), env)
         break
       case 'duplicate-automation':
+      case 'wake-warning':
       case 'bad-checkin':
         break
       case 'mirrors':
@@ -719,12 +736,13 @@ export async function reconcileLaunches({ bot, orca, settings = {}, env = proces
   const requests = {}
   let changed = false
   for (const job of [...SYSTEM_JOBS, 'memory-upkeep', 'relationships', 'ideas', CHECKIN_JOB]) {
-    const requested = { agent, ...launchFor(agent, settings, job) }
+    const { explicitLaunch, ...launch } = resolveLaunch(agent, settings, job)
+    const requested = { agent, ...launch }
     requests[job] = requested
     const prefix = `${jobName(CHECKIN_JOB)} `
     const found = automations.filter(a => a.bot?.botId === botId && (job === CHECKIN_JOB ? a.name?.startsWith(prefix) : a.name === jobName(job)))
     for (const a of found) {
-      const spec = { ...requested, name: a.name, prompt: a.prompt, precheck: typeof a.precheck === 'object' ? a.precheck?.command ?? null : a.precheck ?? null, rrule: a.rrule }
+      const spec = { ...requested, explicitLaunch, name: a.name, prompt: a.prompt, precheck: typeof a.precheck === 'object' ? a.precheck?.command ?? null : a.precheck ?? null, rrule: a.rrule }
       const settingsKey = launchSettingsKey(job, a.name)
       const baseline = job === CHECKIN_JOB ? state : readState(home, env)
       const steps = reconcileJob({ bot, botId, automations: [a], job, spec, applied: baseline.jobSettings?.[settingsKey] ?? baseline.jobSettings?.[job], paused: a.enabled === false, previousRequest: baseline.jobLaunchRequests?.[settingsKey] ?? baseline.jobLaunchRequests?.[job] })

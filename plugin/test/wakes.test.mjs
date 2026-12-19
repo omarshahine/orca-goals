@@ -69,3 +69,27 @@ test('only valid future absolute times in the Orca wait window are accepted', ()
   }
   assert.deepEqual(scheduleOptions(null, '2026-11-12T10:00-04:00', now), { followUpAt: '2026-11-12T14:00:00.000Z' })
 })
+
+test('unknown GitHub discovery preserves matching watches, defers new ones and still removes revoked ones', async () => {
+  const goal = { slug: 'existing', status: 'active', checkin: 'FREQ=DAILY;BYHOUR=10;BYMINUTE=0', github: 'example/project' }
+  const opts = { ...fixture(), goals: [goal], warnings: [] }
+  await syncWakes(opts)
+  const [watch] = opts.orca.state.automations
+  const call = opts.orca.call
+  opts.goals.push({ ...goal, slug: 'missing' })
+  for (const response of [null, {}, { connected: ['github'] }]) {
+    opts.orca.call = async args => {
+      if (args[1] !== 'trigger-options') return call(args)
+      if (!response) throw new Error('discovery timed out')
+      return response
+    }
+    assert.deepEqual(await syncWakes(opts), [])
+    assert.match(opts.warnings.pop(), /discovery is unavailable/)
+    assert.deepEqual(opts.orca.state.automations, [watch])
+  }
+  goal.status = 'closed'
+  assert.deepEqual(await syncWakes(opts), ['remove-automation'])
+  opts.orca.call = call
+  assert.deepEqual(await syncWakes(opts), ['create-wake'])
+  assert.match(opts.orca.state.automations[0].name, /missing$/)
+})

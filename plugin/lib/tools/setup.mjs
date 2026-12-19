@@ -72,7 +72,7 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
     if (typeof id !== 'string' || !id) throw new Error('bot identity unavailable')
     return id
   }
-  async function scheduleGoal(slug, guard = () => {}) {
+  async function scheduleGoal(slug, guard = () => {}, warnings = []) {
     const g = readGoal(home, slug, env)
     if (!g || g.status !== 'active' || !g.checkin) throw new Error('goal is not active with a saved cadence')
     const { agent, launch } = checkinLaunch(home, env)
@@ -91,7 +91,7 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
     }
     guard()
     if (g.github || g.followUpAt) {
-      await syncWakes({ orca: cli(), botId: botId(), goals: [g], slug, paused: state.paused, now: clock() })
+      await syncWakes({ orca: cli(), botId: botId(), goals: [g], slug, warnings, paused: state.paused, now: clock() })
       if (readGoal(home, slug, env)?.status !== 'active') {
         await syncWakes({ orca: cli(), botId: botId(), goals: [], slug, now: clock() })
         throw new Error('goal paused or stopped during scheduling')
@@ -309,13 +309,14 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
           } })
           if (!result.approved) return approvalRequest(result)
         }
+        const warnings = []
         if (wanted === 'paused') {
           for (const a of await cli().listAutomations()) if (a.bot?.botId === botId() && a.name === checkinName(slug)) await cli().call(['automations', 'remove', a.id])
           await syncWakes({ orca: cli(), botId: botId(), goals: [], slug, now: clock() })
-        } else if (g.checkin) await scheduleGoal(slug, () => { if (readState(home, env).goals[slug]?.status !== 'active') throw new Error('goal no longer active') })
+        } else if (g.checkin) await scheduleGoal(slug, () => { if (readState(home, env).goals[slug]?.status !== 'active') throw new Error('goal no longer active') }, warnings)
         publishGoalStatus(home, slug, env)
         await finishGoalReview(cli(), readState(home, env).goals[slug].approvals?.[action])
-        return { slug, status: wanted, checkin: g.checkin, ...refreshGoalIdeas(home, env, clock()) }
+        return { slug, status: wanted, ...(warnings.length ? { warnings } : {}), checkin: g.checkin, ...refreshGoalIdeas(home, env, clock()) }
       },
     },
   ]

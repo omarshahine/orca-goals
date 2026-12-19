@@ -114,9 +114,9 @@ Delivers queued suggestions as Orca item questions during waking hours. Each new
 
 Each goal can have its own check-in job. It saves its inputs, then records one result per cadence period. Overlapping or stale runs are rejected and interrupted runs recover. Run now is a separate manual run and does not use up the scheduled period.
 
-Ask for an extra check-in on PR pushes, reviews and merges in a repository or on a single PR. Include `github` (for example, `example/project#42`) in `goal_checkin_schedule`. You can also include `follow_up_at` with a future ISO timestamp and time zone, up to 360 days ahead. Approve the full schedule each time. Omitting either option removes it. These extra runs are read-only and leave the next scheduled check-in due. Without a GitHub connector, the bot keeps its cadence. Reconcile after connecting GitHub.
+Ask for an extra check-in on PR pushes, reviews and merges in a repository or on a single PR. Include `github` (for example, `example/project#42`) in `goal_checkin_schedule`. You can also include `follow_up_at` with a future ISO timestamp and time zone, up to 360 days ahead. Approve the full schedule each time. Omitting either option removes it. These extra runs are read-only and leave the next scheduled check-in due. Without a GitHub connector, the bot keeps its cadence. Reconcile after connecting GitHub. If discovery fails, existing matching watches stay active and new ones wait for a retry.
 
-On hosts with one-time reminders, Not now also schedules a delivery check exactly seven days later. Quiet hours, priorities and daily limits still apply. Older hosts keep the ordinary delivery and check-in schedules.
+On hosts with one-time reminders, Not now also schedules a delivery check exactly seven days later. Quiet hours, priorities and daily limits still apply. Check the delivery report for warnings if scheduling the reminder fails. Older hosts keep the ordinary delivery and check-in schedules.
 
 Extra jobs follow the bot's agent and model. After an agent switch, reconcile clears incompatible job overrides and keeps inherited jobs following the bot. An explicit model setting for the new agent still applies.
 

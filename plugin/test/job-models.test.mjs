@@ -296,3 +296,19 @@ test('model holds cannot transfer a stale Claude model onto Codex', () => {
   const steps = reconcileJob({ job: 'dream', botId: BOT_ID, automations: [a], spec, launchWarning: 'held' })
   assert.deepEqual(steps.map(s => s.args), [['automations', 'edit', 'job', '--agent', 'bot']])
 })
+
+for (const activation of [true, false]) test(`explicit pins equal to job defaults survive a switch to Claude during ${activation ? 'activation' : 'enrollment'}`, async () => {
+  const w = fakeWorld()
+  const cli = fakeOrca({ tools: { agent: 'codex', own: [] } })
+  await enroll(w, cli)
+  cli.state.tools.agent = 'claude'
+  for (const a of cli.state.automations) a.agentId = 'claude'
+  const settings = { agentModels: 'claude=claude-opus-5-5:high' }
+  const reconcile = () => activation ? reconcileLaunches({ ...w, orca: cli, settings }) : enroll(w, cli, settings)
+  await reconcile()
+  const dream = cli.state.automations.find(a => a.name === 'orca-goals: dream')
+  assert.deepEqual([dream.model, dream.effort], ['claude-opus-5-5', 'high'])
+  const count = cli.calls.length
+  await reconcile()
+  assert.ok(!cli.calls.slice(count).some(args => args[1] === 'edit'))
+})

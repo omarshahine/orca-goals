@@ -331,7 +331,10 @@ live on the goal alongside its RRULE. Changing only these options leaves the
 cadence revision alone. Orca requires separate jobs for events and schedules.
 One event job listens for PR pushes, reviews and merges in the approved scope.
 Reconcile checks the bot's own `automations trigger-options --bot` response.
-Without a connected GitHub source the scheduled check-in continues alone.
+A confirmed disconnect removes the watch while the scheduled check-in continues.
+If discovery times out or returns incomplete data, reconcile keeps matching
+watches, defers creation and reports the discovery gap for retry. A close or
+pause during creation removes only the new automation by its verified ID.
 
 An event or deadline job explicitly begins an ad hoc, read-only check-in.
 This works even after Orca deletes a wait and its launch cannot be looked up.
@@ -345,10 +348,12 @@ quiet hours and allowance. The deadline is a chance to deliver, never a promise
 to notify. The recurring job remains the fallback. Reconcile compares reserved
 names within one bot, removes duplicates and obsolete definitions, and creates
 only future waits. Orca owns dispatch and deletion at the deadline. Unsupported
-hosts retain the saved intent and recurring schedules.
+hosts retain the saved intent and recurring schedules. If Orca fails to create a snooze
+wake, the automatic answer scan includes a warning in the delivery report,
+even when the precheck consumes the answer before a delivery run.
 
 Supplemental jobs inherit the bot launch. Orca stores an explicit model as a
 bot agent setup. When the bot changes agents, reconcile drops a stale setup
 and respects jobs already following the bot. An explicit setting for the new
-agent can still select a model. A later model change on the bot needs no edit
+agent can still select a model, even when its ID and effort equal the job defaults. A later model change on the bot needs no edit
 to an inherited job.

@@ -587,6 +587,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       const { agent, launch } = checkinLaunch(home, env)
       const spec = checkinSpec({ bot, home, nodePath: node(), slug: g.slug, schedule, agent, launch })
       const steps = []
+      const warnings = []
       try {
         const botId = botIdOf(home)
         // A job created while the bot is paused starts disabled (KTD11).
@@ -606,7 +607,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
           }
           steps.push(st.kind)
         }
-        if (details.length || retry) steps.push(...await syncWakes({ orca: cli(), botId, goals: [readGoal(home, g.slug, env)], slug: g.slug, paused, now: clock() }))
+        if (details.length || retry) steps.push(...await syncWakes({ orca: cli(), botId, warnings, goals: [readGoal(home, g.slug, env)], slug: g.slug, paused, now: clock() }))
         // goal_close may have run while the CLI was busy, after its own
         // cleanup listed the jobs. Re-read the goal and remove what we just
         // made if it is no longer active (R16).
@@ -625,7 +626,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
         return { slug: g.slug, schedule, automation: spec.name, error: `could not update the automation: ${err.message}`, next: 'The schedule is saved; retry goal_checkin_schedule from the bot\'s owner chat to create and verify the named job.' }
       }
       await finishGoalReview(cli(), ok.evidence)
-      return { slug: g.slug, schedule, automation: spec.name, done: steps }
+      return { slug: g.slug, schedule, automation: spec.name, done: steps, ...(warnings.length ? { warnings } : {}) }
     },
   }
 
