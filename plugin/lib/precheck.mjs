@@ -1,4 +1,5 @@
 import { signalDue } from './source-signals.mjs'
+import { ownerDigestDue } from './owner-away.mjs'
 import { deliveryClock } from './delivery-policy.mjs'
 import { relationshipInput } from './relationship-input.mjs'
 import { createHash } from 'node:crypto'
@@ -142,14 +143,15 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
     const subjects = pausedSubjects(home, env, now)
     const delivery = deliveryDue(home, env, now, subjects)
     const closeItems = inboxItemClosuresDue(home, env, now)
-    const run = delivery || closeItems || restoreDue
+    const digest = !delivery && !closeItems && !restoreDue && !force && !backfill && ownerDigestDue({ home, env, now, botId, subjects })
+    const run = delivery || closeItems || restoreDue || digest
     const { deferred, allHeld } = deferredSummary(home, env, now, subjects)
     let report
     if (!run && allHeld) {
       const { day } = deliveryClock(state, now)
       report = saveDayReport(home, { base: reportBase(day, job), job, env, section: `# ${job} run ${day}\n\n- status: ok\n- no_change: true\n- finished: ${now.toISOString()}\n- message: hold\n\n## Summary\n\nNo suggestion was delivered. The delivery precheck deferred these cards.\n\n## Deferred suggestions\n\n${deferred.map(e => `- ${e.subject}: ${e.reason}`).join('\n')}\n` }).rel
     }
-    return { run, ...(deferred.length ? { deferred } : {}), ...(report ? { report } : {}), reason: delivery ? 'owner decisions ready for delivery' : closeItems ? 'resolved decision items ready to close' : restoreDue ? 'unanswered item cards ready to restore' : 'no deliverable owner decisions in this window', ...(run ? {} : { nothingToDeliver: true }), mirrors }
+    return { run, ...(deferred.length ? { deferred } : {}), ...(report ? { report } : {}), reason: delivery ? 'owner decisions ready for delivery' : closeItems ? 'resolved decision items ready to close' : restoreDue ? 'unanswered item cards ready to restore' : digest ? 'owner phone digest due' : 'no deliverable owner decisions in this window', ...(run ? {} : { nothingToDeliver: true }), mirrors }
   }
   // Re-render the projections from the newest state, so a copy left stale by
   // a crashed writer is repaired at the next run.

@@ -33,14 +33,14 @@ export class OrcaError extends Error {
 }
 
 export function execRunner(bin = findOrca(), timeoutMs = 20000, platform = HOST.platform) {
-  return (args) =>
+  return (args, { input, timeout = timeoutMs } = {}) =>
     new Promise((resolve) => {
       if (isShellScript(bin, platform)) {
         resolve({ code: 1, stdout: '', stderr: `orca-goals runs Orca's CLI without a shell; ${bin} is a script. Point ORCA_GOALS_ORCA_BIN at orca.exe.` })
         return
       }
       let forceTimer, finished = false
-      const child = execFile(bin, args, { timeout: timeoutMs, maxBuffer: 32 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
+      const child = execFile(bin, args, { timeout, maxBuffer: 32 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
         finished = true
         clearTimeout(forceTimer)
         resolve({ code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, stdout: String(stdout), stderr: String(stderr) })
@@ -48,11 +48,15 @@ export function execRunner(bin = findOrca(), timeoutMs = 20000, platform = HOST.
       // execFile's timeout sends SIGTERM, which a CLI can ignore. Escalate
       // after a short grace period, but resolve only through its close
       // callback so the shared pool never counts a live process as stopped.
-      if (!finished && timeoutMs > 0) forceTimer = setTimeout(() => {
+      if (input !== undefined && child.stdin) {
+        child.stdin.on('error', () => {}) // A CLI that exits early can close the pipe before reading.
+        child.stdin.end(input)
+      }
+      if (!finished && timeout > 0) forceTimer = setTimeout(() => {
         try {
           child.kill('SIGKILL')
         } catch {}
-      }, timeoutMs + 1000)
+      }, timeout + 1000)
     })
 }
 
@@ -69,9 +73,9 @@ export function createOrca(runner = execRunner(), { local = false } = {}) {
   const help = new Map()
   let historySupported = null
   let historyProbe = null
-  async function call(rawArgs) {
+  async function call(rawArgs, options) {
     const args = local ? pinLocal(rawArgs) : rawArgs
-    const res = await runner([...args, '--json'])
+    const res = await runner([...args, '--json'], options)
     let parsed
     try {
       parsed = JSON.parse(res.stdout)
@@ -119,10 +123,13 @@ export function createOrca(runner = execRunner(), { local = false } = {}) {
       const output = await help.get(key)
       return output.split('\n').some(line => line.trim().split(/\s+/)[0] === `--${flag}`)
     },
-    async commandSchema() {
-      const res = await runner(['agent-context', '--json'])
+    async commandSchema(options) {
+      const res = await runner(['agent-context', '--json'], options)
       if (res.code !== 0) throw new OrcaError('discovery_failed', 'could not discover Orca commands')
       return JSON.parse(res.stdout)
+    },
+    async postOwnerDigest(botId, text) {
+      return call(pinLocal(['bot', 'post', '--to', 'owner', '--text-file', '-', ...orcaBotArgs(botId)]), { input: text, timeout: 10000 })
     },
     async listBots() {
       return (await call(['bot', 'list'])).bots || []

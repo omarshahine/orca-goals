@@ -374,7 +374,7 @@ export async function restoreApprovalCards(home, orca, env, now, hasTime, write)
 // approval covers (a change in any of them needs a new approval); item is the
 // Orca item the owner answers on. Returns { approved: true, evidence } or
 // { approved: false, phrase, expires_at, ask } for a challenge.
-export async function gate({ home, env = process.env, clock = () => new Date(), orca = null, item, verb, target, params, describe, commit = null, pins = [], guardItem = false, reviewKey = null, buttonsOnly = false }) {
+export async function gate({ home, env = process.env, clock = () => new Date(), orca = null, item, verb, target, params, describe, commit = null, pins = [], guardItem = false, reviewKey = null, buttonOnly = false, buttonsOnly = buttonOnly }) {
   const cli = orca || defaultOrca(env)
   const ctx = await requireChat(home, env, { orca: cli })
   const n = itemNumber(item)
@@ -413,7 +413,7 @@ export async function gate({ home, env = process.env, clock = () => new Date(), 
     const hit = approvalAnswer(history.events, a.phrase, a.requestedAt, challenge)
     if (hit?.answer === 'Not now') {
       updateState(home, s => s.approvals?.[code] ? ({ ...s, approvals: { ...s.approvals, [code]: { ...s.approvals[code], deferred: true } } }) : s, env)
-      return { approved: false, ...(guardItem ? { deferred: true } : {}), phrase: a.phrase, ask: 'The owner chose Not now. Do not repeat this approval request today.' }
+      return { approved: false, ...(guardItem ? { deferred: true } : {}), ...(buttonsOnly ? {} : { phrase: a.phrase }), ask: 'The owner chose Not now. Do not repeat this approval request today.' }
     }
     if (hit) {
       let consumed = false
@@ -432,7 +432,7 @@ export async function gate({ home, env = process.env, clock = () => new Date(), 
       if (!consumed) throw new ApprovalError('that approval was already used; ask again')
       return { approved: true, evidence: { phrase: a.phrase, item: n, event: hit.event, askEvent: hit.askEvent ?? null, at: hit.at, session: ctx.sessionId, ...(reviewKey ? { reviewItem: true } : {}) } }
     }
-    if (a.deferred) return { approved: false, ...(guardItem ? { deferred: true } : {}), phrase: a.phrase, ask: 'The owner chose Not now. Do not repeat this approval request today.' }
+    if (a.deferred) return { approved: false, ...(guardItem ? { deferred: true } : {}), ...(buttonsOnly ? {} : { phrase: a.phrase }), ask: 'The owner chose Not now. Do not repeat this approval request today.' }
     if (needsApprovalRestore(history, challenge)) {
       return display(request, history.item, true)
     }
@@ -483,5 +483,5 @@ function approvalRequest(home, env, item, code, phrase, describe, requestedAt, w
   const options = ['Approve', 'Not now']
   const shell = botShell()
   const file = write ? writeInHome(home, `mind/approvals/${code}.md`, context + '\n', env) : null
-  return { approved: false, phrase, question, context, expires_at, options, file, shell, ask: `Post this item ask with buttons by running the returned command. Then call this tool with the same arguments after the owner answers. The card takes answers through its buttons. If a chat reply moves it out of Needs you, call this tool again to restore it. ${buttonsOnly ? '' : `Typed fallback: comment on item #${item} with exactly this line: ${phrase}. `}Never answer for the owner.` }
+  return { approved: false, ...(buttonsOnly ? {} : { phrase }), question, context, expires_at, options, file, shell, ask: `Post this item ask with buttons by running the returned command. Then call this tool with the same arguments after the owner answers. The card takes answers through its buttons. If a chat reply moves it out of Needs you, call this tool again to restore it. ${buttonsOnly ? '' : `Typed fallback: comment on item #${item} with exactly this line: ${phrase}. `}Never answer for the owner.` }
 }
