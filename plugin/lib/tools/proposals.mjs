@@ -20,7 +20,7 @@
 // Phase 1 kept a skill proposal's status and evidence inside SKILL.md, with no
 // PROPOSAL.md. Those are read as proposals too, and migrated to the two-file
 // layout when they are refreshed or decided.
-import { claudeSessionContext, defaultOrca, gate, requireChat, sessionContext } from '../approval.mjs'
+import { claudeSessionContext, defaultOrca, finishItem, gate, requireChat, sessionContext } from '../approval.mjs'
 import { validateSkillDraft } from '../skill-pipeline.mjs'
 import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, readdirSync } from 'node:fs'
@@ -193,8 +193,21 @@ export function proposalStatus(home, ref, state) {
   return { status: file.status || 'proposed', date: file.date ?? null, decided: file.decided ?? null, owner_words: file.owner_words ?? null, rev: Number(file.rev) || 0 }
 }
 
-function renderSkillProposal({ name, desc, meta, lines, live, bot }) {
+function skillApplyInstructions(bot, name) {
+  return `In ${bot}'s chat, use \`proposal_decide\` to get an approval card. When it returns \`apply_authorized\`, copy the returned \`history/<rev>/SKILL.md\` path to \`skills/${name}/SKILL.md\`. Approving a rejection marks it rejected.`
+}
+
+function refreshSkillApplyInstructions(body, bot, name) {
   const dir = `proposals/skills/${name}`
+  const old = [
+    `In ${bot}'s chat, use \`proposal_decide\` to get an approval card. Approve the exact change before the bot copies \`${dir}/SKILL.md\` to \`skills/${name}/SKILL.md\`. Approving a rejection marks it rejected.`,
+    `Say yes in ${bot}'s chat. ${bot} copies \`${dir}/SKILL.md\` to \`skills/${name}/SKILL.md\` and records it with \`proposal_decide\`. Say no and it is marked rejected and never proposed again.`,
+  ]
+  for (const line of old) body = body.replace(`\n## To apply\n\n${line}\n`, () => `\n## To apply\n\n${skillApplyInstructions(bot, name)}\n`)
+  return body
+}
+
+function renderSkillProposal({ name, desc, meta, lines, live, bot }) {
   return [
     renderFrontmatter(meta),
     `# Proposed skill: ${name}`,
@@ -208,7 +221,7 @@ function renderSkillProposal({ name, desc, meta, lines, live, bot }) {
     '',
     '## To apply',
     '',
-    `In ${bot}'s chat, use \`proposal_decide\` to get an approval card. Approve the exact change before the bot copies \`${dir}/SKILL.md\` to \`skills/${name}/SKILL.md\`. Approving a rejection marks it rejected.`,
+    skillApplyInstructions(bot, name),
     '',
   ]
     .filter((l) => l !== null)
@@ -275,7 +288,8 @@ export function materialize(home, ref, env = process.env) {
     delete next.owner_words
     if (rec.decided) next.decided = rec.decided
     if (rec.owner_words) next.owner_words = rec.owner_words
-    const out = renderFrontmatter(next) + body
+    const projection = ref.kind === 'skill' ? refreshSkillApplyInstructions(body, data.bot || 'the bot', ref.name) : body
+    const out = renderFrontmatter(next) + projection
     if (out !== text) writeInHome(home, ref.rel, out, env)
     const now = recordOf(home, ref, env)
     if (now && now.rev === rec.rev) return true
@@ -448,7 +462,14 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
       const ref = proposalStatusFile(path)
       if (!Number.isInteger(item) || item < 1) throw new Error('an Orca item number is required for proposal approval')
       const cli = orca || defaultOrca(env)
-      await requireChat(home, env, { orca: cli })
+      const { sessionId } = await requireChat(home, env, { orca: cli })
+      const complete = async (approval, repeated = false) => {
+        materialize(home, ref, env)
+        // Only close the dedicated item bound to this decision. A repeated
+        // call in the same chat can finish a close interrupted after commit.
+        if (approval?.item === item && approval.session === sessionId) await finishItem(cli, item)
+        return { updated: ref.rel, status: decision, ...(repeated ? { repeated: true } : {}) }
+      }
       const now = clock()
       const decided = localDate(now)
       let current = proposalStatus(home, ref, readState(home, env))
@@ -457,10 +478,7 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
         current = proposalStatus(home, ref, readState(home, env))
       }
       if (!current) throw new Error(`no proposal at ${ref.rel}`)
-      if (current.status === decision) {
-        materialize(home, ref, env)
-        return { updated: ref.rel, status: decision, repeated: true }
-      }
+      if (current.status === decision) return complete(current.approval, true)
       if (current.status !== 'proposed') throw new Error(`this proposal is already ${current.status}`)
       const proposalFile = ref.kind === 'skill' ? `proposals/skills/${ref.name}/SKILL.md` : ref.rel
       const identity = record => {
@@ -502,35 +520,41 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
         return content !== null && liveHash === payload
       }
       ready()
-      const authorized = decision === 'applied' && current.pendingApply?.payload === payload &&
-        current.pendingApply.approval.item === item && Date.parse(current.pendingApply.approval.at) + 86400000 > now.getTime()
+      const pending = current.pendingApply
+      const authorized = decision === 'applied' && pending?.payload === payload &&
+        pending.approval.item === item && pending.approval.session === sessionId &&
+        Date.parse(pending.approval.at) + 86400000 > now.getTime()
       if (authorized) {
         let finished = false
         updateState(home, state => {
           const record = checked(state)
-          if (record.pendingApply?.approval.event !== current.pendingApply.approval.event) throw new Error('proposal application approval changed; retry')
+          const approval = record.pendingApply?.approval
+          if (approval?.event !== pending.approval.event || approval.session !== sessionId ||
+              approval.item !== item) throw new Error('proposal application approval changed; retry')
           finished = ref.kind !== 'skill' || ready()
           return finished ? transition(state, record, record.pendingApply.approval, true) : state
         }, env)
         if (!finished) return { status: 'apply_authorized', path: copyPath, item }
-      } else {
-        const result = await gate({
-          home, env, clock, orca: cli, item, guardItem: true, buttonsOnly: true,
-          verb: decision === 'applied' ? 'apply' : 'reject', target: ref.key,
-          params: { revision: current.rev, payload, decision },
-          describe: `${decision === 'applied' ? 'Apply' : 'Reject'} the reviewed proposal at ${copyPath} (revision ${current.rev}).`,
-          commit: (state, approval) => transition(state, checked(state), approval, ready()),
-        })
-        if (!result.approved) {
-          const { approved, phrase, ...request } = result
-          return { needs_approval: true, item, ...request }
-        }
-        if (proposalStatus(home, ref, readState(home, env))?.status === 'proposed') {
-          return { status: 'apply_authorized', path: copyPath, item }
-        }
+        return complete(pending.approval)
       }
-      materialize(home, ref, env)
-      return { updated: ref.rel, status: decision }
+
+      let finished = false
+      const result = await gate({
+        home, env, clock, orca: cli, item, guardItem: true, buttonsOnly: true,
+        verb: decision === 'applied' ? 'apply' : 'reject', target: ref.key,
+        params: { revision: current.rev, payload, decision },
+        describe: `${decision === 'applied' ? 'Apply' : 'Reject'} the reviewed proposal at ${copyPath} (revision ${current.rev}).`,
+        commit: (state, approval) => {
+          const record = checked(state)
+          finished = ready()
+          return transition(state, record, approval, finished)
+        },
+      })
+      if (!result.approved) {
+        const { approved, phrase, ...request } = result
+        return { needs_approval: true, item, ...request }
+      }
+      return finished ? complete(result.evidence) : { status: 'apply_authorized', path: copyPath, item }
     },
   }
 

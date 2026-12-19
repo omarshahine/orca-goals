@@ -160,3 +160,44 @@ for (const kind of ['soul', 'user-core']) test(`${kind} review survives a status
   assert.equal(parseFrontmatter(readFileSync(join(w.home, written), 'utf8')).data.rev, '0')
   assert.equal((await w.rawDecide(args)).status, 'applied')
 })
+
+test('skill proposal instructions use the authorized history copy and refresh older generated instructions', () => {
+  const w = tools()
+  w.t.proposal_write(skill())
+  const path = join(w.home, 'proposals/skills/build-refresh/PROPOSAL.md')
+  const rendered = readFileSync(path, 'utf8')
+  const instruction = rendered.split('\n').find(line => line.includes('copy the returned'))
+  assert.match(instruction, /copy the returned .*history\/<rev>\/SKILL\.md/)
+  const old = `In ${w.bot}'s chat, use \`proposal_decide\` to get an approval card. Approve the exact change before the bot copies \`proposals/skills/build-refresh/SKILL.md\` to \`skills/build-refresh/SKILL.md\`. Approving a rejection marks it rejected.`
+  writeFileSync(path, rendered.replace(instruction, old))
+  assert.equal(repairProposals(w.home, w.env), 1)
+  assert.equal(readFileSync(path, 'utf8'), rendered)
+})
+
+test('the pending application can only finish in the chat that requested approval', async () => {
+  const w = tools()
+  const { written } = w.t.proposal_write({ kind: 'soul', markdown: '# Reviewed change\n' })
+  const args = { path: written, decision: 'applied', item: 12 }
+  assert.equal((await approveProposal(w.rawDecide, w.orca, args, w.clock)).status, 'apply_authorized')
+  assert.notEqual(w.orca.state.itemStatuses[args.item], 'done')
+  const env = fakeSession(w).env
+  const decide = allTools({ ...w, env }).find(tool => tool.name === 'proposal_decide').handler
+  assert.equal((await decide(args)).needs_approval, true)
+  assert.equal(pendingProposals(w.home).length, 1)
+  assert.equal((await w.rawDecide(args)).status, 'applied')
+  assert.equal(w.orca.state.itemStatuses[args.item], 'done')
+})
+
+test('a rejected proposal retries an interrupted close on its own review item', async () => {
+  const w = tools()
+  const { written } = w.t.proposal_write({ kind: 'soul', markdown: '# Reviewed change\n' })
+  const args = { path: written, decision: 'rejected', item: 12 }
+  w.orca.state.failOn = call => call[2] === 'set' && call.includes('done')
+  await assert.rejects(approveProposal(w.rawDecide, w.orca, args, w.clock), /failed bot item set/)
+  assert.equal(pendingProposals(w.home).length, 0)
+  w.orca.state.failOn = null
+  assert.equal((await w.rawDecide({ ...args, item: 13 })).repeated, true)
+  assert.notEqual(w.orca.state.itemStatuses[13], 'done')
+  assert.equal((await w.rawDecide(args)).repeated, true)
+  assert.equal(w.orca.state.itemStatuses[12], 'done')
+})

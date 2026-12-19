@@ -318,9 +318,10 @@ export async function goalReview({ legacyItem, title, legacyParams, ...args }) {
 }
 
 function approvalChallenge(request, code, describe, sinceMs, botId) {
+  const suffix = `\n\n${ITEM_BUTTON_GUIDANCE}`
   return {
     ...request, sinceMs, botId, legacyQuestion: `Approve this action (${code})?`,
-    legacyContext: request.context.split(`\n\n${ITEM_BUTTON_GUIDANCE}`)[0],
+    legacyContext: request.context.endsWith(suffix) ? request.context.slice(0, -suffix.length) : request.context,
     olderContext: approvalContext(code, describe),
   }
 }

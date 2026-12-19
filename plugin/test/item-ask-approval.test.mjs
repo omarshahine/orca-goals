@@ -207,3 +207,30 @@ test('a slow earlier approval cannot starve later approval cards', async t => {
   await recordInboxAnswers({ ...w, now: date, budgetMs: 90 })
   assert.equal(w.orca.state.itemStatuses[13], 'needs-you')
 })
+
+test('only the trailing button guidance is omitted for legacy approval contexts', async () => {
+  const { gate, ITEM_BUTTON_GUIDANCE } = await import('../lib/approval.mjs')
+  const w = fakeWorld()
+  const { env } = fakeSession(w)
+  const orca = fakeOrca()
+  const clock = () => new Date('2026-12-04T10:00:00Z')
+  const args = {
+    ...w, orca, env, clock, item: 7, verb: 'test', target: 'example',
+    describe: `An item description.\n\n${ITEM_BUTTON_GUIDANCE}\n\nThe exact change to review.`,
+    params: {},
+  }
+  const first = await gate(args)
+  const suffix = `\n\n${ITEM_BUTTON_GUIDANCE}`
+  const legacy = first.context.slice(0, -suffix.length)
+  const truncated = first.context.slice(0, first.context.indexOf(suffix))
+  function answer(context, offset) {
+    const ask = orca.comment(7, first.question, { actor: { kind: 'bot', botId: BOT_ID }, at: +clock() + offset })
+    ask.data.ask = { context, questions: [{ prompt: first.question, options: first.options.map(label => ({ label })) }] }
+    orca.comment(7, 'Approve', { at: +clock() + offset + 1 }).data.answers = ask.id
+  }
+
+  answer(truncated, 1)
+  assert.equal((await gate(args)).approved, false)
+  answer(legacy, 3)
+  assert.equal((await gate(args)).approved, true)
+})

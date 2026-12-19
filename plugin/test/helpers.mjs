@@ -284,7 +284,9 @@ export async function withApproval(call, orca, item, at) {
 }
 
 export async function approveProposal(handler, orca, args, clock) {
-  const input = { item: 30, ...args }
+  let item = 30
+  while (['done', 'canceled'].includes(orca.state.itemStatuses[item])) item++
+  const input = { item, ...args }
   const first = await handler(input)
   if (!first.needs_approval) return first
   const at = clock().getTime() + 1
