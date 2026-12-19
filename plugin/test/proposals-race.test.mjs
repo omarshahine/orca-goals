@@ -7,7 +7,7 @@ import { syncBuiltinESMExports } from 'node:module'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { allTools } from '../lib/tools/index.mjs'
-import { parseFrontmatter, pendingProposals } from '../lib/tools/proposals.mjs'
+import { parseFrontmatter, pendingProposals, repairProposals } from '../lib/tools/proposals.mjs'
 import { fakeWorld, fakeOrca, fakeSession, approveProposal } from './helpers.mjs'
 
 const clock = () => new Date('2026-11-30T10:00:00')
@@ -126,15 +126,23 @@ test('a pending phase 1 skill proposal can be rejected, and is migrated with its
   assert.throws(() => t.proposal_write(skill({ name: 'old-skill' })), /rejected/)
 })
 
-test('a pending phase 1 skill proposal can be applied once the bot copied it', async () => {
+test('a phase 1 skill needs a fresh review and the exact live payload before it is applied', async () => {
   const w = fakeWorld()
   const t = toolsFor(w)
   legacy(w, 'old-skill', 'proposed')
   mkdirSync(join(w.home, 'skills/old-skill'))
-  writeFileSync(join(w.home, 'skills/old-skill/SKILL.md'), '---\nname: old-skill\n---\n')
-  await t.proposal_decide({ path: 'proposals/skills/old-skill', decision: 'applied' })
+  const livePath = join(w.home, 'skills/old-skill/SKILL.md')
+  writeFileSync(livePath, '---\nname: old-skill\n---\n')
+  const args = { path: 'proposals/skills/old-skill', decision: 'applied' }
+  const authorized = await t.proposal_decide(args)
+  assert.equal(authorized.status, 'apply_authorized')
+  assert.match(authorized.path, /history\/1\/SKILL\.md/)
+  assert.equal(pendingProposals(w.home).length, 1)
+  assert.equal((await t.proposal_decide(args)).status, 'apply_authorized')
+  repairProposals(w.home, w.env)
+  writeFileSync(livePath, readFileSync(join(w.home, authorized.path)))
+  assert.equal((await t.proposal_decide(args)).status, 'applied')
   assert.equal(status(w.home, 'old-skill').status, 'applied')
-  assert.throws(() => t.proposal_write(skill({ name: 'old-skill' })), /already applied/)
 })
 
 test('a rejected or applied phase 1 status is honored: not pending, not decidable, not re-proposable', async () => {
@@ -160,4 +168,34 @@ test('a phase 1 proposed skill refreshed by the weekly job moves to the new layo
   assert.equal(status(w.home, 'old-skill').status, 'proposed')
   assert.deepEqual(parseFrontmatter(readFileSync(join(w.home, 'proposals/skills/old-skill/SKILL.md'), 'utf8')).data, { name: 'old-skill', description: 'Do the repeat work.' })
   assert.deepEqual(pendingProposals(w.home).map((p) => p.path), ['proposals/skills/old-skill'])
+})
+
+test('an authorized finish rechecks the live skill inside the state transition', async () => {
+  const w = fakeWorld()
+  const t = toolsFor(w)
+  t.proposal_write(skill())
+  const args = { path: 'proposals/skills/repeat-work', decision: 'applied' }
+  const authorized = await t.proposal_decide(args)
+  const live = join(w.home, 'skills/repeat-work/SKILL.md')
+  mkdirSync(join(w.home, 'skills/repeat-work'))
+  writeFileSync(live, readFileSync(join(w.home, authorized.path)))
+  const originalRead = fs.readFileSync
+  let changed = false
+  fs.readFileSync = (path, ...rest) => {
+    const value = originalRead(path, ...rest)
+    if (path === live && !changed) {
+      changed = true
+      writeFileSync(live, '# A different live skill\n')
+    }
+    return value
+  }
+  syncBuiltinESMExports()
+  try {
+    await assert.rejects(t.proposal_decide(args), /exact reviewed base or approved payload/)
+    assert.equal(changed, true)
+    assert.equal(status(w.home, 'repeat-work').status, 'proposed')
+  } finally {
+    fs.readFileSync = originalRead
+    syncBuiltinESMExports()
+  }
 })

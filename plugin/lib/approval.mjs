@@ -335,9 +335,14 @@ export async function restoreApprovalCards(home, orca, env, now, hasTime, write)
   const errors = []
   let due = false
   const botId = readJson(join(home, 'bot.json'), {})?.id
-  for (const [code, a] of Object.entries(readState(home, env).approvals || {})) {
+  const state = readState(home, env)
+  const pending = Object.entries(state.approvals || {}).filter(([, a]) => a?.describe && !a.deferred && now - a.requestedAt < TTL_MS)
+  const cursorKey = write ? 'approvalRestoreCursor' : 'approvalProbeCursor'
+  const offset = pending.findIndex(([code]) => code === state[cursorKey]) + 1
+  let checked
+  for (const [code, a] of [...pending.slice(offset), ...pending.slice(0, offset)]) {
     if (!hasTime()) break
-    if (!a?.describe || a.deferred || now - a.requestedAt >= TTL_MS) continue
+    checked = code
     // Only re-display an existing approval. This path cannot consume it.
     let restoring = false
     try {
@@ -347,7 +352,7 @@ export async function restoreApprovalCards(home, orca, env, now, hasTime, write)
       const challenge = { ...approvalChallenge(request, code, a.describe, a.requestedAt, botId), buttonsOnly: a.buttonsOnly }
       if (!needsApprovalRestore(history, challenge) || approvalAnswer(history.events, a.phrase, a.requestedAt, challenge)) continue
       due = true
-      if (!write) return { due, errors }
+      if (!write) break
       restoring = true
       const args = await itemQuestionArgs(orca, [{ prompt: request.question, options: request.options, recommended: 1 }])
       if (!isDeepStrictEqual(readState(home, env).approvals?.[code], a)) continue
@@ -357,6 +362,9 @@ export async function restoreApprovalCards(home, orca, env, now, hasTime, write)
     } catch (error) {
       if (restoring) errors.push(`Could not restore approval item #${a.item}: ${error.message}`)
     }
+  }
+  if (checked && checked !== state[cursorKey]) {
+    updateState(home, current => ({ ...current, [cursorKey]: checked }), env)
   }
   return { due, errors }
 }

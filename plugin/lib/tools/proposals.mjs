@@ -234,8 +234,13 @@ export function migrateLegacySkill(home, name, env = process.env) {
     if (data.owner_words) meta.owner_words = data.owner_words
     writeInHome(home, `${dir}/PROPOSAL.md`, renderSkillProposal({ name, desc, meta, lines: evidence, live: isDir(join(home, 'skills', name)), bot: data.bot || 'the bot' }), env)
   }
-  writeInHome(home, `${dir}/SKILL.md`, renderFrontmatter({ name, description: desc }) + '\n' + nl(skillBody || `# ${name}\n`), env)
+  writeInHome(home, `${dir}/SKILL.md`, legacySkillPayload(name, legacy), env)
   return true
+}
+
+function legacySkillPayload(name, { data, skillBody }) {
+  const description = data.description || firstHeading(skillBody) || name
+  return renderFrontmatter({ name, description }) + '\n' + nl(skillBody || `# ${name}\n`)
 }
 
 const recordOf = (home, ref, env) => (readState(home, env).proposals || {})[ref.key]
@@ -296,6 +301,30 @@ export function repairProposals(home, env = process.env) {
     if (legacy || readText(join(home, ref.rel), null) !== before) repaired++
   }
   return repaired
+}
+
+// Legacy drafts had no immutable payload identity. Normalize the candidate
+// and create a new review revision before any old or new live copy can count.
+function pinLegacySkillReview(home, ref, env) {
+  updateState(home, state => {
+    const current = proposalStatus(home, ref, state)
+    if (current?.status !== 'proposed' || current.payloadHash) return state
+    const dir = `proposals/skills/${ref.name}`
+    const legacy = parseLegacySkillFile(home, ref.name)
+    const candidate = legacy ? legacySkillPayload(ref.name, legacy) : readText(join(home, dir, 'SKILL.md'), null)
+    if (!candidate?.trim()) throw new Error('legacy skill proposal could not be normalized for review')
+    const rev = current.rev + 1
+    const archive = `${dir}/history/${rev}/SKILL.md`
+    if (!createAtomicExclusiveInHome(home, archive, candidate, env) && readText(join(home, archive), null) !== candidate) {
+      throw new Error('the skill proposal changed while preparing its review; retry')
+    }
+    const live = readText(join(home, 'skills', ref.name, 'SKILL.md'), null)
+    const { pendingApply, ...record } = current
+    return {
+      ...state,
+      proposals: { ...state.proposals, [ref.key]: { ...record, rev, payloadHash: hash(candidate), baseHash: live === null ? null : hash(live) } },
+    }
+  }, env)
 }
 
 function terminal(cur, name, payloadHash, baseHash) {
@@ -422,7 +451,11 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
       await requireChat(home, env, { orca: cli })
       const now = clock()
       const decided = localDate(now)
-      const current = proposalStatus(home, ref, readState(home, env))
+      let current = proposalStatus(home, ref, readState(home, env))
+      if (decision === 'applied' && ref.kind === 'skill' && current?.status === 'proposed' && !current.payloadHash) {
+        pinLegacySkillReview(home, ref, env)
+        current = proposalStatus(home, ref, readState(home, env))
+      }
       if (!current) throw new Error(`no proposal at ${ref.rel}`)
       if (current.status === decision) {
         materialize(home, ref, env)
@@ -430,13 +463,16 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
       }
       if (current.status !== 'proposed') throw new Error(`this proposal is already ${current.status}`)
       const proposalFile = ref.kind === 'skill' ? `proposals/skills/${ref.name}/SKILL.md` : ref.rel
-      const identity = record => record.payloadHash || hash(readText(join(home, proposalFile), ''))
+      const identity = record => {
+        const text = readText(join(home, proposalFile), '')
+        return ref.kind === 'skill' ? record.payloadHash || hash(text) : hash(parseFrontmatter(text).body)
+      }
       const payload = identity(current)
       const copyPath = current.payloadHash && ref.kind === 'skill'
         ? `proposals/skills/${ref.name}/history/${current.rev}/SKILL.md` : proposalFile
       const checkCopy = () => {
-        if (decision === 'applied' && ref.kind === 'skill' && current.payloadHash &&
-            hash(readText(join(home, copyPath), '')) !== payload) throw new Error('reviewed proposal payload is missing or changed')
+        if (decision === 'applied' && ref.kind === 'skill' && (!current.payloadHash ||
+            hash(readText(join(home, copyPath), '')) !== payload)) throw new Error('reviewed proposal payload is missing or changed')
       }
       checkCopy()
       const checked = state => {
@@ -457,25 +493,26 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
       const live = () => ref.kind === 'skill' ? readText(join(home, 'skills', ref.name, 'SKILL.md'), null) : null
       const ready = () => {
         if (decision === 'rejected') return true
+        if (ref.kind !== 'skill') return false
         const content = live()
         const liveHash = content === null ? null : hash(content)
-        if (current.payloadHash && liveHash !== payload && liveHash !== current.baseHash) {
+        if (liveHash !== payload && liveHash !== current.baseHash) {
           throw new Error('live skill must match the exact reviewed base or approved payload')
         }
-        return content !== null && (!current.payloadHash || liveHash === payload)
+        return content !== null && liveHash === payload
       }
       ready()
       const authorized = decision === 'applied' && current.pendingApply?.payload === payload &&
         current.pendingApply.approval.item === item && Date.parse(current.pendingApply.approval.at) + 86400000 > now.getTime()
       if (authorized) {
-        if (ref.kind === 'skill' && !ready()) {
-          return { status: 'apply_authorized', path: copyPath, item }
-        }
+        let finished = false
         updateState(home, state => {
           const record = checked(state)
           if (record.pendingApply?.approval.event !== current.pendingApply.approval.event) throw new Error('proposal application approval changed; retry')
-          return transition(state, record, record.pendingApply.approval, true)
+          finished = ref.kind !== 'skill' || ready()
+          return finished ? transition(state, record, record.pendingApply.approval, true) : state
         }, env)
+        if (!finished) return { status: 'apply_authorized', path: copyPath, item }
       } else {
         const result = await gate({
           home, env, clock, orca: cli, item, guardItem: true, buttonsOnly: true,

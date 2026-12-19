@@ -184,3 +184,26 @@ test('approval restoration runs after precheck and reports a refused item write'
   await deliverInbox({ ...w, now })
   assert.equal(w.orca.state.itemStatuses[12], 'needs-you')
 })
+
+test('a slow earlier approval cannot starve later approval cards', async t => {
+  const { recordInboxAnswers } = await import('../lib/inbox.mjs')
+  const w = await setup()
+  postAsk(w)
+  const next = await w.tools.goal_create({ ...w.args, item: 13 })
+  const date = new Date('2026-12-04T10:03:00Z')
+  const ask = w.orca.comment(13, next.question, { actor: { kind: 'bot', botId: BOT_ID }, at: new Date(+date - 60000) })
+  ask.data.ask = { context: next.context, questions: [{ prompt: next.question, options: next.options.map(label => ({ label })) }] }
+  w.orca.state.itemStatuses[13] = 'in_progress'
+  w.orca.state.now = +date
+  let elapsed = 0
+  t.mock.method(performance, 'now', () => elapsed)
+  const show = w.orca.itemShow
+  w.orca.itemShow = async (item, after) => {
+    if (item === 12) elapsed += 40
+    return show(item, after)
+  }
+  await recordInboxAnswers({ ...w, now: date, budgetMs: 90 })
+  assert.equal(w.orca.state.itemStatuses[13], 'in_progress')
+  await recordInboxAnswers({ ...w, now: date, budgetMs: 90 })
+  assert.equal(w.orca.state.itemStatuses[13], 'needs-you')
+})

@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { writeInHome } from '../lib/files.mjs'
 import { allTools } from '../lib/tools/index.mjs'
-import { parseFrontmatter, pendingProposals, proposalStatusFile } from '../lib/tools/proposals.mjs'
+import { parseFrontmatter, pendingProposals, proposalStatusFile, repairProposals } from '../lib/tools/proposals.mjs'
 import { BOT_ID, fakeWorld, fakeOrca, fakeSession, approveProposal } from './helpers.mjs'
 
 function tools() {
@@ -143,4 +143,20 @@ test('proposal decisions require an exact owner button in an owner chat', async 
   answer.data.answers = ask.id
   assert.equal((await w.rawDecide(args)).status, 'rejected')
   assert.equal(pendingProposals(w.home).length, 0)
+})
+
+for (const kind of ['soul', 'user-core']) test(`${kind} review survives a status-only projection`, async () => {
+  const w = tools()
+  const { written } = w.t.proposal_write({ kind, markdown: '# Reviewed change\n\nA proposed convention.\n' })
+  const args = { path: written, decision: 'applied', item: 12 }
+  const first = await w.rawDecide(args)
+  const time = +w.clock()
+  const ask = w.orca.comment(args.item, first.question, { actor: { kind: 'bot', botId: BOT_ID }, at: time + 1 })
+  ask.data.ask = { context: first.context, questions: [{ prompt: first.question, options: first.options.map(label => ({ label })) }] }
+  w.orca.comment(args.item, 'Approve', { at: time + 2 }).data.answers = ask.id
+
+  assert.equal((await w.rawDecide(args)).status, 'apply_authorized')
+  assert.equal(repairProposals(w.home, w.env), 1)
+  assert.equal(parseFrontmatter(readFileSync(join(w.home, written), 'utf8')).data.rev, '0')
+  assert.equal((await w.rawDecide(args)).status, 'applied')
 })

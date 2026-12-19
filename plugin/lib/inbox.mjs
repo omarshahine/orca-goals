@@ -568,14 +568,16 @@ export async function recordInboxAnswers({ home, orca, env = process.env, now = 
       }
     }
   }
-  const deadline = performance.now() + Math.max(0, Math.min(budgetMs, 15000))
+  const started = performance.now()
+  const budget = Math.max(0, Math.min(budgetMs, 15000))
+  const deadline = started + budget
   // Item scans and restorations share this deadline. Precheck detects pending
   // item writes but leaves them to the delivery turn. Retirement cleanup
   // keeps the real client after committing the closed state and pending marker.
   let budgetExceeded = false
   const budgetError = () => { budgetExceeded = true; return new Error('Inbox answer scan budget exceeded') }
-  const withinBudget = async operation => {
-    const remaining = deadline - performance.now()
+  const withinBudget = async (until, operation) => {
+    const remaining = until - performance.now()
     if (remaining <= 0) throw budgetError()
     let timer
     try {
@@ -585,11 +587,18 @@ export async function recordInboxAnswers({ home, orca, env = process.env, now = 
       ])
     } finally { clearTimeout(timer) }
   }
-  const itemOrca = {
-    itemShow: (...args) => withinBudget(() => orca.itemShow(...args)),
-    call: (...args) => withinBudget(() => orca.call(...args)),
-    supportsFlag: (...args) => withinBudget(() => orca.supportsFlag?.(...args)),
-  }
+  const boundedItems = until => ({
+    itemShow: (...args) => withinBudget(until, () => orca.itemShow(...args)),
+    call: (...args) => withinBudget(until, () => orca.call(...args)),
+    supportsFlag: (...args) => withinBudget(until, () => orca.supportsFlag?.(...args)),
+  })
+  // Reserve part of the existing scan budget for approvals. An expensive
+  // approval cannot block decision reads for the entire pass either.
+  const approvalDeadline = started + budget / 3
+  const approvals = await restoreApprovalCards(home, boundedItems(approvalDeadline), env, now.getTime(),
+    () => performance.now() < approvalDeadline, closeItems)
+  budgetExceeded = false
+  const itemOrca = boundedItems(deadline)
   retireForgetDecisions(home, env)
   const archivedScans = archivedAnswerScans(home, env, now)
   // Consume authenticated owner decisions before considering refreshed lead snapshots.
@@ -622,7 +631,6 @@ export async function recordInboxAnswers({ home, orca, env = process.env, now = 
       }
     }
   }
-  const approvals = await restoreApprovalCards(home, itemOrca, env, now.getTime(), () => performance.now() < deadline, closeItems)
   return { errors, restoreErrors: [...restoreErrors, ...approvals.errors], restoreDue: restoreDue || approvals.due }
 }
 
