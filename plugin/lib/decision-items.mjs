@@ -5,3 +5,5 @@ export function decisionItem(state, entry) {
   return entry.item && !entry.batch && !historicalGoalItem(state, entry.item) &&
     !Object.values(state.inbox || {}).some(other => other.id !== entry.id && other.item === entry.item)
 }
+
+export const answeredDecisionAsk = entry => (entry.answer?.originalAskEvent ?? entry.answer?.askEvent) === entry.askEvent

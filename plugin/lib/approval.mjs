@@ -43,6 +43,8 @@ const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/
 const CODE_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'
 const TTL_MS = 24 * 3600000
 const MAX_PAGES = 1000
+export const isOwnerActor = actor => actor?.kind === 'owner' && !Object.hasOwn(actor, 'person')
+export const ITEM_BUTTON_GUIDANCE = 'Use the buttons on this card to answer.'
 const APPROVAL_KINDS = new Set(['commented', 'answered'])
 
 export class ApprovalError extends Error {}
@@ -126,11 +128,12 @@ function eventText(e) {
 
 // The owner event on the item that approves this phrase, or null. Throws
 // (fail closed) when the item cannot be read.
-export async function itemEvents(orca, item) {
+export async function itemHistory(orca, item) {
   const events = []
   const deadline = Date.now() + 20000
   let bytes = 0
   let after = null
+  let snapshot
   const cursors = new Set()
   for (let page = 0; page < MAX_PAGES; page++) {
     if (Date.now() > deadline) throw new ApprovalError('item event read budget exceeded; approval refused')
@@ -141,10 +144,11 @@ export async function itemEvents(orca, item) {
       throw new ApprovalError(`could not read item #${item} to check the owner's approval: ${err && err.message}`)
     }
     if (!r || typeof r !== 'object' || !r.item || !Array.isArray(r.events)) throw new ApprovalError(`item #${item} gave no readable events`)
+    snapshot ??= r.item
     bytes += Buffer.byteLength(JSON.stringify(r.events))
     if (bytes > 2 * 1024 * 1024) throw new ApprovalError('item event read budget exceeded; approval refused')
     events.push(...r.events)
-    if (typeof r.nextCursor !== 'string' || !r.nextCursor) return events
+    if (typeof r.nextCursor !== 'string' || !r.nextCursor) return { item: snapshot, events }
     if (cursors.has(r.nextCursor)) throw new ApprovalError('item event pagination repeated; approval refused')
     cursors.add(r.nextCursor)
     after = r.nextCursor
@@ -152,18 +156,33 @@ export async function itemEvents(orca, item) {
   throw new ApprovalError(`item #${item} has more events than can be verified; approval refused`)
 }
 
-export function itemAsk(events, { question, legacyQuestion, context, legacyContext, options, botId, sinceMs = 0, askId = null }) {
+export async function itemEvents(orca, item) {
+  return (await itemHistory(orca, item)).events
+}
+
+export function itemAsk(events, { question, legacyQuestion, context, legacyContext, olderContext, options, botId, sinceMs = 0, askId = null }) {
   if (typeof botId !== 'string' || !botId) return null
   const asks = events.filter(e => {
     const ask = e?.data?.ask
     const q = ask?.questions?.[0]
     return e?.actor?.kind === 'bot' && e.actor.botId === botId && e.kind === 'commented' &&
       Number(e.at) > sinceMs && typeof e.id === 'string' && (!askId || e.id === askId) &&
-      ask && typeof ask.context === 'string' && [context.trim(), legacyContext?.trim()].includes(ask.context.trim()) && ask.questions?.length === 1 &&
+      ask && typeof ask.context === 'string' && [context.trim(), legacyContext?.trim(), olderContext?.trim()].includes(ask.context.trim()) && ask.questions?.length === 1 &&
       (q?.prompt === question || (legacyQuestion && q?.prompt === legacyQuestion)) && !q.multi &&
       JSON.stringify(q.options?.map(o => o.label)) === JSON.stringify(options)
   })
   return asks.at(-1) || null
+}
+
+export function latestItemAsk(events) {
+  return events.reduce((latest, event) => event?.data?.ask && event.actor?.kind === 'bot' &&
+    (!latest || Number(event.at) >= Number(latest.at)) ? event : latest, null)
+}
+
+export async function itemQuestionArgs(orca, questions) {
+  const recommend = questions.some(q => q.recommended) && await orca.supportsFlag?.(['bot', 'item', 'set'], 'recommended')
+  return questions.flatMap(q => ['--ask', q.prompt, ...q.options.flatMap(option => ['--option', option]),
+    ...(recommend && q.recommended ? ['--recommended', String(q.recommended)] : [])])
 }
 
 export function ownerItemAnswer(events, spec) {
@@ -171,7 +190,7 @@ export function ownerItemAnswer(events, spec) {
   if (!ask) return null
   for (const e of [...events].sort((a, b) => Number(b.at) - Number(a.at))) {
     const answer = eventText(e)?.trim()
-    if (e?.actor?.kind === 'owner' && APPROVAL_KINDS.has(e.kind) && typeof e.id === 'string' &&
+    if (isOwnerActor(e?.actor) && APPROVAL_KINDS.has(e.kind) && typeof e.id === 'string' &&
         Number(e.at) > Number(ask.at) && e.data?.answers === ask.id && spec.options.includes(answer)) {
       return { answer, askEvent: ask.id, event: e.id, at: new Date(Number(e.at)).toISOString() }
     }
@@ -181,10 +200,14 @@ export function ownerItemAnswer(events, spec) {
 
 export async function findOwnerApproval(orca, item, phrase, sinceMs, challenge = null) {
   const events = await itemEvents(orca, item)
+  return approvalAnswer(events, phrase, sinceMs, challenge)
+}
+
+function approvalAnswer(events, phrase, sinceMs, challenge) {
   const answer = challenge && ownerItemAnswer(events, { ...challenge, sinceMs })
   if (answer?.answer === 'Approve') return answer
   for (const e of events) {
-    if (e?.actor?.kind !== 'owner' || !APPROVAL_KINDS.has(e.kind) || typeof e.id !== 'string') continue
+    if (!isOwnerActor(e?.actor) || !APPROVAL_KINDS.has(e.kind) || typeof e.id !== 'string') continue
     const at = Number(e.at)
     if (Number.isFinite(at) && at > sinceMs && eventText(e)?.trim() === String(phrase)) return { answer: 'Approve', event: e.id, at: new Date(at).toISOString() }
   }
@@ -209,6 +232,8 @@ function newCode() {
   const b = randomBytes(6)
   return [...b].map((x) => CODE_CHARS[x % CODE_CHARS.length]).join('')
 }
+
+export const itemInProgress = item => ['in_progress', 'in-progress', 'working'].includes(item?.status)
 
 export const itemClosed = item => ['done', 'canceled'].includes(item?.status)
 
@@ -292,6 +317,41 @@ export async function goalReview({ legacyItem, title, legacyParams, ...args }) {
   }
 }
 
+function approvalChallenge(request, code, describe, sinceMs, botId) {
+  return {
+    ...request, sinceMs, botId, legacyQuestion: `Approve this action (${code})?`,
+    legacyContext: request.context.split(`\n\n${ITEM_BUTTON_GUIDANCE}`)[0],
+    olderContext: approvalContext(code, describe),
+  }
+}
+
+function needsApprovalRestore(history, challenge) {
+  if (!itemInProgress(history.item)) return false
+  const posted = itemAsk(history.events, challenge)
+  return posted && latestItemAsk(history.events)?.id === posted.id
+}
+
+export async function restoreApprovalCards(home, orca, env, now, hasTime) {
+  const botId = readJson(join(home, 'bot.json'), {})?.id
+  for (const [code, a] of Object.entries(readState(home, env).approvals || {})) {
+    if (!hasTime()) break
+    if (!a?.describe || a.deferred || now - a.requestedAt >= TTL_MS) continue
+    // Only re-display an existing approval. This path cannot consume it.
+    try {
+      const history = await itemHistory(orca, a.item)
+      if (!itemInProgress(history.item) || !Number.isInteger(history.item.version)) continue
+      const request = approvalRequest(home, env, a.item, code, a.phrase, a.describe, a.requestedAt, false)
+      const challenge = approvalChallenge(request, code, a.describe, a.requestedAt, botId)
+      if (!needsApprovalRestore(history, challenge) || approvalAnswer(history.events, a.phrase, a.requestedAt, challenge)) continue
+      const args = await itemQuestionArgs(orca, [{ prompt: request.question, options: request.options, recommended: 1 }])
+      if (!isDeepStrictEqual(readState(home, env).approvals?.[code], a)) continue
+      const file = writeInHome(home, `mind/approvals/${code}.md`, request.context + '\n', env)
+      await orca.call(['bot', 'item', 'set', String(a.item), '--expected-version', String(history.item.version),
+        '--status', 'needs-you', '--comment-file', file, ...args])
+    } catch { /* Inaccessible, changed or closed items remain for the next chat/scan. */ }
+  }
+}
+
 // Gate one action. verb and target name it for the owner; params are everything the
 // approval covers (a change in any of them needs a new approval); item is the
 // Orca item the owner answers on. Returns { approved: true, evidence } or
@@ -304,17 +364,22 @@ export async function gate({ home, env = process.env, clock = () => new Date(), 
   const dg = digest({ params, item: n })
   const now = clock().getTime()
   const requestFor = (code, phrase, description, requestedAt) => approvalRequest(home, env, n, code, phrase, description, requestedAt)
-  const display = async request => {
+  const display = async (request, shown = null, repost = false) => {
     let version
-    if (guardItem) {
-      const { item } = await cli.itemShow(n)
+    if (guardItem || repost) {
+      const item = shown || (await cli.itemShow(n)).item
       if (itemClosed(item)) throw new ClosedReviewError('the review item is closed')
       if (!Number.isInteger(item?.version)) throw new ApprovalError('item version unavailable; refusing an unguarded ask')
       version = item.version
     }
     const { file, question, options, shell, ...rest } = request
-    const command = botCommandLine(['bot', 'item', 'set', String(n), ...(version === undefined ? [] : ['--expected-version', String(version)]), '--status', 'needs-you', '--comment-file', file, '--ask', question, ...options.flatMap(o => ['--option', o])], shell)
-    return { ...rest, question, options, shell, command }
+    const args = ['bot', 'item', 'set', String(n), ...(version === undefined ? [] : ['--expected-version', String(version)]), '--status', 'needs-you', '--comment-file', file,
+      ...await itemQuestionArgs(cli, [{ prompt: question, options, recommended: 1 }])]
+    if (repost) {
+      await cli.call(args)
+      return { ...rest, question, options, shell, ask: 'The approval is back in Needs you. Use the buttons on the card.' }
+    }
+    return { ...rest, question, options, shell, command: botCommandLine(args, shell) }
   }
   const state = readState(home, env)
   const matches = a => a && a.action === action && a.digest === dg && a.session === ctx.sessionId && a.item === n
@@ -325,8 +390,9 @@ export async function gate({ home, env = process.env, clock = () => new Date(), 
     const description = a.describe || describe
     const request = requestFor(code, a.phrase, description, a.requestedAt)
     // An in-flight ask posted before expiry was shown still binds to its code.
-    const legacyContext = approvalContext(code, description)
-    const hit = await findOwnerApproval(cli, n, a.phrase, a.requestedAt, { ...request, legacyQuestion: `Approve this action (${code})?`, legacyContext, botId: readJson(join(home, 'bot.json'), {})?.id })
+    const challenge = approvalChallenge(request, code, description, a.requestedAt, readJson(join(home, 'bot.json'), {})?.id)
+    const history = await itemHistory(cli, n)
+    const hit = approvalAnswer(history.events, a.phrase, a.requestedAt, challenge)
     if (hit?.answer === 'Not now') {
       updateState(home, s => s.approvals?.[code] ? ({ ...s, approvals: { ...s.approvals, [code]: { ...s.approvals[code], deferred: true } } }) : s, env)
       return { approved: false, ...(guardItem ? { deferred: true } : {}), phrase: a.phrase, ask: 'The owner chose Not now. Do not repeat this approval request today.' }
@@ -349,7 +415,10 @@ export async function gate({ home, env = process.env, clock = () => new Date(), 
       return { approved: true, evidence: { phrase: a.phrase, item: n, event: hit.event, askEvent: hit.askEvent ?? null, at: hit.at, session: ctx.sessionId, ...(reviewKey ? { reviewItem: true } : {}) } }
     }
     if (a.deferred) return { approved: false, ...(guardItem ? { deferred: true } : {}), phrase: a.phrase, ask: 'The owner chose Not now. Do not repeat this approval request today.' }
-    return display(request)
+    if (needsApprovalRestore(history, challenge)) {
+      return display(request, history.item, true)
+    }
+    return display(request, history.item)
   }
   const expired = matching.findLast(([, a]) => now - a.requestedAt >= TTL_MS) ||
     state.expiredApprovals?.findLast(([, a]) => matches(a))
@@ -389,12 +458,12 @@ function approvalContext(code, describe) {
   return `Approval ${code}: ${describe}`
 }
 
-function approvalRequest(home, env, item, code, phrase, describe, requestedAt) {
+function approvalRequest(home, env, item, code, phrase, describe, requestedAt, write = true) {
   const question = 'Approve this action?'
   const expires_at = approvalExpiry(requestedAt)
-  const context = `${approvalContext(code, describe)}\n\nThis approval expires at ${expires_at} (UTC).`
+  const context = `${approvalContext(code, describe)}\n\nThis approval expires at ${expires_at} (UTC).\n\n${ITEM_BUTTON_GUIDANCE}`
   const options = ['Approve', 'Not now']
   const shell = botShell()
-  const file = writeInHome(home, `mind/approvals/${code}.md`, context + '\n', env)
-  return { approved: false, phrase, question, context, expires_at, options, file, shell, ask: `Post this item ask with buttons by running the returned command. Then call this tool with the same arguments after the owner answers. Only an owner answer bound to that ask event counts. Typed fallback: comment on item #${item} with exactly this line: ${phrase}. Never answer for the owner.` }
+  const file = write ? writeInHome(home, `mind/approvals/${code}.md`, context + '\n', env) : null
+  return { approved: false, phrase, question, context, expires_at, options, file, shell, ask: `Post this item ask with buttons by running the returned command. Then call this tool with the same arguments after the owner answers. The card takes answers through its buttons. If a chat reply moves it out of Needs you, call this tool again to restore it. Typed fallback: comment on item #${item} with exactly this line: ${phrase}. Never answer for the owner.` }
 }

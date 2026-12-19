@@ -130,3 +130,40 @@ test('item approvals posted before the context showed expiry still work within t
   answer.data.answers = ask.id
   assert.ok((await w.tools.goal_create(w.args)).created)
 })
+
+for (const accountId of ['example-member', 'slack:example-member']) {
+  test(`owner-kind actor with person cannot use buttons or the typed fallback (${accountId})`, async () => {
+    const w = await setup()
+    const ask = postAsk(w)
+    const actor = { kind: 'owner', person: { accountId, name: 'Example member' } }
+    w.orca.comment(12, 'Approve', { actor, at: '2026-12-04T10:02:00Z' }).data.answers = ask.id
+    w.orca.comment(12, w.first.phrase, { actor, at: '2026-12-04T10:03:00Z' })
+    assert.equal((await w.tools.goal_create(w.args)).needs_approval, true)
+    w.orca.comment(12, 'Approve', { at: '2026-12-04T10:04:00Z' }).data.answers = ask.id
+    assert.ok((await w.tools.goal_create(w.args)).created)
+  })
+}
+
+for (const reconcile of [false, true]) test(`chat-moved approval is restored with buttons (reconcile: ${reconcile})`, async () => {
+  const w = await setup()
+  const ask = postAsk(w)
+  const now = new Date('2026-12-04T10:03:00Z')
+  w.orca.state.now = now.getTime()
+  w.orca.state.itemStatuses[12] = reconcile ? 'working' : 'in_progress'
+  w.orca.comment(12, 'You said in chat: yes', { actor: { kind: 'bot', botId: BOT_ID }, at: '2026-12-04T10:02:00Z' })
+  w.orca.supportsFlag = async (_command, flag) => flag === 'recommended'
+  if (reconcile) {
+    const { recordInboxAnswers } = await import('../lib/inbox.mjs')
+    await recordInboxAnswers({ ...w, now })
+  } else {
+    assert.equal((await w.tools.goal_create(w.args)).needs_approval, true)
+  }
+  assert.equal(w.orca.state.itemStatuses[12], 'needs-you')
+  const posted = w.orca.state.items[12].at(-1)
+  assert.notEqual(posted.id, ask.id)
+  assert.match(posted.data.ask.context, /Use the buttons on this card/)
+  const call = w.orca.calls.find(args => args[2] === 'set')
+  assert.equal(call[call.indexOf('--recommended') + 1], '1')
+  w.orca.comment(12, 'Approve', { at: '2026-12-04T10:04:00Z' }).data.answers = posted.id
+  assert.ok((await w.tools.goal_create(w.args)).created)
+})

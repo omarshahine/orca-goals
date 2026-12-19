@@ -105,3 +105,12 @@ test('background job templates bind report context before collecting inputs', ()
   if (sources >= 0) assert.ok(context < sources, `${job}: context must precede source collection instructions`)
  }
 })
+
+test('goal and setup items name the wake condition when waiting on outside work', () => {
+  const guide = read('GOAL-CAPTURE.md')
+  assert.match(guide, /--status waiting --note '<what will wake it>'/)
+  assert.match(guide, /owner questions in Needs you/)
+  assert.match(guide, /workers are doing in In progress/)
+  assert.match(guide, /call the same approval tool to restore the buttons/)
+  assert.match(read('jobs/inbox-delivery.md'), /restores unanswered cards moved to In progress/)
+})

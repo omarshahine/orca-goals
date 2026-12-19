@@ -66,6 +66,7 @@ export function pinLocal(args) {
 }
 
 export function createOrca(runner = execRunner(), { local = false } = {}) {
+  const help = new Map()
   let historySupported = null
   let historyProbe = null
   async function call(rawArgs) {
@@ -103,6 +104,16 @@ export function createOrca(runner = execRunner(), { local = false } = {}) {
 
   return {
     call,
+    async supportsFlag(command, flag) {
+      const key = command.join(' ')
+      if (!help.has(key)) {
+        const probe = Promise.resolve().then(() => runner([...command, '--help']))
+          .then(result => result.code === 0 ? result.stdout : '').catch(() => '')
+        help.set(key, probe)
+      }
+      const output = await help.get(key)
+      return output.split('\n').some(line => line.trim().split(/\s+/)[0] === `--${flag}`)
+    },
     async commandSchema() {
       const res = await runner(['agent-context', '--json'])
       if (res.code !== 0) throw new OrcaError('discovery_failed', 'could not discover Orca commands')

@@ -118,6 +118,8 @@ Each goal can have its own check-in job. It saves its inputs, then records one r
 
 A goal is a standing objective, such as "check my assigned issues each day and suggest next steps". Discuss it in the bot's chat. The bot previews the outcome, source scope, cadence and any access it needs, then asks for approval on an Orca review item. Once setup and scheduling finish, the bot marks that item done. Each goal owns its scheduled check-in. When a run finds a decision or proposal for you, inbox delivery opens a separate item and closes it after your answer. Goal controls, completion and stopping use their own review items.
 
+Goal and approved setup items that depend on outside work use Waiting with a short note that says what will wake the item. Questions for the owner stay in Needs you.
+
 Each goal has a folder with `GOAL.md`, `notes.md`, `files/`, `hidden_files/` and `crons/`. You own `GOAL.md` and `notes.md`.
 
 - **Pause** stops scheduled work and keeps the cadence. **Stop** closes the goal.
@@ -132,6 +134,8 @@ Useful tools: `goal_setup_status` resumes interrupted setup, `goal_action_status
 ## Approvals
 
 Every gated step is an item question with **Approve** and **Not now** buttons. Only your answer to that exact question, with its current arguments, counts. Typing the exact approval phrase still works as a fallback. A plain "yes" in chat, or a quote supplied by the model, does not approve anything.
+
+Only the owner can approve, including on bots shared with teammates or available through Slack's Who can ask list. Use the card's buttons for a decision. If a chat reply moves an unanswered card to In progress, the plugin restores its buttons in Needs you when it next checks the card. A recommendation appears where the plugin has one and Orca supports it.
 
 Approval gates cover goal setup, pause, stop, completion and retirement; action grants and revocation; memory and relationship corrections; connected-source scopes; and job switches. Background jobs cannot approve on their own. The delivery job only records your answer to a question it posted.
 
@@ -159,6 +163,8 @@ node plugin/scripts/run-now.mjs --bot ExampleBot --job goal-checkin --goal examp
 Enrollment previews the reconcile plan before `--apply`. Its mirrors step names the mirror files it writes and removes. Any job name works with `--job`. A goal check-in Run now says why there is nothing to run: the goal has no check-in schedule, is inactive or does not exist. For Inbox delivery with nothing due, Run now exits 0 and prints `"result": "nothing_to_deliver"` instead of failing. Run now uses the panel's forced precheck and refuses an already in-flight job or another preparing plugin request. When history is unavailable on an older build or a history request fails, Run now proceeds with a visible warning that in-flight runs could not be checked. A schedule can still start after that history check; direct Orca automation Run now bypasses this guard.
 
 If a manual run cannot read every chat in time, it keeps the chats it has, says which input is unread, and its health shows a history gap. A job launch that fails to dispatch shows as `dispatch_failed` with the error in job health, instead of waiting forever for a report.
+
+Orca can send the run notice. The plugin records the same failure in job health for inspection in the panel. On hosts with run cancellation, the local watchdog clears plugin runs that Orca still shows as dispatched after one hour. This frees the automation for its next run. Closing a still-running chat or terminal is a separate action.
 
 Quiet scheduled skips retain `quiet_skip` in plugin health and structured run history. Orca currently requires a nonzero precheck exit to skip, and displays its generic “Precheck exited with code 1” message. Removing that message requires an Orca precheck-result API change; exit 0 would incorrectly start the model.
 

@@ -1,12 +1,12 @@
 import { maintainIdeas, lookupIdea, IDEA_RETENTION, ideaAnswerDeadline, markGoalIdeasClosed, refreshGoalIdeas, readArchivedIdeaDecision, ideaRetirementCutoff } from './idea-lifecycle.mjs'
 // Durable owner decisions. Ordinary slots are spent only after Orca confirms
 // the ask. Approval asks have separate receipts; retries recover by file link.
-import { decisionItem, historicalGoalItem } from './decision-items.mjs'
+import { answeredDecisionAsk, decisionItem, historicalGoalItem } from './decision-items.mjs'
 import { deliveryAwake, deliveryFull, deliveryClock, deliveryPolicy, spendDelivery } from './delivery-policy.mjs'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { join, relative } from 'node:path'
-import { finishItem, itemAsk, itemClosed, itemEvents, ownerItemAnswer } from './approval.mjs'
+import { finishItem, ITEM_BUTTON_GUIDANCE, itemAsk, itemClosed, itemEvents, itemHistory, itemInProgress, itemQuestionArgs, latestItemAsk, ownerItemAnswer, restoreApprovalCards } from './approval.mjs'
 import { readJson, readText, writeInHome } from './files.mjs'
 import { GuardError, resolveWritable } from './guard.mjs'
 import { botIdIn, localDate } from './paths.mjs'
@@ -312,7 +312,7 @@ function retiredSuggestionsAfter(state, card, evidence, now, status) {
 
 function suggestionExpiration(state, entry, now) {
   if (!suggestionKey(entry) || !decisionItem(state, entry) || !entry.askEvent || !Number.isFinite(entry.deliveredAt) || entry.suggestionRetiredAt ||
-      entry.answer?.askEvent === entry.askEvent || !['delivered', 'expired'].includes(entry.status)) return null
+      answeredDecisionAsk(entry) || !['delivered', 'expired'].includes(entry.status)) return null
   const cutoff = entry.deliveredAt + deliveryPolicy(state).unansweredDays * 86400000
   return now.getTime() >= cutoff ? cutoff : null
 }
@@ -339,17 +339,24 @@ function askFor(entry, botId) {
     ...(entry.kind === 'lead' ? { legacyQuestion: `Discuss the idea "${shortHeadline(entry.subject, 120)}"?` } : {}),
     options: ["Yes, let's talk", 'Not now', 'No'], botId, sinceMs: entry.createdAt - 1,
   }
-  return { question: `${entry.kind === 'retirement' ? 'Stop this standing goal' : entry.kind === 'lead' ? 'Explore this standing goal' : 'Review this suggestion'} (${entry.id.slice(0, 8)})?`, context: contextFor(entry), options: entry.kind === 'idea' ? ['Accept', 'Dismiss', 'Not now'] : entry.kind === 'retirement' ? ['Approve', 'Not now'] : entry.kind === 'lead' ? ['Yes', 'No', 'Not now'] : ['Review', 'Dismiss', 'Not now'], botId, sinceMs: entry.createdAt - 1 }
+  return { question: `${entry.kind === 'retirement' ? 'Stop this standing goal' : entry.kind === 'lead' ? 'Explore this standing goal' : 'Review this suggestion'} (${entry.id.slice(0, 8)})?`, context: contextFor(entry),  options: entry.kind === 'idea' ? ['Accept', 'Dismiss', 'Not now'] : entry.kind === 'retirement' ? ['Approve', 'Not now'] : entry.kind === 'lead' ? ['Yes', 'No', 'Not now'] : ['Review', 'Dismiss', 'Not now'], botId, sinceMs: entry.createdAt - 1 }
 }
 
 function deliverySpec(state, entry, botId) {
-  if (!entry.batch) return askFor(entry, botId)
+  if (!entry.batch) {
+    const spec = askFor(entry, botId)
+    const label = entry.kind === 'retirement' ? 'Approve' : entry.kind === 'lead'
+      ? (state.leads?.[entry.source?.id]?.confidence === 'high' ? spec.options[0] : 'Not now') : null
+    const recommended = label ? spec.options.indexOf(label) + 1 : undefined
+    const separator = entry.presentation === 2 && suggestion(entry) ? ' ' : '\n\n'
+    return { ...spec, recommended, legacyContext: spec.context, context: `${spec.context}${separator}${ITEM_BUTTON_GUIDANCE}` }
+  }
   const entries = entry.batch.ids.map(id => state.inbox[id])
   const questions = entries.map(e => { const q = askFor(e, botId); return { prompt: q.question, options: q.options.map(o => `${o} (${e.id.slice(0, 8)})`) } })
   const own = questions[entry.batch.ids.indexOf(entry.id)]
   return { ...askFor(entry, botId), question: own.prompt, options: own.options, context: entries.map(contextFor).join('\n\n---\n\n'), questions }
 }
-function batchEvents(events, spec) {
+function batchEvents(events, spec, allowSubset = false) {
   if (!spec.questions) return events
   return events.map(event => {
     const ask = event.data?.ask
@@ -362,9 +369,50 @@ function batchEvents(events, spec) {
       const words = lines[0].slice(prefix.length).trim()
       return { ...event, data: { ...event.data, text: spec.options.includes(words) ? words : '' } }
     }
-    const valid = ask.questions?.length === spec.questions.length && ask.questions.every((q, i) => !q.multi && q.prompt === spec.questions[i].prompt && JSON.stringify(q.options?.map(o => o.label)) === JSON.stringify(spec.questions[i].options))
+    const actual = ask.questions || []
+    const expected = allowSubset ? spec.questions.filter(q => actual.some(a => a.prompt === q.prompt)) : spec.questions
+    const valid = actual.length === expected.length && actual.some(q => q.prompt === spec.question) &&
+      actual.every((q, i) => !q.multi && q.prompt === expected[i].prompt && JSON.stringify(q.options?.map(o => o.label)) === JSON.stringify(expected[i].options))
     return { ...event, data: { ...event.data, ask: { ...ask, questions: valid ? [ask.questions.find(q => q.prompt === spec.question)] : [] } } }
   })
+}
+
+// The original receipt remains the allowance/expiry anchor. A replacement
+// is recovered directly from Orca's events even if its CLI response was lost.
+function replacementSpec(entry, spec) {
+  return { ...spec, legacyContext: null, context: `${spec.context}\n\nThis question is back in Needs you.${spec.questions ? ` ${ITEM_BUTTON_GUIDANCE}` : ''}`, sinceMs: entry.deliveredAt }
+}
+
+function decisionAnswer(events, entry, spec) {
+  const original = batchEvents(events, spec)
+  const bound = { ...spec, askId: entry.askEvent }
+  if (!itemAsk(original, bound)) return null
+  return ownerItemAnswer(original, bound) || ownerItemAnswer(batchEvents(events, spec, true), replacementSpec(entry, spec))
+}
+
+async function restoreDecisionAsk(home, orca, env, now, entry, spec, version, events) {
+  const currentAsk = latestItemAsk(events)
+  if (!currentAsk) return
+  const state = readState(home, env)
+  const pending = (entry.batch?.ids || [entry.id]).flatMap(id => {
+    const candidate = state.inbox[id]
+    if (candidate?.status !== 'delivered' || candidate.askEvent !== entry.askEvent || candidate.item !== entry.item ||
+        !sourceCurrent(home, state, candidate, env, now, true)) return []
+    const question = deliverySpec(state, candidate, spec.botId)
+    if (decisionAnswer(events, candidate, question)) return []
+    return [{ prompt: question.question, options: question.options, recommended: question.recommended }]
+  })
+  if (!pending.length) return
+  const replacement = replacementSpec(entry, spec)
+  const original = itemAsk(batchEvents(events, spec), { ...spec, askId: entry.askEvent })
+  const known = currentAsk.id === original?.id ||
+    pending.some(q => itemAsk(batchEvents(events, { ...spec, question: q.prompt }, true),
+      { ...replacement, question: q.prompt, options: q.options, askId: currentAsk.id }))
+  if (!known) return
+  const file = writeInHome(home, `mind/inbox/${entry.id}-reopened.md`, replacement.context + '\n', env)
+  const args = await itemQuestionArgs(orca, pending)
+  await orca.call(['bot', 'item', 'set', String(entry.item), '--expected-version', String(version),
+    '--status', 'needs-you', '--comment-file', file, ...args])
 }
 
 // A closed/unknown post must never be silently re-created. Preserve its
@@ -448,7 +496,7 @@ function archivedAnswerScans(home, env, now) {
   const state = readState(home, env)
   const time = now.getTime(), day = 86400000
   const eligible = Object.values(state.inbox || {}).filter(e => {
-    return e.kind === 'idea' && e.askEvent && !e.ideaAskRetired && ['expired', 'closed'].includes(e.status) && e.answer?.askEvent !== e.askEvent && time < ideaAnswerDeadline(e) && (!e.lastAnswerScan || time - e.lastAnswerScan >= day)
+    return e.kind === 'idea' && e.askEvent && !e.ideaAskRetired && ['expired', 'closed'].includes(e.status) && !answeredDecisionAsk(e) && time < ideaAnswerDeadline(e) && (!e.lastAnswerScan || time - e.lastAnswerScan >= day)
   }).sort((a, b) => (a.lastAnswerScan || 0) - (b.lastAnswerScan || 0) || a.id.localeCompare(b.id)).slice(0, 4)
   return new Set(eligible.map(e => e.id))
 }
@@ -519,18 +567,21 @@ export async function recordInboxAnswers({ home, orca, env = process.env, now = 
   // real client, after the closed state and pending marker are committed.
   let budgetExceeded = false
   const budgetError = () => { budgetExceeded = true; return new Error('Inbox answer scan budget exceeded') }
+  const withinBudget = async operation => {
+    const remaining = deadline - performance.now()
+    if (remaining <= 0) throw budgetError()
+    let timer
+    try {
+      return await Promise.race([
+        Promise.resolve().then(operation),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(budgetError()), remaining) }),
+      ])
+    } finally { clearTimeout(timer) }
+  }
   const itemOrca = {
-    async itemShow(...args) {
-      const remaining = deadline - performance.now()
-      if (remaining <= 0) throw budgetError()
-      let timer
-      try {
-        return await Promise.race([
-          Promise.resolve().then(() => orca.itemShow(...args)),
-          new Promise((_, reject) => { timer = setTimeout(() => reject(budgetError()), remaining) }),
-        ])
-      } finally { clearTimeout(timer) }
-    }
+    itemShow: (...args) => withinBudget(() => orca.itemShow(...args)),
+    call: (...args) => withinBudget(() => orca.call(...args)),
+    supportsFlag: (...args) => withinBudget(() => orca.supportsFlag?.(...args)),
   }
   retireForgetDecisions(home, env)
   const archivedScans = archivedAnswerScans(home, env, now)
@@ -558,10 +609,11 @@ export async function recordInboxAnswers({ home, orca, env = process.env, now = 
       }
       catch (err) {
         // One inaccessible or changed suggestion must not block unrelated work.
-        updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], ...(archivedScans.has(entry.id) ? { lastAnswerScan: budgetExceeded ? entry.lastAnswerScan ?? null : now.getTime() } : {}), answerRetryAt: now.getTime() + (budgetExceeded ? RETRY_MS : 86400000), answerError: { message: err.message, at: now.getTime() } } } }), env)
+        updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], ...(archivedScans.has(entry.id) ? { lastAnswerScan: budgetExceeded ? entry.lastAnswerScan ?? null : now.getTime() } : {}), answerRetryAt: now.getTime() + (budgetExceeded || err.code === 'item_changed' ? RETRY_MS : 86400000), answerError: { message: err.message, at: now.getTime() } } } }), env)
       }
     }
   }
+  await restoreApprovalCards(home, itemOrca, env, now.getTime(), () => performance.now() < deadline)
   return errors
 }
 
@@ -619,7 +671,7 @@ async function deliverPending({ home, orca, env, now, token, recovered, check, w
   seedRetirementInbox(home, env, now)
   // Migrate an old item only after recovery found no uncertain posted ask,
   // or its previous ask already has an authenticated consumed answer.
-  updateState(home, s => ({ ...s, inbox: Object.fromEntries(Object.entries(s.inbox || {}).map(([id, e]) => [id, suggestion(e) && e.status === 'pending' && !e.batch && !e.posting && (!e.askEvent || e.answer?.askEvent === e.askEvent) ? { ...e, presentation: 2 } : e])) }), env)
+  updateState(home, s => ({ ...s, inbox: Object.fromEntries(Object.entries(s.inbox || {}).map(([id, e]) => [id, suggestion(e) && e.status === 'pending' && !e.batch && !e.posting && (!e.askEvent || answeredDecisionAsk(e)) ? { ...e, presentation: 2 } : e])) }), env)
   const subjects = pausedSubjects(home, env, now)
   const deferred = deferredDecisions(home, env, now, subjects)
   if (recovered.length) {
@@ -647,7 +699,7 @@ async function deliverPending({ home, orca, env, now, token, recovered, check, w
     const botId = readJson(join(home, 'bot.json'), {}).id
     if (typeof botId !== 'string' || !botId) throw new Error('bot identity unavailable')
     if (historicalGoalItem(state, entry.item) && !entry.posting &&
-        (!entry.askEvent || entry.answer?.askEvent === entry.askEvent)) {
+        (!entry.askEvent || answeredDecisionAsk(entry))) {
       state = updateState(home, s => {
         const current = s.inbox[entry.id]
         if (s.deliveryReservation?.token !== token || current.status !== 'pending' || current.item !== entry.item || current.askEvent !== entry.askEvent) throw new Error('decision changed before moving it to its own item')
@@ -725,7 +777,7 @@ async function deliverPending({ home, orca, env, now, token, recovered, check, w
       if (!(entry.batch?.ids || [entry.id]).every(id => sourceCurrent(home, state, state.inbox[id], env, now) && !mutedForDelivery(state, state.inbox[id]) && !heldByMemory(state.inbox[id], subjects)) || state.deliveryReservation?.token !== token || state.paused || !canDeliver(home, state, entry, now)) throw new Error('decision changed before delivery')
       if (spec.questions) throw new Error('Legacy batch has no recoverable ask; refusing to post multiple cards')
       updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], posting: { version: shown.item.version, at: now.getTime() } } } }), env)
-      await orca.call(['bot', 'item', 'set', String(item), '--expected-version', String(shown.item.version), '--status', 'needs-you', '--comment-file', file, ...(spec.questions || [{ prompt: spec.question, options: spec.options }]).flatMap(q => ['--ask', q.prompt, ...q.options.flatMap(option => ['--option', option])])])
+      await orca.call(['bot', 'item', 'set', String(item), '--expected-version', String(shown.item.version), '--status', 'needs-you', '--comment-file', file, ...await itemQuestionArgs(orca, [{ prompt: spec.question, options: spec.options, recommended: spec.recommended }])])
       events = await itemEvents(orca, item)
       ask = itemAsk(batchEvents(events, spec), spec)
     }
@@ -792,7 +844,7 @@ export async function resolveDecision({ home, id, orca, itemOrca = orca, env = p
   const ideaCutoff = ideaRetirementCutoff(readState(home, env), entry, now.getTime())
   const closeError = closeItems && entry.itemClose ? await closeDecisionItem(home, id, orca, env, now) : null
   const archivedIdea = entry.kind === 'idea' && entry.askEvent && !entry.ideaAskRetired && ['expired', 'closed'].includes(entry.status)
-  if (archivedIdea && entry.answer?.askEvent === entry.askEvent) return { id, status: entry.status, ...(closeError ? { item_close_error: closeError } : {}) }
+  if (archivedIdea && answeredDecisionAsk(entry)) return { id, status: entry.status, ...(closeError ? { item_close_error: closeError } : {}) }
   if (entry.status !== 'delivered' && !archivedIdea && ideaCutoff === null) return { id, status: entry.status, ...(closeError ? { item_close_error: closeError } : {}), ...(entry.source?.kind === 'retirement' && entry.status === 'confirmed' ? { goal: entry.source.slug, goal_status: 'closed', cleanup: entry.cleanup } : {}) }
   const proposalRef = entry.source?.kind === 'proposal' ? proposalStatusFile(entry.source.path) : null
   if (proposalRef && proposalRef.key !== entry.source.key) throw new Error('Proposal key and path disagree; inspect the saved decision before resolving it')
@@ -812,9 +864,9 @@ export async function resolveDecision({ home, id, orca, itemOrca = orca, env = p
   const cutoff = expiration === null ? ideaCutoff : Math.min(expiration, ideaCutoff ?? Infinity)
   const botId = readJson(join(home, 'bot.json'), {}).id
   const spec = deliverySpec(answerState, entry, botId)
-  const events = await itemEvents(itemOrca, entry.item)
+  const { item, events } = await itemHistory(itemOrca, entry.item)
   const eligibleEvents = cutoff === null ? events : events.filter(event => Number(event.at) < cutoff)
-  const answer = ownerItemAnswer(batchEvents(eligibleEvents, spec), { ...spec, askId: entry.askEvent })
+  const answer = decisionAnswer(eligibleEvents, entry, spec)
   if (answer && entry.batch) answer.answer = answer.answer.replace(/ \([a-f0-9]{8}\)$/, '')
   if (!answer) {
     const resolvedExternally = state => proposalRef
@@ -866,9 +918,13 @@ export async function resolveDecision({ home, id, orca, itemOrca = orca, env = p
       const error = closeItems ? await closeDecisionItem(home, id, orca, env, now) : null
       return { id, status: saved?.status ?? entry.status, ...(error ? { item_close_error: error } : {}) }
     }
+    if (entry.status === 'delivered' && itemInProgress(item) && Number.isInteger(item.version)) {
+      await restoreDecisionAsk(home, itemOrca, env, now, entry, spec, item.version, events)
+    }
     return { id, status: 'awaiting-owner' }
   }
   answer.item = entry.item
+  if (answer.askEvent !== entry.askEvent) answer.originalAskEvent = entry.askEvent
   let status
   updateState(home, s => {
     const current = s.inbox?.[id]
