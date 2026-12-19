@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { apply, applyUnenroll, plan } from '../lib/enroll.mjs'
 import { writeInHome } from '../lib/files.mjs'
+import { seedRetirementInbox } from '../lib/inbox.mjs'
 import { createOrca, execRunner } from '../lib/orca.mjs'
 import { runOwnerDigest as runDigest } from '../lib/owner-away.mjs'
 import { runPrecheck } from '../lib/precheck.mjs'
@@ -214,6 +216,32 @@ test('a phone digest includes current delivered and eligible pending decisions o
   }), w.env)
   await runOwnerDigest(w)
   assert.match(w.posts[0].payload, /^2 decisions waiting\n/)
+})
+
+test('a zero delivery limit excludes pending ordinary cards but keeps pending approvals', async () => {
+  const w = fixture()
+  await approve(w)
+  const doc = '---\ntitle: Draw maps\nretire_after_no_change: 1\n---\n'
+  writeInHome(w.home, 'goals/maps/GOAL.md', doc, w.env)
+  updateState(w.home, state => ({
+    ...state,
+    deliveryPolicy: { ...state.deliveryPolicy, limit: 0 },
+    goals: { maps: {
+      status: 'active', title: 'Draw maps', checkin: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0',
+      retirementEpoch: 1, quietCadences: 1, quietGoalHash: createHash('sha256').update(doc).digest('hex'),
+    } },
+    inbox: { pending: { id: 'pending', status: 'pending', kind: 'idea', goal: 'maps' } },
+  }), w.env)
+
+  await runOwnerDigest(w)
+  assert.match(w.posts[0].payload, /^0 decisions waiting\n/)
+  const next = new Date('2026-12-01T10:00:00Z')
+  await runOwnerDigest({ ...w, now: next })
+  assert.equal(w.posts.length, 1)
+
+  seedRetirementInbox(w.home, w.env, next)
+  await runOwnerDigest({ ...w, now: next })
+  assert.equal(w.posts[1].payload, '1 decision waiting')
 })
 
 test('waking hours are checked again before claiming a digest slot and before posting', async () => {

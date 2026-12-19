@@ -26,7 +26,7 @@ const RECOVERY_ATTEMPTS = 3
 const RETRY_MS = 5 * 60000
 const WEEK_MS = 7 * 86400000
 const PRIORITY = { repair: 4, lead: 3, proposal: 2, retirement: 5, idea: 0 }
-const approvalDecision = entry => entry?.kind === 'retirement' && entry.source?.kind === 'retirement'
+export const approvalDecision = entry => entry?.kind === 'retirement' && entry.source?.kind === 'retirement'
 const byPriority = (a, b) => Number(approvalDecision(b)) - Number(approvalDecision(a)) || b.priority - a.priority || a.createdAt - b.createdAt || a.id.localeCompare(b.id)
 const hash = text => createHash('sha256').update(text).digest('hex')
 export const leadSnapshot = lead => JSON.stringify([lead.statement, lead.kind, lead.confidence, lead.evidence, lead.confirmIf, lead.rejectIf, lead.status])

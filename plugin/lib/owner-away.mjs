@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { deliveryClock } from './delivery-policy.mjs'
-import { pendingDecisionsFromState, sourceCurrent } from './inbox.mjs'
+import { deliveryClock, deliveryPolicy } from './delivery-policy.mjs'
+import { approvalDecision, pendingDecisionsFromState, sourceCurrent } from './inbox.mjs'
 import { readState, updateState } from './state.mjs'
 import { listGoals } from './tools/goals.mjs'
 
@@ -38,7 +38,8 @@ function waitingDecisionCount(home, env, state, now, subjects) {
     entry.status === 'delivered' && !entry.recoveryError &&
     !(entry.snoozeUntil > now.getTime()) && sourceCurrent(home, state, entry, env, now)
   )
-  return delivered.length + pendingDecisionsFromState(home, state, env, now, subjects).length
+  const pending = pendingDecisionsFromState(home, state, env, now, subjects)
+  return delivered.length + (deliveryPolicy(state).limit === 0 ? pending.filter(approvalDecision).length : pending.length)
 }
 
 export function ownerDigestDue({ home, env, now, botId, subjects }) {
