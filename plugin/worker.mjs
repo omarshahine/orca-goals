@@ -1,7 +1,7 @@
 // orca-goals plugin worker. It never thinks: it runs enrollment, reconcile,
 // pause, resume, run-now and unenroll through the orca CLI (KD7, KTD1), answers the
 // panel through orca.panels.handle and keeps the status bar count (R27, R28).
-import { validSettings } from './lib/settings-reply.mjs'
+import { settingBotList, validSettings } from './lib/settings-reply.mjs'
 import { taskDetails } from './lib/task-details.mjs'
 import { LAUNCH_SETTING_KEYS } from './lib/jobs.mjs'
 import { existsSync, readdirSync, realpathSync } from 'node:fs'
@@ -72,34 +72,23 @@ async function readSettings(orca, env, strict = false) {
     if (strict) throw err
   }
   const settings = { bots: '@enrolled', ...DEFAULTS, ...s }
-  // A Bots value that is not text or does not parse is a failed read too: a
-  // strict read stops, a read-only one falls back to the enrolled bots.
-  if (!failed) {
+  for (const [key, label] of [['bots', 'Bots'], ['knowledgeBots', 'Knowledge bots'], ['dreamForgetBots', 'Dream forget commands']]) {
+    if (failed) break
     try {
-      if (typeof settings.bots !== 'string') throw new Error(`bad bot list: ${settings.bots === null ? 'null' : Array.isArray(settings.bots) ? 'a list' : `a ${typeof settings.bots}`}, not text`)
-      parseBotList(settings.bots)
+      settingBotList(settings[key])
     } catch (err) {
       failed = true
-      orca.log(`settings.get failed: Bots setting: ${err.message}`)
-      if (strict) throw err
-      settings.bots = '@enrolled'
+      const message = `${label} setting: ${err.message}`
+      orca.log(`settings.get failed: ${message}`)
+      if (strict) throw key === 'dreamForgetBots' ? new Error(message) : err
+      if (key === 'bots') settings.bots = '@enrolled'
     }
   }
-  // So is a supplied Knowledge bots list that is not text or does not parse:
-  // an action never runs with an unreadable opt-in list.
-  if (!failed && settings.knowledgeBots !== undefined) {
-    try {
-      if (typeof settings.knowledgeBots !== 'string') throw new Error(`bad bot list: a ${Array.isArray(settings.knowledgeBots) ? 'list' : typeof settings.knowledgeBots}, not text`)
-      parseBotList(settings.knowledgeBots)
-    } catch (err) {
-      failed = true
-      orca.log(`settings.get failed: Knowledge bots setting: ${err.message}`)
-      if (strict) throw err
-    }
+  // Without a valid settings reply, the read-only fallback has no opt-ins.
+  if (failed) {
+    delete settings.knowledgeBots
+    delete settings.dreamForgetBots
   }
-  // An unread or malformed settings reply is not an owner choice: leave knowledgeBots absent
-  // so reconcile keeps each bot's recorded Knowledge flag.
-  if (failed) delete settings.knowledgeBots
   if (settings.bots === '@enrolled') settings.bots = formatBotList(enrolledBots(env))
   return settings
 }
@@ -297,7 +286,7 @@ export default function activate(orca, deps = {}) {
     if (runtimeErrors[bot]) throw new Error(`runtime upgrade incomplete: ${runtimeErrors[bot]}; press Apply settings in the Background mind panel`)
     if (readText(join(botHome(bot, env), 'mind/VERSION'), '').trim() !== expectedRuntime) throw new Error('runtime is incompatible; press Apply settings in the Background mind panel')
   }
-  const settingsOf = (s) => ({ ...Object.fromEntries(LAUNCH_SETTING_KEYS.map(key => [key, s[key]])), dreamTime: s.dreamTime, studyTime: s.studyTime, skillReviewDaily: s.skillReviewDaily, skillReviewDay: s.skillReviewDay, skillReviewTime: s.skillReviewTime, knowledgeBots: s.knowledgeBots })
+  const settingsOf = (s) => ({ ...Object.fromEntries(LAUNCH_SETTING_KEYS.map(key => [key, s[key]])), dreamTime: s.dreamTime, studyTime: s.studyTime, skillReviewDaily: s.skillReviewDaily, skillReviewDay: s.skillReviewDay, skillReviewTime: s.skillReviewTime, knowledgeBots: s.knowledgeBots, dreamForgetBots: s.dreamForgetBots })
 
   // The status bar counts what awaits the owner across bots. Reading files only:
   // no orca CLI call, no writes.
@@ -382,8 +371,8 @@ export default function activate(orca, deps = {}) {
   // An unenrollment hold (lib/enroll.mjs applyUnenroll, or a legacy
   // unenrollment) ends once the bot is seen outside the Bots selection, so
   // removing it and adding it back enrolls it again. Only homes with state
-  // are read.
-  function releaseHolds(homes) {
+  // are read. Removing a bot also revokes its Dream command opt-in.
+  function reconcileUnselectedHomes(homes, releaseHolds) {
     let entries
     try { entries = readdirSync(botsRoot(env), { withFileTypes: true }) }
     catch { return }
@@ -395,14 +384,25 @@ export default function activate(orca, deps = {}) {
       if (selected.has(physical(home)) || !existsSync(join(home, 'mind/state'))) continue
       try {
         const state = readStateFields(home, env)
-        if (!state.autoApplyHold && !legacyUnenrolled(home, state)) continue
-        updateState(home, st => { const next = { ...st, autoApplySeen: true }; delete next.autoApplyHold; return next }, env)
-      } catch (err) { orca.log(`auto-apply: could not release a hold in ${e.name}: ${err && err.message}`) }
+        if (state.dreamForgetCommands !== true && !(releaseHolds && (state.autoApplyHold || legacyUnenrolled(home, state)))) continue
+        updateState(home, st => {
+          const next = { ...st }
+          if (releaseHolds && (st.autoApplyHold || legacyUnenrolled(home, st))) {
+            next.autoApplySeen = true
+            delete next.autoApplyHold
+          }
+          if (st.dreamForgetCommands === true) {
+            next.dreamForgetCommands = false
+            delete next.appliedSettings
+          }
+          return next
+        }, env)
+      } catch (err) { orca.log(`auto-apply: could not reconcile unselected home ${e.name}: ${err && err.message}`) }
     }
   }
   // Backoff is keyed by the saved settings alone, so a failure before any
   // bot lookup (an ambiguous name, unreadable state) waits like any other.
-  const settingsKey = settings => JSON.stringify([settings.bots, settings.knowledgeBots ?? null, settingsFingerprint('', { ...settings, knowledgeBots: undefined }, { runtime: expectedRuntime, env })])
+  const settingsKey = settings => JSON.stringify([settings.bots, settings.knowledgeBots ?? null, settings.dreamForgetBots ?? null, settingsFingerprint('', { ...settings, knowledgeBots: undefined }, { runtime: expectedRuntime, env })])
   // When an automatic run may try this bot again, or null if it may now.
   function retryAt(bot, key) {
     const failure = autoFailures[bot]
@@ -429,7 +429,8 @@ export default function activate(orca, deps = {}) {
     const selectionChanged = observe({ bots: resolved.map(x => x.bot) })
     // An entry that does not resolve (an ambiguous name, say) may still mean
     // a held bot, so no hold is released until every entry resolves.
-    if (resolved.every(x => x.home !== null)) releaseHolds(resolved.map(x => x.home))
+    const selectedHomes = resolved.flatMap(x => x.home === null ? [] : [x.home])
+    reconcileUnselectedHomes(selectedHomes, selectedHomes.length === resolved.length)
     const key = settingsKey(settings)
     const lines = [], plain = []
     let attempted = 0, failed = 0

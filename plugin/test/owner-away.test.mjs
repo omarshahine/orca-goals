@@ -163,9 +163,13 @@ test('prechecks never discover or send phone digests, including when delivery is
   assert.equal((await runPrecheck({ ...opts, force: true })).run, false)
   assert.equal((await runPrecheck({ ...opts, backfill: { sinceMs: now.getTime() - 86400000 } })).run, false)
   assert.equal((await runPrecheck(opts)).reason, 'owner phone digest due')
-  updateState(w.home, state => ({ ...state, inbox: {
-    pending: { id: 'pending', status: 'pending', kind: 'idea', subject: 'Draw a map', body: 'Try a new color.' },
-  } }), w.env)
+  updateState(w.home, state => ({
+    ...state,
+    goals: { maps: { status: 'active' } },
+    inbox: {
+      pending: { id: 'pending', status: 'pending', kind: 'idea', goal: 'maps', subject: 'Draw a map', body: 'Try a new color.' },
+    },
+  }), w.env)
   assert.equal((await runPrecheck(opts)).reason, 'owner decisions ready for delivery')
   assert.equal(discovery, 0)
   assert.deepEqual(w.posts, [])
@@ -198,14 +202,14 @@ test('a phone digest includes current delivered and eligible pending decisions o
   writeFileSync(join(w.home, 'MEMORY.md'), 'Atlas planning is parked.\n')
   updateState(w.home, state => ({
     ...state,
-    goals: { maps: { status: 'active', muted: true } },
+    goals: { maps: { status: 'active' }, atlas: { status: 'active', muted: true } },
     inbox: {
-      pending: { id: 'pending', status: 'pending', kind: 'idea', subject: 'Draw a map' },
-      delivered: { id: 'delivered', status: 'delivered', kind: 'idea', subject: 'Choose a map' },
-      muted: { id: 'muted', status: 'pending', kind: 'idea', goal: 'maps' },
-      parked: { id: 'parked', status: 'pending', kind: 'idea', subject: 'Review Atlas planning' },
-      posting: { id: 'posting', status: 'pending', kind: 'idea', posting: { item: 123 } },
-      retry: { id: 'retry', status: 'pending', kind: 'idea', recoveryError: { retryAt: now.getTime() + 60000 } },
+      pending: { id: 'pending', status: 'pending', kind: 'idea', goal: 'maps', subject: 'Draw a map' },
+      delivered: { id: 'delivered', status: 'delivered', kind: 'idea', goal: 'maps', subject: 'Choose a map' },
+      muted: { id: 'muted', status: 'pending', kind: 'idea', goal: 'atlas' },
+      parked: { id: 'parked', status: 'pending', kind: 'idea', goal: 'maps', subject: 'Review Atlas planning' },
+      posting: { id: 'posting', status: 'pending', kind: 'idea', goal: 'maps', posting: { item: 123 } },
+      retry: { id: 'retry', status: 'pending', kind: 'idea', goal: 'maps', recoveryError: { retryAt: now.getTime() + 60000 } },
     },
   }), w.env)
   await runOwnerDigest(w)

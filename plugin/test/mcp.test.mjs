@@ -9,7 +9,7 @@ import { HOST } from '../lib/platform.mjs'
 import { readState, writeState, emptyState } from '../lib/state.mjs'
 import { DREAM_SECTIONS } from '../lib/tools/dream.mjs'
 import { allTools } from '../lib/tools/index.mjs'
-import { BOT_ID, fakeWorld } from './helpers.mjs'
+import { BOT_ID, fakeWorld, saveFixtureSettings } from './helpers.mjs'
 
 const at = (iso) => () => new Date(iso)
 // The bash command lines (macOS); windows.test.mjs covers PowerShell.
@@ -24,9 +24,10 @@ function onMac(fn) {
 }
 const goodDream = DREAM_SECTIONS.map((s) => `## ${s}\n\n- Likes short answers. [chat:abc 2026-11-29]\n`).join('\n')
 
-function tools(clock = at('2026-11-30T10:00:00')) {
+function tools(clock = at('2026-11-30T10:00:00'), { dreamForgetCommands = false } = {}) {
   const w = fakeWorld()
-  const t = Object.fromEntries(allTools({ bot: w.bot, home: w.home, clock }).map((x) => [x.name, x.handler]))
+  if (dreamForgetCommands) saveFixtureSettings(w)
+  const t = Object.fromEntries(allTools({ bot: w.bot, home: w.home, env: { ...process.env, ...w.env }, clock }).map((x) => [x.name, x.handler]))
   return { ...w, t }
 }
 
@@ -89,7 +90,8 @@ test('review case: uncited paragraphs, continuations and extra sections in a dre
 })
 
 test('AE4: a stale MEMORY.md line becomes a forget command; MEMORY.md is unchanged (R3)', () => {
-  const { t, home } = tools()
+  const { t, home, env } = tools(undefined, { dreamForgetCommands: true })
+  writeState(home, { ...emptyState(), dreamForgetCommands: true }, env)
   const before = readFileSync(join(home, 'MEMORY.md'), 'utf8')
   const r = onMac(() => t.run_report({ job: 'dream', status: 'ok', summary: 'Done.', forget: ["The owner likes tea, it's true"] }))
   assert.equal(readFileSync(join(home, 'MEMORY.md'), 'utf8'), before)

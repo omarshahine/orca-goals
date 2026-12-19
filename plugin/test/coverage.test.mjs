@@ -573,11 +573,14 @@ test('deleted chat and missing legacy file recovery entries cannot force empty p
 
 
 test('continuation reports emit each message and memory-removal identity only once per run', async () => {
+  const { saveFixtureSettings } = await import('./helpers.mjs')
   const { allTools } = await import('../lib/tools/index.mjs')
   const { readState, updateState } = await import('../lib/state.mjs')
   const { readFileSync } = await import('node:fs')
   const { join } = await import('node:path')
   const w = fakeWorld()
+  saveFixtureSettings(w)
+  updateState(w.home, s => ({ ...s, dreamForgetCommands: true }), w.env)
   archiveSources(w.home, [{ id: 'continuation', lastActivityAt: fresh, messages: [{ role: 'user', text: 'x'.repeat(90000) }] }], w.env)
   let batch = prepareCoverage(w.home, 'dream', { env: w.env })
   const tools = Object.fromEntries(allTools({ ...w, clock: () => new Date('2026-12-04T12:00:00') }).map(t => [t.name, t.handler]))

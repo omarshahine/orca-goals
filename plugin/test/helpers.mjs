@@ -4,7 +4,8 @@ import fs, { appendFileSync, mkdtempSync, mkdirSync, writeFileSync } from 'node:
 import { claudeProjectDir } from '../lib/paths.mjs'
 import { HOST } from '../lib/platform.mjs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { savedSettingsPath } from '../lib/enroll-settings.mjs'
 import { testTempDir } from './temp.mjs'
 
 export { testTempDir } from './temp.mjs'
@@ -33,6 +34,14 @@ export function fakeWorld({ bot = 'Testbot', folder = bot.toLowerCase() } = {}) 
   // Point the module-level env helpers at the fake world too.
   Object.assign(process.env, env)
   return { root, env, home, bot }
+}
+
+export function saveFixtureSettings(w, settings = { bots: w.bot, dreamForgetBots: w.bot }) {
+  w.env.ORCA_USER_DATA_PATH = join(w.root, 'profile')
+  const file = savedSettingsPath({ env: w.env })
+  mkdirSync(dirname(file), { recursive: true })
+  writeFileSync(file, JSON.stringify(settings))
+  return file
 }
 
 // Orca 1.4.298's trigger check: an RRULE (HOURLY, DAILY or WEEKLY) takes one
