@@ -1,4 +1,4 @@
-import { scheduleOptions, syncWakes } from '../wakes.mjs'
+import { checkFollowUpWindow, normalizeScheduleOptions, syncWakes } from '../wakes.mjs'
 import { rejectedAgentModel } from '../model-health.mjs'
 import { validationError } from '../validation.mjs'
 import { markGoalIdeasClosed, refreshGoalIdeas } from '../idea-lifecycle.mjs'
@@ -567,7 +567,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       const g = activeGoal(home, slug, env)
       checkSchedule(schedule)
       const saved = goalRecord(readState(home, env), g.slug)
-      const options = scheduleOptions(github, follow_up_at, clock())
+      const options = normalizeScheduleOptions(github, follow_up_at)
       const params = { slug: g.slug, schedule, ...options }
       const details = [
         options.github ? `watch PR pushes, reviews and merges for ${options.github}` : saved.github && 'remove the GitHub watch',
@@ -575,6 +575,9 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       ].filter(Boolean)
       const retry = saved.github === options.github && saved.followUpAt === options.followUpAt && saved.checkin === schedule && saved.approvals?.scheduled?.reviewItem &&
         !itemClosed((await cli().itemShow(saved.approvals.scheduled.item)).item)
+      // An approved retry can repair cadence after the deadline. The wake
+      // planner already skips creation of waits whose deadline has passed.
+      if (!retry) checkFollowUpWindow(options.followUpAt, clock())
       const ok = retry ? { approved: true, evidence: saved.approvals.scheduled } : await review(
         g, 'schedule', params, [`check in on "${g.title}" on the schedule ${schedule}`, ...details].join(', '),
         { ...params, item: g.item }, (st, evidence) => {

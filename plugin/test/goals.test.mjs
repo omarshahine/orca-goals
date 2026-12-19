@@ -126,6 +126,25 @@ test('schedule retry finds a job after a lost create response', async () => {
   assert.equal(w.orca.state.automationLinks, undefined)
 })
 
+test('an approved schedule retries after the deadline without creating a past wait', async () => {
+  const w = world()
+  await createSwift(w)
+  const args = { slug: SLUG, schedule: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0', follow_up_at: '2026-12-02T10:00:00Z' }
+  w.orca.commandSchema = async () => ({ commands: [{ command: 'automations create', usage: '--once --by' }] })
+  w.orca.state.failOn = a => a[0] === 'automations' && a[1] === 'create'
+  const failed = await withApproval(() => w.t.goal_checkin_schedule(args), w.orca, swift.item)
+  assert.match(failed.error, /could not update the automation/)
+  w.orca.state.failOn = null
+  const retry = w.tools(w.chat, { clock: () => new Date('2026-12-02T10:01:00Z') }).goal_checkin_schedule
+  await assert.rejects(retry({ ...args, github: 'example/project' }), /future ISO/)
+  await assert.rejects(retry({ ...args, follow_up_at: '2026-12-02T09:59:00Z' }), /future ISO/)
+  const result = await retry(args)
+  assert.deepEqual(result.done, ['create-automation'])
+  assert.deepEqual(w.orca.state.automations.map(a => a.name), [`orca-goals: goal-checkin ${SLUG}`])
+  // The completed review cannot authorize a new request for the expired time.
+  await assert.rejects(retry(args), /future ISO/)
+})
+
 for (const failure of ['missing-id', 'wrong-id', 'wrong-bot', 'unreadable-list']) {
   test(`check-in scheduling does not report done after ${failure} creation verification`, async () => {
     const w = world()

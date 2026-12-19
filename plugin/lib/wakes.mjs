@@ -13,7 +13,7 @@ const DISPATCH_GRACE = 60 * 60000
 const GOAL_WAKE = /^orca-goals: goal-(?:event|followup) ([a-z0-9][a-z0-9-]{0,63})$/
 const INBOX_WAKE = /^orca-goals: inbox-wake ([a-f0-9]{32})$/
 
-export function scheduleOptions(github, followUp, now) {
+export function normalizeScheduleOptions(github, followUp) {
   const options = {}
   if (github != null) {
     if (typeof github !== 'string' || !/^[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9_.-]{1,100}(?:#[1-9]\d{0,9})?$/i.test(github) || /^\.{1,2}$/.test(github.split('/')[1].split('#')[0])) throw new Error('github must be owner/repo or owner/repo#number')
@@ -23,10 +23,22 @@ export function scheduleOptions(github, followUp, now) {
     const by = Date.parse(followUp)
     const date = typeof followUp === 'string' && followUp.slice(0, 10)
     const midnight = Date.parse(date + 'T00:00:00Z')
-    if (typeof followUp !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d{1,3})?)?(Z|[+-]\d\d:\d\d)$/.test(followUp) || !Number.isFinite(midnight) || new Date(midnight).toISOString().slice(0, 10) !== date || !Number.isFinite(by) || by <= now.getTime() || by > now.getTime() + MAX_WAIT) throw new Error('follow_up_at must be a future ISO time with zone within 360 days')
+    if (typeof followUp !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d{1,3})?)?(Z|[+-]\d\d:\d\d)$/.test(followUp) || !Number.isFinite(midnight) || new Date(midnight).toISOString().slice(0, 10) !== date || !Number.isFinite(by)) throw new Error('follow_up_at must be a future ISO time with zone within 360 days')
     options.followUpAt = new Date(by).toISOString()
   }
   return options
+}
+
+export function scheduleOptions(github, followUp, now) {
+  const options = normalizeScheduleOptions(github, followUp)
+  checkFollowUpWindow(options.followUpAt, now)
+  return options
+}
+
+export function checkFollowUpWindow(followUpAt, now) {
+  if (!followUpAt) return
+  const by = Date.parse(followUpAt)
+  if (by <= now.getTime() || by > now.getTime() + MAX_WAIT) throw new Error('follow_up_at must be a future ISO time with zone within 360 days')
 }
 
 async function githubDiscovery(orca, botId) {
