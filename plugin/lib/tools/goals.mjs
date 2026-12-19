@@ -1,3 +1,4 @@
+import { checkFollowUpWindow, normalizeScheduleOptions, syncWakes } from '../wakes.mjs'
 import { rejectedAgentModel } from '../model-health.mjs'
 import { validationError } from '../validation.mjs'
 import { markGoalIdeasClosed, refreshGoalIdeas } from '../idea-lifecycle.mjs'
@@ -31,7 +32,7 @@ import { readState, updateState } from '../state.mjs'
 import { cadenceCompleted, cadenceOccurrence } from '../cadence.mjs'
 import { seedRetirementInbox } from '../inbox.mjs'
 import { hierarchyView, validateParent } from '../goal-hierarchy.mjs'
-import { pruneClosedGoalHealth } from '../health.mjs'
+import { bindWakeReport, pruneClosedGoalHealth } from '../health.mjs'
 
 export const GOAL_KINDS = ['learning', 'project', 'habit']
 export const GOAL_DIRS = ['files', 'hidden_files/pending', 'hidden_files/processed', 'crons']
@@ -129,6 +130,8 @@ export function listGoals(home, env = process.env) {
       status,
       item,
       checkin: r && typeof r.checkin === 'string' ? r.checkin : null,
+      ...(r?.github ? { github: r.github } : {}),
+      ...(r?.followUpAt ? { followUpAt: r.followUpAt } : {}),
       checkpoint: r?.checkpoint ?? null,
       checkpointRevision: r?.checkpointRevision || 0,
       currentState: r?.currentState ?? null,
@@ -174,6 +177,8 @@ function renderStatus(home, slug, state) {
     `- Last check-in: ${r.lastCheckin || 'never'}`,
     `- Checkpoint revision: ${r.checkpointRevision || 0}`,
     `- Consecutive quiet scheduled checks: ${r.quietCadences || 0}`,
+    ...(r.github ? [`- GitHub events: ${r.github}`] : []),
+    ...(r.followUpAt ? [`- Follow-up: ${r.followUpAt}`] : []),
     ...(r.cadenceResult ? [`- Last cadence result: ${new Date(r.cadenceResult.at).toISOString()} (${r.cadenceResult.result.status})`] : []),
   ]
   if (r.blocked) lines.push(`- Blocked: ${r.blocked} Next step: ${r.nextStep}`)
@@ -381,7 +386,7 @@ export function checkinLaunch(home, env = process.env) {
   const js = state.jobSettings || {}
   const agent = botAgentOf(home) || 'claude'
   const requested = state.jobLaunchRequests?.[CHECKIN_JOB]
-  if (requested?.agent === agent) return { agent, launch: { model: requested.model, effort: requested.effort } }
+  if (requested?.agent === agent) return { agent, launch: { model: requested.model, effort: requested.effort, explicitLaunch: requested.explicitLaunch } }
   const rec = [js[CHECKIN_JOB], js.dream].find((r) => r && typeof r === 'object' && (r.agent ?? 'claude') === agent)
   if (!rec) return { agent, launch: launchFor(agent, state.upkeepSettings || {}, CHECKIN_JOB) }
   if (rec.agent === agent) return { agent, launch: { model: rec.model ?? null, effort: rec.effort ?? null } }
@@ -551,29 +556,41 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
       type: 'object',
       properties: {
         slug: { type: 'string' },
+        github: { type: 'string', description: 'Optional owner/repo or owner/repo#number for PR pushes, reviews and merges. Omission clears an existing watch.' },
+        follow_up_at: { type: 'string', description: 'Optional exact ISO time with zone for one ad hoc check-in. Omission clears an existing deadline.' },
         schedule: { type: 'string', description: 'RRULE, e.g. FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=0' },
       },
       required: ['slug', 'schedule'],
     },
-    handler: async ({ slug, schedule }) => {
+    handler: async ({ slug, schedule, github, follow_up_at }) => {
       await requireChat(home, env, { orca: cli(), bot })
       const g = activeGoal(home, slug, env)
       checkSchedule(schedule)
       const saved = goalRecord(readState(home, env), g.slug)
-      const retry = saved.checkin === schedule && saved.approvals?.scheduled?.reviewItem &&
+      const options = normalizeScheduleOptions(github, follow_up_at)
+      const params = { slug: g.slug, schedule, ...options }
+      const details = [
+        options.github ? `watch PR pushes, reviews and merges for ${options.github}` : saved.github && 'remove the GitHub watch',
+        options.followUpAt ? `follow up once at ${options.followUpAt}` : saved.followUpAt && 'remove the follow-up',
+      ].filter(Boolean)
+      const retry = saved.github === options.github && saved.followUpAt === options.followUpAt && saved.checkin === schedule && saved.approvals?.scheduled?.reviewItem &&
         !itemClosed((await cli().itemShow(saved.approvals.scheduled.item)).item)
+      // An approved retry can repair cadence after the deadline. The wake
+      // planner already skips creation of waits whose deadline has passed.
+      if (!retry) checkFollowUpWindow(options.followUpAt, clock())
       const ok = retry ? { approved: true, evidence: saved.approvals.scheduled } : await review(
-        g, 'schedule', { slug: g.slug, schedule }, `check in on "${g.title}" on the schedule ${schedule}`,
-        { slug: g.slug, schedule, item: g.item }, (st, evidence) => {
+        g, 'schedule', params, [`check in on "${g.title}" on the schedule ${schedule}`, ...details].join(', '),
+        { ...params, item: g.item }, (st, evidence) => {
           const r = goalRecord(st, g.slug)
           if (!r || r.status !== 'active') throw new Error(`goal ${g.slug} is closed`)
-          return withGoal(st, g.slug, { ...r, checkin: schedule, ...(r.checkin !== schedule ? { cadenceRevision: (r.cadenceRevision || 0) + 1, cadenceStartsAt: clock().getTime(), quietCadences: 0, retirementEpoch: (r.retirementEpoch || 0) + 1, checkpointRevision: (r.checkpointRevision || 0) + 1 } : {}), approvals: { ...(r.approvals || {}), scheduled: evidence } })
+          return withGoal(st, g.slug, { ...r, github: options.github, followUpAt: options.followUpAt, checkin: schedule, ...(r.checkin !== schedule ? { cadenceRevision: (r.cadenceRevision || 0) + 1, cadenceStartsAt: clock().getTime(), quietCadences: 0, retirementEpoch: (r.retirementEpoch || 0) + 1, checkpointRevision: (r.checkpointRevision || 0) + 1 } : {}), approvals: { ...(r.approvals || {}), scheduled: evidence } })
         })
       if (!ok.approved) return needsApproval(ok)
       publishGoalStatus(home, g.slug, env)
       const { agent, launch } = checkinLaunch(home, env)
       const spec = checkinSpec({ bot, home, nodePath: node(), slug: g.slug, schedule, agent, launch })
       const steps = []
+      const warnings = []
       try {
         const botId = botIdOf(home)
         // A job created while the bot is paused starts disabled (KTD11).
@@ -589,10 +606,11 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
           // Record what was applied, as reconcile does, so a pinned effort
           // can be cleared later when the setting drops it.
           if (st.spec && ['create-automation', 'edit-automation', 'record-job-launch'].includes(st.kind)) {
-            updateState(home, (x) => ({ ...recordLaunch(x, settingsKey, st.spec), jobLaunchRequests: { ...x.jobLaunchRequests, [settingsKey]: { agent: spec.agent, model: spec.model, effort: spec.effort } } }), env)
+            updateState(home, (x) => ({ ...recordLaunch(x, settingsKey, st.spec), jobLaunchRequests: { ...x.jobLaunchRequests, [settingsKey]: { agent: spec.agent, model: spec.model, effort: spec.effort, explicitLaunch: spec.explicitLaunch } } }), env)
           }
           steps.push(st.kind)
         }
+        if (details.length || retry) steps.push(...await syncWakes({ orca: cli(), botId, warnings, goals: [readGoal(home, g.slug, env)], slug: g.slug, paused, now: clock() }))
         // goal_close may have run while the CLI was busy, after its own
         // cleanup listed the jobs. Re-read the goal and remove what we just
         // made if it is no longer active (R16).
@@ -600,7 +618,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
         if (!now || now.status !== 'active') {
           const removed = []
           for (const a of await cli().listAutomations()) {
-            if (!a.bot || a.bot.botId !== botId || a.name !== spec.name) continue
+            if (!a.bot || a.bot.botId !== botId || ![spec.name, `${JOB_PREFIX} goal-event ${g.slug}`, `${JOB_PREFIX} goal-followup ${g.slug}`].includes(a.name)) continue
             await cli().call(['automations', 'remove', a.id])
             removed.push(a.id)
           }
@@ -611,7 +629,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
         return { slug: g.slug, schedule, automation: spec.name, error: `could not update the automation: ${err.message}`, next: 'The schedule is saved; retry goal_checkin_schedule from the bot\'s owner chat to create and verify the named job.' }
       }
       await finishGoalReview(cli(), ok.evidence)
-      return { slug: g.slug, schedule, automation: spec.name, done: steps }
+      return { slug: g.slug, schedule, automation: spec.name, done: steps, ...(warnings.length ? { warnings } : {}) }
     },
   }
 
@@ -636,11 +654,16 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
   const goal_checkin_context = {
     name: 'goal_checkin_context',
     description: 'Resolve this Orca invocation as scheduled or Run now. Call before begin and pass its cadence and force_id unchanged. Retry if dispatch metadata is not ready.',
-    inputSchema: { type: 'object', properties: { slug: { type: 'string' } }, required: ['slug'] },
-    handler: async ({ slug }) => {
+    inputSchema: { type: 'object', properties: { slug: { type: 'string' }, ad_hoc: { type: 'boolean', description: 'True for an ad hoc event or deadline prompt.' } }, required: ['slug'] },
+    handler: async ({ slug, ad_hoc = false }) => {
       activeGoal(home, slug, env)
       session.manualCheckins.delete(slug)
       session.actionCheckins.delete(slug)
+      const adHoc = () => {
+        bindWakeReport(home, CHECKIN_JOB, slug, env, session)
+        return { cadence: false }
+      }
+      if (ad_hoc) return adHoc()
       const sessionId = env.ORCA_AGENT_SESSION_ID
       if (!sessionId) return { cadence: true, warning: 'Run now cannot be resolved: Orca session id unavailable in this MCP server. Continuing only the scheduled cadence; use an ad hoc owner-chat check-in for an additional result.' }
       const botId = botIdOf(home)
@@ -660,7 +683,8 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
         if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 100))
       }
       if (!run) return fallback('Run history has no matching session after dispatch visibility retries')
-      if (['scheduled', 'manual', 'event'].includes(run.trigger)) session.actionCheckins.set(slug, { sessionId, runId: run.id, automationId: automation.id })
+      if (run.trigger === 'event') return adHoc()
+      if (['scheduled', 'manual'].includes(run.trigger)) session.actionCheckins.set(slug, { sessionId, runId: run.id, automationId: automation.id })
       if (run.trigger !== 'manual') return { cadence: true }
       // Direct Orca Run now also has a unique, authenticated manual run id.
       const forceId = run.id

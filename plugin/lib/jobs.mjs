@@ -55,8 +55,16 @@ export function parseAgentModels(text) {
 // "default" survives Orca materializing manifest defaults, so an explicit
 // per-job choice can be distinguished from an untouched setting. Empty uses
 // the global fallback; clearing both model values inherits the bot launch.
-export function launchFor(agent, settings = {}, job = 'dream') {
+export function launchFor(agent, settings, job) {
+  const { model, effort } = resolveLaunch(agent, settings, job)
+  return { model, effort }
+}
+
+// Preserve the source while building specs. A deliberately selected model
+// can have exactly the same ID and effort as the plugin default.
+export function resolveLaunch(agent, settings = {}, job = 'dream') {
   const named = parseAgentModels(settings.agentModels)[agent]
+  let explicitLaunch = Boolean(named)
   let launch = { model: null, effort: null }
   if (named) launch = named
   else if (agent === 'claude') {
@@ -66,6 +74,7 @@ export function launchFor(agent, settings = {}, job = 'dream') {
     const globalEffort = settings.effort && !(settings.model === 'sonnet' && settings.effort === 'medium') ? settings.effort : null
     const modelChoice = settings[`${key}Model`] ?? 'default'
     const effortChoice = settings[`${key}Effort`] ?? 'default'
+    explicitLaunch = Boolean(globalModel || globalEffort || modelChoice !== 'default' || effortChoice !== 'default')
     launch = {
       model: modelChoice === 'default' ? globalModel || defaults.model : modelChoice || settings.model || null,
       effort: effortChoice === 'default' ? globalEffort || defaults.effort : effortChoice || settings.effort || null,
@@ -73,7 +82,7 @@ export function launchFor(agent, settings = {}, job = 'dream') {
   }
   if (launch.model && !MODEL_ID.test(launch.model)) throw new Error(`bad model ${launch.model}`)
   if (launch.effort && !EFFORT.test(launch.effort)) throw new Error(`bad effort ${launch.effort}`)
-  return { model: launch.model || null, effort: launch.model ? launch.effort || null : null }
+  return { model: launch.model || null, effort: launch.model ? launch.effort || null : null, explicitLaunch }
 }
 
 // Daily at time, or weekly on day (MO..SU) at time.
@@ -136,7 +145,7 @@ const TRIGGERS = {
 export function jobSpec(job, { bot, home, nodePath, settings, agent = 'claude', launch = null, platform = HOST.platform }) {
   const s = { ...DEFAULTS, ...settings }
   if (!Object.hasOwn(TRIGGERS, job)) throw new Error(`unknown system job: ${job}`)
-  const l = launch || launchFor(agent, settings, job)
+  const l = launch || resolveLaunch(agent, settings, job)
   return {
     job,
     name: jobName(job),
@@ -144,6 +153,7 @@ export function jobSpec(job, { bot, home, nodePath, settings, agent = 'claude', 
     precheck: precheckCommand({ nodePath, home, bot, job, platform }),
     rrule: TRIGGERS[job](s),
     agent,
+    explicitLaunch: l.explicitLaunch ?? Boolean(l.model),
     model: l.model,
     effort: l.effort,
   }
@@ -156,7 +166,7 @@ export function checkinName(slug) {
 // A goal's check-in job is identified by its reserved name (R16).
 export function checkinSpec({ bot, home, nodePath, settings, slug, schedule, agent = 'claude', launch = null, platform = HOST.platform }) {
   if (!SLUG.test(slug)) throw new Error(`bad goal slug: ${slug}`)
-  const l = launch || launchFor(agent, settings, CHECKIN_JOB)
+  const l = launch || resolveLaunch(agent, settings, CHECKIN_JOB)
   return {
     job: CHECKIN_JOB,
     name: checkinName(slug),
@@ -164,6 +174,7 @@ export function checkinSpec({ bot, home, nodePath, settings, slug, schedule, age
     precheck: precheckCommand({ nodePath, home, bot, job: CHECKIN_JOB, goal: slug, platform }),
     rrule: checkSchedule(schedule),
     agent,
+    explicitLaunch: l.explicitLaunch ?? Boolean(l.model),
     model: l.model,
     effort: l.effort,
   }
@@ -224,6 +235,11 @@ export function precheckOf(a) {
 // lists none of it.
 export function launchOf(a, applied = {}) {
   const setup = a?.bot?.agentSetup || null
+  // Orca lists agentId even for inherited launches. An absent setup on
+  // those rows is positive evidence, not a reason to revive a cached pin.
+  if (!setup && a?.agentId && a.bot && a.model == null && a.bot.model == null) {
+    return { agent: a.agentId, model: null, effort: null, listed: true }
+  }
   const model = a?.model ?? a?.bot?.model ?? setup?.launch?.model
   const effort = a?.effort ?? a?.bot?.effort ?? setup?.launch?.options?.effort
   if (model === undefined && effort === undefined && !setup) return { agent: applied?.agent ?? null, model: applied?.model ?? null, effort: applied?.effort ?? null, listed: false }
@@ -242,12 +258,16 @@ export function reconcileJob({ bot, botId, automations, job, spec, applied = {},
     // The bot-level warning carries the evidence once; a missing job only
     // says it waits for the hold to clear.
     if (!found.length) return [{ kind: 'model-warning', job, reason: launchWarning, note: `${spec.name} is not created while launch updates are held; correct the agentModels setting (or let a run with that model dispatch), then press Apply settings in the Background mind panel.` }]
-    spec = { ...spec, model: foundLaunch.model, effort: foundLaunch.effort }
+    const stale = foundLaunch.agent && foundLaunch.agent !== spec.agent
+    spec = { ...spec, model: stale ? null : foundLaunch.model, effort: stale ? null : foundLaunch.effort }
     previousRequest = null
     applied = { ...applied, ownerOverride: true }
   }
   const requested = launchRecord(spec)
-  const changed = previousRequest && JSON.stringify(previousRequest) !== JSON.stringify(requested)
+  // Legacy requests have no origin. Migrating them alone must preserve direct edits.
+  const originChanged = typeof previousRequest?.explicitLaunch === 'boolean' &&
+    typeof spec.explicitLaunch === 'boolean' && previousRequest.explicitLaunch !== spec.explicitLaunch
+  const changed = previousRequest && (originChanged || JSON.stringify(launchRecord(previousRequest)) !== JSON.stringify(requested))
   // Preserve owner pins, including direct Orca edits, until the setting changes.
   // Only the old plain sonnet default is automatically upgraded.
   const knownLaunch = foundLaunch && (foundLaunch.model != null || foundLaunch.effort != null || applied?.agent || previousRequest)
@@ -261,13 +281,22 @@ export function reconcileJob({ bot, botId, automations, job, spec, applied = {},
   // a launch still matching our applied record, preserving direct owner edits.
   const differsFromApplied = (applied?.model ?? null) !== requested.model || (applied?.effort ?? null) !== requested.effort
   const stillApplied = foundLaunch?.model === (applied?.model ?? null) && foundLaunch?.effort === (applied?.effort ?? null)
-  const unpinned = job !== CHECKIN_JOB && foundLaunch?.listed && foundLaunch.model === null && foundLaunch.effort === null
+  const unpinned = !found[0]?.agentId && job !== CHECKIN_JOB && foundLaunch?.listed && foundLaunch.model === null && foundLaunch.effort === null
   const unapplied = previousRequest && (!applied?.ownerOverride || !stillApplied) && requested.model && differsFromApplied && (stillApplied || unpinned)
   if (knownLaunch && !changed && !legacyDefault && !unapplied && (!foundLaunch.agent || foundLaunch.agent === spec.agent)) {
     spec = { ...spec, model: foundLaunch.model, effort: foundLaunch.effort }
   }
+  const previousAgent = previousRequest?.agent || applied?.agent
+  const switched = previousAgent && previousAgent !== requested.agent
+  const follows = found[0]?.agentId && !found[0].bot.agentSetup && !foundLaunch.model
+  const implicit = !requested.model || spec.explicitLaunch === false
+  // A change of agent alone isn't a request to pin the Claude defaults
+  // again. An explicit agent-specific setting still takes effect.
+  if (foundLaunch && implicit && (switched || follows && !changed && previousRequest)) {
+    spec = { ...spec, model: null, effort: null }
+  }
   const settingsOf = launchRecord(spec)
-  if (found.length === 0) return [{ kind: 'create-automation', job, ...(job === CHECKIN_JOB ? { settingsKey: launchSettingsKey(job, spec.name) } : {}), spec: settingsOf, args: createArgs(botId, spec, { disabled: paused }) }]
+  if (found.length === 0) return [{ kind: 'create-automation', job, explicitLaunch: spec.explicitLaunch, ...(job === CHECKIN_JOB ? { settingsKey: launchSettingsKey(job, spec.name) } : {}), spec: settingsOf, args: createArgs(botId, spec, { disabled: paused }) }]
   const a = found[0]
   const item = a.item ?? a.bot?.item ?? null
   // --item is an item-side link in current Orca, absent from list/show.
@@ -276,7 +305,7 @@ export function reconcileJob({ bot, botId, automations, job, spec, applied = {},
   // (which cannot write item links) attempts to recreate them.
   if (job !== CHECKIN_JOB && spec.item != null && item != null && item !== spec.item) {
     steps.push({ kind: 'remove-automation', id: a.id, args: ['automations', 'remove', a.id] })
-    steps.push({ kind: 'create-automation', job, spec: settingsOf, args: createArgs(botId, spec, { disabled: paused }) })
+    steps.push({ kind: 'create-automation', job, explicitLaunch: spec.explicitLaunch, spec: settingsOf, args: createArgs(botId, spec, { disabled: paused }) })
   } else {
     const args = []
     if (a.prompt !== spec.prompt) args.push('--prompt', spec.prompt)

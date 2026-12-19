@@ -175,7 +175,14 @@ export function fakeOrca({ automations = [], chats = [], tools = { own: [] } } =
           name: flag(args, '--name'),
           prompt: flag(args, '--prompt'),
           precheck: flag(args, '--precheck') ?? null,
-          rrule: flag(args, '--trigger'),
+          ...(args.includes('--once') || args.includes('--on') ? { dtstart: null, rrule: null } : { rrule: flag(args, '--trigger') }),
+          ...(args.includes('--once') ? { once: { by: Date.parse(flag(args, '--by')) } } : {}),
+          ...(args.includes('--on') ? { on: args.flatMap((arg, i) => {
+            if (arg !== '--on') return []
+            const [event, filter] = args[i + 1].split(' ')
+            const [key, scope] = filter.split('=')
+            return [{ source: 'github', event: event.split('.')[1], [key]: key === 'in' ? [scope] : scope }]
+          }) } : {}),
           enabled: !args.includes('--disabled'),
           bot: { botId: flag(args, '--bot') === 'Testbot' ? BOT_ID : flag(args, '--bot'), runsIn: flag(args, '--runs-in'), resultsTo: flag(args, '--results-to') },
           model: flag(args, '--model'),

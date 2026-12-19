@@ -63,6 +63,18 @@ export function runInputs(state, job) {
 
 export const retainHealthRuns = runs => Object.fromEntries(Object.entries(runs).sort(([, a], [, b]) => (Number.isFinite(a.started) ? a.started : 0) - (Number.isFinite(b.started) ? b.started : 0)).slice(-128))
 
+// A supplemental job bypasses the recurring precheck. Give its report its
+// own snapshot even if a scheduled invocation is still awaiting a report.
+export function bindWakeReport(home, job, goal, env, session) {
+  const key = healthKey(job, goal)
+  session.reportContracts ||= new Map()
+  if (session.reportContracts.get(key)) return
+  const id = randomUUID()
+  const facts = { id, key, started: Date.now(), status: 'awaiting_report', artifactVersion: 2, artifacts: artifactSnapshot(home, job, env), metrics: { adHoc: true } }
+  updateState(home, s => ({ ...s, healthRuns: retainHealthRuns({ ...s.healthRuns, [id]: { ...facts, inputs: runInputs(s, job) } }) }), env)
+  session.reportContracts.set(key, id)
+}
+
 export function recordPrecheck(home, job, goal, facts, env = process.env) {
   const key = healthKey(job, goal)
   updateState(home, s => {

@@ -76,7 +76,7 @@ export function readJobs(home) {
     .filter((f) => f.endsWith('.yaml'))
     .map((f) => parseMirror(readText(join(dir, f), '')))
     .filter((m) => typeof m.id === 'string')
-    .map((m) => ({ id: m.id, name: m.name ?? m.id, key: keyFromAutomationName(m.name), enabled: m.enabled !== false, schedule: m.rrule ?? (m.once_by ? `once by ${m.once_by}` : null), nextRun: m.next_run ?? null, ours: typeof m.name === 'string' && m.name.startsWith('orca-goals:') }))
+    .map((m) => ({ id: m.id, name: m.name ?? m.id, key: keyFromAutomationName(m.name), enabled: m.enabled !== false, schedule: m.rrule ?? m.events ?? (m.once_by ? `once by ${m.once_by}` : null), nextRun: m.next_run ?? null, ours: typeof m.name === 'string' && m.name.startsWith('orca-goals:') }))
 }
 
 // Newest run report per job, keyed by reportKey (lib/reports.mjs): "dream",

@@ -425,8 +425,8 @@ test('the first upgraded scheduled precheck and begin respect the legacy checkpo
 })
 
 
-test('unsupported, empty and event history continue the scheduled cadence', async () => {
-  for (const history of [null, [], [{ id: 'event-run', automationId: 'checkin', trigger: 'event', chatSessionId: 'event-chat' }]]) {
+test('unsupported and empty history continue the scheduled cadence', async () => {
+  for (const history of [null, []]) {
     const w = world()
     w.orca.state.automations.push({ id: 'checkin', name: 'orca-goals: goal-checkin fixture', bot: { botId: BOT_ID } })
     w.orca.automationRuns = async () => history
@@ -662,4 +662,28 @@ test('receipt recovery migrates once, bounds later reads, and keeps old exact re
  recoverAgain()
  assert.equal(readState(w.home, w.env).goals.fixture.checkinRecoveryWarnings.length, 12, 'all known damaged receipts remain in the recheck set')
 
+})
+
+test('events and already-deleted deadline waits commit ad hoc receipts without consuming cadence', async () => {
+  for (const ad_hoc of [true, false]) {
+    const w = world()
+    w.orca.state.automations.push({ id: 'checkin', name: 'orca-goals: goal-checkin fixture', bot: { botId: BOT_ID } })
+    w.orca.automationRuns = async () => [{ id: 'event-run', automationId: 'checkin', trigger: 'event', chatSessionId: 'event-chat' }]
+    const tools = w.tools({ ORCA_AGENT_SESSION_ID: ad_hoc ? undefined : 'event-chat' })
+    const scheduled = await runPrecheck({ ...w, job: 'goal-checkin', goal: 'fixture', now: w.time() })
+    const context = await tools.goal_checkin_context({ slug: 'fixture', ad_hoc })
+    assert.deepEqual(context, { cadence: false })
+    const begin = tools.goal_checkin_begin({ slug: 'fixture', ...context })
+    const args = { slug: 'fixture', status: 'advanced', checkpoint: 'Reviewed', no_change: true, expected_revision: begin.revision, run_id: begin.run_id }
+    const result = tools.goal_checkin_advance(args)
+    assert.deepEqual(tools.goal_checkin_advance(args), result)
+    const goal = readState(w.home, w.env).goals.fixture
+    assert.equal(goal.quietCadences || 0, 0)
+    assert.equal(goal.cadenceResult, undefined)
+    tools.run_report({ job: 'goal-checkin', goal: 'fixture', status: 'ok', summary: 'Checked the approved inputs.', no_change: true })
+    const state = readState(w.home, w.env)
+    assert.equal(state.healthRuns[scheduled.precheck.id].status, 'awaiting_report')
+    assert.ok(Object.values(state.healthRuns).some(run => run.metrics?.adHoc && run.status === 'no_change'))
+    assert.notEqual(tools.goal_checkin_begin({ slug: 'fixture', cadence: true }).completed, true)
+  }
 })

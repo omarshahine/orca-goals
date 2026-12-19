@@ -1,3 +1,4 @@
+import { syncWakes } from './wakes.mjs'
 import { maintainIdeas, lookupIdea, IDEA_RETENTION, ideaAnswerDeadline, markGoalIdeasClosed, refreshGoalIdeas, readArchivedIdeaDecision, ideaRetirementCutoff } from './idea-lifecycle.mjs'
 // Durable owner decisions. Ordinary slots are spent only after Orca confirms
 // the ask. Approval asks have separate receipts; retries recover by file link.
@@ -501,7 +502,7 @@ async function closeOne(home, id, orca, env, now, closing) {
 
 export const inboxItemClosuresDue = (home, env, now) => Object.values(readState(home, env).inbox || {}).some(entry => pendingCloses(entry).some(c => !(c.retryAt > now.getTime())))
 
-export async function recordInboxAnswers({ home, orca, env = process.env, now = new Date(), budgetMs = 15000, closeItems = true }) {
+export async function recordInboxAnswers({ home, orca, env = process.env, now = new Date(), budgetMs = 15000, closeItems = true, warnings = new Set() }) {
   const errors = []
   // A killed or failed cleanup leaves its durable marker on the closed goal's
   // decision. Retry it even when there are no new asks to read or deliver.
@@ -559,6 +560,7 @@ export async function recordInboxAnswers({ home, orca, env = process.env, now = 
       try {
         const result = await resolveDecision({ home, id: entry.id, orca, itemOrca, env, now, closeItems })
         if (result.item_close_error) errors.push(result.item_close_error)
+        if (result.wake_warning) warnings.add(result.wake_warning)
         updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], ...(archivedScans.has(entry.id) ? { lastAnswerScan: now.getTime() } : {}), answerRetryAt: null } } }), env)
       }
       catch (err) {
@@ -573,9 +575,9 @@ export async function recordInboxAnswers({ home, orca, env = process.env, now = 
 export async function deliverInbox({ home, bot, orca, env = process.env, now = new Date(), token = null }) {
   maintainIdeas(home, env, now)
   const recovered = await recoverPosts(home, orca, env, now)
-  const errors = await recordInboxAnswers({ home, orca, env, now })
-  const skipped = []
   const warnings = new Set()
+  const errors = await recordInboxAnswers({ home, orca, env, now, warnings })
+  const skipped = []
   let itemScan
   let workEvidence
   const check = async (state, entry, botId) => {
@@ -778,6 +780,11 @@ export function retireForgetDecisions(home, env = process.env) {
   })) }), env)
 }
 
+export function pendingSnoozes(home, state, env, now) {
+  return Object.values(state.inbox || {}).filter(e => e.status === 'pending' && Number.isFinite(e.snoozeUntil) &&
+    !mutedForDelivery(state, e) && sourceCurrent(home, state, e, env, now, false, true))
+}
+
 export async function resolveDecision({ home, id, orca, itemOrca = orca, env = process.env, now = new Date(), closeItems = true }) {
   retireForgetDecisions(home, env)
   let entry = readState(home, env).inbox?.[id]
@@ -915,11 +922,18 @@ export async function resolveDecision({ home, id, orca, itemOrca = orca, env = p
     }
     return next
   }, env)
+  let wakeWarning
+  if (status === 'snoozed') {
+    try {
+      const state = readState(home, env)
+      await syncWakes({ orca, botId: botIdIn(home), decision: id, snoozes: pendingSnoozes(home, state, env, now).filter(e => e.id === id), paused: state.paused, now })
+    } catch { wakeWarning = 'Snooze saved. Reconcile to retry the exact wake. Ordinary delivery still applies.' }
+  }
   const error = closeItems ? await closeDecisionItem(home, id, orca, env, now) : null
   if (entry.source?.kind === 'proposal' && status === 'rejected') materialize(home, proposalRef, env)
   let cleanup = null
   if (entry.source?.kind === 'retirement' && status === 'confirmed') {
     cleanup = await cleanupRetirement({ home, entry, orca, env, now })
   }
-  return { id, status, answer, ...(error ? { item_close_error: error } : {}), ...(entry.source?.kind === 'retirement' && status === 'confirmed' ? refreshGoalIdeas(home, env, now) : {}), ...(entry.source?.kind === 'retirement' && status === 'confirmed' ? { goal: entry.source.slug, goal_status: 'closed', cleanup } : {}) }
+  return { id, status, answer, ...(wakeWarning ? { wake_warning: wakeWarning } : {}), ...(error ? { item_close_error: error } : {}), ...(entry.source?.kind === 'retirement' && status === 'confirmed' ? refreshGoalIdeas(home, env, now) : {}), ...(entry.source?.kind === 'retirement' && status === 'confirmed' ? { goal: entry.source.slug, goal_status: 'closed', cleanup } : {}) }
 }
