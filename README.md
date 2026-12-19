@@ -112,6 +112,12 @@ New bots review daily. Existing weekly schedules stay weekly until you turn on *
 
 Delivers queued suggestions as Orca item questions during waking hours. Each new question has its own item, which is marked done when the decision is resolved. It handles Ideas, leads, proposals, repairs and goal retirement questions. Memory removals never reach you; older queued ones go stale unsent. See [notifications and limits](#notifications-and-limits).
 
+### Optional phone digest
+
+Phone digests start off. In the bot's chat, ask to set up phone digests and press **Approve** on the setup card. The scheduled inbox run can then send “N decisions waiting” once a day during waking hours through the bot's paired owner DM. Its first eligible check each week also includes the active goal count and up to ten goal labels. Goals without a registered title use their slug. These labels leave Orca through the paired connector, so check them before enabling the digest. Ask the bot to turn off phone digests to review that change on a new card.
+
+Unsupported Orca builds and unavailable connectors leave normal inbox delivery running. The private phone overview is unavailable on the current artifact command surface. Both features start off and Goals does not publish public artifact links.
+
 ### Goal check-ins
 
 Each goal can have its own check-in job. It saves its inputs, then records one result per cadence period. Overlapping or stale runs are rejected and interrupted runs recover. Run now is a separate manual run and does not use up the scheduled period.
