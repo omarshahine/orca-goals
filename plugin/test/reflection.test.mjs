@@ -17,8 +17,9 @@ import { reflectionHash, writeReflection } from '../lib/reflection.mjs'
 import { updateState, readState } from '../lib/state.mjs'
 import { BOT_ID, fakeWorld, fakeOrca, fakeSession } from './helpers.mjs'
 
-function world() {
+function world({ dreamForgetCommands = false } = {}) {
   const w = fakeWorld(); const chat = fakeSession(w); const orca = fakeOrca(); orca.addItem(7)
+  if (dreamForgetCommands) updateState(w.home, s => ({ ...s, dreamForgetCommands }), w.env)
   let now = new Date('2026-12-05T10:00:00')
   const tools = () => Object.fromEntries(allTools({ ...w, env: chat.env, orca, clock: () => now }).map(t => [t.name, t.handler]))
   return { ...w, orca, tools, setTime: value => { now = new Date(value) } }
@@ -137,7 +138,7 @@ test('tool-result collection redacts outputs and arguments and retains autonomou
 })
 
 test('memory-removal suggestions go back to the bot, deduplicated, and never become owner decisions', () => {
-  const w = world(); const report = forget => w.tools().run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Reviewed a stale fact.', forget })
+  const w = world({ dreamForgetCommands: true }); const report = forget => w.tools().run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Reviewed a stale fact.', forget })
   const first = report(['A synthetic stale fact.', ' A synthetic stale fact. '])
   assert.equal(first.forget.length, 1)
   assert.equal(first.forget[0], exactBotCommandLine(['bot', 'memory', 'forget', '--fact', 'A synthetic stale fact.', '--bot', BOT_ID]))
@@ -451,7 +452,7 @@ test('introducing a false capacity warning does not increment a legacy reflectio
 
 
 test('Dream forget commands use the configured CLI and preserve exact shell arguments', { skip: HOST.platform === 'win32' }, () => {
-  const w = world()
+  const w = world({ dreamForgetCommands: true })
   const cli = join(w.root, 'configured cli')
   writeFileSync(cli, `#!${process.execPath}\nprocess.stdout.write(JSON.stringify(process.argv.slice(2)))\n`)
   chmodSync(cli, 0o755)
@@ -543,7 +544,7 @@ for (const mode of ['full', 'oversized']) {
 }
 
 test('Windows forget transport preserves quotes, Unicode, newlines and shell metacharacters exactly', () => {
-  const w = world()
+  const w = world({ dreamForgetCommands: true })
   const cli = join(w.root, 'configured cli')
   const preload = join(w.root, 'capture.cjs')
   writeFileSync(preload, `const fs = require('node:fs'); const exists = fs.existsSync; fs.existsSync = path => path === ${JSON.stringify(cli)} || exists(path); require('node:module').syncBuiltinESMExports(); require('node:child_process').spawnSync = (bin, args) => { process.stdout.write(JSON.stringify({ bin, args })); return { status: 0 }; };`)
@@ -603,7 +604,7 @@ for (const extension of ['cmd', 'bat']) {
 
 
 test('Dream bounds direct facts by UTF-8 bytes before generating commands', () => {
-  const w = world(), tools = w.tools()
+  const w = world({ dreamForgetCommands: true }), tools = w.tools()
   for (const fact of ['x'.repeat(4001), '茶'.repeat(1334)]) assert.throws(() => tools.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Review.', forget: [fact] }), /4000 UTF-8 bytes/)
   const result = tools.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Review.', forget: ['x'.repeat(4000)] })
   assert.equal(result.forget.length, 1)
@@ -611,7 +612,7 @@ test('Dream bounds direct facts by UTF-8 bytes before generating commands', () =
 })
 
 test('Dream returns shell and readable exact facts with review acknowledgement timing', async () => {
-  const w = world(), source = w.tools(), dream = w.tools()
+  const w = world({ dreamForgetCommands: true }), source = w.tools(), dream = w.tools()
   source.run_report({ job: 'study', status: 'ok', no_change: true, summary: 'Review.', forget: ['Synthetic stale fact.'] })
   await dream.run_context({ job: 'dream' })
   const fact = 'Synthetic "quoted" fact.\nSecond line.'
@@ -627,7 +628,7 @@ test('Dream returns shell and readable exact facts with review acknowledgement t
 })
 
 for (const status of ['failed', 'blocked']) test(`Dream ${status} report prohibits executing returned commands`, () => {
-  const w = world()
+  const w = world({ dreamForgetCommands: true })
   const result = w.tools().run_report({ job: 'dream', status, summary: 'Review incomplete.', forget: ['Synthetic stale fact.'] })
   assert.match(result.forget_note, /do not execute these commands: complete a successful Dream review first/)
 })
@@ -656,7 +657,7 @@ for (const mode of ['script', 'missing']) test(`Windows native forget diagnostic
 
 
 test('queued multibyte facts share the direct Dream UTF-8 byte limit without truncation', async () => {
-  const w = world(), source = w.tools(), dream = w.tools()
+  const w = world({ dreamForgetCommands: true }), source = w.tools(), dream = w.tools()
   const accepted = '茶'.repeat(1333) + 'x', rejected = '茶'.repeat(1334)
   const result = source.run_report({ job: 'study', status: 'ok', no_change: true, summary: 'Review.', forget: [accepted, rejected] })
   assert.deepEqual(result.forget_suggestions, [accepted])
@@ -668,7 +669,7 @@ test('queued multibyte facts share the direct Dream UTF-8 byte limit without tru
 })
 
 for (const status of ['failed', 'blocked']) test(`oversized ${status} Dream report preserves coverage and session read receipts`, () => {
-  const w = world(), session = {}
+  const w = world({ dreamForgetCommands: true }), session = {}
   const tools = Object.fromEntries(allTools({ ...w, session }).map(t => [t.name, t.handler]))
   archiveSources(w.home, [{ id: 'rejected-report', title: 'Synthetic Dream input', lastActivityAt: 1234, messages: [{ role: 'user', at: 1234, text: 'Synthetic input to consume.' }] }], w.env)
   const batch = prepareCoverage(w.home, 'dream', { sinceMs: 0, env: w.env })
@@ -686,7 +687,7 @@ for (const status of ['failed', 'blocked']) test(`oversized ${status} Dream repo
 
 
 test('JSON escape expansion is bounded before Dream report side effects', () => {
-  const w = world(), tools = w.tools(), fact = '\u0001'.repeat(4000)
+  const w = world({ dreamForgetCommands: true }), tools = w.tools(), fact = '\u0001'.repeat(4000)
   assert.ok(exactBotCommandLine(['bot', 'memory', 'forget', '--fact', fact, '--bot', BOT_ID], process.execPath, 'powershell').length >= 32767)
   const before = readState(w.home, w.env)
   assert.throws(() => tools.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Review.', forget: [fact] }), /encoded Windows command-line limit/)
@@ -697,7 +698,7 @@ test('JSON escape expansion is bounded before Dream report side effects', () => 
 })
 
 test('repeated Dream batch ignores newly supplied oversized facts', () => {
-  const w = world(), session = {}, tools = Object.fromEntries(allTools({ ...w, session }).map(t => [t.name, t.handler]))
+  const w = world({ dreamForgetCommands: true }), session = {}, tools = Object.fromEntries(allTools({ ...w, session }).map(t => [t.name, t.handler]))
   archiveSources(w.home, [{ id: 'repeat-dream', title: 'Synthetic input', lastActivityAt: 1234, messages: [{ role: 'user', at: 1234, text: 'Synthetic input.' }] }], w.env)
   const batch = prepareCoverage(w.home, 'dream', { sinceMs: 0, env: w.env })
   for (const chunk of batch.chunks) {
@@ -714,7 +715,7 @@ test('repeated Dream batch ignores newly supplied oversized facts', () => {
 })
 
 test('Dream flags legacy uncommandable queue facts and explicitly acknowledges their review', async () => {
-  const w = world(), tools = w.tools(), oversized = '茶'.repeat(4000), expanded = '\u0001'.repeat(4000), valid = 'Synthetic valid fact.'
+  const w = world({ dreamForgetCommands: true }), tools = w.tools(), oversized = '茶'.repeat(4000), expanded = '\u0001'.repeat(4000), valid = 'Synthetic valid fact.'
   updateState(w.home, s => ({ ...s, forgetSuggestions: [oversized, expanded, valid] }), w.env)
   const context = await tools.run_context({ job: 'dream' })
   assert.deepEqual(context.forget_suggestions, [valid])
@@ -787,4 +788,26 @@ test('accepted encoded facts retain headroom for a longer Windows resolver URL',
   const relocatedPayload = Buffer.from(relocated, 'utf8').toString('base64')
   assert.ok(relocatedPayload.length > payload.length)
   assert.ok(command.length + relocatedPayload.length - payload.length < 32767)
+})
+
+for (const initial of ['unknown', 'revoked']) test(`Dream stores private notes without commands when Tidy-up state is ${initial}`, async () => {
+  const w = world({ dreamForgetCommands: initial === 'revoked' })
+  const source = w.tools(), dream = w.tools()
+  const fact = 'A synthetic stale fact.'
+  writeFileSync(join(w.home, 'MEMORY.md'), fact + '\n')
+  source.run_report({ job: 'study', status: 'ok', no_change: true, summary: 'Suggested a review.', forget: [fact] })
+  const context = await dream.run_context({ job: 'dream' })
+  assert.deepEqual(context.forget_suggestions, [fact])
+  assert.equal(context.memory_removal_mode, initial === 'unknown' ? 'notes' : 'commands')
+  if (initial === 'revoked') updateState(w.home, s => ({ ...s, dreamForgetCommands: false }), w.env)
+  const report = dream.run_report({ job: 'dream', status: 'ok', no_change: true, summary: 'Reviewed the suggestion.', forget: [fact] })
+  assert.deepEqual(report.forget, [])
+  assert.equal(report.forget_shell, undefined)
+  const text = readFileSync(join(w.home, report.report), 'utf8')
+  assert.match(text, /MEMORY.md review notes/)
+  assert.ok(text.includes(JSON.stringify(fact)))
+  assert.doesNotMatch(text, /bot memory forget|Command \(/)
+  assert.deepEqual(readState(w.home, w.env).forgetSuggestions, [])
+  assert.equal(readFileSync(join(w.home, 'MEMORY.md'), 'utf8'), fact + '\n')
+  assert.deepEqual(Object.keys(readState(w.home, w.env).inbox || {}), [])
 })

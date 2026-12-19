@@ -959,3 +959,25 @@ test('a one-time Dream schedule survives an unrelated save', async (t) => {
   assert.equal(dream.rrule, undefined)
   assert.equal(dream.onceBy, '2026-12-24T04:00:00Z')
 })
+
+
+test('saving Dream forget commands applies the opt-in and clearing it restores notes', async (t) => {
+  t.after(deactivate)
+  const settings = { bots: '', dreamForgetBots: '' }
+  const w = world(settings)
+  w.start()
+  settings.bots = w.bot
+  w.change()
+  assert.equal((await w.nextAuto()).ok, true)
+  assert.notEqual(readState(w.home, w.env).dreamForgetCommands, true)
+
+  settings.dreamForgetBots = w.bot
+  w.change()
+  assert.match((await w.nextAuto()).plain.join('\n'), /Dream forget commands enabled/)
+  assert.equal(readState(w.home, w.env).dreamForgetCommands, true)
+
+  settings.dreamForgetBots = ''
+  w.change()
+  assert.match((await w.nextAuto()).plain.join('\n'), /Dream set to memory review notes/)
+  assert.equal(readState(w.home, w.env).dreamForgetCommands, false)
+})

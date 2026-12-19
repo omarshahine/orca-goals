@@ -200,6 +200,8 @@ export async function plan({ bot, orca, pluginRoot, nodePath = null, settings = 
   // An unreadable or malformed flag is rewritten, so an opt-out is never lost.
   const recorded = knowledgeFlagState(home)
   if (knowledge !== undefined && (recorded === 'unknown' || knowledge !== (recorded === 'on'))) steps.push({ kind: 'record-knowledge', enabled: knowledge })
+  const dreamForgetCommands = flagFromSetting(bot, settings.dreamForgetBots, env) === true
+  if (dreamForgetCommands !== (state.dreamForgetCommands === true)) steps.push({ kind: 'record-dream-forget', enabled: dreamForgetCommands })
   const upkeepSettings = Object.fromEntries(LAUNCH_SETTING_KEYS.map(key => [key, settings[key] ?? DEFAULTS[key]]))
   if (JSON.stringify(state.upkeepSettings) !== JSON.stringify(upkeepSettings)) steps.push({ kind: 'record-upkeep-settings', settings: upkeepSettings })
   const upkeepJobs = [['memory-upkeep', 'memoryUpkeep', 'memory'], ['relationships', 'relationshipUpkeep', 'relationships'], ['ideas', 'ideasUpkeep', 'ideas']]
@@ -469,6 +471,9 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
         break
       case 'record-knowledge':
         writeInHome(home, FLAG_FILE, JSON.stringify({ enabled: s.enabled === true, changedAt: now.toISOString() }, null, 2) + '\n', env)
+        break
+      case 'record-dream-forget':
+        updateState(home, st => ({ ...st, dreamForgetCommands: s.enabled }), env)
         break
       case 'record-node':
         updateState(home, (st) => ({ ...st, nodePath: s.nodePath }), env)

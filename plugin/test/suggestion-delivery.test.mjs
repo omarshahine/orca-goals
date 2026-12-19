@@ -12,10 +12,10 @@ const now = new Date('2026-12-05T10:00:00Z')
 function world() {
   const w = { ...fakeWorld(), orca: fakeOrca() }
   w.orca.state.now = now.getTime()
-  updateState(w.home, s => ({ ...s, deliveryPolicy: { limit: 1, start: '08:00', end: '20:00', timezone: 'UTC' } }), w.env)
+  updateState(w.home, s => ({ ...s, goals: { fixture: { status: 'active' } }, deliveryPolicy: { limit: 1, start: '08:00', end: '20:00', timezone: 'UTC' } }), w.env)
   return w
 }
-const entry = (w, subject = 'Add a check for a blocked prompt') => enqueueDecision(w.home, { kind: 'idea', subject, body: 'Why now: A recent check failed.\n\nExpected value: Easier recovery.\n\nEvidence:\n- A full evidence record.' }, w.env, now)
+const entry = (w, subject = 'Add a check for a blocked prompt') => enqueueDecision(w.home, { kind: 'idea', goal: 'fixture', subject, body: 'Why now: A recent check failed.\n\nExpected value: Easier recovery.\n\nEvidence:\n- A full evidence record.' }, w.env, now)
 
 test('one card, word-bounded title, short named ask and three-line context without decision codes', async () => {
   const w = world()
@@ -80,7 +80,7 @@ test('a pause added after reservation still prevents the ask', async () => {
 
 test('paused goal cards remain pending and send no notification', async () => {
   const w = world()
-  updateState(w.home, s => ({ ...s, goals: { example: { status: 'paused' } } }), w.env)
+  updateState(w.home, s => ({ ...s, goals: { ...s.goals, example: { status: 'paused' } } }), w.env)
   enqueueDecision(w.home, { kind: 'idea', subject: 'Improve the example', body: 'Discuss only.', goal: 'example' }, w.env, now)
   assert.equal((await deliverInbox({ ...w, now })).status, 'hold')
   assert.equal(w.orca.calls.length, 0)

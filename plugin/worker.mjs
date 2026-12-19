@@ -297,7 +297,7 @@ export default function activate(orca, deps = {}) {
     if (runtimeErrors[bot]) throw new Error(`runtime upgrade incomplete: ${runtimeErrors[bot]}; press Apply settings in the Background mind panel`)
     if (readText(join(botHome(bot, env), 'mind/VERSION'), '').trim() !== expectedRuntime) throw new Error('runtime is incompatible; press Apply settings in the Background mind panel')
   }
-  const settingsOf = (s) => ({ ...Object.fromEntries(LAUNCH_SETTING_KEYS.map(key => [key, s[key]])), dreamTime: s.dreamTime, studyTime: s.studyTime, skillReviewDaily: s.skillReviewDaily, skillReviewDay: s.skillReviewDay, skillReviewTime: s.skillReviewTime, knowledgeBots: s.knowledgeBots })
+  const settingsOf = (s) => ({ ...Object.fromEntries(LAUNCH_SETTING_KEYS.map(key => [key, s[key]])), dreamTime: s.dreamTime, studyTime: s.studyTime, skillReviewDaily: s.skillReviewDaily, skillReviewDay: s.skillReviewDay, skillReviewTime: s.skillReviewTime, knowledgeBots: s.knowledgeBots, dreamForgetBots: s.dreamForgetBots })
 
   // The status bar counts what awaits the owner across bots. Reading files only:
   // no orca CLI call, no writes.
@@ -402,7 +402,7 @@ export default function activate(orca, deps = {}) {
   }
   // Backoff is keyed by the saved settings alone, so a failure before any
   // bot lookup (an ambiguous name, unreadable state) waits like any other.
-  const settingsKey = settings => JSON.stringify([settings.bots, settings.knowledgeBots ?? null, settingsFingerprint('', { ...settings, knowledgeBots: undefined }, { runtime: expectedRuntime, env })])
+  const settingsKey = settings => JSON.stringify([settings.bots, settings.knowledgeBots ?? null, settings.dreamForgetBots ?? null, settingsFingerprint('', { ...settings, knowledgeBots: undefined }, { runtime: expectedRuntime, env })])
   // When an automatic run may try this bot again, or null if it may now.
   function retryAt(bot, key) {
     const failure = autoFailures[bot]

@@ -578,6 +578,7 @@ test('continuation reports emit each message and memory-removal identity only on
   const { readFileSync } = await import('node:fs')
   const { join } = await import('node:path')
   const w = fakeWorld()
+  updateState(w.home, s => ({ ...s, dreamForgetCommands: true }), w.env)
   archiveSources(w.home, [{ id: 'continuation', lastActivityAt: fresh, messages: [{ role: 'user', text: 'x'.repeat(90000) }] }], w.env)
   let batch = prepareCoverage(w.home, 'dream', { env: w.env })
   const tools = Object.fromEntries(allTools({ ...w, clock: () => new Date('2026-12-04T12:00:00') }).map(t => [t.name, t.handler]))

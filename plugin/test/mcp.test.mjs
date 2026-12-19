@@ -89,7 +89,8 @@ test('review case: uncited paragraphs, continuations and extra sections in a dre
 })
 
 test('AE4: a stale MEMORY.md line becomes a forget command; MEMORY.md is unchanged (R3)', () => {
-  const { t, home } = tools()
+  const { t, home, env } = tools()
+  writeState(home, { ...emptyState(), dreamForgetCommands: true }, env)
   const before = readFileSync(join(home, 'MEMORY.md'), 'utf8')
   const r = onMac(() => t.run_report({ job: 'dream', status: 'ok', summary: 'Done.', forget: ["The owner likes tea, it's true"] }))
   assert.equal(readFileSync(join(home, 'MEMORY.md'), 'utf8'), before)
