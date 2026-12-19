@@ -17,6 +17,7 @@ function world() {
 
 test('a goal decision leaves its historical item alone and closes each delivery after an answer', async () => {
   const w = world()
+  w.orca.commandSchema = async () => ({ commands: [{ command: 'automations create', usage: '--once --by' }] })
   const historical = w.orca.addItem(20)
   w.orca.state.itemStatuses[historical] = 'done'
   updateState(w.home, s => ({ ...s, goals: { sample: { title: 'Sample goal', status: 'active', item: historical } } }), w.env)
@@ -31,6 +32,10 @@ test('a goal decision leaves its historical item alone and closes each delivery 
   answer.data.answers = first.askEvent
   assert.equal((await resolveDecision({ ...w, id: entry.id, now: morning })).status, 'snoozed')
   assert.equal(w.orca.state.itemStatuses[first.item], 'done')
+  const [wake] = w.orca.state.automations
+  assert.equal(wake.once.by, morning.getTime() + 7 * 86400000)
+  assert.match(wake.prompt, /inbox-delivery/)
+  assert.equal(wake.bot.resultsTo, 'none')
   const later = new Date(morning.getTime() + 8 * 86400000)
   w.orca.state.now = later.getTime()
   const second = await deliverInbox({ ...w, now: later })

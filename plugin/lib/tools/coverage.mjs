@@ -1,6 +1,6 @@
 import { readState } from '../state.mjs'
 import { chunkSizeOf, coverageBatch, consumeCoverageChunk, readCoverageChunk, prepareCoverage } from '../coverage.mjs'
-export function coverageTools({ home, env = process.env, session = {} }) {
+export function coverageTools({ home, env = process.env, session = {}, clock = () => new Date() }) {
   session.readChunks ||= new Set()
   return [
     {
@@ -18,7 +18,7 @@ export function coverageTools({ home, env = process.env, session = {} }) {
           const used = [...session.coverageBatches.values()].reduce((n, v) => n + v, 0)
           if (used + (session.workReadChars || 0) + 64000 > 256000) throw new Error('session digest text budget exhausted; continue next run')
           const detached = session.detachedCoverageJobs?.has(job) === true || session.sourceSignalResult?.job === job
-          batch = prepareCoverage(home, job, { env, detached }).id
+          batch = prepareCoverage(home, job, { env, detached, now: clock().getTime() }).id
           session.selectedCoverage.set(job, batch)
           // run_report accepts this batch as a continuation of the run whose
           // report this session already committed.

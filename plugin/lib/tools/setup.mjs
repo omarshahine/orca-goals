@@ -7,6 +7,7 @@ import { defaultOrca, finishGoalReview, finishItem, gate, goalReview, requireCha
 import { createAtomicExclusiveInHome, ensureDirIn, readJson, readText, removeInHome, writeInHome } from '../files.mjs'
 import { orcaBotArgs } from '../bot-names.mjs'
 import { renderDoc } from '../frontmatter.mjs'
+import { syncWakes } from '../wakes.mjs'
 import { CHECKIN_JOB, checkSchedule, checkinName, checkinSpec, createJobAutomation, reconcileJob, stableNode } from '../jobs.mjs'
 import { localDate } from '../paths.mjs'
 import { readState, updateState } from '../state.mjs'
@@ -89,6 +90,13 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
       }
     }
     guard()
+    if (g.github || g.followUpAt) {
+      await syncWakes({ orca: cli(), botId: botId(), goals: [g], slug, paused: state.paused, now: clock() })
+      if (readGoal(home, slug, env)?.status !== 'active') {
+        await syncWakes({ orca: cli(), botId: botId(), goals: [], slug, now: clock() })
+        throw new Error('goal paused or stopped during scheduling')
+      }
+    }
     updateState(home, s => ({ ...s, jobSettings: { ...(s.jobSettings || {}), [CHECKIN_JOB]: { agent, ...launch } } }), env)
   }
   return [
@@ -303,6 +311,7 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
         }
         if (wanted === 'paused') {
           for (const a of await cli().listAutomations()) if (a.bot?.botId === botId() && a.name === checkinName(slug)) await cli().call(['automations', 'remove', a.id])
+          await syncWakes({ orca: cli(), botId: botId(), goals: [], slug, now: clock() })
         } else if (g.checkin) await scheduleGoal(slug, () => { if (readState(home, env).goals[slug]?.status !== 'active') throw new Error('goal no longer active') })
         publishGoalStatus(home, slug, env)
         await finishGoalReview(cli(), readState(home, env).goals[slug].approvals?.[action])

@@ -4,6 +4,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import { atomicWriteAbs, botAgentOf, ensureDirIn, readJson, readText, removeInHome, writeInHome, yamlScalar } from './files.mjs'
+import { planWakes, createWake } from './wakes.mjs'
+import { pendingSnoozes } from './inbox.mjs'
 import { mirrorChanges, writeMirrors } from './mirror.mjs'
 import { CHECKIN_JOB, DEFAULTS, LAUNCH_SETTING_KEYS, launchRecord, SYSTEM_JOBS, WEEKDAYS, checkinName, checkinSpec, createArgs, createJobAutomation, findJob, jobSpec, launchFor, launchOf, launchSettingsKey, parseAgentModels, recordLaunch, reconcileJob, rrule, stableNode } from './jobs.mjs'
 import { commandLine } from './orca.mjs'
@@ -238,6 +240,8 @@ export async function plan({ bot, orca, pluginRoot, nodePath = null, settings = 
   for (const [job, key] of upkeepJobs) if (state[key]?.enabled === false) for (const a of findJob(automations, botId, jobName(job))) steps.push({ kind: 'remove-automation', id: a.id, args: ['automations', 'remove', a.id] })
   steps.push(...reconcileCheckins({ bot, botId, home, automations, nodePath: node, settings, applied: applied[CHECKIN_JOB], paused, env, agent, platform, previousRequest: state.jobLaunchRequests?.[CHECKIN_JOB], launchWarning: modelWarning }))
 
+  steps.push(...await planWakes({ orca, botId, automations, goals: listGoals(home, env), snoozes: pendingSnoozes(home, state, env, now), paused, now }))
+
   // The MCP registration: added once, and replaced when its command moved
   // (a new node after an upgrade, say). Orca lists the command as its
   // arguments joined by spaces.
@@ -304,7 +308,7 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
     } catch (err) {
       // A create may have committed before its reply, link or readback
       // failed. A raw manual create could duplicate it; reconcile re-lists.
-      if (s.kind === 'create-automation') s.retryReconcile = true
+      if (['create-automation', 'create-wake'].includes(s.kind)) s.retryReconcile = true
       failed.push({ step: s, error: err })
       for (const t of failedTargets(s)) blocked.add(t)
       // An Orca failure may leave a committed automation; retry re-lists it,
@@ -370,6 +374,15 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
         writeInHome(home, `proposals/soul/${d}-enroll-soul-line.md`, render(t, { BOT: bot, BOT_YAML: yamlScalar(bot), DATE: d, SOUL_LINE }), env)
         break
       }
+      case 'create-wake': {
+        const state = readState(home, env)
+        const fresh = await planWakes({ orca, botId: p.botId, automations: [], goals: listGoals(home, env), snoozes: pendingSnoozes(home, state, env, now), paused: state.paused, now })
+        if (fresh.some(step => sameJson(step.args, s.args))) await viaOrca(() => createWake(orca, p.botId, s))
+        break
+      }
+      case 'toggle-wake':
+        await orcaCall(s.args)
+        break
       case 'create-automation': {
         const name = s.args[s.args.indexOf('--name') + 1]
         const found = findJob(await viaOrca(() => orca.listAutomations()), p.botId, name)

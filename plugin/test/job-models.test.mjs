@@ -262,3 +262,37 @@ test('a plain Sonnet pin requires an applied default before automatic upgrade',(
  const withApplied=reconcileJob({bot:'ExampleBot',botId:BOT_ID,automations:[automation],job:'dream',spec,applied:{agent:'claude',model:'sonnet',effort:'medium'}})
  assert.ok(withApplied.some(s=>s.args?.includes('claude-opus-5-5')))
 })
+
+test('a Claude pin clears on Codex and a following job stays inherited on the return trip', async () => {
+  const w = fakeWorld(), cli = fakeOrca()
+  await enroll(w, cli)
+  for (const a of cli.state.automations) {
+    a.agentId = 'claude'
+    a.bot.agentSetup = { agent: 'claude', launch: { model: a.model, options: { effort: a.effort } } }
+    delete a.model
+    delete a.effort
+  }
+  cli.state.tools.agent = 'codex'
+  assert.equal(await reconcileLaunches({ ...w, orca: cli }), true)
+  for (const a of cli.state.automations) {
+    assert.equal(a.bot.agentSetup, undefined)
+    a.agentId = 'codex'
+  }
+  for (const agent of ['codex', 'claude', 'claude', 'codex']) {
+    cli.state.tools.agent = agent
+    for (const a of cli.state.automations) a.agentId = agent
+    assert.equal(await reconcileLaunches({ ...w, orca: cli }), false)
+    await enroll(w, cli)
+    assert.ok(cli.state.automations.every(a => !a.model && !a.bot.agentSetup))
+  }
+  await enroll(w, cli, { agentModels: 'codex=chosen:high' })
+  assert.ok(cli.state.automations.every(a => a.model === 'chosen'))
+})
+
+test('model holds cannot transfer a stale Claude model onto Codex', () => {
+  const name = 'orca-goals: dream'
+  const a = { id: 'job', name, agentId: 'claude', bot: { botId: BOT_ID, agentSetup: { agent: 'claude', launch: { model: 'opus' } } } }
+  const spec = { name, agent: 'codex', model: 'rejected', effort: null, precheck: null }
+  const steps = reconcileJob({ job: 'dream', botId: BOT_ID, automations: [a], spec, launchWarning: 'held' })
+  assert.deepEqual(steps.map(s => s.args), [['automations', 'edit', 'job', '--agent', 'bot']])
+})

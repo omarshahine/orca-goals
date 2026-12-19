@@ -224,6 +224,11 @@ export function precheckOf(a) {
 // lists none of it.
 export function launchOf(a, applied = {}) {
   const setup = a?.bot?.agentSetup || null
+  // Orca lists agentId even for inherited launches. An absent setup on
+  // those rows is positive evidence, not a reason to revive a cached pin.
+  if (!setup && a?.agentId && a.bot && a.model == null && a.bot.model == null) {
+    return { agent: a.agentId, model: null, effort: null, listed: true }
+  }
   const model = a?.model ?? a?.bot?.model ?? setup?.launch?.model
   const effort = a?.effort ?? a?.bot?.effort ?? setup?.launch?.options?.effort
   if (model === undefined && effort === undefined && !setup) return { agent: applied?.agent ?? null, model: applied?.model ?? null, effort: applied?.effort ?? null, listed: false }
@@ -242,7 +247,8 @@ export function reconcileJob({ bot, botId, automations, job, spec, applied = {},
     // The bot-level warning carries the evidence once; a missing job only
     // says it waits for the hold to clear.
     if (!found.length) return [{ kind: 'model-warning', job, reason: launchWarning, note: `${spec.name} is not created while launch updates are held; correct the agentModels setting (or let a run with that model dispatch), then press Apply settings in the Background mind panel.` }]
-    spec = { ...spec, model: foundLaunch.model, effort: foundLaunch.effort }
+    const stale = foundLaunch.agent && foundLaunch.agent !== spec.agent
+    spec = { ...spec, model: stale ? null : foundLaunch.model, effort: stale ? null : foundLaunch.effort }
     previousRequest = null
     applied = { ...applied, ownerOverride: true }
   }
@@ -261,10 +267,20 @@ export function reconcileJob({ bot, botId, automations, job, spec, applied = {},
   // a launch still matching our applied record, preserving direct owner edits.
   const differsFromApplied = (applied?.model ?? null) !== requested.model || (applied?.effort ?? null) !== requested.effort
   const stillApplied = foundLaunch?.model === (applied?.model ?? null) && foundLaunch?.effort === (applied?.effort ?? null)
-  const unpinned = job !== CHECKIN_JOB && foundLaunch?.listed && foundLaunch.model === null && foundLaunch.effort === null
+  const unpinned = !found[0]?.agentId && job !== CHECKIN_JOB && foundLaunch?.listed && foundLaunch.model === null && foundLaunch.effort === null
   const unapplied = previousRequest && (!applied?.ownerOverride || !stillApplied) && requested.model && differsFromApplied && (stillApplied || unpinned)
   if (knownLaunch && !changed && !legacyDefault && !unapplied && (!foundLaunch.agent || foundLaunch.agent === spec.agent)) {
     spec = { ...spec, model: foundLaunch.model, effort: foundLaunch.effort }
+  }
+  const previousAgent = previousRequest?.agent || applied?.agent
+  const switched = previousAgent && previousAgent !== requested.agent
+  const follows = found[0]?.agentId && !found[0].bot.agentSetup && !foundLaunch.model
+  const defaults = JOB_DEFAULTS[JOB_SETTINGS[job]]
+  const implicit = !requested.model || requested.agent === 'claude' && requested.model === defaults?.model && requested.effort === defaults.effort
+  // A change of agent alone isn't a request to pin the Claude defaults
+  // again. An explicit agent-specific setting still takes effect.
+  if (foundLaunch && implicit && (switched || follows && !changed && previousRequest)) {
+    spec = { ...spec, model: null, effort: null }
   }
   const settingsOf = launchRecord(spec)
   if (found.length === 0) return [{ kind: 'create-automation', job, ...(job === CHECKIN_JOB ? { settingsKey: launchSettingsKey(job, spec.name) } : {}), spec: settingsOf, args: createArgs(botId, spec, { disabled: paused }) }]

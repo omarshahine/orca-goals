@@ -625,3 +625,58 @@ test('check-in health caps display reasons while retaining every recovery warnin
  updateState(w.home,s=>({...s,health:{...s.health,[`goal-checkin ${SLUG}`]:{status:'ok',reason:'Reviewed'}}}),w.env)
  assert.ok(jobHealth(w.home,`goal-checkin ${SLUG}`,null,w.env).reason.length<=2000)
 })
+
+test('approved PR and deadline jobs reconcile separately from cadence and respect connector loss', async () => {
+  const w = world()
+  await enroll(w)
+  await createSwift(w)
+  const args = { slug: SLUG, schedule: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0', github: 'example/project#42', follow_up_at: '2026-12-02T10:00:00Z' }
+  const schedule = () => w.t.goal_checkin_schedule(args)
+  await assert.rejects(w.t.goal_checkin_schedule({ ...args, github: 'example/project in=elsewhere' }), /owner\/repo/)
+  await assert.rejects(w.t.goal_checkin_schedule({ ...args, follow_up_at: '2026-12-02' }), /ISO/)
+  let connected = true
+  const call = w.orca.call
+  w.orca.call = async argv => argv[1] === 'trigger-options'
+    ? { connected: connected ? ['github'] : [], events: { github: ['review', 'pr_pushed', 'pr_merged'] } }
+    : call(argv)
+  w.orca.commandSchema = async () => ({ commands: [{ command: 'automations create', usage: '--once --by' }] })
+  const result = await withApproval(schedule, w.orca, 12)
+  assert.equal(result.error, undefined)
+  const jobs = () => w.orca.state.automations.filter(a => a.name.endsWith(' ' + SLUG))
+  assert.equal(jobs().length, 3)
+  const event = jobs().find(a => a.on)
+  assert.equal(event.on.length, 3)
+  assert.ok(event.on.every(rule => rule.subject === args.github))
+  assert.equal(jobs().find(a => a.once).once.by, Date.parse(args.follow_up_at))
+  assert.ok(jobs().filter(a => !a.rrule).every(a => !a.model && !a.precheck && a.prompt.includes('ad_hoc: true')))
+  const opts = { ...w, pluginRoot, nodePath: '/usr/local/bin/node', now: clock() }
+  const reconcile = async () => apply(await plan(opts), opts)
+  w.orca.state.automations.push({ ...event, id: 'duplicate' }, { ...event, bot: { botId: 'other' }, id: 'foreign' })
+  await reconcile()
+  assert.equal(jobs().length, 4)
+  assert.deepEqual((await plan(opts)).steps, [])
+  connected = false
+  await reconcile()
+  assert.equal(jobs().some(a => a.id === event.id), false)
+  assert.ok(jobs().some(a => a.id === 'foreign'))
+  connected = true
+  await reconcile()
+  assert.ok(jobs().some(a => a.on && a.id !== 'foreign'))
+  w.orca.state.automations = w.orca.state.automations.filter(a => !a.once)
+  opts.now = new Date('2026-12-03T10:00:00Z')
+  await reconcile()
+  assert.equal(jobs().some(a => a.once), false)
+  updateState(w.home, s => ({ ...s, goals: {} }), w.env)
+  await reconcile()
+  assert.deepEqual(jobs().map(a => a.id), ['foreign'])
+})
+
+test('older hosts retain only the cadence when additional triggers are unavailable', async () => {
+  const w = world()
+  await createSwift(w)
+  const args = { slug: SLUG, schedule: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0', github: 'example/project', follow_up_at: '2026-12-02T10:00:00Z' }
+  const result = await withApproval(() => w.t.goal_checkin_schedule(args), w.orca, 12)
+  assert.deepEqual(result.done, ['create-automation'])
+  assert.equal(w.orca.state.automations.length, 1)
+  assert.equal(record(w.home).github, args.github)
+})
