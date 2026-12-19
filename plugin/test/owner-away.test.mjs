@@ -1,18 +1,19 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { apply, applyUnenroll, plan } from '../lib/enroll.mjs'
 import { writeInHome } from '../lib/files.mjs'
 import { createOrca, execRunner } from '../lib/orca.mjs'
-import { runOwnerDigest } from '../lib/owner-away.mjs'
+import { runOwnerDigest as runDigest } from '../lib/owner-away.mjs'
 import { runPrecheck } from '../lib/precheck.mjs'
 import { readState, updateState } from '../lib/state.mjs'
 import { allTools } from '../lib/tools/index.mjs'
 import { BOT_ID, OTHER_ID, fakeOrca, fakeSession, fakeWorld } from './helpers.mjs'
 
 const now = new Date('2026-11-30T10:00:00Z')
+const runOwnerDigest = opts => runDigest({ clock: () => opts.now.getTime(), ...opts })
 const postCommand = { command: 'bot post', flags: ['to', 'bot', 'text-file'] }
 const publicCommands = [{ command: 'artifacts share', flags: ['file'] }, { command: 'artifacts update', flags: ['file'] }]
 
@@ -68,7 +69,7 @@ test('only an owner answer bound to this bot’s exact card enables the digest',
   const card = await digest(w)
   assert.equal(card.approved, false)
   assert.equal(card.phrase, undefined)
-  assert.match(card.context, /Goal titles will leave Orca/)
+  assert.match(card.context, /Goal labels will leave Orca/)
   assert.deepEqual(card.options, ['Approve', 'Not now'])
   const stored = Object.values(readState(w.home, w.env).approvals)[0]
   answer(w, card, null, stored.phrase, { kind: 'commented' })
@@ -122,7 +123,7 @@ test('reconciling copies phone delivery and preserves consent without adding a j
   assert.equal(w.orca.state.automations.some(row => row.name.includes('digest')), false)
 })
 
-test('scheduled precheck sends only counts and registered titles, with one attempt per period', async () => {
+test('scheduled precheck sends counts and goal labels, with one attempt per period', async () => {
   const w = fixture()
   await approve(w)
   writeInHome(w.home, 'goals/learn/GOAL.md', '---\ntitle: File title\n---\n## Outcome\nPrivate goal notes\n', w.env)
@@ -131,25 +132,61 @@ test('scheduled precheck sends only counts and registered titles, with one attem
     ...state,
     goals: { learn: { title: 'Learn about maps', status: 'active' } },
     inbox: {
-      waiting: { status: 'pending', subject: 'Private subject', body: 'Private decision' },
-      snoozed: { status: 'pending', snoozeUntil: now.getTime() + 2 * 86400000 },
+      waiting: { id: 'waiting', status: 'pending', subject: 'Private subject', body: 'Private decision' },
+      snoozed: { id: 'snoozed', status: 'pending', snoozeUntil: now.getTime() + 2 * 86400000 },
       resolved: { status: 'confirmed' },
       stale: { status: 'pending', source: { kind: 'removed' } },
     },
   }), w.env)
-  const opts = { ...w, job: 'inbox-delivery' }
+  const opts = { ...w, job: 'inbox-delivery', clock: () => now.getTime() }
   await runPrecheck({ ...opts, force: true })
+  await runPrecheck({ ...opts, backfill: { sinceMs: now.getTime() - 86400000 } })
+  assert.equal(readState(w.home, w.env).ownerAway.lastDigestDay, undefined)
   await runOwnerDigest({ ...w, botId: OTHER_ID })
   await runOwnerDigest({ ...w, now: new Date('2026-11-30T02:00:00Z') })
   assert.deepEqual(w.posts, [])
   await runPrecheck(opts)
   await runOwnerDigest(w)
-  assert.deepEqual(w.posts, [{ botId: BOT_ID, payload: '1 decision waiting\n\nWeekly summary: 1 active goal\n• Learn about maps' }])
+  assert.deepEqual(w.posts, [{ botId: BOT_ID, payload: '1 decision waiting\n\nWeekly summary: 2 active goals\n• example\n• Learn about maps' }])
   await Promise.all([1, 2].map(() => runOwnerDigest({ ...w, now: new Date('2026-12-01T10:00:00Z') })))
   assert.equal(w.posts.length, 2)
   assert.equal(w.posts[1].payload, '1 decision waiting')
   await runOwnerDigest({ ...w, now: new Date('2026-12-07T10:00:00Z') })
   assert.match(w.posts[2].payload, /Weekly summary/)
+})
+
+test('a phone digest includes current delivered and eligible pending decisions only', async () => {
+  const w = fixture()
+  await approve(w)
+  writeFileSync(join(w.home, 'MEMORY.md'), 'Atlas planning is parked.\n')
+  updateState(w.home, state => ({
+    ...state,
+    goals: { maps: { status: 'active', muted: true } },
+    inbox: {
+      pending: { id: 'pending', status: 'pending', kind: 'idea', subject: 'Draw a map' },
+      delivered: { id: 'delivered', status: 'delivered', kind: 'idea', subject: 'Choose a map' },
+      muted: { id: 'muted', status: 'pending', kind: 'idea', goal: 'maps' },
+      parked: { id: 'parked', status: 'pending', kind: 'idea', subject: 'Review Atlas planning' },
+      posting: { id: 'posting', status: 'pending', kind: 'idea', posting: { item: 123 } },
+      retry: { id: 'retry', status: 'pending', kind: 'idea', recoveryError: { retryAt: now.getTime() + 60000 } },
+    },
+  }), w.env)
+  await runOwnerDigest(w)
+  assert.match(w.posts[0].payload, /^2 decisions waiting\n/)
+})
+
+test('waking hours are checked again before claiming a digest slot and before posting', async () => {
+  for (const expiresDuring of ['discovery', 'claim']) {
+    const w = fixture()
+    await approve(w)
+    const awake = Date.parse('2026-11-30T19:59:59Z')
+    const asleep = Date.parse('2026-11-30T20:00:00Z')
+    let reads = 0
+    const clock = () => ++reads === 1 && expiresDuring === 'claim' ? awake : asleep
+    await runOwnerDigest({ ...w, now: new Date(awake), clock })
+    assert.deepEqual(w.posts, [])
+    assert.equal(readState(w.home, w.env).ownerAway.lastDigestDay, expiresDuring === 'claim' ? '2026-11-30' : undefined)
+  }
 })
 
 test('discovery failures stay quiet and uncertain posts are not retried in the same day', async () => {

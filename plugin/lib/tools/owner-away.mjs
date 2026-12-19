@@ -37,7 +37,7 @@ export function ownerAwayTools({ home, env = process.env, clock = () => new Date
         title: enabled ? 'Enable phone digest' : 'Turn off phone digest',
         verb: 'configure', target: 'owner-phone-digest', params: { botId, revision, enabled },
         describe: enabled
-          ? 'Send through this bot’s paired owner DM during waking hours. A daily message when decisions are waiting contains only their count. A weekly summary includes the active goal count and up to ten goal titles. Goal titles will leave Orca. Turn off phone digests through the same setup.'
+          ? 'Send through this bot’s paired owner DM during waking hours. A daily message when decisions are waiting contains only their count. A weekly summary includes the active goal count and up to ten goal labels. Goals without a registered title use their slug. Goal labels will leave Orca. Turn off phone digests through the same setup.'
           : 'Stop future phone digest messages through this bot’s paired owner DM.',
         commit: (state, evidence) => {
           if ((state.ownerAway?.digest?.revision ?? 0) !== revision || botId !== botIdIn(home) || state.autoApplyHold) throw new Error('phone digest setup changed; request a fresh approval')

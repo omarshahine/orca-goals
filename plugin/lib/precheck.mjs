@@ -140,7 +140,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   if (job === 'inbox-delivery') {
     await recordInboxAnswers({ home, orca, env, now, budgetMs: answerBudgetMs, closeItems: false })
     seedDecisionInbox(home, env, now)
-    if (!force) await runOwnerDigest({ home, env, orca, now, botId })
+    if (!force && !backfill) await runOwnerDigest({ home, env, orca, now, botId, clock })
     const subjects = pausedSubjects(home, env, now)
     const delivery = deliveryDue(home, env, now, subjects)
     const closeItems = inboxItemClosuresDue(home, env, now)

@@ -247,7 +247,10 @@ export function deferredSummary(home, env, now, subjects) {
 }
 
 export function pendingDecisions(home, env = process.env, now = new Date(), subjects = pausedSubjects(home, env, now)) {
-  const state = readState(home, env)
+  return pendingDecisionsFromState(home, readState(home, env), env, now, subjects)
+}
+
+export function pendingDecisionsFromState(home, state, env, now, subjects = pausedSubjects(home, env, now)) {
   return Object.values(state.inbox || {}).filter(entry => entry.status === 'pending' && !heldByMemory(entry, subjects) && !entry.posting && !(entry.recoveryError?.retryAt > now.getTime()) &&
     (!entry.snoozeUntil || entry.snoozeUntil <= now.getTime()) && sourceCurrent(home, state, entry, env, now) && !mutedForDelivery(state, entry))
     .sort(byPriority)
