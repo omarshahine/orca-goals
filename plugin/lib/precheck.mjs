@@ -1,4 +1,5 @@
 import { signalDue } from './source-signals.mjs'
+import { ownerDigestDue } from './owner-away.mjs'
 import { deliveryClock } from './delivery-policy.mjs'
 import { relationshipInput } from './relationship-input.mjs'
 import { createHash } from 'node:crypto'
@@ -143,7 +144,8 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
     const subjects = pausedSubjects(home, env, now)
     const delivery = deliveryDue(home, env, now, subjects)
     const closeItems = inboxItemClosuresDue(home, env, now)
-    const run = delivery || closeItems
+    const digest = !delivery && !closeItems && !force && !backfill && ownerDigestDue({ home, env, now, botId, subjects })
+    const run = delivery || closeItems || digest
     const { deferred, allHeld } = deferredSummary(home, env, now, subjects)
     let report
     if (warnings.size || !run && allHeld) {
@@ -156,7 +158,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
       ].join('\n')
       report = saveDayReport(home, { base: reportBase(day, job), job, env, section }).rel
     }
-    return { run, ...(warnings.size ? { warnings: [...warnings] } : {}), ...(deferred.length ? { deferred } : {}), ...(report ? { report } : {}), reason: delivery ? 'owner decisions ready for delivery' : closeItems ? 'resolved decision items ready to close' : 'no deliverable owner decisions in this window', ...(run ? {} : { nothingToDeliver: true }), mirrors }
+    return { run, ...(warnings.size ? { warnings: [...warnings] } : {}), ...(deferred.length ? { deferred } : {}), ...(report ? { report } : {}), reason: delivery ? 'owner decisions ready for delivery' : closeItems ? 'resolved decision items ready to close' : digest ? 'owner phone digest due' : 'no deliverable owner decisions in this window', ...(run ? {} : { nothingToDeliver: true }), mirrors }
   }
   // Re-render the projections from the newest state, so a copy left stale by
   // a crashed writer is repaired at the next run.

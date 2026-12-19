@@ -360,3 +360,15 @@ agent can still select a model, even when its ID and effort equal the job defaul
 Each launch request records whether the owner selected it so a later explicit
 choice takes effect after an inherited switch. A later model change on the bot needs no edit
 to an inherited job.
+
+## Optional owner phone delivery
+
+`owner_away_setup` uses a dedicated review item and accepts only an authenticated owner button answer on the exact ask. Consent is per bot and defaults off. It binds the bot ID and current revision, survives runtime reconciliation and is revoked on unenrollment. `owner_away_status` reports command support and the saved state separately.
+
+The Inbox delivery precheck updates owner answers and seeds the inbox. It can admit a scheduled turn for a due digest even with no item work. It checks only local state and performs no phone transport or command discovery. After the item delivery and run report, `owner_away_deliver` verifies the active scheduled run in Orca's history, then checks consent, waking hours and availability of the local `bot post` command. Manual runs and backfills never send phone digests.
+
+A message counts delivered decisions that are still current and pending decisions eligible for delivery. The first eligible check of a local Monday-based week includes the active goal count and up to ten bounded goal labels, using the slug when a goal has no registered title. The connector receives the payload through stdin. Chat text, decision subjects and bodies, goal notes and citations never enter it. A phone digest does not spend the Orca item allowance.
+
+The tool rechecks the current time before claiming a slot and before posting. Versioned claims limit concurrent runs to one attempt a day and one summary attempt a week. An aborted send restores only the claims it still owns. Orca creates a new post ID per invocation, so once the transport is called, an uncertain result retains its claims. Missing commands and connector failures stay quiet.
+
+The current Orca artifact CLI exposes public link publishing and updates to those links. The private overview reports unavailable and creates no artifact or setup grant. A private create/update contract with a durable artifact identity is required before it can be enabled.
