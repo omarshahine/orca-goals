@@ -5,7 +5,7 @@ import { flagFromSetting, knowledgeFlagState } from './knowledge/host.mjs'
 import { LAUNCH_SETTING_KEYS } from './jobs.mjs'
 
 // Every saved setting reconcile applies, except the bot lists themselves:
-// Bots decides which bots are applied, and Knowledge bots counts per bot.
+// Bots selects the managed bots. Knowledge and Dream forget lists apply per bot.
 export const APPLIED_KEYS = [...LAUNCH_SETTING_KEYS, 'dreamTime', 'studyTime', 'skillReviewDay', 'skillReviewTime', 'skillReviewDaily']
 
 // What one bot should have applied. Knowledge is this bot's own on/off
@@ -16,7 +16,7 @@ export const APPLIED_KEYS = [...LAUNCH_SETTING_KEYS, 'dreamTime', 'studyTime', '
 // renamed bot (Bots set to @enrolled) is reconciled with its new one.
 export function settingsFingerprint(bot, settings, { runtime = null, env = process.env } = {}) {
   const values = Object.fromEntries(APPLIED_KEYS.map(key => [key, settings[key] ?? null]))
-  return JSON.stringify({ bot, ...values, knowledge: flagFromSetting(bot, settings.knowledgeBots, env) ?? null, runtime })
+  return JSON.stringify({ bot, ...values, knowledge: flagFromSetting(bot, settings.knowledgeBots, env) ?? null, dreamForgetCommands: flagFromSetting(bot, settings.dreamForgetBots, env) === true, runtime })
 }
 
 // The recorded Knowledge flag for the panel: on, off, missing or unknown.
@@ -34,6 +34,8 @@ export function describeApply(bot, steps, { wasEnrolled }) {
   if (!wasEnrolled) parts.push('enrolled')
   const knowledge = done.find(step => step.kind === 'record-knowledge')
   if (knowledge) parts.push(knowledge.enabled ? 'Knowledge turned on' : 'Knowledge turned off')
+  const forget = done.find(step => step.kind === 'record-dream-forget')
+  if (forget) parts.push(forget.enabled ? 'Dream forget commands enabled' : 'Dream set to memory review notes')
   if (kinds('create-automation')) parts.push(`${count(kinds('create-automation'), 'job', 'jobs')} added`)
   if (kinds('edit-automation')) parts.push(`${count(kinds('edit-automation'), 'job', 'jobs')} updated`)
   if (kinds('remove-automation')) parts.push(`${count(kinds('remove-automation'), 'job', 'jobs')} removed`)

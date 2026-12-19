@@ -11,12 +11,13 @@ export const IDEA_CITATION_HELP = '[chat:<chat id> YYYY-MM-DD], [item:<n>], [mem
 export const ideaIdentity = text => createHash('sha256').update(text.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim().replace(/[.!?]+$/u, '').trim()).digest('hex').slice(0, 32)
 export function writeIdeas(home, { ideas }, env = process.env, now = new Date()) {
   if (!Array.isArray(ideas) || ideas.length > 3) throw new Error('up to three ideas per write')
+  const goals = readState(home, env).goals || {}
   const prepared = ideas.map(input => {
     for (const [key, max] of [['title', 160], ['why_now', 800], ['expected_value', 800]]) if (typeof input[key] !== 'string' || !input[key].trim() || input[key].length > max) throw new Error(`idea ${key} is required (maximum ${max})`)
     for (const key of ['title', 'why_now', 'expected_value']) requireOwnerVoice(input[key], key)
     if (!Array.isArray(input.evidence) || !input.evidence.length || input.evidence.length > 5 || !input.evidence.every(e => typeof e === 'string' && e.length <= 500 && /\[(chat|item|memory|digest|journal|run):[^\]]+\]/.test(e))) throw new Error(`ideas need 1 to 5 evidence lines (500 characters at most), each with a bracketed citation: ${IDEA_CITATION_HELP}`)
-    const goal = input.goal || null
-    if (goal && readState(home, env).goals?.[goal]?.status !== 'active') throw new Error('idea goal must be active')
+    const goal = input.goal
+    if (typeof goal !== 'string' || !Object.hasOwn(goals, goal) || goals[goal]?.status !== 'active') throw new Error('an Idea must propose new work for an active goal')
     const family = ideaIdentity(input.title)
     return { id: family, family, title: input.title.trim(), why_now: input.why_now.trim(), expected_value: input.expected_value.trim(), evidence: input.evidence, goal, status: 'open', createdAt: now.getTime(), snapshot: family }
   })
@@ -35,7 +36,8 @@ export function writeIdeas(home, { ideas }, env = process.env, now = new Date())
     if (!current) {
       updateState(home, s => {
         if (s.ideas?.[idea.id]) return s
-        if (Object.values(s.ideas || {}).filter(i => i.status === 'open' && (!i.goal || s.goals?.[i.goal]?.status === 'active' && !s.goals[i.goal].muted)).length >= 500) throw new Error('idea ledger full; resolve pending ideas before adding more')
+        if (s.goals?.[idea.goal]?.status !== 'active') throw new Error('idea goal is no longer active')
+        if (Object.values(s.ideas || {}).filter(i => i.status === 'open' && s.goals?.[i.goal]?.status === 'active' && !s.goals[i.goal].muted).length >= 500) throw new Error('idea ledger full; resolve pending ideas before adding more')
         return { ...s, ideas: { ...s.ideas, [idea.id]: idea } }
       }, env)
       current = readState(home, env).ideas[idea.id]

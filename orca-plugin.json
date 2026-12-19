@@ -89,7 +89,7 @@
       {
         "key": "bots",
         "title": "Bots: Managed bots",
-        "description": "Bot names on this host, as Orca shows them, separated by commas, for example: Alpha, Beta Bot. Saving applies it: new bots are enrolled and their jobs set up, no other step. Quote a name that contains a comma. @enrolled keeps the bots already enrolled; empty selects none.",
+        "description": "Bot names on this host, as Orca shows them, separated by commas, for example: Alpha, Beta Bot. Saving enrolls new bots and sets up their jobs. Goals Ideas proposes work for active goals. Orca Look around handles items waiting on you, failing checks and open reviews. Quote a name that contains a comma. @enrolled keeps the bots already enrolled; empty selects none.",
         "type": "string",
         "default": "@enrolled",
         "maxLength": 400
@@ -98,6 +98,14 @@
         "key": "knowledgeBots",
         "title": "Knowledge: Enabled bots (preview)",
         "description": "Bots that get Knowledge, a local evidence vault, written like Bots, for example: Alpha, Beta Bot. Saving applies it, no other step; new bot sessions pick it up. Empty keeps it off.",
+        "type": "string",
+        "default": "",
+        "maxLength": 400
+      },
+      {
+        "key": "dreamForgetBots",
+        "title": "Bots: Dream forget commands",
+        "description": "Comma-separated bots whose Orca memory Tidy-up you have turned off. Dream can issue removal commands for these bots. With Tidy-up on or unknown, leave the bot out so Dream only records review notes. Remove the bot before turning Tidy-up back on.",
         "type": "string",
         "default": "",
         "maxLength": 400

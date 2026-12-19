@@ -1,8 +1,11 @@
 // Read only the plugin's saved settings. Only an absent default-profile file
 // may use defaults; unreadable or malformed files must never be treated as empty.
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { pathFor } from './platform.mjs'
+import { join } from 'node:path'
+import { namesBot } from './paths.mjs'
+import { settingBotList, validSettings } from './settings-reply.mjs'
 import { DEFAULTS } from './jobs.mjs'
 
 export function savedSettingsPath({ env = process.env, platform = process.platform, home = homedir() } = {}) {
@@ -33,4 +36,23 @@ export function enrollmentSettings(file, overrides = {}, { allowMissing = false 
 export function previewStep(step) {
   const { kind, args, ...details } = step
   return `- ${kind}${Object.keys(details).length ? ` ${JSON.stringify(details)}` : ''}`
+}
+
+// A recorded opt-in alone can survive a settings change or a stopped worker.
+// Check the installed profile on every Dream context and report. An unknown
+// profile or an unreadable settings file never authorizes a command.
+export function dreamForgetEnabled(bot, home, env, state) {
+  if (state.dreamForgetCommands !== true) return false
+  try {
+    const settings = JSON.parse(readFileSync(savedSettingsPath({ env }), 'utf8'))
+    if (!validSettings({ settings }).ok) return false
+    const bots = Object.hasOwn(settings, 'bots') ? settings.bots : '@enrolled'
+    const optedIn = settingBotList(settings.dreamForgetBots).some(name => namesBot(name, bot, env))
+    const managed = bots === '@enrolled'
+      ? existsSync(join(home, 'mind/VERSION'))
+      : settingBotList(bots).some(name => namesBot(name, bot, env))
+    return optedIn && managed
+  } catch {
+    return false
+  }
 }
