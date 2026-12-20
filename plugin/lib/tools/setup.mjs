@@ -139,7 +139,9 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
         const duplicate = g => g.slug === p.slug || normalized(g.title) === normalized(p.title) || (g.plan && normalized(g.plan.action) === normalized(p.action) && normalized(g.plan.scope) === normalized(p.scope))
         const existing = all.filter(g => g.status !== 'closed' && duplicate({ ...g, plan: state.goals?.[g.slug]?.standingPlan }))
         if (existing.length) return captureResult({ existing: existing.map(g => ({ slug: g.slug, title: g.title, status: g.status, item: g.item })), next: 'Use the existing goal; do not create another recurring schedule.' })
-        const match = await planCoverage(p, args.coverage)
+        const match = await planCoverage(p, args.coverage).catch(error => {
+          throw new Error(`Draft not saved. Retry goal_capture when the work lists are available. ${error.message}`)
+        })
         if (match) return match
         // A restart keeps the old goal and audit history under its old identity.
         const baseSlug = p.slug

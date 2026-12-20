@@ -663,9 +663,11 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
     if (suggestion(entry)) {
       let records
       try {
-        work ??= await existingWork({ home, env, orca, now })
-        records = entry.item ? work : await excludeReviewItem(work, orca, botId, join(home, bodyPath(entry.deliveryKey || entry.id)))
-      } catch (error) { warnings.add(error.message); return { status: 'hold' } }
+        // Share failed scans too. No suggestion can use an incomplete inventory.
+        work ??= existingWork({ home, env, orca, now })
+        records = await work
+        if (!entry.item) records = await excludeReviewItem(records, orca, botId, join(home, bodyPath(entry.deliveryKey || entry.id)))
+      } catch (error) { warnings.add(error.message); return { status: 'hold', reason: error.message } }
       const lead = entry.source?.kind === 'lead' && state.leads?.[entry.source.id]
       const saved = lead?.coverage || entry.coverage
       // An Idea proposes a step toward its parent. The goal and its own
@@ -766,12 +768,12 @@ async function deliverPending({ home, orca, env, now, token, recovered, check, w
       // Skill writers distinguish re-inference from an explicit request or a changed payload.
       const needsEvidence = !entry.source?.key?.startsWith('skills/') && !hasNewEvidence(retired, citations, now)
       const match = needsEvidence ? null : await check(state, entry, botId)
-      if (match?.status === 'review' && !modelReview) {
+      if (match?.status === 'hold' || match?.status === 'review' && !modelReview) {
         excluded.add(entry.id)
-        return { skip: { subject: shortHeadline(entry.subject), reason: 'Pending scope comparison by the inbox job.' } }
+        return { skip: { subject: shortHeadline(entry.subject), reason: match.reason || 'Pending scope comparison by the inbox job.' } }
       }
-      if (match?.status === 'hold' || match?.status === 'review') {
-        return { status: 'hold', deferred, ...(match.coverage_review ? { coverage_review: match.coverage_review } : {}) }
+      if (match?.status === 'review') {
+        return { status: 'hold', deferred, coverage_review: match.coverage_review }
       }
       const reason = needsEvidence ? 'This suggestion needs newer cited evidence before it can return.' : match?.status === 'covered' && match.reason
       const leadId = entry.source?.kind === 'lead' && entry.source.id

@@ -10,6 +10,7 @@ import { requireOwnerVoice } from './suggestion-state.mjs'
 
 const time = value => typeof value === 'number' ? value : Date.parse(value)
 const cutoffDays = 30
+const maxPages = 100 // Guard against a broken host issuing new cursors forever.
 const unavailable = source => new Error(`The current ${source} list could not be fully read. Hold suggestions and retry next run.`)
 
 // --all is ordered by last change. Once it reaches the cutoff, separately
@@ -38,7 +39,7 @@ async function readItems(orca, botId, now) {
       if (!cursor) return [...items.values()]
       const last = page.items.at(-1)
       if (all && time(last?.updatedAt ?? last?.updated_at) < cutoff) break
-      if (typeof cursor !== 'string' || !page.items.length || seen.has(cursor)) throw unavailable('item')
+      if (seen.size >= maxPages - 1 || typeof cursor !== 'string' || !page.items.length || seen.has(cursor)) throw unavailable('item')
       seen.add(cursor)
     } while (cursor)
   }
@@ -130,6 +131,8 @@ export const reviewSchema = {
 // Strong matches also work in the model-free delivery command. For ambiguous
 // overlap, bind the calling model's judgment to this exact proposal and scan.
 export function checkCoverage(records, subject, evidence, review, detail = '', saved = null) {
+  const cadence = text => /\b(?:FREQ=)?(daily|weekly|monthly)\b/i.exec(text)?.[1].toLowerCase()
+  const requested = cadence(detail) || cadence(subject)
   const wanted = terms(subject)
   const scope = terms(detail)
   const candidates = []
@@ -142,7 +145,8 @@ export function checkCoverage(records, subject, evidence, review, detail = '', s
     const exact = subject.trim().toLowerCase() === record.text.toLowerCase()
     const full = wanted.length >= 2 && hits.length === wanted.length
     const limited = /\b(?:not|only|except|never|without|partially|but|skip|exclude|failed|cancelled|canceled)\b/i.test(record.text + ' ' + record.detail)
-    const differentCadence = /\bdaily\b/i.test(subject) && /\bweekly\b/i.test(record.text + ' ' + record.detail) || /\bweekly\b/i.test(subject) && /\bdaily\b/i.test(record.text + ' ' + record.detail)
+    const scheduled = cadence(record.cadence) || cadence(record.text + ' ' + record.detail)
+    const differentCadence = requested && scheduled && requested !== scheduled
     if (!limited && !differentCadence && (exact || direct || full && !detail && record.detail.length < 300)) return { status: 'covered', reason: record.reason, source: record.source }
     if (reply || exact || hits.length >= 2 || hits.some(w => w.length >= 5 && !['update', 'check', 'review', 'example'].includes(w)) || scope.filter(w => have.has(w)).length >= 2) candidates.push(record)
   }

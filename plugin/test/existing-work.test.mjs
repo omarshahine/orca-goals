@@ -1,4 +1,4 @@
-import { deliverInbox } from '../lib/inbox.mjs'
+import { deliverInbox, enqueueDecision } from '../lib/inbox.mjs'
 import { checkinName } from '../lib/jobs.mjs'
 import { writeIdeas } from '../lib/ideas.mjs'
 import assert from 'node:assert/strict'
@@ -16,6 +16,7 @@ const lead = {
   confirm_if: 'You want recurring work', reject_if: 'Already scheduled',
 }
 const automation = { id: 'weekly', name: 'Weekly device updates', prompt: 'Update firmware every week.', bot: { botId: BOT_ID }, enabled: true }
+const plan = { title: automation.name, kind: 'project', request: 'Review updates weekly.', action: 'Check firmware versions', scope: 'All devices', cadence: 'FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=0', done_means: 'A report', stop_condition: 'You cancel', evidence: lead.evidence }
 function world(automations = []) {
   const w = fakeWorld()
   const orca = fakeOrca({ automations })
@@ -106,7 +107,6 @@ test('active goal files are checked before enqueue', async () => {
 
 test('capture and initial setup review both check the live schedule', async () => {
   const w = world()
-  const plan = { title: automation.name, kind: 'project', request: 'Review updates weekly.', action: 'Check firmware versions', scope: 'All devices', cadence: 'FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=0', done_means: 'A report', stop_condition: 'You cancel', evidence: lead.evidence }
   const saved = await w.t.goal_capture(plan)
   w.orca.state.automations.push(automation)
   assert.equal((await w.t.goal_setup({ id: saved.id })).status, 'covered')
@@ -179,4 +179,50 @@ test('a decided lead stays decided during a live read outage', async () => {
   updateState(w.home, s => ({ ...s, leads: { [id]: { ...s.leads[id], status: 'rejected' } } }), w.env)
   w.orca.automationsRaw = async () => { throw new Error('offline') }
   assert.equal((await w.t.lead_upsert(lead)).status, 'rejected')
+})
+
+test('a coverage read failure leaves leads pending and allows an unrelated proposal', async () => {
+  const w = world()
+  await w.t.lead_upsert(lead)
+  const proposal = enqueueDecision(w.home, { kind: 'proposal', subject: 'Review a working convention', body: 'Proposed wording.' }, w.env, now)
+  w.orca.automationsRaw = async () => { throw new Error('offline') }
+  const result = await w.t.decision_deliver({})
+  assert.equal(result.id, proposal.id)
+  assert.match(result.deferred[0].reason, /automation list/)
+  assert.equal(Object.values(w.state().inbox).find(e => e.kind === 'lead').status, 'pending')
+  await assert.rejects(w.t.goal_capture(plan), /Draft not saved. Retry goal_capture/)
+})
+
+test('different live schedule triggers scope review at capture and setup', async () => {
+  const w = world()
+  const daily = { ...plan, title: 'Device updates', cadence: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0', request: 'Check daily.' }
+  const saved = await w.t.goal_capture(daily)
+  w.orca.state.automations.push({ ...automation, name: daily.title, rrule: plan.cadence })
+  for (const run of [coverage => w.t.goal_capture({ ...daily, coverage }), coverage => w.t.goal_setup({ id: saved.id, coverage })]) {
+    const { coverage_review } = await run()
+    const result = await run({ fingerprint: coverage_review.fingerprint, source: 'automation:weekly', verdict: 'partial', gap: 'Check between weekly reviews' })
+    assert.equal(result.status, 'partial')
+    assert.match(result.next, /limited to the gap/)
+    assert.deepEqual(w.orca.state.items, {})
+  }
+})
+
+test('lost add response does not turn the linked review item into evidence of completion', async () => {
+  const w = world()
+  await w.t.lead_upsert(lead)
+  const call = w.orca.call
+  let added
+  w.orca.call = async args => {
+    if (added && args[2] === 'list' && !args.includes('--link')) return { items: [{ number: added, title: lead.statement, status: 'open' }] }
+    const result = await call(args)
+    if (args[2] === 'add') {
+      added = result.item.number
+      throw new Error('response lost')
+    }
+    return result
+  }
+  await assert.rejects(w.t.decision_deliver({}), /response lost/)
+  const result = await w.t.decision_deliver({})
+  assert.equal(result.status, 'delivered')
+  assert.equal(result.item, added)
 })
