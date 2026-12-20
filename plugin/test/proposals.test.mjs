@@ -150,7 +150,7 @@ test('proposal decisions require an exact owner button in an owner chat', async 
 for (const kind of ['soul', 'user-core']) test(`${kind} retries require the reviewed live content`, async () => {
   const w = tools()
   const markdown = '# Reviewed change\n\nA proposed convention.\n'
-  const { written } = w.t.proposal_write({ kind, markdown })
+  const { written } = w.t.proposal_write({ kind, core_mode: 'replace', markdown })
   const args = { path: written, decision: 'applied', item: 12 }
   const first = await w.rawDecide(args)
   const time = +w.clock()
@@ -180,7 +180,7 @@ for (const kind of ['soul', 'user-core']) test(`${kind} replacement refuses a st
   const original = 'Original convention.\n'
   const edited = 'An owner edit.\n'
   writeFileSync(live, original)
-  const { written } = w.t.proposal_write({ kind, markdown: 'Replacement convention.\n' })
+  const { written } = w.t.proposal_write({ kind, core_mode: 'replace', markdown: 'Replacement convention.\n' })
   const args = { path: written, decision: 'applied', item: 12 }
   writeFileSync(live, edited)
   await assert.rejects(w.rawDecide(args), /live core file changed/)
@@ -236,9 +236,65 @@ test('skill proposal instructions use the authorized history copy and refresh ol
   assert.equal(readFileSync(path, 'utf8'), rendered)
 })
 
+test('a Dream-style SOUL proposal without a mode adds to the existing document', async () => {
+  const w = tools()
+  const line = 'Keep examples brief.'
+  const { written } = w.t.proposal_write({ kind: 'soul', markdown: line })
+  const live = join(w.home, 'SOUL.md')
+  assert.equal(parseFrontmatter(readFileSync(join(w.home, written), 'utf8')).data.base_hash, undefined)
+  writeFileSync(live, 'An owner edit after the proposal.\n')
+  const args = { path: written, decision: 'applied', item: 12 }
+  assert.equal((await w.t.proposal_decide(args)).status, 'apply_authorized')
+  writeFileSync(live, `An owner edit after the proposal.\n${line}\n`)
+  assert.equal((await w.rawDecide(args)).status, 'applied')
+})
+
+test('a legacy core proposal verifies the quoted lines without its title or explanatory prose', async () => {
+  const w = tools()
+  const path = 'proposals/soul/2026-11-30.md'
+  writeInHome(w.home, path, `---
+status: proposed
+kind: soul
+---
+
+# Refine examples
+
+Add these lines to the existing guidance:
+
+> Keep examples brief.
+> Use generic examples.
+
+The surrounding guidance still applies.
+`, w.env)
+  const args = { path, decision: 'applied', item: 12 }
+  assert.equal((await w.t.proposal_decide(args)).status, 'apply_authorized')
+  const live = join(w.home, 'SOUL.md')
+  writeFileSync(live, 'Existing guidance.\nKeep examples brief.\n')
+  assert.equal((await w.rawDecide(args)).status, 'apply_authorized')
+  writeFileSync(live, 'Existing guidance.\nKeep examples brief.\nUse generic examples.\n')
+  assert.equal((await w.rawDecide(args)).status, 'applied')
+})
+
+for (const field of ['core_mode', 'base_hash']) test(`a rejection approval cannot reject a proposal with changed ${field}`, async () => {
+  const w = tools()
+  const { written } = w.t.proposal_write({ kind: 'soul', core_mode: 'replace', markdown: 'Revised convention.\n' })
+  const args = { path: written, decision: 'rejected', item: 12 }
+  const first = await w.rawDecide(args)
+  const at = +w.clock()
+  const ask = w.orca.comment(args.item, first.question, { actor: { kind: 'bot', botId: BOT_ID }, at: at + 1 })
+  ask.data.ask = { context: first.context, questions: [{ prompt: first.question, options: first.options.map(label => ({ label })) }] }
+  w.orca.comment(args.item, 'Approve', { at: at + 2 }).data.answers = ask.id
+  const file = join(w.home, written)
+  const newValue = field === 'core_mode' ? 'append' : 'missing'
+  writeFileSync(file, readFileSync(file, 'utf8').replace(new RegExp(`^${field}: .+$`, 'm'), `${field}: ${newValue}`))
+  assert.equal((await w.rawDecide(args)).needs_approval, true)
+  assert.equal(pendingProposals(w.home).length, 1)
+  assert.equal((await w.t.proposal_decide(args)).status, 'rejected')
+})
+
 test('the pending application can only finish in the chat that requested approval', async () => {
   const w = tools()
-  const { written } = w.t.proposal_write({ kind: 'soul', markdown: '# Reviewed change\n' })
+  const { written } = w.t.proposal_write({ kind: 'soul', core_mode: 'replace', markdown: '# Reviewed change\n' })
   const args = { path: written, decision: 'applied', item: 12 }
   assert.equal((await approveProposal(w.rawDecide, w.orca, args, w.clock)).status, 'apply_authorized')
   assert.notEqual(w.orca.state.itemStatuses[args.item], 'done')

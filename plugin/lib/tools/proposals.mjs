@@ -46,6 +46,20 @@ function readCore(path) {
 
 const coreBase = text => text === null ? 'missing' : hash(text)
 
+function legacyCoreAddition(contents, enrollment) {
+  const quoted = contents.match(/^>(?: .*)?(?:\n>(?: .*)?)*$/gm) ?? []
+  if (enrollment || quoted.length) {
+    if (!enrollment && quoted.length !== 1) return null
+    return quoted[0]?.replace(/^> ?/gm, '')
+  }
+  // A lone unquoted paragraph can be the addition, with an optional title.
+  const paragraphs = contents
+    .replace(/^ {0,3}#{1,6}(?:[ \t]+.*)?$/gm, '')
+    .replace(/^(?:[ \t]*\n)+|\n(?:[ \t]*\n)*[ \t]*$/g, '')
+    .split(/\n[ \t]*\n/)
+  return paragraphs.length === 1 ? paragraphs[0] : null
+}
+
 function coreProposal(text, ref) {
   const { data, body } = parseFrontmatter(text)
   const mode = data.core_mode ?? 'append'
@@ -53,9 +67,10 @@ function coreProposal(text, ref) {
   // Existing enrollment proposals have explanatory prose and an optional
   // second instruction. The first quoted line is the requested change.
   const enrollment = ref.kind === 'soul' && ref.name.endsWith('-enroll-soul-line') && data.source === 'orca-goals enrollment'
-  const addition = enrollment ? /^> ([^\r\n]+)$/m.exec(body)?.[1] : contents.replace(/\r?\n$/, '').replace(/\r\n/g, '\n')
+  const lines = contents.replace(/\r\n/g, '\n').replace(/\n$/, '')
+  const addition = data.core_mode === undefined ? legacyCoreAddition(lines, enrollment) : lines
   const base = data.base_hash
-  const payload = hash(JSON.stringify({ body, mode, base, enrollment }))
+  const payload = hash(JSON.stringify({ body, mode: data.core_mode, base, enrollment }))
   return { mode, base, contents, addition, payload, enrollment }
 }
 export const KINDS = ['soul', 'user-core', 'skill']
@@ -375,7 +390,7 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
   const proposal_write = {
     name: 'proposal_write',
     description:
-      'Write a proposal for the owner to approve. For kind "soul" or "user-core", supply the full proposed document as markdown, or set core_mode to "append" and supply only the exact lines to add. kind "skill" proposes a new skill crystallized from repeated work: give name (kebab-case), description (one line, when to use it), markdown (the SKILL.md body) and at least two evidence lines, each dated YYYY-MM-DD with a citation, on at least two different days. It writes proposals/skills/<name>/SKILL.md and PROPOSAL.md, never skills/. Use proposal_decide to get an owner item approval before applying a proposal.',
+      'Write a proposal for the owner to approve. For kind "soul" or "user-core", supply the exact lines to add. To propose a full document replacement, explicitly set core_mode to "replace" and supply the full proposed document as markdown. kind "skill" proposes a new skill crystallized from repeated work: give name (kebab-case), description (one line, when to use it), markdown (the SKILL.md body) and at least two evidence lines, each dated YYYY-MM-DD with a citation, on at least two different days. It writes proposals/skills/<name>/SKILL.md and PROPOSAL.md, never skills/. Use proposal_decide to get an owner item approval before applying a proposal.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -383,22 +398,23 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
         name: { type: 'string', description: 'skill name, kebab-case (skill only)' },
         description: { type: 'string', description: 'one line: what the skill does and when to use it (skill only)' },
         markdown: { type: 'string' },
-        core_mode: { type: 'string', enum: ['replace', 'append'], description: 'SOUL.md or USER-CORE.md only. Defaults to replace.' },
+        core_mode: { type: 'string', enum: ['replace', 'append'], description: 'SOUL.md or USER-CORE.md only. Omit for an additive proposal. Explicit append treats markdown as literal lines.' },
         work_ids: { type: 'array', items: { type: 'string' }, description: 'Optional stable records from work_read; replaces evidence with dated reported outcomes, never observation time.' },
         evidence: { type: 'array', items: { type: 'string' }, description: 'dated, cited evidence lines that show the work repeats (skill only)' },
       },
       required: ['kind', 'markdown'],
     },
-    handler: ({ kind, name, description, markdown, evidence, work_ids, core_mode = 'replace' }, ownerChat=false) => {
+    handler: ({ kind, name, description, markdown, evidence, work_ids, core_mode }, ownerChat=false) => {
       const md = str(markdown, 'markdown')
       const d = localDate(clock())
       if (kind === 'soul' || kind === 'user-core') {
-        if (!['replace', 'append'].includes(core_mode)) throw new Error('core_mode must be replace or append')
+        if (core_mode !== undefined && !['replace', 'append'].includes(core_mode)) throw new Error('core_mode must be replace or append')
         const title = /^#{1,6}\s+([^\r\n]+)/.exec(md.trim())?.[1]
         if (title) requireOwnerVoice(title, 'proposal title')
         const rel = uniqueRel(home, `proposals/${kind}/${d}`, '.md', env)
-        const base = core_mode === 'replace' ? { base_hash: coreBase(readCore(corePath(home, env, kind))) } : {}
-        writeInHome(home, rel, renderFrontmatter({ status: 'proposed', kind, date: d, bot, core_mode, ...base }) + '\n' + nl(md), env)
+        const mode = core_mode === undefined ? {} : { core_mode }
+        if (core_mode === 'replace') mode.base_hash = coreBase(readCore(corePath(home, env, kind)))
+        writeInHome(home, rel, renderFrontmatter({ status: 'proposed', kind, date: d, bot, ...mode }) + '\n' + nl(md), env)
         session.lastProposalId = enqueueProposal(home, rel, proposalStatusFile(rel).key, env, clock()).id
         return { written: rel, decision: session.lastProposalId }
       }
@@ -510,15 +526,18 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
       if (current.status !== 'proposed') throw new Error(`this proposal is already ${current.status}`)
       const proposalFile = ref.kind === 'skill' ? `proposals/skills/${ref.name}/SKILL.md` : ref.rel
       const readProposal = () => readText(join(home, proposalFile), '')
-      const core = ref.kind !== 'skill' && decision === 'applied' ? coreProposal(readProposal(), ref) : null
+      const core = ref.kind !== 'skill' ? coreProposal(readProposal(), ref) : null
       const identity = record => {
         if (ref.kind === 'skill') return record.payloadHash || hash(readProposal())
-        return core ? coreProposal(readProposal(), ref).payload : hash(parseFrontmatter(readProposal()).body)
+        return coreProposal(readProposal(), ref).payload
       }
       const payload = core?.payload ?? identity(current)
-      const coreInstruction = core?.enrollment ? ' Add only the first quoted line to SOUL.md.'
-        : core?.mode === 'append' ? ' Add only the proposed lines to the core file.'
-          : core ? ' Replace the core file with the proposal body.' : ''
+      let coreInstruction = ''
+      if (core && decision === 'applied') {
+        if (core.enrollment) coreInstruction = ' Add only the first quoted block to SOUL.md.'
+        else if (core.mode === 'append') coreInstruction = ' Add only the proposed lines to the core file.'
+        else coreInstruction = ' Replace the core file with the proposal body.'
+      }
       const copyPath = current.payloadHash && ref.kind === 'skill'
         ? `proposals/skills/${ref.name}/history/${current.rev}/SKILL.md` : proposalFile
       const checkCopy = () => {
@@ -546,7 +565,7 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
         if (core) {
           const content = readCore(corePath(home, env, ref.kind))
           if (core.mode === 'append') {
-            if (!core.addition?.trim()) throw new Error('the core proposal has no lines to add')
+            if (!core.addition?.trim()) throw new Error('the proposed addition is ambiguous; write a proposal with the exact lines to add')
             return content !== null && `\n${content.replace(/\r\n/g, '\n')}\n`.includes(`\n${core.addition}\n`)
           }
           if (core.mode !== 'replace' || !/^(missing|[a-f0-9]{64})$/.test(core.base) || !core.contents.trim()) {
