@@ -130,6 +130,37 @@ function ownerAnswer(w, delivered, label) {
   answer.data.answers = delivered.askEvent
 }
 
+test('a newer attributed Not now holds a legacy retirement approval during an outage', async () => {
+  const w = world()
+  const { entry, delivered } = await retirement(w)
+  const automation = { id: 'retiring-checkin', name: 'orca-goals: goal-checkin fixture', item: 7, bot: { botId: BOT_ID } }
+  w.orca.state.automations.push(automation)
+  ownerAnswer(w, delivered, 'Approve')
+  const reply = w.orca.comment(delivered.item, 'Not now', {
+    at: new Date(w.time().getTime() + 2000),
+    actor: { kind: 'owner', person: { accountId: 'account-owner' } },
+  })
+  reply.data.answers = delivered.askEvent
+  const call = w.orca.call
+  let identityAvailable = false
+  w.orca.call = async (args, options) => args[0] === 'auth'
+    ? (identityAvailable ? { state: 'signed-in', userId: 'account-owner' } : null)
+    : call(args, options)
+
+  await recordInboxAnswers({ ...w, now: w.time() })
+  assert.equal(readState(w.home, w.env).inbox[entry.id].status, 'delivered')
+  assert.equal(readState(w.home, w.env).goals.fixture.status, 'active')
+  assert.ok(w.orca.state.automations.includes(automation))
+
+  identityAvailable = true
+  await recordInboxAnswers({ ...w, now: w.time() })
+  const state = readState(w.home, w.env)
+  assert.equal(state.inbox[entry.id].answer.event, reply.id)
+  assert.equal(state.inbox[entry.id].status, 'pending')
+  assert.equal(state.goals.fixture.status, 'active')
+  assert.ok(w.orca.state.automations.includes(automation))
+})
+
 test('retirement cleanup keeps the real client after the answer-read budget expires', async () => {
   const w = world(); const { entry, delivered } = await retirement(w)
   ownerAnswer(w, delivered, 'Approve')

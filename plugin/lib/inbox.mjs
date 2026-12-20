@@ -7,7 +7,7 @@ import { deliveryAwake, deliveryFull, deliveryClock, deliveryPolicy, spendDelive
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { join, relative } from 'node:path'
-import { finishItem, ITEM_BUTTON_GUIDANCE, itemAsk, itemClosed, itemEvents, itemHistory, itemInProgress, itemQuestionArgs, isAttributedOwnerActor, isOwnerActor, latestItemAsk, ownerAccountForEvents, boundItemAnswer, restoreApprovalCards } from './approval.mjs'
+import { finishItem, ITEM_BUTTON_GUIDANCE, itemAsk, itemClosed, itemEvents, itemHistory, itemInProgress, itemQuestionArgs, latestItemAsk, newestItemAnswer, ownerAccountForEvents, boundItemAnswer, resolveOwnerAnswer, restoreApprovalCards } from './approval.mjs'
 import { readJson, readText, writeInHome } from './files.mjs'
 import { GuardError, resolveWritable } from './guard.mjs'
 import { botIdIn, localDate } from './paths.mjs'
@@ -393,7 +393,8 @@ function decisionAnswer(events, entry, spec, matchesActor) {
   const original = batchEvents(events, spec)
   const bound = { ...spec, askId: entry.askEvent }
   if (!itemAsk(original, bound)) return null
-  return boundItemAnswer(original, bound, matchesActor) || boundItemAnswer(batchEvents(events, spec, true), replacementSpec(entry, spec), matchesActor)
+  return newestItemAnswer(boundItemAnswer(original, bound, matchesActor),
+    boundItemAnswer(batchEvents(events, spec, true), replacementSpec(entry, spec), matchesActor))
 }
 
 async function restoreDecisionAsk(home, orca, env, now, entry, spec, version, events, write, ownerAccountId) {
@@ -406,8 +407,10 @@ async function restoreDecisionAsk(home, orca, env, now, entry, spec, version, ev
     if (candidate?.status !== 'delivered' || candidate.askEvent !== entry.askEvent || candidate.item !== entry.item ||
         !sourceCurrent(home, state, candidate, env, now, true)) continue
     const question = deliverySpec(state, candidate, spec.botId)
-    if (decisionAnswer(events, candidate, question, actor => isOwnerActor(actor, ownerAccountId))) continue
-    if (ownerAccountId === null && decisionAnswer(events, candidate, question, isAttributedOwnerActor)) return
+    const { answer, identityPending } = resolveOwnerAnswer(ownerAccountId, matchesActor =>
+      decisionAnswer(events, candidate, question, matchesActor))
+    if (identityPending) return
+    if (answer) continue
     pending.push({ prompt: question.question, options: question.options, recommended: question.recommended })
   }
   if (!pending.length) return
@@ -896,11 +899,8 @@ export async function resolveDecision({ home, id, orca, itemOrca = orca, env = p
   const { item, events } = await itemHistory(itemOrca, entry.item)
   const eligibleEvents = cutoff === null ? events : events.filter(event => Number(event.at) < cutoff)
   const ownerAccountId = await ownerAccountForEvents(itemOrca, events)
-  const answer = decisionAnswer(eligibleEvents, entry, spec, actor => isOwnerActor(actor, ownerAccountId))
-  // A timely reply with an unverified account may become valid on the next scan.
-  if (!answer && ownerAccountId === null && decisionAnswer(eligibleEvents, entry, spec, isAttributedOwnerActor)) {
-    return { id, status: 'awaiting-owner', owner_identity_pending: true }
-  }
+  const { answer, identityPending } = resolveOwnerAnswer(ownerAccountId, matchesActor =>
+    decisionAnswer(eligibleEvents, entry, spec, matchesActor))
   if (answer && entry.batch) answer.answer = answer.answer.replace(/ \([a-f0-9]{8}\)$/, '')
   if (!answer) {
     const resolvedExternally = state => proposalRef
@@ -918,6 +918,7 @@ export async function resolveDecision({ home, id, orca, itemOrca = orca, env = p
         return { id, status: 'closed', ...(error ? { item_close_error: error } : {}) }
       }
     }
+    if (identityPending) return { id, status: 'awaiting-owner', owner_identity_pending: true }
     if (expiration !== null) {
       const evidence = suggestionEvidence(home, answerState, entry)
       const saved = updateState(home, s => {

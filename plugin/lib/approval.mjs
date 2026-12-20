@@ -216,24 +216,35 @@ export function boundItemAnswer(events, spec, matchesActor) {
   return null
 }
 
+export function newestItemAnswer(first, second) {
+  return first && (!second || Date.parse(first.at) >= Date.parse(second.at)) ? first : second
+}
+
+export function resolveOwnerAnswer(ownerAccountId, findAnswer) {
+  const answer = findAnswer(actor => isOwnerActor(actor, ownerAccountId))
+  const unverified = ownerAccountId === null ? findAnswer(isAttributedOwnerActor) : null
+  if (unverified && newestItemAnswer(answer, unverified) === unverified) return { answer: null, identityPending: true }
+  return { answer, identityPending: false }
+}
+
 function approvalAnswer(events, phrase, sinceMs, challenge, matchesActor) {
-  const answer = challenge && boundItemAnswer(events, { ...challenge, sinceMs }, matchesActor)
-  if (answer?.answer === 'Approve' || challenge?.buttonsOnly) return answer
+  const button = challenge && boundItemAnswer(events, { ...challenge, sinceMs }, matchesActor)
+  if (challenge?.buttonsOnly) return button
+  let typed = null
   for (const e of events) {
     if (!matchesActor(e?.actor) || !APPROVAL_KINDS.has(e.kind) || typeof e.id !== 'string') continue
     const at = Number(e.at)
-    if (Number.isFinite(at) && at > sinceMs && eventText(e)?.trim() === String(phrase)) return { answer: 'Approve', event: e.id, at: new Date(at).toISOString() }
+    if (Number.isFinite(at) && at > sinceMs && eventText(e)?.trim() === String(phrase)) {
+      typed = newestItemAnswer(typed, { answer: 'Approve', event: e.id, at: new Date(at).toISOString() })
+    }
   }
-  return answer || null
+  return newestItemAnswer(button, typed)
 }
 
 async function readApprovalAnswer(orca, events, approval, challenge) {
   const ownerAccountId = await ownerAccountForEvents(orca, events)
-  const answer = approvalAnswer(events, approval.phrase, approval.requestedAt, challenge,
-    actor => isOwnerActor(actor, ownerAccountId))
-  const identityPending = !answer && ownerAccountId === null &&
-    Boolean(approvalAnswer(events, approval.phrase, approval.requestedAt, challenge, isAttributedOwnerActor))
-  return { answer, identityPending }
+  return resolveOwnerAnswer(ownerAccountId, matchesActor =>
+    approvalAnswer(events, approval.phrase, approval.requestedAt, challenge, matchesActor))
 }
 
 export function defaultOrca(env = process.env) {

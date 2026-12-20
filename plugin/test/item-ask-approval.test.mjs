@@ -28,6 +28,33 @@ test('the latest bound owner answer supersedes Not now, regardless of event orde
   assert.ok((await w.tools.goal_create(w.args)).created)
 })
 
+for (const typed of [false, true]) test(`a newer attributed Not now holds an older approval (typed: ${typed})`, async () => {
+  const w = await setup()
+  const ask = postAsk(w)
+  const older = w.orca.comment(12, typed ? w.first.phrase : 'Approve', { at: '2026-12-04T10:02:00Z' })
+  if (!typed) older.data.answers = ask.id
+  w.orca.comment(12, 'Not now', {
+    at: '2026-12-04T10:03:00Z', actor: { kind: 'owner', person: { accountId: 'account-owner' } },
+  }).data.answers = ask.id
+  const call = w.orca.call
+  let identityAvailable = false
+  w.orca.call = async (args, options) => args[0] === 'auth'
+    ? (identityAvailable ? { state: 'signed-in', userId: 'account-owner' } : null)
+    : call(args, options)
+  w.orca.state.itemStatuses[12] = 'in_progress'
+
+  const pending = await w.tools.goal_create(w.args)
+  assert.equal(pending.owner_identity_pending, true)
+  assert.equal(pending.command, undefined)
+  assert.equal(w.orca.state.itemStatuses[12], 'in_progress')
+
+  identityAvailable = true
+  const deferred = await w.tools.goal_create(w.args)
+  assert.equal(deferred.created, undefined)
+  assert.match(deferred.ask, /owner chose Not now/)
+  assert.ok(!w.orca.calls.some(args => args.includes('--ask')))
+})
+
 test('approval scans more than fifty event pages, but refuses repeated cursors', async () => {
   const { itemEvents } = await import('../lib/approval.mjs')
   const cli = { itemShow: async (_item, after) => {
