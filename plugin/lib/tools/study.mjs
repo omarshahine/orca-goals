@@ -1,5 +1,5 @@
 import { checkCoverage, existingWork, reviewSchema } from '../existing-work.mjs'
-import { requireOwnerVoice } from '../suggestion-state.mjs'
+import { hasNewEvidence, retirementEvidence, requireOwnerVoice } from '../suggestion-state.mjs'
 import { validationError } from '../validation.mjs'
 // Studying tools (R9, R10, R11, R25, R30): study_write, lead_upsert and
 // lead_decide. STUDYING.md and LEADS.md are projections the tools render;
@@ -220,10 +220,22 @@ export function studyTools({ home, env = process.env, clock = () => new Date(), 
       const confirmIf = text(confirm_if, 'confirm_if', 1000)
       const rejectIf = text(reject_if, 'reject_if', 1000)
       const sameLead = l => l.id === leadId || normal(l.statement) === normal(st)
-      const decidedAlready = Object.values(leadRecords(readState(home, env))).some(l =>
-        sameLead(l) && ['confirmed', 'rejected'].includes(l.status))
+      const previous = Object.values(leadRecords(readState(home, env))).filter(sameLead)
+      const decidedAlready = previous.some(l => ['confirmed', 'rejected'].includes(l.status))
+      const priorLead = previous.find(l => normal(l.statement) === normal(st))
+      const saved = priorLead?.coverage
+      // A digest can repeat the original request and omit its later reply.
+      // Keep that reply until a newer cited signal changes the evidence.
+      if (priorLead?.status === 'retired' && saved?.source?.startsWith('evidence:') &&
+          !hasNewEvidence(retirementEvidence(priorLead.evidence, clock().getTime()), ev, clock())) {
+        const reply = priorLead.evidence[Number(saved.source.split(':')[1]) - 1]
+        if (reply && !ev.includes(reply)) {
+          if (ev.length === 20) ev.pop()
+          ev.push(reply)
+        }
+      }
       const match = decidedAlready ? null : checkCoverage(
-        await existingWork({ home, env, orca: orca || defaultOrca(env), now: clock() }), st, ev, coverage)
+        await existingWork({ home, env, orca: orca || defaultOrca(env), now: clock() }), st, ev, coverage, '', saved)
       if (match?.status === 'review') return match
       const d = today()
       let result = null

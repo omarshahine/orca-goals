@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs'
 import { validAutomations } from './knowledge/validate.mjs'
 import { createHash } from 'node:crypto'
 import { orcaBotArgs } from './bot-names.mjs'
-import { SYSTEM_JOBS, UPKEEP_JOBS } from './jobs.mjs'
+import { SYSTEM_JOBS, UPKEEP_JOBS, checkinName } from './jobs.mjs'
 import { botIdIn, jobName } from './paths.mjs'
 import { readState } from './state.mjs'
 import { listGoals } from './tools/goals.mjs'
@@ -94,6 +94,15 @@ export async function excludeReviewItem(records, orca, botId, link) {
   } catch { throw unavailable('item') }
 }
 
+// A parent describes the objective, not independent evidence that the
+// proposed step is already under way.
+export function excludeParent(records, state, slug) {
+  if (!slug) return records
+  const item = state.goals?.[slug]?.item
+  return records.filter(r => r.source !== `goal:${slug}` && r.source !== `item:${item}` &&
+    !(r.source.startsWith('automation:') && r.text === checkinName(slug)))
+}
+
 export function workSummary(records) {
   const rows = prefix => records.filter(r => !r.done && r.source.startsWith(prefix)).slice(0, 12)
     .map(r => ({ source: r.source, title: r.text.slice(0, 120), ...(prefix === 'automation:' ? { prompt: r.detail.slice(0, 180), paused: r.paused } : {}) }))
@@ -142,9 +151,9 @@ export function checkCoverage(records, subject, evidence, review, detail = '', s
     const have = new Set(terms(record.text + ' ' + record.detail))
     const hits = wanted.filter(w => have.has(w))
     const reply = record.source.startsWith('evidence:')
-    const direct = reply && !/\b(?:only|except|partially|but|for now)\b/i.test(record.text) && /\b(?:it|this|that) (?:is |was |has been )?(?:already )?(?:set up|scheduled|done|automated)|\bset (?:it|this|that) up\b/i.test(record.text)
-    if (!hits.length && !reply && !scope.some(w => have.has(w))) continue
+    const direct = reply && !/\b(?:only|except|partially|but|for|limited to)\b/i.test(record.text) && /\b(?:it|this|that) (?:is |was |has been )?(?:already )?(?:set up|scheduled|done|automated)|\bset (?:it|this|that) up\b/i.test(record.text)
     const exact = subject.trim().toLowerCase() === record.text.toLowerCase()
+    if (!exact && !hits.length && !reply && !scope.some(w => have.has(w))) continue
     const full = wanted.length >= 2 && hits.length === wanted.length
     const limited = /\b(?:not|only|except|never|without|partially|but|skip|exclude|failed|cancelled|canceled)\b/i.test(record.text + ' ' + record.detail)
     const scheduled = cadence(record.cadence) || cadence(record.text + ' ' + record.detail)

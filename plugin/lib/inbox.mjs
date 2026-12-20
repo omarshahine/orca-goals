@@ -1,5 +1,4 @@
-import { checkinName } from './jobs.mjs'
-import { checkCoverage, existingWork, excludeReviewItem } from './existing-work.mjs'
+import { checkCoverage, existingWork, excludeParent, excludeReviewItem } from './existing-work.mjs'
 import { syncWakes } from './wakes.mjs'
 import { maintainIdeas, lookupIdea, IDEA_RETENTION, ideaAnswerDeadline, markGoalIdeasClosed, refreshGoalIdeas, readArchivedIdeaDecision, ideaRetirementCutoff } from './idea-lifecycle.mjs'
 // Durable owner decisions. Ordinary slots are spent only after Orca confirms
@@ -670,12 +669,7 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
       } catch (error) { warnings.add(error.message); return { status: 'hold', reason: error.message } }
       const lead = entry.source?.kind === 'lead' && state.leads?.[entry.source.id]
       const saved = lead?.coverage || entry.coverage
-      // An Idea proposes a step toward its parent. The goal and its own
-      // check-in are context, not independent evidence of that step.
-      if (entry.kind === 'idea' && entry.goal) {
-        records = records.filter(r => r.source !== `goal:${entry.goal}` &&
-          !(r.source.startsWith('automation:') && r.text === checkinName(entry.goal)))
-      }
+      if (entry.kind === 'idea') records = excludeParent(records, state, entry.goal)
       const match = checkCoverage(records, lead?.statement || entry.subject, suggestionEvidence(home, state, entry), coverage, '', saved)
       if (match) return match
     }

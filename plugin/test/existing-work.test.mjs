@@ -31,6 +31,7 @@ test('a later bot reply retires the request at write time without a card', async
   const w = world()
   const result = await w.t.lead_upsert({ ...lead, evidence: [...lead.evidence, 'Bot replied: I set it up as an automation. [chat:example 2026-12-02]'] })
   assert.equal(result.status, 'retired')
+  assert.equal((await w.t.lead_upsert(lead)).status, 'retired')
   assert.match(w.file(), /Already covered[\s\S]+Bot reply in evidence #2/)
   assert.equal((await w.t.decision_list({})).decisions.length, 0)
   assert.equal((await w.t.decision_deliver({})).status, 'hold')
@@ -110,6 +111,7 @@ test('capture and initial setup review both check the live schedule', async () =
   const saved = await w.t.goal_capture(plan)
   w.orca.state.automations.push(automation)
   assert.equal((await w.t.goal_setup({ id: saved.id })).status, 'covered')
+  assert.equal(w.state().goalSetups[saved.id].status, 'canceled')
   const result = await w.t.goal_capture(plan)
   assert.equal(result.status, 'covered')
   assert.equal(result.matches[0].kind, 'automation')
@@ -150,6 +152,7 @@ test('a write-time partial judgment survives an unchanged live recheck', async (
   const coverage = { fingerprint: coverage_review.fingerprint, verdict: 'partial', source: 'automation:weekly', gap: 'Update switch firmware' }
   const result = await w.t.lead_upsert({ ...input, coverage })
   assert.equal(result.status, 'open')
+  assert.equal((await w.t.lead_upsert(input)).coverage.gap, coverage.gap)
   assert.equal((await w.t.decision_deliver({ coverage: { fingerprint: 'another-card', verdict: 'unrelated' } })).status, 'delivered')
   assert.equal(w.state().leads[result.id].coverage.gap, coverage.gap)
 })
@@ -158,7 +161,10 @@ test('an Idea advances its own goal despite matching the goal and check-in', asy
   const w = world([{ ...automation, name: checkinName('reading'), prompt: 'Review reading notes' }])
   mkdirSync(join(w.home, 'goals/reading'), { recursive: true })
   writeFileSync(join(w.home, 'goals/reading/GOAL.md'), '---\ntitle: Review reading notes\n---\n')
-  updateState(w.home, s => ({ ...s, goals: { reading: { status: 'active' } } }), w.env)
+  updateState(w.home, s => ({ ...s, goals: { reading: { status: 'active', item: 13 } } }), w.env)
+  const call = w.orca.call
+  w.orca.call = async args => args[2] === 'list' && !args.includes('--link')
+    ? { items: [{ number: 13, title: 'Review reading notes', status: 'open' }] } : call(args)
   writeIdeas(w.home, { ideas: [{ title: 'Review reading notes', goal: 'reading', evidence: lead.evidence, why_now: 'New chapter', expected_value: 'Recall key points' }] }, w.env, now)
   assert.equal((await w.t.decision_deliver({})).status, 'delivered')
 })
@@ -200,7 +206,8 @@ test('different live schedule triggers scope review at capture and setup', async
   const daily = { ...plan, title: 'Device updates', cadence: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0', request: 'Check daily.' }
   const saved = await w.t.goal_capture(daily)
   w.orca.state.automations.push({ ...automation, name: daily.title, rrule: plan.cadence })
-  for (const run of [coverage => w.t.goal_capture({ ...daily, coverage }), coverage => w.t.goal_setup({ id: saved.id, coverage })]) {
+  const fresh = world(w.orca.state.automations)
+  for (const run of [coverage => fresh.t.goal_capture({ ...daily, coverage }), coverage => w.t.goal_setup({ id: saved.id, coverage })]) {
     const { coverage_review } = await run()
     const result = await run({ fingerprint: coverage_review.fingerprint, source: 'automation:weekly', verdict: 'partial', gap: 'Check between weekly reviews' })
     assert.equal(result.status, 'partial')
@@ -252,4 +259,15 @@ test('a single completion needs judgment for recurring work and housekeeping is 
   ] } : call(args)
   const result = await w.t.lead_upsert(lead)
   assert.deepEqual(result.coverage_review.candidates.map(r => r.source), ['item:22'])
+})
+
+test('a saved candidate stays discoverable during an outage and setup waits', async () => {
+  const w = world()
+  const saved = await w.t.goal_capture(plan)
+  w.orca.automationsRaw = async () => { throw new Error('offline') }
+  const prior = await w.t.goal_capture(plan)
+  assert.equal(prior.id, saved.id)
+  assert.equal(prior.matches[0].kind, 'candidate')
+  await assert.rejects(w.t.goal_setup({ id: prior.id }), /automation list/)
+  assert.deepEqual(w.orca.state.items, {})
 })
