@@ -274,10 +274,11 @@ export const itemInProgress = item => ['in_progress', 'in-progress', 'working'].
 
 export const itemClosed = item => ['done', 'canceled'].includes(item?.status)
 
-export async function finishItem(orca, number, note) {
+export async function finishItem(orca, number, note, expectedVersion) {
   const { item } = await orca.itemShow(number)
   if (itemClosed(item)) return
   if (!Number.isInteger(item?.version)) throw new ApprovalError('item version unavailable; refusing to close the item')
+  if (expectedVersion !== undefined && item.version !== expectedVersion) return
   await orca.call(['bot', 'item', 'set', String(number), '--expected-version', String(item.version), '--status', ...(note ? ['canceled', '--reason', note] : ['done'])])
 }
 
@@ -382,7 +383,6 @@ export async function restoreApprovalCards(home, orca, env, now, hasTime, write)
     if (!hasTime()) break
     checked = code
     // Only re-display an existing approval. This path cannot consume it.
-    let restoring = false
     try {
       const history = await itemHistory(orca, a.item)
       if (!itemInProgress(history.item) || !Number.isInteger(history.item.version)) continue
@@ -393,14 +393,13 @@ export async function restoreApprovalCards(home, orca, env, now, hasTime, write)
       if (answer || identityPending) continue
       due = true
       if (!write) break
-      restoring = true
       const args = await itemQuestionArgs(orca, [{ prompt: request.question, options: request.options, recommended: 1 }])
       if (!isDeepStrictEqual(readState(home, env).approvals?.[code], a)) continue
       const file = writeInHome(home, `mind/approvals/${code}.md`, request.context + '\n', env)
       await orca.call(['bot', 'item', 'set', String(a.item), '--expected-version', String(history.item.version),
         '--status', 'needs-you', '--comment-file', file, ...args])
     } catch (error) {
-      if (restoring) errors.push(`Could not restore approval item #${a.item}: ${error.message}`)
+      errors.push(`Could not restore approval item #${a.item}: ${error.message}`)
     }
   }
   if (checked && checked !== state[cursorKey]) {
@@ -464,7 +463,7 @@ export async function gate({ home, env = process.env, clock = () => new Date(), 
           if (consumed) delete approvals[code]
           const next = { ...s, approvals }
           const evidence = { phrase: a.phrase, item: n, event: hit.event, askEvent: hit.askEvent ?? null, at: hit.at, session: ctx.sessionId, ...(reviewKey ? { reviewItem: true } : {}) }
-          return consumed && commit ? commit(next, evidence) : next
+          return consumed && commit ? commit(next, evidence, history.item) : next
         },
         env,
       )

@@ -28,7 +28,7 @@ import { join } from 'node:path'
 import { botAgentOf, createAtomicExclusiveInHome, readText, writeInHome, yamlScalar } from '../files.mjs'
 import { resolveWritable } from '../guard.mjs'
 import { workEvidence } from '../work.mjs'
-import { localDate } from '../paths.mjs'
+import { localDate, userCorePath } from '../paths.mjs'
 import { readState, updateState } from '../state.mjs'
 import { hasNewEvidence, requireOwnerVoice } from '../suggestion-state.mjs'
 import { enqueueProposal } from '../inbox.mjs'
@@ -351,7 +351,7 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
   const proposal_write = {
     name: 'proposal_write',
     description:
-      'Write a proposal for the owner to approve. kind "soul" proposes a SOUL.md change, "user-core" a change to ~/.orca-goals/USER-CORE.md. kind "skill" proposes a new skill crystallized from repeated work: give name (kebab-case), description (one line, when to use it), markdown (the SKILL.md body) and at least two evidence lines, each dated YYYY-MM-DD with a citation, on at least two different days. It writes proposals/skills/<name>/SKILL.md and PROPOSAL.md, never skills/. Use proposal_decide to get an owner item approval before applying a proposal.',
+      'Write a proposal for the owner to approve. For kind "soul" or "user-core", supply the full proposed contents of SOUL.md or ~/.orca-goals/USER-CORE.md as markdown. kind "skill" proposes a new skill crystallized from repeated work: give name (kebab-case), description (one line, when to use it), markdown (the SKILL.md body) and at least two evidence lines, each dated YYYY-MM-DD with a citation, on at least two different days. It writes proposals/skills/<name>/SKILL.md and PROPOSAL.md, never skills/. Use proposal_decide to get an owner item approval before applying a proposal.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -447,7 +447,7 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
 
   const proposal_decide = {
     name: 'proposal_decide',
-    description: 'In an owner chat, request an item approval to apply or reject an exact proposal revision. Use a dedicated Orca review item and post the returned command. Only the owner’s bound button answer authorizes the decision. If the tool returns apply_authorized, apply the reviewed change and call again with the same path and item. A skill must match the reviewed payload before it is recorded as applied.',
+    description: 'In an owner chat, request an item approval to apply or reject an exact proposal revision. Use a dedicated Orca review item and post the returned command. Only the owner’s bound button answer authorizes the decision. If the tool returns apply_authorized, the reviewed contents must be in the live file before calling again with the same path and item. The owner edits USER-CORE.md. For SOUL.md and USER-CORE.md, use the proposal body without its status frontmatter.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -465,9 +465,10 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
       const { sessionId } = await requireChat(home, env, { orca: cli })
       const complete = async (approval, repeated = false) => {
         materialize(home, ref, env)
-        // Only close the dedicated item bound to this decision. A repeated
-        // call in the same chat can finish a close interrupted after commit.
-        if (approval?.item === item && approval.session === sessionId) await finishItem(cli, item)
+        // Retry an interrupted close only while the original item version is current.
+        if (approval?.item === item && approval.session === sessionId && Number.isInteger(approval.closeVersion)) {
+          await finishItem(cli, item, undefined, approval.closeVersion)
+        }
         return { updated: ref.rel, status: decision, ...(repeated ? { repeated: true } : {}) }
       }
       const now = clock()
@@ -481,11 +482,12 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
       if (current.status === decision) return complete(current.approval, true)
       if (current.status !== 'proposed') throw new Error(`this proposal is already ${current.status}`)
       const proposalFile = ref.kind === 'skill' ? `proposals/skills/${ref.name}/SKILL.md` : ref.rel
+      const coreBody = () => parseFrontmatter(readText(join(home, proposalFile), '')).body
+      const reviewedBody = ref.kind === 'skill' ? null : coreBody()
       const identity = record => {
-        const text = readText(join(home, proposalFile), '')
-        return ref.kind === 'skill' ? record.payloadHash || hash(text) : hash(parseFrontmatter(text).body)
+        return ref.kind === 'skill' ? record.payloadHash || hash(readText(join(home, proposalFile), '')) : hash(coreBody())
       }
-      const payload = identity(current)
+      const payload = reviewedBody === null ? identity(current) : hash(reviewedBody)
       const copyPath = current.payloadHash && ref.kind === 'skill'
         ? `proposals/skills/${ref.name}/history/${current.rev}/SKILL.md` : proposalFile
       const checkCopy = () => {
@@ -508,11 +510,15 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
           : { ...rest, pendingApply: { payload, approval } }
         return { ...state, proposals: { ...state.proposals, [ref.key]: next } }
       }
-      const live = () => ref.kind === 'skill' ? readText(join(home, 'skills', ref.name, 'SKILL.md'), null) : null
       const ready = () => {
         if (decision === 'rejected') return true
-        if (ref.kind !== 'skill') return false
-        const content = live()
+        if (ref.kind !== 'skill') {
+          const content = readText(ref.kind === 'soul' ? join(home, 'SOUL.md') : userCorePath(env), null)
+          // The writer adds one blank line between the status header and the document.
+          const body = reviewedBody.replace(/^\n/, '')
+          return Boolean(body) && content === body
+        }
+        const content = readText(join(home, 'skills', ref.name, 'SKILL.md'), null)
         const liveHash = content === null ? null : hash(content)
         if (liveHash !== payload && liveHash !== current.baseHash) {
           throw new Error('live skill must match the exact reviewed base or approved payload')
@@ -531,30 +537,31 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
           const approval = record.pendingApply?.approval
           if (approval?.event !== pending.approval.event || approval.session !== sessionId ||
               approval.item !== item) throw new Error('proposal application approval changed; retry')
-          finished = ref.kind !== 'skill' || ready()
-          return finished ? transition(state, record, record.pendingApply.approval, true) : state
+          finished = ready()
+          return finished ? transition(state, record, approval, true) : state
         }, env)
         if (!finished) return { status: 'apply_authorized', path: copyPath, item }
         return complete(pending.approval)
       }
 
-      let finished = false
+      let completedApproval
       const result = await gate({
         home, env, clock, orca: cli, item, guardItem: true, buttonsOnly: true,
         verb: decision === 'applied' ? 'apply' : 'reject', target: ref.key,
         params: { revision: current.rev, payload, decision },
         describe: `${decision === 'applied' ? 'Apply' : 'Reject'} the reviewed proposal at ${copyPath} (revision ${current.rev}).`,
-        commit: (state, approval) => {
+        commit: (state, approval, reviewItem) => {
           const record = checked(state)
-          finished = ready()
-          return transition(state, record, approval, finished)
+          const bound = { ...approval, closeVersion: reviewItem.version }
+          completedApproval = ready() ? bound : null
+          return transition(state, record, bound, Boolean(completedApproval))
         },
       })
       if (!result.approved) {
         const { approved, phrase, ...request } = result
         return { needs_approval: true, item, ...request }
       }
-      return finished ? complete(result.evidence) : { status: 'apply_authorized', path: copyPath, item }
+      return completedApproval ? complete(completedApproval) : { status: 'apply_authorized', path: copyPath, item }
     },
   }
 

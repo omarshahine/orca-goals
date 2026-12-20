@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { writeInHome } from '../lib/files.mjs'
+import { userCorePath } from '../lib/paths.mjs'
 import { allTools } from '../lib/tools/index.mjs'
 import { parseFrontmatter, pendingProposals, proposalStatusFile, repairProposals } from '../lib/tools/proposals.mjs'
 import { BOT_ID, fakeWorld, fakeOrca, fakeSession, approveProposal } from './helpers.mjs'
@@ -145,9 +146,10 @@ test('proposal decisions require an exact owner button in an owner chat', async 
   assert.equal(pendingProposals(w.home).length, 0)
 })
 
-for (const kind of ['soul', 'user-core']) test(`${kind} review survives a status-only projection`, async () => {
+for (const kind of ['soul', 'user-core']) test(`${kind} retries require the reviewed live content`, async () => {
   const w = tools()
-  const { written } = w.t.proposal_write({ kind, markdown: '# Reviewed change\n\nA proposed convention.\n' })
+  const markdown = '# Reviewed change\n\nA proposed convention.\n'
+  const { written } = w.t.proposal_write({ kind, markdown })
   const args = { path: written, decision: 'applied', item: 12 }
   const first = await w.rawDecide(args)
   const time = +w.clock()
@@ -158,7 +160,16 @@ for (const kind of ['soul', 'user-core']) test(`${kind} review survives a status
   assert.equal((await w.rawDecide(args)).status, 'apply_authorized')
   assert.equal(repairProposals(w.home, w.env), 1)
   assert.equal(parseFrontmatter(readFileSync(join(w.home, written), 'utf8')).data.rev, '0')
+  assert.equal((await w.rawDecide(args)).status, 'apply_authorized')
+  assert.equal(pendingProposals(w.home).length, 1)
+  assert.notEqual(w.orca.state.itemStatuses[args.item], 'done')
+  const live = kind === 'soul' ? join(w.home, 'SOUL.md') : userCorePath(w.env)
+  mkdirSync(w.env.ORCA_GOALS_SHARED_ROOT, { recursive: true })
+  writeFileSync(live, markdown + '\nAn unreviewed addition.\n')
+  assert.equal((await w.rawDecide(args)).status, 'apply_authorized')
+  writeFileSync(live, markdown)
   assert.equal((await w.rawDecide(args)).status, 'applied')
+  assert.equal(w.orca.state.itemStatuses[args.item], 'done')
 })
 
 test('skill proposal instructions use the authorized history copy and refresh older generated instructions', () => {
@@ -184,8 +195,23 @@ test('the pending application can only finish in the chat that requested approva
   const decide = allTools({ ...w, env }).find(tool => tool.name === 'proposal_decide').handler
   assert.equal((await decide(args)).needs_approval, true)
   assert.equal(pendingProposals(w.home).length, 1)
+  writeFileSync(join(w.home, 'SOUL.md'), '# Reviewed change\n')
   assert.equal((await w.rawDecide(args)).status, 'applied')
   assert.equal(w.orca.state.itemStatuses[args.item], 'done')
+})
+
+test('a repeated proposal decision leaves a reopened review item alone', async () => {
+  const w = tools()
+  const { written } = w.t.proposal_write({ kind: 'soul', markdown: '# Reviewed change\n' })
+  const args = { path: written, decision: 'rejected', item: 12 }
+  assert.equal((await w.t.proposal_decide(args)).status, 'rejected')
+  assert.equal(w.orca.state.itemStatuses[12], 'done')
+  w.orca.state.itemStatuses[12] = 'working'
+  w.orca.comment(12, 'Reopened for discussion', { kind: 'status_changed' })
+  const closes = () => w.orca.calls.filter(call => call[2] === 'set' && call.includes('done')).length
+  assert.equal((await w.rawDecide(args)).repeated, true)
+  assert.equal(w.orca.state.itemStatuses[12], 'working')
+  assert.equal(closes(), 1)
 })
 
 test('a rejected proposal retries an interrupted close on its own review item', async () => {

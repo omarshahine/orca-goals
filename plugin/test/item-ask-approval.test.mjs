@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import { allTools } from '../lib/tools/index.mjs'
 import { BOT_ID, fakeWorld, fakeOrca, fakeSession } from './helpers.mjs'
@@ -296,6 +298,27 @@ test('a slow earlier approval cannot starve later approval cards', async t => {
   assert.equal(w.orca.state.itemStatuses[13], 'in_progress')
   await recordInboxAnswers({ ...w, now: date, budgetMs: 90 })
   assert.equal(w.orca.state.itemStatuses[13], 'needs-you')
+})
+
+test('approval history read errors appear in precheck and delivery reports', async () => {
+  const { deliverInbox } = await import('../lib/inbox.mjs')
+  const { runPrecheck } = await import('../lib/precheck.mjs')
+  const w = await setup()
+  postAsk(w)
+  const now = new Date('2026-12-04T10:03:00Z')
+  w.orca.state.itemStatuses[12] = 'in_progress'
+  w.orca.state.now = +now
+  w.orca.state.itemError = 'Synthetic read outage'
+  const precheck = await runPrecheck({ ...w, job: 'inbox-delivery', now })
+  assert.equal(precheck.run, false)
+  assert.match(readFileSync(join(w.home, precheck.report), 'utf8'), /Could not restore approval item #12.*Synthetic read outage/)
+  const delivery = await deliverInbox({ ...w, now })
+  assert.match(delivery.item_restore_error, /Could not restore approval item #12.*Synthetic read outage/)
+  assert.match(readFileSync(join(w.home, delivery.report), 'utf8'), /Could not restore approval item #12.*Synthetic read outage/)
+  assert.equal(w.orca.state.itemStatuses[12], 'in_progress')
+  w.orca.state.itemError = null
+  await deliverInbox({ ...w, now })
+  assert.equal(w.orca.state.itemStatuses[12], 'needs-you')
 })
 
 test('only the trailing button guidance is omitted for legacy approval contexts', async () => {
