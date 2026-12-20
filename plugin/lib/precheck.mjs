@@ -139,7 +139,8 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   const mirrors = writeMirrors(home, botId, automations, { ...goalMirrorBindings(home, env), env })
   if (job === 'inbox-delivery') {
     const warnings = new Set()
-    const { restoreDue } = await recordInboxAnswers({ home, orca, env, now, budgetMs: answerBudgetMs, closeItems: false, warnings })
+    const { restoreDue, restoreErrors } = await recordInboxAnswers({ home, orca, env, now, budgetMs: answerBudgetMs, closeItems: false, warnings })
+    for (const error of restoreErrors) warnings.add(error)
     seedDecisionInbox(home, env, now)
     const subjects = pausedSubjects(home, env, now)
     const delivery = deliveryDue(home, env, now, subjects)

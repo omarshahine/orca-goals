@@ -676,7 +676,7 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
     }
     result ||= { status: 'hold', deferred: [...skipped, ...deferredDecisions(home, env, now)] }
   } finally {
-    if (skipped.length || warnings.size) {
+    if (skipped.length || warnings.size || restoreErrors.length) {
       const job = 'inbox-delivery'
       const { day } = deliveryClock(readState(home, env), now)
       const section = [
@@ -684,6 +684,7 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
         `- no_change: ${result?.status !== 'delivered'}`, `- finished: ${now.toISOString()}`,
         '', '## Summary', '', 'Checked your suggestions against current work and delivery rules.',
         ...(warnings.size ? ['', '## Delivery notes', '', ...[...warnings].map(warning => `- ${warning}`)] : []),
+        ...(restoreErrors.length ? ['', '## Item restoration errors', '', ...restoreErrors.map(error => `- ${error}`)] : []),
         ...(skipped.length ? ['', '## Deferred suggestions', '', ...skipped.map(e => `- ${e.subject}: ${e.reason}`)] : []), '',
       ].join('\n')
       try { report = saveDayReport(home, { base: reportBase(day, job), job, section, env }).rel }
