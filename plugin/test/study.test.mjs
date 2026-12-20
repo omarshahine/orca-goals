@@ -83,9 +83,9 @@ test('Study has no quizzing, even for a legacy GOAL.md that still says quiz: on'
   assert.equal(readFileSync(path, 'utf8'), before)
 })
 
-test('AE3: a medium-confidence lead lands in LEADS.md and creates no goal and no item (R10, R11)', () => {
+test('AE3: a medium-confidence lead lands in LEADS.md and creates no goal and no item (R10, R11)', async () => {
   const w = world()
-  const r = w.runTools().lead_upsert(swiftLead)
+  const r = await w.runTools().lead_upsert(swiftLead)
   assert.deepEqual([r.id, r.status], ['you-are-learning-swift-concurrency', 'open'])
   const md = leadsMd(w.home)
   assert.match(md, /## Awaiting the owner\n\n### You are learning Swift concurrency/)
@@ -94,24 +94,24 @@ test('AE3: a medium-confidence lead lands in LEADS.md and creates no goal and no
   assert.equal(readState(w.home).goals, undefined)
 })
 
-test('a lead needs confidence, cited evidence, confirm-if and reject-if', () => {
+test('a lead needs confidence, cited evidence, confirm-if and reject-if', async () => {
   const run = world().runTools()
   const { reject_if, ...noReject } = swiftLead
-  assert.throws(() => run.lead_upsert(noReject), /reject_if/)
-  assert.throws(() => run.lead_upsert({ ...swiftLead, confirm_if: ' ' }), /confirm_if/)
-  assert.throws(() => run.lead_upsert({ ...swiftLead, confidence: 'certain' }), /confidence/)
-  assert.throws(() => run.lead_upsert({ ...swiftLead, evidence: ['He seems keen'] }), /source/)
-  assert.throws(() => run.lead_upsert({ ...swiftLead, evidence: [] }), /at least one/)
+  await assert.rejects(() => run.lead_upsert(noReject), /reject_if/)
+  await assert.rejects(() => run.lead_upsert({ ...swiftLead, confirm_if: ' ' }), /confirm_if/)
+  await assert.rejects(() => run.lead_upsert({ ...swiftLead, confidence: 'certain' }), /confidence/)
+  await assert.rejects(() => run.lead_upsert({ ...swiftLead, evidence: ['He seems keen'] }), /source/)
+  await assert.rejects(() => run.lead_upsert({ ...swiftLead, evidence: [] }), /at least one/)
 })
 
 test('a rejected lead re-inferred by the job is kept rejected, under any id (R11)', async () => {
   const w = world()
-  w.runTools().lead_upsert(swiftLead)
+  await w.runTools().lead_upsert(swiftLead)
   const r = await decide(w, 'you-are-learning-swift-concurrency', 'no')
   assert.equal(r.status, 'rejected')
-  const again = w.runTools().lead_upsert({ ...swiftLead, confidence: 'high' })
+  const again = await w.runTools().lead_upsert({ ...swiftLead, confidence: 'high' })
   assert.deepEqual([again.status, again.kept], ['rejected', true])
-  const other = w.runTools().lead_upsert({ ...swiftLead, id: 'swift-concurrency', statement: 'You are learning Swift concurrency.' })
+  const other = await w.runTools().lead_upsert({ ...swiftLead, id: 'swift-concurrency', statement: 'You are learning Swift concurrency.' })
   assert.deepEqual([other.id, other.status], ['you-are-learning-swift-concurrency', 'rejected'])
   const leads = readLeads(w.home)
   assert.equal(leads.length, 1)
@@ -125,10 +125,10 @@ test('a rejected lead re-inferred by the job is kept rejected, under any id (R11
 // P2 (round 1): an open lead's id must not reopen a rejected statement.
 test('P2: reusing an open lead id for a rejected statement keeps it rejected', async () => {
   const w = world()
-  w.runTools().lead_upsert({ ...swiftLead, id: 'swift' })
+  await w.runTools().lead_upsert({ ...swiftLead, id: 'swift' })
   await decide(w, 'swift', 'no')
-  w.runTools().lead_upsert({ ...runLead, id: 'other' })
-  const r = w.runTools().lead_upsert({ ...swiftLead, id: 'other' })
+  await w.runTools().lead_upsert({ ...runLead, id: 'other' })
+  const r = await w.runTools().lead_upsert({ ...swiftLead, id: 'other' })
   assert.deepEqual([r.id, r.status, r.kept], ['swift', 'rejected', true])
   const byId = Object.fromEntries(readLeads(w.home).map((l) => [l.id, l]))
   assert.deepEqual([byId.other.status, byId.other.statement], ['open', runLead.statement])
@@ -140,9 +140,9 @@ test('P2: reusing an open lead id for a rejected statement keeps it rejected', a
 
 // P2 (round 1): a slow writer's old LEADS.md must not stay installed over a
 // newer rejection.
-test('P2: an older LEADS.md copy that lands late is replaced by the newest state', () => {
+test('P2: an older LEADS.md copy that lands late is replaced by the newest state', async () => {
   const w = world()
-  w.runTools().lead_upsert(swiftLead)
+  await w.runTools().lead_upsert(swiftLead)
   const id = 'you-are-learning-swift-concurrency'
   publishLeads(w.home, process.env, '2026-11-30', {
     beforeWrite: (version, attempt) => {
@@ -171,7 +171,7 @@ test('P2: "constructor" and other inherited keys are not leads; damaged records 
   }
   assert.equal(readState(w.home).leads, undefined)
   updateState(w.home, (s) => ({ ...s, leads: { broken: { id: 'broken' }, 'not-a-lead': 'x' } }))
-  const r = w.runTools().lead_upsert(runLead)
+  const r = await w.runTools().lead_upsert(runLead)
   assert.equal(r.status, 'open')
   assert.deepEqual(readLeads(w.home).map((l) => l.id), ['you-are-training-for-a-marathon'])
   assert.match(leadsMd(w.home), /You are training for a marathon/)
@@ -181,7 +181,7 @@ test('P2: "constructor" and other inherited keys are not leads; damaged records 
 test('lead_decide: needs the owner\'s comment on the item, is refused in a background run, and yes creates nothing', async () => {
   const w = world()
   const run = w.runTools()
-  run.lead_upsert(swiftLead)
+  await run.lead_upsert(swiftLead)
   const id = 'you-are-learning-swift-concurrency'
   await assert.rejects(run.lead_decide({ id, decision: 'yes', item: 40 }), /background run/)
   const chat = w.chatTools()
@@ -199,13 +199,13 @@ test('lead_decide: needs the owner\'s comment on the item, is refused in a backg
   assert.equal(r.status, 'confirmed')
   assert.match(r.next, /goal_search/)
   assert.deepEqual(readdirSync(join(w.home, 'goals')), ['LEADS.md'])
-  assert.equal(w.runTools().lead_upsert(swiftLead).status, 'confirmed')
+  assert.equal((await w.runTools().lead_upsert(swiftLead)).status, 'confirmed')
 })
 
-test('leads from two sessions are both kept (versioned state, no lock)', () => {
+test('leads from two sessions are both kept (versioned state, no lock)', async () => {
   const w = world()
-  w.runTools().lead_upsert(swiftLead)
-  w.runTools().lead_upsert(runLead)
+  await w.runTools().lead_upsert(swiftLead)
+  await w.runTools().lead_upsert(runLead)
   assert.equal(readLeads(w.home).length, 2)
 })
 
@@ -228,7 +228,7 @@ test('the study precheck gates on its own watermark, writes its own digest and r
   assert.deepEqual(readdirSync(join(home, 'mind/digest')).sort(), ['2026-11-30-study.md', '2026-11-30.md'])
   assert.equal(readState(home).pendingActivity.study, T0 + 100)
 
-  const t = Object.fromEntries(allTools({ bot, home, clock, session: {} }).map((x) => [x.name, x.handler]))
+  const t = Object.fromEntries(allTools({ bot, home, clock, orca, session: {} }).map((x) => [x.name, x.handler]))
   const before = readState(home).watermarks.dream
   t.run_report({ job: 'study', status: 'ok', no_change: true, summary: 'done' })
   assert.equal(readState(home).watermarks.study, T0 + 100)
@@ -236,7 +236,7 @@ test('the study precheck gates on its own watermark, writes its own digest and r
   assert.ok(existsSync(join(home, 'mind/reports/2026-11-30-study.md')))
 
   // A LEADS.md left stale (say by a crashed writer) is repaired at the next precheck.
-  t.lead_upsert(swiftLead)
+  await t.lead_upsert(swiftLead)
   writeFileSync(join(home, 'goals/LEADS.md'), 'stale\n')
   await runPrecheck({ bot, job: 'study', home, orca, now })
   assert.match(leadsMd(home), /You are learning Swift concurrency/)

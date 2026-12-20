@@ -37,9 +37,9 @@ const LEAD_ID = 'you-are-learning-swift-6'
 
 test('R2 P2: a lead changed after the challenge needs a new approval', async () => {
   const w = world()
-  w.run().lead_upsert(lead)
+  await w.run().lead_upsert(lead)
   const first = await w.t.lead_decide({ id: LEAD_ID, decision: 'yes', item: 40 })
-  w.run().lead_upsert({ ...lead, id: LEAD_ID, statement: 'You are learning Swift 6 and Kotlin', confidence: 'high' })
+  await w.run().lead_upsert({ ...lead, id: LEAD_ID, statement: 'You are learning Swift 6 and Kotlin', confidence: 'high' })
   w.orca.comment(40, first.phrase)
   const again = await w.t.lead_decide({ id: LEAD_ID, decision: 'yes', item: 40 })
   assert.equal(again.needs_approval, true)
@@ -49,7 +49,7 @@ test('R2 P2: a lead changed after the challenge needs a new approval', async () 
 
 test('R2 P2: a lead changed between the approval and the commit is not decided', async () => {
   const w = world()
-  w.run().lead_upsert(lead)
+  await w.run().lead_upsert(lead)
   const t = w.tools(w.chat, {
     stateHooks: {
       beforeCommit: (attempt) => {

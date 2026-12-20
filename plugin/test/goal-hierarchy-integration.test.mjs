@@ -112,7 +112,7 @@ test('background tools cannot approve completion or mute', async () => {
 test('standing-goal setup binds the parent in the owner ask and never inherits a grant', async () => {
  const w = world(); await create(w, 'parent', 1)
  const plan = { title: 'Review child evidence', parent: 'parent', kind: 'project', request: 'Review this evidence daily.', action: 'Read and summarize.', scope: 'Only cited example records.', cadence: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0', done_means: 'A cited brief.', stop_condition: 'Owner stops it.', evidence: ['[chat:example 2026-12-05] Daily review requested.'] }
- const capture = w.t.goal_capture(plan)
+ const capture = await w.t.goal_capture(plan)
  assert.equal(capture.plan.parent, 'parent')
  const ask = await w.t.goal_setup({ id: capture.id }); assert.match(ask.context, /Parent goal: parent/)
  button(w, ask, ask.item)
@@ -123,11 +123,11 @@ test('standing-goal setup binds the parent in the owner ask and never inherits a
  assert.equal(readState(w.home, w.env).goals[capture.plan.slug].status, 'active')
  assert.equal((await w.tools().goal_setup({ id: capture.id })).status, 'ready')
  const invalid = { ...plan, title: 'Another child', parent: capture.plan.slug }
- assert.throws(() => w.t.goal_capture(invalid), /level|grandchild/)
+ await assert.rejects(() => w.t.goal_capture(invalid), /level|grandchild/)
 })
 test('a parent stopped before setup approval cannot receive a new child', async () => {
  const w = world(); await create(w, 'parent', 1)
- const capture = w.t.goal_capture({ title: 'Daily child review', parent: 'parent', kind: 'project', request: 'Review daily.', action: 'Read.', scope: 'Example records.', cadence: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0', done_means: 'A brief.', stop_condition: 'Owner stops.', evidence: ['[chat:example 2026-12-05] Request.'] })
+ const capture = await w.t.goal_capture({ title: 'Daily child review', parent: 'parent', kind: 'project', request: 'Review daily.', action: 'Read.', scope: 'Example records.', cadence: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0', done_means: 'A brief.', stop_condition: 'Owner stops.', evidence: ['[chat:example 2026-12-05] Request.'] })
  const ask = await w.t.goal_setup({ id: capture.id }); button(w, ask, ask.item)
  await withApproval(() => w.t.goal_close({ slug: 'parent', reason: 'Stopped.' }), w.orca, 1, '2026-12-05T10:01:00')
  await assert.rejects(w.t.goal_setup({ id: capture.id }), /parent/)

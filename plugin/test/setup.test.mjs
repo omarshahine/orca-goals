@@ -15,25 +15,25 @@ import { BOT_ID, fakeWorld, fakeOrca, fakeSession } from './helpers.mjs'
 const now = new Date('2026-12-04T10:00:00')
 const plan = () => ({ title: 'Review example issues', kind: 'project', request: 'Check my assigned issues every day and figure out the next steps.', action: 'Read assigned issues and prepare a short next-action plan.', scope: 'Assigned issues in example/project; do not post comments or change assignments.', cadence: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0', done_means: 'A concise triage summary with an actionable next step for each issue.', stop_condition: 'Stop when the owner cancels or the project is archived.', evidence: ['[chat:example 2026-12-04] The owner requested daily triage.'] })
 
-test('capture exposes typed match arrays for candidates and goals while retaining legacy fields', () => {
-  const w = world(); const first = w.t.goal_capture(plan())
+test('capture exposes typed match arrays for candidates and goals while retaining legacy fields', async () => {
+  const w = world(); const first = await w.t.goal_capture(plan())
   assert.deepEqual(first.matches, [])
-  const candidate = w.t.goal_capture(plan())
+  const candidate = await w.t.goal_capture(plan())
   assert.equal(candidate.existing, true)
   assert.equal(candidate.matches[0].kind, 'candidate')
   assert.equal(candidate.matches[0].id, first.id)
   updateState(w.home, s => ({ ...s, goals: { [first.plan.slug]: { title: first.plan.title, status: 'active', item: 1 } } }), w.env)
-  const goal = w.t.goal_capture(plan())
+  const goal = await w.t.goal_capture(plan())
   assert.ok(Array.isArray(goal.existing))
   assert.equal(goal.matches[0].kind, 'goal')
   assert.equal(goal.matches[0].slug, first.plan.slug)
 })
 
 test('closed objectives can restart under a fresh identity and duplicate candidates are marked', async () => {
-  const w = world(); const first = w.t.goal_capture(plan())
-  assert.equal(w.t.goal_capture(plan()).existing, true)
+  const w = world(); const first = await w.t.goal_capture(plan())
+  assert.equal((await w.t.goal_capture(plan())).existing, true)
   updateState(w.home, s => ({ ...s, goals: { ...s.goals, [first.plan.slug]: { title: first.plan.title, status: 'closed', item: 1 } }, goalSetups: { ...s.goalSetups, [first.id]: { ...s.goalSetups[first.id], status: 'approved' } } }), w.env)
-  const second = w.t.goal_capture(plan())
+  const second = await w.t.goal_capture(plan())
   assert.notEqual(second.id, first.id); assert.notEqual(second.plan.slug, first.plan.slug)
   assert.equal((await w.t.goal_setup_status()).setups.find(r => r.id === first.id).status, 'stopped')
 })
@@ -73,7 +73,7 @@ function legacyGoalMd(p) {
   return renderDoc({ title: p.title, kind: p.kind, created: '2026-12-04', quiz: 'off' }, body)
 }
 async function interruptedLearningSetup(w) {
-  const candidate = w.t.goal_capture({ ...plan(), kind: 'learning' })
+  const candidate = await w.t.goal_capture({ ...plan(), kind: 'learning' })
   answer(w, await w.t.goal_setup({ id: candidate.id }))
   const link = fsOps.link
   fsOps.link = (from, to) => { if (String(to).endsWith('GOAL.md')) throw new Error('Synthetic file interruption'); return link(from, to) }
@@ -121,40 +121,40 @@ function answer(w, r, label = 'Approve', actor = { kind: 'owner' }) {
   return reply
 }
 async function approved(w) {
-  const candidate = w.t.goal_capture(plan())
+  const candidate = await w.t.goal_capture(plan())
   const ask = await w.t.goal_setup({ id: candidate.id })
   answer(w, ask)
   return { candidate, ask }
 }
 
-test('explicit recurring chat request captures concrete plan without authorizing anything', () => {
+test('explicit recurring chat request captures concrete plan without authorizing anything', async () => {
   const w = world()
-  const r = w.t.goal_capture(plan())
+  const r = await w.t.goal_capture(plan())
   assert.equal(r.plan.origin, 'explicit')
   for (const key of ['action', 'cadence', 'scope', 'done_means', 'stop_condition']) assert.equal(r.plan[key], plan()[key])
   assert.equal(r.plan.mode, 'read-only')
   assert.equal(r.status, 'draft')
   assert.equal(Object.keys(readState(w.home, w.env).goals || {}).length, 0)
-  assert.equal(w.orca.calls.length, 0)
+  assert.ok(w.orca.calls.every(args => args[2] === 'list'))
 })
 
-test('implied objectives need repeated evidence or an existing lead and remain candidates', () => {
+test('implied objectives need repeated evidence or an existing lead and remain candidates', async () => {
   const w = world()
   const p = { ...plan(), request: 'The owner keeps returning to issue triage.' }
-  assert.throws(() => w.t.goal_capture(p), /repeated cited signals/)
+  await assert.rejects(() => w.t.goal_capture(p), /repeated cited signals/)
   p.evidence.push('[chat:example2 2026-12-03] The owner triaged the same queue again.')
-  assert.equal(w.t.goal_capture(p).plan.origin, 'implied')
+  assert.equal((await w.t.goal_capture(p)).plan.origin, 'implied')
   assert.equal(w.orca.state.automations.length, 0)
 })
 
 test('capture searches all goals and durable candidates, including after process restart', async () => {
   const w = world()
-  const first = w.t.goal_capture(plan())
-  assert.equal(w.tools().goal_capture(plan()).id, first.id)
+  const first = await w.t.goal_capture(plan())
+  assert.equal((await w.tools().goal_capture(plan())).id, first.id)
   const ask = await w.t.goal_setup({ id: first.id })
   answer(w, ask)
   await w.t.goal_setup({ id: first.id })
-  const result = w.tools().goal_capture(plan())
+  const result = await w.tools().goal_capture(plan())
   assert.equal(result.existing[0].slug, first.plan.slug)
   assert.equal(w.orca.state.automations.length, 1)
 })
@@ -192,7 +192,7 @@ for (const [scenario, userId, accountId, expected] of [
   w.orca.call = async (args) => args[0] === 'auth'
     ? { state: 'signed-in', userId }
     : originalCall(args)
-  const candidate = w.t.goal_capture(plan())
+  const candidate = await w.t.goal_capture(plan())
   const ask = await w.t.goal_setup({ id: candidate.id })
   answer(w, ask, 'Approve', { kind: 'owner', device: 'example-device', person: { accountId, name: 'Example person' } })
   w.orca.state.itemStatuses[ask.item] = 'in_progress'
@@ -205,7 +205,7 @@ for (const [scenario, userId, accountId, expected] of [
 
 for (const invalid of ['model-quote', 'bot-answer']) test(`${invalid} cannot approve a standing plan`, async () => {
   const w = world()
-  const candidate = w.t.goal_capture(plan())
+  const candidate = await w.t.goal_capture(plan())
   const first = await w.t.goal_setup({ id: candidate.id, owner_words: 'yes' })
   if (invalid === 'bot-answer') answer(w, first, 'Approve', { kind: 'bot', botId: BOT_ID })
   const next = await w.t.goal_setup({ id: candidate.id, owner_words: 'yes' })
@@ -217,7 +217,7 @@ for (const invalid of ['model-quote', 'bot-answer']) test(`${invalid} cannot app
 test('a confirmed inferred lead still needs approval of its exact recurring plan', async () => {
   const w = world()
   updateState(w.home, s => ({ ...s, leads: { example: { id: 'example', status: 'confirmed' } } }), w.env)
-  const candidate = w.t.goal_capture({ ...plan(), lead_id: 'example', request: 'Repeated interest in triage.' })
+  const candidate = await w.t.goal_capture({ ...plan(), lead_id: 'example', request: 'Repeated interest in triage.' })
   assert.equal(candidate.plan.origin, 'implied')
   assert.equal((await w.t.goal_setup({ id: candidate.id })).needs_approval, true)
   assert.equal(w.orca.state.automations.length, 0)
@@ -225,13 +225,13 @@ test('a confirmed inferred lead still needs approval of its exact recurring plan
 
 test('canceling setup prevents creation and a replacement has a distinct approval identity', async () => {
   const w = world()
-  const first = w.t.goal_capture(plan())
+  const first = await w.t.goal_capture(plan())
   const oldAsk = await w.t.goal_setup({ id: first.id })
   await w.t.goal_setup_cancel({ id: first.id })
   answer(w, oldAsk)
   assert.equal((await w.t.goal_setup({ id: first.id })).status, 'canceled')
   assert.ok(!existsSync(join(w.home, 'goals', first.plan.slug)))
-  const second = w.t.goal_capture(plan())
+  const second = await w.t.goal_capture(plan())
   assert.notEqual(second.id, first.id)
   assert.equal((await w.t.goal_setup({ id: second.id })).needs_approval, true)
   assert.equal(w.orca.state.automations.length, 0)
@@ -240,18 +240,19 @@ test('canceling setup prevents creation and a replacement has a distinct approva
 test('background runs can capture candidates but cannot set up or cancel them', async () => {
   const w = world()
   const bg = w.tools(fakeSession(w, { title: 'orca-goals: study run 1' }))
-  const c = bg.goal_capture(plan())
+  const c = await bg.goal_capture(plan())
   await assert.rejects(bg.goal_setup({ id: c.id }), /background run/)
   await assert.rejects(bg.goal_setup_cancel({ id: c.id }), /background run/)
 })
 
 test('lost item-add response recovers the same linked review item after restart', async () => {
   const w = world()
-  const c = w.t.goal_capture(plan())
+  const c = await w.t.goal_capture(plan())
   const call = w.orca.call
   let lost = true
   w.orca.call = async args => {
     const result = await call(args)
+    if (args[2] === 'list' && !args.includes('--link') && !lost) return { items: [{ number: 1, title: plan().title, status: 'needs-you' }] }
     if (args[2] === 'add' && lost) { lost = false; throw new Error('item response lost') }
     return result
   }
@@ -339,7 +340,7 @@ test('lost schedule-create response resumes without a duplicate or another appro
 
 test('concurrent setup calls share one leased item and one owner challenge', async () => {
   const w = world()
-  const c = w.t.goal_capture(plan())
+  const c = await w.t.goal_capture(plan())
   const results = await Promise.allSettled([w.t.goal_setup({ id: c.id }), w.tools().goal_setup({ id: c.id })])
   assert.equal(results.filter(r => r.status === 'fulfilled').length, 1)
   assert.match(results.find(r => r.status === 'rejected').reason.message, /already running/)
@@ -442,7 +443,7 @@ test('capability discovery does not turn role-only chat reads or an unrecognized
 test('learning capture writes no quiz flag, and host pause creates a disabled check-in', async () => {
   const w = world()
   updateState(w.home, s => ({ ...s, paused: true }), w.env)
-  const c = w.t.goal_capture({ ...plan(), kind: 'learning' })
+  const c = await w.t.goal_capture({ ...plan(), kind: 'learning' })
   const request = await w.t.goal_setup({ id: c.id })
   answer(w, request)
   await w.t.goal_setup({ id: c.id })
@@ -482,9 +483,9 @@ test('setup refuses a conflicting owner goal file and preserves its content', as
   assert.equal(w.orca.state.automations.length, 0)
 })
 
-test('a one-off request about every issue is not classified as recurring', () => {
+test('a one-off request about every issue is not classified as recurring', async () => {
   const w = world()
-  assert.throws(() => w.t.goal_capture({ ...plan(), request: 'Show me every issue assigned to me.' }), /repeated cited signals/)
+  await assert.rejects(() => w.t.goal_capture({ ...plan(), request: 'Show me every issue assigned to me.' }), /repeated cited signals/)
 })
 
 test('stopping an approved but incomplete setup prevents later resurrection', async () => {
@@ -534,7 +535,7 @@ test('stop also works after the approved goal record committed but before its fo
 for (const existingKind of ['candidate', 'goal', 'folder']) test(`slug collisions are detected before approval against an existing ${existingKind}`, async () => {
   const { mkdirSync } = await import('node:fs')
   const w = world()
-  const first = w.t.goal_capture({ ...plan(), title: 'Swift study!' })
+  const first = await w.t.goal_capture({ ...plan(), title: 'Swift study!' })
   if (existingKind === 'goal') {
     const request = await w.t.goal_setup({ id: first.id })
     answer(w, request)
@@ -544,13 +545,13 @@ for (const existingKind of ['candidate', 'goal', 'folder']) test(`slug collision
     mkdirSync(join(w.home, 'goals', 'swift-study'), { recursive: true })
   }
   const before = w.orca.calls.length
-  const second = w.t.goal_capture({ ...plan(), title: 'Swift study?', action: 'Study a different topic.', scope: 'A different source scope.' })
-  assert.equal(w.orca.calls.length, before)
+  const second = await w.t.goal_capture({ ...plan(), title: 'Swift study?', action: 'Study a different topic.', scope: 'A different source scope.' })
+  assert.ok(w.orca.calls.slice(before).every(args => args[2] === 'list'))
   if (existingKind === 'candidate') assert.equal(second.id, first.id)
   else assert.equal(second.existing[0].slug, 'swift-study')
 })
 
-test('capture rechecks slug reservations after losing a concurrent state commit', () => {
+test('capture rechecks slug reservations after losing a concurrent state commit', async () => {
   const w = world()
   const link = fsOps.link
   let other
@@ -558,12 +559,13 @@ test('capture rechecks slug reservations after losing a concurrent state commit'
   fsOps.link = (from, to) => {
     if (once && String(to).endsWith('.json')) {
       once = false
-      other = w.t.goal_capture({ ...plan(), title: 'Swift study!', action: 'Another action.', scope: 'Another scope.' })
+      other = { id: 'a'.repeat(32), status: 'draft', plan: { ...plan(), slug: 'swift-study', title: 'Swift study!', action: 'Another action.', scope: 'Another scope.' } }
+      updateState(w.home, s => ({ ...s, goalSetups: { [other.id]: other } }), w.env)
     }
     return link(from, to)
   }
   let result
-  try { result = w.t.goal_capture({ ...plan(), title: 'Swift study?' }) }
+  try { result = await w.t.goal_capture({ ...plan(), title: 'Swift study?' }) }
   finally { fsOps.link = link }
   assert.equal(result.id, other.id)
   assert.equal(Object.keys(readState(w.home, w.env).goalSetups).length, 1)
@@ -572,15 +574,15 @@ test('capture rechecks slug reservations after losing a concurrent state commit'
 test('a folder created after capture is rejected before requesting approval', async () => {
   const { mkdirSync } = await import('node:fs')
   const w = world()
-  const c = w.t.goal_capture(plan())
+  const c = await w.t.goal_capture(plan())
   mkdirSync(join(w.home, 'goals', c.plan.slug), { recursive: true })
   await assert.rejects(w.t.goal_setup({ id: c.id }), /already reserved/)
-  assert.equal(w.orca.calls.length, 0)
+  assert.ok(w.orca.calls.every(args => args[2] === 'list'))
 })
 
 test('an expired setup lease does not hide the original operation error', async () => {
   const w = world()
-  const c = w.t.goal_capture(plan())
+  const c = await w.t.goal_capture(plan())
   const call = w.orca.call
   w.orca.call = async args => {
     const result = await call(args)

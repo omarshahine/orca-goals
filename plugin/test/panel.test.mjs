@@ -66,8 +66,8 @@ test('a bot with a pending lead, a proposal and a goal without an item (real goa
   const chat = Object.fromEntries(allTools({ bot, home, env: chatSession.env, clock, orca: w.orca }).map((x) => [x.name, x.handler]))
   run.proposal_write({ kind: 'skill', name: 'weekly-summary', description: 'Weekly summary.', markdown: '# Weekly summary\n', evidence: ['2026-11-22 [chat:a 2026-11-22]', '2026-11-29 [chat:b 2026-11-29]'] })
   const lead = { kind: 'learning', confidence: 'medium', evidence: ['Asked twice [digest:2026-11-29]'], confirm_if: 'He says so', reject_if: 'He says no' }
-  run.lead_upsert({ ...lead, statement: 'Learning an example language' })
-  run.lead_upsert({ ...lead, statement: 'Old idea', confidence: 'low' })
+  await run.lead_upsert({ ...lead, statement: 'Learning an example language' })
+  await run.lead_upsert({ ...lead, statement: 'Old idea', confidence: 'low' })
   await withApproval(() => chat.lead_decide({ id: 'old-idea', decision: 'no', item: 40 }), w.orca, 40)
   for (const [title, kind, item] of [['Read more', 'learning', 11], ['Ship it', 'project', 12], ['Old goal', 'habit', 14]]) {
     chat.goal_search({ query: title })
