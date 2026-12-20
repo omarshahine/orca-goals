@@ -398,21 +398,21 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
         name: { type: 'string', description: 'skill name, kebab-case (skill only)' },
         description: { type: 'string', description: 'one line: what the skill does and when to use it (skill only)' },
         markdown: { type: 'string' },
-        core_mode: { type: 'string', enum: ['replace', 'append'], description: 'SOUL.md or USER-CORE.md only. Omit for an additive proposal. Explicit append treats markdown as literal lines.' },
+        core_mode: { type: 'string', enum: ['replace', 'append'], description: 'SOUL.md or USER-CORE.md only. Defaults to adding the literal Markdown lines.' },
         work_ids: { type: 'array', items: { type: 'string' }, description: 'Optional stable records from work_read; replaces evidence with dated reported outcomes, never observation time.' },
         evidence: { type: 'array', items: { type: 'string' }, description: 'dated, cited evidence lines that show the work repeats (skill only)' },
       },
       required: ['kind', 'markdown'],
     },
-    handler: ({ kind, name, description, markdown, evidence, work_ids, core_mode }, ownerChat=false) => {
+    handler: ({ kind, name, description, markdown, evidence, work_ids, core_mode = 'append' }, ownerChat=false) => {
       const md = str(markdown, 'markdown')
       const d = localDate(clock())
       if (kind === 'soul' || kind === 'user-core') {
-        if (core_mode !== undefined && !['replace', 'append'].includes(core_mode)) throw new Error('core_mode must be replace or append')
+        if (!['replace', 'append'].includes(core_mode)) throw new Error('core_mode must be replace or append')
         const title = /^#{1,6}\s+([^\r\n]+)/.exec(md.trim())?.[1]
         if (title) requireOwnerVoice(title, 'proposal title')
         const rel = uniqueRel(home, `proposals/${kind}/${d}`, '.md', env)
-        const mode = core_mode === undefined ? {} : { core_mode }
+        const mode = { core_mode }
         if (core_mode === 'replace') mode.base_hash = coreBase(readCore(corePath(home, env, kind)))
         writeInHome(home, rel, renderFrontmatter({ status: 'proposed', kind, date: d, bot, ...mode }) + '\n' + nl(md), env)
         session.lastProposalId = enqueueProposal(home, rel, proposalStatusFile(rel).key, env, clock()).id
@@ -609,6 +609,7 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
         params: { revision: current.rev, payload, decision },
         describe: `${decision === 'applied' ? 'Apply' : 'Reject'} the reviewed proposal at ${copyPath} (revision ${current.rev}).${coreInstruction}`,
         commit: (state, approval, reviewItem) => {
+          if (!Number.isInteger(reviewItem?.version)) throw new Error('review item version unavailable; retry the proposal decision')
           const record = checked(state)
           const bound = { ...approval, closeVersion: reviewItem.version }
           completedApproval = ready() ? bound : null

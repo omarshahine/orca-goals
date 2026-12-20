@@ -238,14 +238,19 @@ test('skill proposal instructions use the authorized history copy and refresh ol
 
 test('a Dream-style SOUL proposal without a mode adds to the existing document', async () => {
   const w = tools()
-  const line = 'Keep examples brief.'
-  const { written } = w.t.proposal_write({ kind: 'soul', markdown: line })
+  const body = '# Examples\n\nKeep examples brief.\n\nUse generic examples.\n'
+  const { written } = w.t.proposal_write({ kind: 'soul', markdown: body })
   const live = join(w.home, 'SOUL.md')
-  assert.equal(parseFrontmatter(readFileSync(join(w.home, written), 'utf8')).data.base_hash, undefined)
-  writeFileSync(live, 'An owner edit after the proposal.\n')
+  const { data } = parseFrontmatter(readFileSync(join(w.home, written), 'utf8'))
+  assert.equal(data.core_mode, 'append')
+  assert.equal(data.base_hash, undefined)
+  const existing = 'An owner edit after the proposal.\n'
+  writeFileSync(live, existing)
   const args = { path: written, decision: 'applied', item: 12 }
   assert.equal((await w.t.proposal_decide(args)).status, 'apply_authorized')
-  writeFileSync(live, `An owner edit after the proposal.\n${line}\n`)
+  writeFileSync(live, existing + body.split('\n\n').slice(1).join('\n\n'))
+  assert.equal((await w.rawDecide(args)).status, 'apply_authorized')
+  writeFileSync(live, existing + body)
   assert.equal((await w.rawDecide(args)).status, 'applied')
 })
 
@@ -319,6 +324,27 @@ test('a repeated proposal decision leaves a reopened review item alone', async (
   assert.equal((await w.rawDecide(args)).repeated, true)
   assert.equal(w.orca.state.itemStatuses[12], 'working')
   assert.equal(closes(), 1)
+})
+
+test('a missing item version leaves the proposal approval available to retry', async () => {
+  const w = tools()
+  const { written } = w.t.proposal_write({ kind: 'soul', markdown: 'Keep examples brief.\n' })
+  const args = { path: written, decision: 'rejected', item: 12 }
+  const show = w.orca.itemShow
+  const decide = async input => {
+    const result = await w.rawDecide(input)
+    w.orca.itemShow = async (...params) => {
+      const response = await show(...params)
+      return { ...response, item: { ...response.item, version: undefined } }
+    }
+    return result
+  }
+  await assert.rejects(approveProposal(decide, w.orca, args, w.clock), /review item version unavailable/)
+  assert.equal(pendingProposals(w.home).length, 1)
+  assert.notEqual(w.orca.state.itemStatuses[12], 'done')
+  w.orca.itemShow = show
+  assert.equal((await w.rawDecide(args)).status, 'rejected')
+  assert.equal(w.orca.state.itemStatuses[12], 'done')
 })
 
 test('a rejected proposal retries an interrupted close on its own review item', async () => {
