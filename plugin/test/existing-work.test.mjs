@@ -110,9 +110,12 @@ test('capture and initial setup review both check the live schedule', async () =
   const w = world()
   const saved = await w.t.goal_capture(plan)
   w.orca.state.automations.push(automation)
-  assert.equal((await w.t.goal_setup({ id: saved.id })).status, 'covered')
+  const review = await w.t.goal_setup({ id: saved.id })
+  assert.equal(review.status, 'review')
+  const coverage = { fingerprint: review.coverage_review.fingerprint, verdict: 'covered', source: 'automation:weekly' }
+  assert.equal((await w.t.goal_setup({ id: saved.id, coverage })).status, 'covered')
   assert.equal(w.state().goalSetups[saved.id].status, 'canceled')
-  const result = await w.t.goal_capture(plan)
+  const result = await w.t.goal_capture({ ...plan, coverage })
   assert.equal(result.status, 'covered')
   assert.equal(result.matches[0].kind, 'automation')
   assert.deepEqual(w.orca.state.items, {})
@@ -269,5 +272,57 @@ test('a saved candidate stays discoverable during an outage and setup waits', as
   assert.equal(prior.id, saved.id)
   assert.equal(prior.matches[0].kind, 'candidate')
   await assert.rejects(w.t.goal_setup({ id: prior.id }), /automation list/)
+  assert.deepEqual(w.orca.state.items, {})
+})
+
+for (const kind of ['automation', 'item', 'goal']) {
+  for (const broader of [false, true]) test(`${kind} with ${broader ? 'broader' : 'narrower'} scope gets a directional coverage check`, async () => {
+    const w = world()
+    const broad = 'Track spending'
+    const narrow = 'Track spending on groceries'
+    const title = broader ? broad : narrow
+    const input = { ...lead, statement: broader ? narrow : broad, evidence: ['You asked about spending [chat:example 2026-12-01]'] }
+    if (kind === 'automation') w.orca.state.automations.push({ ...automation, name: title, prompt: title })
+    if (kind === 'item') {
+      const call = w.orca.call
+      w.orca.call = async args => args[2] === 'list' && !args.includes('--link')
+        ? { items: [{ number: 42, title, status: 'in-progress' }] } : call(args)
+    }
+    if (kind === 'goal') {
+      mkdirSync(join(w.home, 'goals/spending'), { recursive: true })
+      writeFileSync(join(w.home, 'goals/spending/GOAL.md'), `---\ntitle: ${title}\n---\n`)
+    }
+    const first = await w.t.lead_upsert(input)
+    assert.equal(first.status, 'review')
+    assert.deepEqual(w.orca.state.items, {})
+    const { fingerprint, candidates } = first.coverage_review
+    assert.equal(candidates[0].text, title)
+    const gap = 'Track spending outside groceries'
+    const coverage = { fingerprint, source: candidates[0].source, ...(broader ? { verdict: 'covered' } : { verdict: 'partial', gap }) }
+    const result = await w.t.lead_upsert({ ...input, coverage })
+    const delivery = await w.t.decision_deliver({})
+    if (broader) {
+      assert.equal(result.status, 'retired')
+      assert.equal(delivery.status, 'hold')
+      assert.deepEqual(w.orca.state.items, {})
+    } else {
+      assert.equal(result.status, 'open')
+      assert.equal(delivery.status, 'delivered')
+      const ask = w.orca.state.items[delivery.item].find(e => e.id === delivery.askEvent).data.ask
+      assert.match(ask.context, /Track spending on groceries/)
+      assert.equal(ask.questions[0].prompt, `Discuss the lead "${gap}"?`)
+      const add = w.orca.calls.find(args => args[2] === 'add')
+      assert.equal(add[add.indexOf('--title') + 1], gap)
+    }
+  })
+}
+
+test('an identical automation name cannot hide a narrower prompt at delivery', async () => {
+  const w = world()
+  const { id } = await w.t.lead_upsert(lead)
+  w.orca.state.automations.push({ ...automation, name: lead.statement, prompt: 'Update sensor firmware' })
+  const held = await w.t.decision_deliver({})
+  assert.equal(held.coverage_review?.candidates[0].detail, 'Update sensor firmware')
+  assert.equal(w.state().leads[id].status, 'open')
   assert.deepEqual(w.orca.state.items, {})
 })

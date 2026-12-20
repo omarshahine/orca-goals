@@ -109,9 +109,9 @@ export function workSummary(records) {
   return { automations: rows('automation:'), open_items: rows('item:'), goals: rows('goal:') }
 }
 
-const stop = new Set('a an the your our my you we are to for in on with of and or as every each weekly daily monthly regularly please keep set up add create build implement schedule automated automation smart'.split(' '))
+const stop = new Set('a an the your our my you we are to for in on with of and or as every each weekly daily monthly regularly please keep set up add create build implement schedule automated automation'.split(' '))
 function terms(value) {
-  const words = value.normalize('NFKC').toLowerCase().replace(/\[[^\]]*\]/g, '').match(/[\p{L}\p{N}]+/gu) || []
+  const words = value.normalize('NFKC').toLowerCase().replace(/\[[^\]]*\]/g, '').replace(/\b(?:each|every) (?:day|week|month)\b/g, '').match(/[\p{L}\p{N}]+/gu) || []
   return [...new Set(words.filter(w => !stop.has(w)).map(w => {
     if (/^(?:current|latest|updated?|updates|updating|upgrades?|upgrading)$/.test(w)) return 'update'
     if (/^(?:monitor|watch|check)(?:ing|s)?$/.test(w)) return 'check'
@@ -135,14 +135,17 @@ function replies(evidence) {
 }
 
 export const reviewSchema = {
-  type: 'object', description: 'When coverage_review is returned, compare intent, scope and timing. Retry with its fingerprint, verdict and matched source. Include only the missing action in gap.', properties: { fingerprint: { type: 'string' }, verdict: { enum: ['covered', 'partial', 'unrelated'], type: 'string' }, source: { type: 'string' }, gap: { type: 'string', maxLength: 120 } },
+  type: 'object', description: 'When coverage_review is returned, compare intent, scope and timing. Use covered only when existing work includes the entire request. A narrower match is partial even if every requested word occurs in it. Retry with its fingerprint, verdict and matched source. Include only the missing action in gap.', properties: { fingerprint: { type: 'string' }, verdict: { enum: ['covered', 'partial', 'unrelated'], type: 'string' }, source: { type: 'string' }, gap: { type: 'string', maxLength: 120 } },
   required: ['fingerprint', 'verdict'],
 }
 
 // Strong matches also work in the model-free delivery command. For ambiguous
 // overlap, bind the calling model's judgment to this exact proposal and scan.
 export function checkCoverage(records, subject, evidence, review, detail = '', saved = null) {
-  const cadence = text => /\b(?:FREQ=)?(daily|weekly|monthly)\b/i.exec(text)?.[1].toLowerCase()
+  const cadence = text => {
+    const unit = /\b(?:each|every) (day|week|month)\b/i.exec(text)?.[1].toLowerCase()
+    return unit ? { day: 'daily', week: 'weekly', month: 'monthly' }[unit] : /\b(?:FREQ=)?(daily|weekly|monthly)\b/i.exec(text)?.[1].toLowerCase()
+  }
   const requested = cadence(detail) || cadence(subject)
   const wanted = terms(subject)
   const scope = terms(detail)
@@ -154,13 +157,20 @@ export function checkCoverage(records, subject, evidence, review, detail = '', s
     const direct = reply && !/\b(?:only|except|partially|but|for|limited to)\b/i.test(record.text) && /\b(?:it|this|that) (?:is |was |has been )?(?:already )?(?:set up|scheduled|done|automated)|\bset (?:it|this|that) up\b/i.test(record.text)
     const exact = subject.trim().toLowerCase() === record.text.toLowerCase()
     if (!exact && !hits.length && !reply && !scope.some(w => have.has(w))) continue
-    const full = wanted.length >= 2 && hits.length === wanted.length
+    // A qualifier can narrow either side. “Track spending on groceries”
+    // contains every word of “Track spending” but covers just one category.
+    // Include prompts and descriptions even when the titles are identical.
+    // Plans have separate action and scope fields that need model judgment.
+    const allRequested = hits.length > 0 && hits.length === wanted.length
+    const equivalent = !detail && (exact || wanted.length >= 2) &&
+      hits.length === wanted.length && have.size === wanted.length
     const limited = /\b(?:not|only|except|never|without|partially|but|skip|exclude|failed|cancelled|canceled)\b/i.test(record.text + ' ' + record.detail)
     const scheduled = cadence(record.cadence) || cadence(record.text + ' ' + record.detail)
     const differentCadence = requested && scheduled && requested !== scheduled
     const oneOff = record.done && !scheduled && (requested || /\b(?:keep|every|recurring|regularly)\b/i.test(subject) || !exact)
-    if (!oneOff && !limited && !differentCadence && (exact || direct || full && !detail && record.detail.length < 300)) return { status: 'covered', reason: record.reason, source: record.source }
-    if (reply || exact || hits.length >= 2 || hits.some(w => w.length >= 5 && !['update', 'check', 'review', 'example'].includes(w)) || scope.filter(w => have.has(w)).length >= 2) candidates.push(record)
+    if (!oneOff && !limited && !differentCadence && (direct || equivalent)) return { status: 'covered', reason: record.reason, source: record.source }
+    const distinctive = hits.some(w => w.length >= 5 && !['update', 'check', 'review', 'example'].includes(w))
+    if (reply || exact || allRequested || hits.length >= 2 || distinctive || scope.filter(w => have.has(w)).length >= 2) candidates.push(record)
   }
   if (!candidates.length) return null
   const fingerprint = createHash('sha256').update(JSON.stringify([subject, detail, evidence, candidates])).digest('hex')
