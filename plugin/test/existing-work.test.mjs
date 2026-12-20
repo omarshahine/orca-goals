@@ -110,7 +110,9 @@ test('capture and initial setup review both check the live schedule', async () =
   const saved = await w.t.goal_capture(plan)
   w.orca.state.automations.push(automation)
   assert.equal((await w.t.goal_setup({ id: saved.id })).status, 'covered')
-  assert.equal((await w.t.goal_capture(plan)).status, 'covered')
+  const result = await w.t.goal_capture(plan)
+  assert.equal(result.status, 'covered')
+  assert.equal(result.matches[0].kind, 'automation')
   assert.deepEqual(w.orca.state.items, {})
 })
 
@@ -225,4 +227,29 @@ test('lost add response does not turn the linked review item into evidence of co
   const result = await w.t.decision_deliver({})
   assert.equal(result.status, 'delivered')
   assert.equal(result.item, added)
+})
+
+test('a No on a delivered lead survives re-inference and later schedule removal', async () => {
+  const w = world()
+  const { id } = await w.t.lead_upsert(lead)
+  const posted = await w.t.decision_deliver({})
+  w.orca.state.automations.push(automation)
+  assert.equal((await w.t.lead_upsert(lead)).status, 'retired')
+  const answer = w.orca.comment(posted.item, 'No', { at: '2026-12-05T10:01:00Z' })
+  answer.data.answers = posted.askEvent
+  await w.t.decision_deliver({})
+  assert.equal(w.state().leads[id].status, 'rejected')
+  w.orca.state.automations.length = 0
+  assert.equal((await w.t.lead_upsert(lead)).status, 'rejected')
+})
+
+test('a single completion needs judgment for recurring work and housekeeping is excluded', async () => {
+  const w = world([{ ...automation, name: 'orca-goals: study' }])
+  const call = w.orca.call
+  w.orca.call = async args => args[2] === 'list' && !args.includes('--link') ? { items: [
+    { number: 21, title: lead.statement, status: 'done' },
+    { number: 22, title: 'Update device firmware', status: 'done', updatedAt: now.getTime() },
+  ] } : call(args)
+  const result = await w.t.lead_upsert(lead)
+  assert.deepEqual(result.coverage_review.candidates.map(r => r.source), ['item:22'])
 })

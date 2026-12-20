@@ -101,12 +101,15 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
     updateState(home, s => ({ ...s, jobSettings: { ...(s.jobSettings || {}), [CHECKIN_JOB]: { agent, ...launch } } }), env)
   }
   async function planCoverage(p, review, link) {
-    const work = await existingWork({ home, env, orca: cli(), now: clock() })
+    const work = await existingWork({ home, env, orca: cli(), now: clock() }).catch(error => {
+      if (link) throw error
+      throw new Error(`Draft not saved. Retry goal_capture when the work lists are available. ${error.message}`)
+    })
     const lead = readState(home, env).leads?.[p.lead_id]
     const records = link ? await excludeReviewItem(work, cli(), botId(), link) : work
     const match = checkCoverage(records, p.title, [...p.evidence, ...(lead?.evidence || [])], review, [p.action, p.scope, p.cadence].join(' '))
     if (!match) return null
-    return { ...match, matches: match.source ? [match] : [], next: match.status === 'partial'
+    return { ...match, matches: match.source ? [{ ...match, kind: match.source.split(':')[0] }] : [], next: match.status === 'partial'
       ? 'Capture a separate plan limited to the gap. Do not request approval for the broad plan.'
       : match.status === 'covered' ? 'Already covered. Do not create a review item.' : 'Compare the scope and retry with coverage.' }
   }
@@ -139,9 +142,7 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
         const duplicate = g => g.slug === p.slug || normalized(g.title) === normalized(p.title) || (g.plan && normalized(g.plan.action) === normalized(p.action) && normalized(g.plan.scope) === normalized(p.scope))
         const existing = all.filter(g => g.status !== 'closed' && duplicate({ ...g, plan: state.goals?.[g.slug]?.standingPlan }))
         if (existing.length) return captureResult({ existing: existing.map(g => ({ slug: g.slug, title: g.title, status: g.status, item: g.item })), next: 'Use the existing goal; do not create another recurring schedule.' })
-        const match = await planCoverage(p, args.coverage).catch(error => {
-          throw new Error(`Draft not saved. Retry goal_capture when the work lists are available. ${error.message}`)
-        })
+        const match = await planCoverage(p, args.coverage)
         if (match) return match
         // A restart keeps the old goal and audit history under its old identity.
         const baseSlug = p.slug

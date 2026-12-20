@@ -2,13 +2,15 @@ import { existsSync } from 'node:fs'
 import { validAutomations } from './knowledge/validate.mjs'
 import { createHash } from 'node:crypto'
 import { orcaBotArgs } from './bot-names.mjs'
-import { botIdIn } from './paths.mjs'
+import { SYSTEM_JOBS, UPKEEP_JOBS } from './jobs.mjs'
+import { botIdIn, jobName } from './paths.mjs'
 import { readState } from './state.mjs'
 import { listGoals } from './tools/goals.mjs'
 import { redact, redactHashes, scrubContext } from './privacy.mjs'
 import { requireOwnerVoice } from './suggestion-state.mjs'
 
 const time = value => typeof value === 'number' ? value : Date.parse(value)
+const maintenance = new Set([...SYSTEM_JOBS, ...UPKEEP_JOBS].map(jobName))
 const cutoffDays = 30
 const maxPages = 100 // Guard against a broken host issuing new cursors forever.
 const unavailable = source => new Error(`The current ${source} list could not be fully read. Hold suggestions and retry next run.`)
@@ -30,8 +32,7 @@ async function readItems(orca, botId, now) {
         if (item.status === 'canceled') continue
         if (item.status === 'done') {
           const at = time(item.closedAt ?? item.updatedAt ?? item.updated_at)
-          if (!Number.isFinite(at)) throw unavailable('item')
-          if (at < cutoff || at > now.getTime()) continue
+          if (!Number.isFinite(at) || at < cutoff || at > now.getTime()) continue
         }
         items.set(number, { ...item, number })
       }
@@ -63,6 +64,7 @@ export async function existingWork({ home, env, orca, now }) {
   const clean = value => redact(redactHashes(String(value || ''), privacy.rules, true, privacy.fingerprint), [], true).replace(/\s+/g, ' ').trim()
   const records = []
   for (const a of automations) {
+    if (maintenance.has(a.name)) continue
     const name = clean(a.name)
     records.push({ source: `automation:${a.id}`, reason: `Automation “${name}” (${a.id}) already covers this work${a.enabled === false ? ' (paused)' : ''}.`, text: name, detail: clean(a.prompt), paused: a.enabled === false, cadence: a.rrule || null })
   }
@@ -147,7 +149,8 @@ export function checkCoverage(records, subject, evidence, review, detail = '', s
     const limited = /\b(?:not|only|except|never|without|partially|but|skip|exclude|failed|cancelled|canceled)\b/i.test(record.text + ' ' + record.detail)
     const scheduled = cadence(record.cadence) || cadence(record.text + ' ' + record.detail)
     const differentCadence = requested && scheduled && requested !== scheduled
-    if (!limited && !differentCadence && (exact || direct || full && !detail && record.detail.length < 300)) return { status: 'covered', reason: record.reason, source: record.source }
+    const oneOff = record.done && !scheduled && (requested || /\b(?:keep|every|recurring|regularly)\b/i.test(subject) || !exact)
+    if (!oneOff && !limited && !differentCadence && (exact || direct || full && !detail && record.detail.length < 300)) return { status: 'covered', reason: record.reason, source: record.source }
     if (reply || exact || hits.length >= 2 || hits.some(w => w.length >= 5 && !['update', 'check', 'review', 'example'].includes(w)) || scope.filter(w => have.has(w)).length >= 2) candidates.push(record)
   }
   if (!candidates.length) return null

@@ -1029,7 +1029,9 @@ export async function resolveDecision({ home, id, orca, itemOrca = orca, env = p
     if (current?.status !== entry.status || current.askEvent !== entry.askEvent) throw new Error('decision changed while reading its answer')
     const itemClose = decisionItem(s, current) ? { itemClose: queueClose(current) } : {}
     const lead = entry.source?.kind === 'lead' && s.leads?.[entry.source.id]
-    const identityDecision = lead && lead.status === 'open' && lead.statement === JSON.parse(entry.source.snapshot)[0] && ['No', 'Not now'].includes(answer.answer)
+    // A live coverage match may retire the lead while its original ask is
+    // outstanding. No and Not now still apply to that same statement.
+    const identityDecision = lead && ['open', 'retired'].includes(lead.status) && lead.statement === JSON.parse(entry.source.snapshot)[0] && ['No', 'Not now'].includes(answer.answer)
     if (!identityDecision && !sourceCurrent(home, s, entry, env, now, true)) {
       if (entry.source?.kind !== 'retirement') {
         status = 'stale'
