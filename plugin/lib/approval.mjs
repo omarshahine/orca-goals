@@ -206,18 +206,22 @@ export async function itemQuestionArgs(orca, questions) {
 export function boundItemAnswer(events, spec, matchesActor) {
   const ask = itemAsk(events, spec)
   if (!ask) return null
-  for (const e of [...events].sort((a, b) => Number(b.at) - Number(a.at))) {
+  let latest = null
+  for (const e of events) {
     const answer = eventText(e)?.trim()
     if (matchesActor(e?.actor) && APPROVAL_KINDS.has(e.kind) && typeof e.id === 'string' &&
         Number(e.at) > Number(ask.at) && e.data?.answers === ask.id && spec.options.includes(answer)) {
-      return { answer, askEvent: ask.id, event: e.id, at: new Date(Number(e.at)).toISOString() }
+      latest = newestItemAnswer(latest, { answer, askEvent: ask.id, event: e.id, at: new Date(Number(e.at)).toISOString() })
     }
   }
-  return null
+  return latest
 }
 
 export function newestItemAnswer(first, second) {
-  return first && (!second || Date.parse(first.at) >= Date.parse(second.at)) ? first : second
+  if (!first || !second) return first ?? second
+  const elapsed = Date.parse(second.at) - Date.parse(first.at)
+  // Prefer Not now when timestamps cannot establish which choice came last.
+  return elapsed > 0 || (elapsed === 0 && second.answer === 'Not now') ? second : first
 }
 
 export function resolveOwnerAnswer(ownerAccountId, findAnswer) {

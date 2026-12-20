@@ -55,6 +55,29 @@ for (const typed of [false, true]) test(`a newer attributed Not now holds an old
   assert.ok(!w.orca.calls.some(args => args.includes('--ask')))
 })
 
+test('a tied attributed Not now holds approval and wins after verification', async () => {
+  const w = await setup()
+  const ask = postAsk(w)
+  const at = '2026-12-04T10:02:00.123Z'
+  w.orca.comment(12, 'Approve', { at }).data.answers = ask.id
+  w.orca.comment(12, 'Not now', {
+    at, actor: { kind: 'owner', person: { accountId: 'account-owner' } },
+  }).data.answers = ask.id
+  const call = w.orca.call
+  let status = null
+  w.orca.call = async (args, options) => args[0] === 'auth' ? status : call(args, options)
+
+  const pending = await w.tools.goal_create(w.args)
+  assert.equal(pending.owner_identity_pending, true)
+  assert.equal(pending.created, undefined)
+  assert.equal(pending.command, undefined)
+
+  status = { state: 'signed-in', userId: 'account-owner' }
+  const deferred = await w.tools.goal_create(w.args)
+  assert.equal(deferred.created, undefined)
+  assert.match(deferred.ask, /owner chose Not now/)
+})
+
 test('approval scans more than fifty event pages, but refuses repeated cursors', async () => {
   const { itemEvents } = await import('../lib/approval.mjs')
   const cli = { itemShow: async (_item, after) => {
