@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { writeInHome } from '../lib/files.mjs'
+import { SOUL_LINE } from '../lib/enroll.mjs'
 import { userCorePath } from '../lib/paths.mjs'
 import { allTools } from '../lib/tools/index.mjs'
 import { parseFrontmatter, pendingProposals, proposalStatusFile, repairProposals } from '../lib/tools/proposals.mjs'
@@ -166,10 +167,60 @@ for (const kind of ['soul', 'user-core']) test(`${kind} retries require the revi
   const live = kind === 'soul' ? join(w.home, 'SOUL.md') : userCorePath(w.env)
   mkdirSync(w.env.ORCA_GOALS_SHARED_ROOT, { recursive: true })
   writeFileSync(live, markdown + '\nAn unreviewed addition.\n')
-  assert.equal((await w.rawDecide(args)).status, 'apply_authorized')
+  await assert.rejects(w.rawDecide(args), /live core file changed/)
   writeFileSync(live, markdown)
   assert.equal((await w.rawDecide(args)).status, 'applied')
   assert.equal(w.orca.state.itemStatuses[args.item], 'done')
+})
+
+for (const kind of ['soul', 'user-core']) test(`${kind} replacement refuses a stale base before approval`, async () => {
+  const w = tools()
+  const live = kind === 'soul' ? join(w.home, 'SOUL.md') : userCorePath(w.env)
+  mkdirSync(w.env.ORCA_GOALS_SHARED_ROOT, { recursive: true })
+  const original = 'Original convention.\n'
+  const edited = 'An owner edit.\n'
+  writeFileSync(live, original)
+  const { written } = w.t.proposal_write({ kind, markdown: 'Replacement convention.\n' })
+  const args = { path: written, decision: 'applied', item: 12 }
+  writeFileSync(live, edited)
+  await assert.rejects(w.rawDecide(args), /live core file changed/)
+  writeFileSync(live, original)
+  const first = await w.rawDecide(args)
+  const at = +w.clock()
+  const ask = w.orca.comment(args.item, first.question, { actor: { kind: 'bot', botId: BOT_ID }, at: at + 1 })
+  ask.data.ask = { context: first.context, questions: [{ prompt: first.question, options: first.options.map(label => ({ label })) }] }
+  w.orca.comment(args.item, 'Approve', { at: at + 2 }).data.answers = ask.id
+  const show = w.orca.itemShow
+  w.orca.itemShow = (...values) => {
+    writeFileSync(live, edited)
+    return show(...values)
+  }
+  await assert.rejects(w.rawDecide(args), /live core file changed/)
+  assert.equal(pendingProposals(w.home).length, 1)
+  assert.equal(readFileSync(live, 'utf8'), edited)
+})
+
+for (const enrollment of [true, false]) test(`an incremental SOUL proposal verifies the added line (enrollment: ${enrollment})`, async () => {
+  const w = tools()
+  const live = join(w.home, 'SOUL.md')
+  let path
+  const line = enrollment ? SOUL_LINE : 'Keep examples brief.'
+  if (enrollment) {
+    path = 'proposals/soul/2026-11-30-enroll-soul-line.md'
+    const template = readFileSync(new URL('../templates/soul-line-proposal.md', import.meta.url), 'utf8')
+    const values = { BOT: 'Example bot', BOT_YAML: '"Example bot"', DATE: '2026-11-30', SOUL_LINE }
+    writeInHome(w.home, path, template.replace(/\{\{(\w+)\}\}/g, (_, key) => values[key]), w.env)
+  } else {
+    path = w.t.proposal_write({ kind: 'soul', core_mode: 'append', markdown: line }).written
+  }
+  const args = { path, decision: 'applied', item: 12 }
+  assert.equal((await w.t.proposal_decide(args)).status, 'apply_authorized')
+  writeFileSync(live, `Original convention.\r\n> ${line}\r\n`)
+  assert.equal((await w.rawDecide(args)).status, 'apply_authorized')
+  const updated = `Original convention.\r\n${line}\r\nAnother owner edit.\r\n`
+  writeFileSync(live, updated)
+  assert.equal((await w.rawDecide(args)).status, 'applied')
+  assert.equal(readFileSync(live, 'utf8'), updated)
 })
 
 test('skill proposal instructions use the authorized history copy and refresh older generated instructions', () => {
