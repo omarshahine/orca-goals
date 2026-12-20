@@ -219,8 +219,11 @@ export function studyTools({ home, env = process.env, clock = () => new Date(), 
       const ev = evidence.slice(0, 20).map((e, i) => cited(e, `evidence ${i + 1}`))
       const confirmIf = text(confirm_if, 'confirm_if', 1000)
       const rejectIf = text(reject_if, 'reject_if', 1000)
-      const work = await existingWork({ home, env, orca: orca || defaultOrca(env), now: clock() })
-      const match = checkCoverage(work, st, ev, coverage)
+      const sameLead = l => l.id === leadId || normal(l.statement) === normal(st)
+      const decidedAlready = Object.values(leadRecords(readState(home, env))).some(l =>
+        sameLead(l) && ['confirmed', 'rejected'].includes(l.status))
+      const match = decidedAlready ? null : checkCoverage(
+        await existingWork({ home, env, orca: orca || defaultOrca(env), now: clock() }), st, ev, coverage)
       if (match?.status === 'review') return match
       const d = today()
       let result = null
@@ -231,12 +234,13 @@ export function studyTools({ home, env = process.env, clock = () => new Date(), 
           // Every stored lead with this id or this statement. A decided one
           // (rejected first, then confirmed) always wins over an open one, so
           // reusing an open lead's id never reopens a rejected statement.
-          const matches = Object.values(leads).filter((l) => l.id === leadId || normal(l.statement) === normal(st))
+          const matches = Object.values(leads).filter(sameLead)
           const decided = matches.find((l) => l.status === 'rejected') || matches.find((l) => l.status === 'confirmed')
           if (decided) {
             leads[decided.id] = { ...decided, reinferred: (decided.reinferred || 0) + 1 }
             result = { id: decided.id, status: decided.status, kept: true }
           } else {
+            if (decidedAlready) throw new Error('Lead decision changed. Retry the coverage check.')
             const prior = matches.find((l) => normal(l.statement) === normal(st)) || (Object.hasOwn(leads, leadId) ? leads[leadId] : null)
             const key = prior ? prior.id : leadId
             leads[key] = { ...prior, id: key, statement: st, kind, confidence, evidence: ev, confirmIf, rejectIf, coverage: match, status: match?.status === 'covered' ? 'retired' : 'open', created: prior?.created || d, updated: d }

@@ -38,7 +38,7 @@ async function readItems(orca, botId, now) {
       if (!cursor) return [...items.values()]
       const last = page.items.at(-1)
       if (all && time(last?.updatedAt ?? last?.updated_at) < cutoff) break
-      if (seen.has(cursor) || seen.size >= 9) throw new Error('Item lookup exceeded the scan limit. Hold suggestions and retry next run.')
+      if (typeof cursor !== 'string' || !page.items.length || seen.has(cursor)) throw unavailable('item')
       seen.add(cursor)
     } while (cursor)
   }
@@ -56,10 +56,7 @@ export async function existingWork({ home, env, orca, now }) {
   } catch { throw unavailable('automation') }
   let items
   try { items = await readItems(orca, botId, now) }
-  catch (error) {
-    if (error.message?.startsWith('Item lookup exceeded')) throw error
-    throw unavailable('item')
-  }
+  catch { throw unavailable('item') }
   const state = readState(home, env)
   const privacy = scrubContext(home, state.coverage?.scrubHashes || [], env)
   const clean = value => redact(redactHashes(String(value || ''), privacy.rules, true, privacy.fingerprint), [], true).replace(/\s+/g, ' ').trim()
@@ -132,7 +129,7 @@ export const reviewSchema = {
 
 // Strong matches also work in the model-free delivery command. For ambiguous
 // overlap, bind the calling model's judgment to this exact proposal and scan.
-export function checkCoverage(records, subject, evidence, review, detail = '') {
+export function checkCoverage(records, subject, evidence, review, detail = '', saved = null) {
   const wanted = terms(subject)
   const scope = terms(detail)
   const candidates = []
@@ -151,6 +148,7 @@ export function checkCoverage(records, subject, evidence, review, detail = '') {
   }
   if (!candidates.length) return null
   const fingerprint = createHash('sha256').update(JSON.stringify([subject, detail, evidence, candidates])).digest('hex')
+  if (review?.fingerprint !== fingerprint && saved?.gap && saved.fingerprint === fingerprint) review = { ...saved, verdict: 'partial' }
   if (review?.fingerprint === fingerprint) {
     if (review.verdict === 'unrelated') return null
     const match = candidates.find(r => r.source === review.source)

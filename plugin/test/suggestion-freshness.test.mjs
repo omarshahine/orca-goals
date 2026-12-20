@@ -327,10 +327,10 @@ test('the write tools check presentation fields and leave private proposal bodie
 })
 
 for (const failure of [false, true]) {
-  test(`a single ${failure ? 'failed' : 'bounded'} item scan holds delivery for retry`, async () => {
+  test(failure ? 'a failed item scan holds delivery for retry' : 'large scans reach older pages without blocking delivery', async () => {
     const w = world()
     const lead = enqueueDecision(w.home, { kind: 'lead', subject: 'Review release notes', body: 'Background work.' }, w.env, start)
-    const card = write(w)
+    const card = write(w, { ...idea, title: 'Organize meeting agendas' })
     const call = w.orca.call.bind(w.orca)
     let pages = 0
     w.orca.call = async args => {
@@ -339,16 +339,22 @@ for (const failure of [false, true]) {
       if (failure && pages === 2) throw new Error('item list unavailable')
       return { items: Array.from({ length: 100 }, (_, index) => ({
         number: 100 * pages + index, status: 'in-progress',
-        title: index === 0 && pages === 1 ? 'Review release notes' : 'Unrelated work',
-      })), nextCursor: String(pages) }
+        title: index === 0 && pages === 11 ? 'Review release notes' : 'Unrelated work',
+      })), nextCursor: pages < 11 ? String(pages) : null }
     }
     const result = await delivery(w)
+    if (!failure) {
+      assert.equal(pages, 11)
+      assert.equal(result.id, card.decision)
+      assert.equal(state(w).inbox[lead.id].status, 'closed')
+      return
+    }
     assert.equal(result.status, 'hold')
     assert.equal(askCount(w), 0)
     assert.equal(state(w).inbox[lead.id].status, 'pending')
     assert.equal(state(w).inbox[card.decision].status, 'pending')
-    assert.equal(pages, failure ? 2 : 10)
-    const warning = failure ? /could not be fully read/ : /exceeded the scan limit/
+    assert.equal(pages, 2)
+    const warning = /could not be fully read/
     assert.match(result.warnings[0], warning)
     assert.match(readFileSync(join(w.home, result.report), 'utf8'), warning)
   })

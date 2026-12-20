@@ -1,3 +1,4 @@
+import { checkinName } from './jobs.mjs'
 import { checkCoverage, existingWork, excludeReviewItem } from './existing-work.mjs'
 import { syncWakes } from './wakes.mjs'
 import { maintainIdeas, lookupIdea, IDEA_RETENTION, ideaAnswerDeadline, markGoalIdeasClosed, refreshGoalIdeas, readArchivedIdeaDecision, ideaRetirementCutoff } from './idea-lifecycle.mjs'
@@ -278,7 +279,7 @@ export function deliveryCommand(home, bot, reservation, env = process.env) {
   return { shell, command: (shell === 'powershell' ? '& ' : '') + argv.map(shell === 'powershell' ? psq : shq).join(' ') }
 }
 
-export function prepareDelivery(home, env = process.env, now = new Date(), subjects = pausedSubjects(home, env, now)) {
+export function prepareDelivery(home, env = process.env, now = new Date(), subjects = pausedSubjects(home, env, now), excluded = new Set()) {
   maintainIdeas(home, env, now)
   if (!deliveryAwake(readState(home, env), now)) return null
   let reserved = null
@@ -290,7 +291,7 @@ export function prepareDelivery(home, env = process.env, now = new Date(), subje
     for (const [id, entry] of Object.entries(inbox)) {
       if (entry.status === 'pending' && (!entry.snoozeUntil || entry.snoozeUntil <= now.getTime()) && !sourceCurrent(home, s, entry, env, now)) inbox[id] = { ...entry, status: 'stale' }
     }
-    const entry = Object.values(inbox).filter(e => e.status === 'pending' && !heldByMemory(e, subjects) && !e.recoveryError && (!e.snoozeUntil || e.snoozeUntil <= now.getTime()) && sourceCurrent(home, s, e, env, now) && !mutedForDelivery(s, e) && canDeliver(home, s, e, now))
+    const entry = Object.values(inbox).filter(e => !excluded.has(e.id) && e.status === 'pending' && !heldByMemory(e, subjects) && !e.recoveryError && (!e.snoozeUntil || e.snoozeUntil <= now.getTime()) && sourceCurrent(home, s, e, env, now) && !mutedForDelivery(s, e) && canDeliver(home, s, e, now))
       .sort(byPriority)[0]
     if (!entry) return { ...s, inbox }
     // Existing posted batches remain verifiable, but no new post can bundle cards.
@@ -646,12 +647,13 @@ export async function recordInboxAnswers({ home, orca, env = process.env, now = 
   return { errors, restoreErrors: [...restoreErrors, ...approvals.errors], restoreDue: restoreDue || approvals.due }
 }
 
-export async function deliverInbox({ home, bot, orca, env = process.env, now = new Date(), token = null, coverage }) {
+export async function deliverInbox({ home, bot, orca, env = process.env, now = new Date(), token = null, coverage, modelReview = false }) {
   maintainIdeas(home, env, now)
   const recovered = await recoverPosts(home, orca, env, now)
   const warnings = new Set()
   const { errors, restoreErrors } = await recordInboxAnswers({ home, orca, env, now, warnings })
   const skipped = []
+  const excluded = new Set()
   let work
   let itemScan
   let workEvidence
@@ -666,8 +668,13 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
       } catch (error) { warnings.add(error.message); return { status: 'hold' } }
       const lead = entry.source?.kind === 'lead' && state.leads?.[entry.source.id]
       const saved = lead?.coverage || entry.coverage
-      const review = coverage || (saved?.gap && { ...saved, verdict: 'partial' })
-      const match = checkCoverage(records, lead?.statement || entry.subject, suggestionEvidence(home, state, entry), review)
+      // An Idea proposes a step toward its parent. The goal and its own
+      // check-in are context, not independent evidence of that step.
+      if (entry.kind === 'idea' && entry.goal) {
+        records = records.filter(r => r.source !== `goal:${entry.goal}` &&
+          !(r.source.startsWith('automation:') && r.text === checkinName(entry.goal)))
+      }
+      const match = checkCoverage(records, lead?.statement || entry.subject, suggestionEvidence(home, state, entry), coverage, '', saved)
       if (match) return match
     }
     const reason = await suggestionConflict({ home, state, entry, now, workEvidence, readItems: async () => {
@@ -683,7 +690,7 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
   let reportWarning
   try {
     for (let count = 0; count < 10; count++) {
-      const attempt = await deliverPending({ home, orca, env, now, token, recovered, check, warnings })
+      const attempt = await deliverPending({ home, orca, env, now, token, recovered, check, warnings, excluded, modelReview })
       if (!attempt.skip) {
         result = skipped.length ? { ...attempt, deferred: [...skipped, ...(attempt.deferred || [])] } : attempt
         break
@@ -711,7 +718,7 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
   return { ...result, ...(report ? { report } : {}), ...(warnings.size ? { warnings: [...warnings] } : {}), ...(reportWarning ? { report_warning: reportWarning } : {}), ...(errors.length ? { item_close_error: errors.join('; ') } : {}), ...(restoreErrors.length ? { item_restore_error: restoreErrors.join('; ') } : {}) }
 }
 
-async function deliverPending({ home, orca, env, now, token, recovered, check, warnings }) {
+async function deliverPending({ home, orca, env, now, token, recovered, check, warnings, excluded, modelReview }) {
   seedLeadInbox(home, env, now)
   seedRetirementInbox(home, env, now)
   // Migrate an old item only after recovery found no uncertain posted ask,
@@ -725,7 +732,7 @@ async function deliverPending({ home, orca, env, now, token, recovered, check, w
     if (token) updateState(home, s => s.deliveryReservation?.token === token && !s.deliveryReservation.running ? { ...s, deliveryReservation: null } : s, env)
     return { status: 'delivered', recovered: true, ...recovered[0], deferred }
   }
-  const reservation = token ? readState(home, env).deliveryReservation : prepareDelivery(home, env, now, subjects)
+  const reservation = token ? readState(home, env).deliveryReservation : prepareDelivery(home, env, now, subjects, excluded)
   if (!reservation || (token && reservation.token !== token) || !deliveryAwake(readState(home, env), now)) return { status: 'hold', deferred }
   token = reservation.token
   let claimed = false
@@ -759,6 +766,10 @@ async function deliverPending({ home, orca, env, now, token, recovered, check, w
       // Skill writers distinguish re-inference from an explicit request or a changed payload.
       const needsEvidence = !entry.source?.key?.startsWith('skills/') && !hasNewEvidence(retired, citations, now)
       const match = needsEvidence ? null : await check(state, entry, botId)
+      if (match?.status === 'review' && !modelReview) {
+        excluded.add(entry.id)
+        return { skip: { subject: shortHeadline(entry.subject), reason: 'Pending scope comparison by the inbox job.' } }
+      }
       if (match?.status === 'hold' || match?.status === 'review') {
         return { status: 'hold', deferred, ...(match.coverage_review ? { coverage_review: match.coverage_review } : {}) }
       }

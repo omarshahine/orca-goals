@@ -1,3 +1,6 @@
+import { deliverInbox } from '../lib/inbox.mjs'
+import { checkinName } from '../lib/jobs.mjs'
+import { writeIdeas } from '../lib/ideas.mjs'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { readFileSync, mkdirSync, writeFileSync } from 'node:fs'
@@ -145,6 +148,35 @@ test('a write-time partial judgment survives an unchanged live recheck', async (
   const coverage = { fingerprint: coverage_review.fingerprint, verdict: 'partial', source: 'automation:weekly', gap: 'Update switch firmware' }
   const result = await w.t.lead_upsert({ ...input, coverage })
   assert.equal(result.status, 'open')
-  assert.equal((await w.t.decision_deliver({})).status, 'delivered')
+  assert.equal((await w.t.decision_deliver({ coverage: { fingerprint: 'another-card', verdict: 'unrelated' } })).status, 'delivered')
   assert.equal(w.state().leads[result.id].coverage.gap, coverage.gap)
+})
+
+test('an Idea advances its own goal despite matching the goal and check-in', async () => {
+  const w = world([{ ...automation, name: checkinName('reading'), prompt: 'Review reading notes' }])
+  mkdirSync(join(w.home, 'goals/reading'), { recursive: true })
+  writeFileSync(join(w.home, 'goals/reading/GOAL.md'), '---\ntitle: Review reading notes\n---\n')
+  updateState(w.home, s => ({ ...s, goals: { reading: { status: 'active' } } }), w.env)
+  writeIdeas(w.home, { ideas: [{ title: 'Review reading notes', goal: 'reading', evidence: lead.evidence, why_now: 'New chapter', expected_value: 'Recall key points' }] }, w.env, now)
+  assert.equal((await w.t.decision_deliver({})).status, 'delivered')
+})
+
+test('standalone delivery leaves uncertain leads for the model and delivers other work', async () => {
+  const w = world()
+  await w.t.lead_upsert(lead)
+  await w.t.lead_upsert({ ...lead, statement: 'Practice reading music', confidence: 'medium' })
+  w.orca.state.automations.push({ ...automation, name: 'Sensor firmware', prompt: 'Update sensors' })
+  const result = await deliverInbox({ ...w, now })
+  assert.equal(result.status, 'delivered')
+  assert.match(result.deferred[0].reason, /scope comparison/)
+  assert.equal(w.state().inbox[result.id].subject, 'Practice reading music')
+  assert.equal(Object.values(w.state().inbox).find(e => e.subject === lead.statement).status, 'pending')
+})
+
+test('a decided lead stays decided during a live read outage', async () => {
+  const w = world()
+  const { id } = await w.t.lead_upsert(lead)
+  updateState(w.home, s => ({ ...s, leads: { [id]: { ...s.leads[id], status: 'rejected' } } }), w.env)
+  w.orca.automationsRaw = async () => { throw new Error('offline') }
+  assert.equal((await w.t.lead_upsert(lead)).status, 'rejected')
 })

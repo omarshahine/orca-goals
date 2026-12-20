@@ -35,7 +35,7 @@ export function inboxTools({ bot, home, session = {}, env = process.env, clock =
       handler: ({ token, ad_hoc, coverage }) => {
         if (ad_hoc) bindWakeReport(home, 'inbox-delivery', null, env, session)
         seedDecisionInbox(home, env, clock())
-        return deliverInbox({ home, bot, env, orca: cli(), now: clock(), token, coverage })
+        return deliverInbox({ home, bot, env, orca: cli(), now: clock(), token, coverage, modelReview: true })
       },
     },
     {
