@@ -49,11 +49,15 @@ export function isOwnerActor(actor, ownerAccountId) {
       actor.person?.accountId === ownerAccountId))
 }
 
+export function isAttributedOwnerActor(actor) {
+  return actor?.kind === 'owner' && typeof actor.person?.accountId === 'string' && actor.person.accountId.trim() !== ''
+}
+
 export async function ownerAccountForEvents(orca, events) {
-  if (!events.some(e => e?.actor?.kind === 'owner' && Object.hasOwn(e.actor, 'person'))) return null
+  if (!events.some(e => isAttributedOwnerActor(e?.actor))) return null
   try {
     const status = await orca.call(['auth', 'status'], { timeout: 3000 })
-    return status?.state === 'signed-in' && typeof status.userId === 'string' ? status.userId : null
+    return status?.state === 'signed-in' && typeof status.userId === 'string' && status.userId.trim() !== '' ? status.userId : null
   } catch {
     return null
   }
@@ -199,12 +203,12 @@ export async function itemQuestionArgs(orca, questions) {
     ...(recommend && q.recommended ? ['--recommended', String(q.recommended)] : [])])
 }
 
-export function ownerItemAnswer(events, spec, ownerAccountId) {
+export function boundItemAnswer(events, spec, matchesActor) {
   const ask = itemAsk(events, spec)
   if (!ask) return null
   for (const e of [...events].sort((a, b) => Number(b.at) - Number(a.at))) {
     const answer = eventText(e)?.trim()
-    if (isOwnerActor(e?.actor, ownerAccountId) && APPROVAL_KINDS.has(e.kind) && typeof e.id === 'string' &&
+    if (matchesActor(e?.actor) && APPROVAL_KINDS.has(e.kind) && typeof e.id === 'string' &&
         Number(e.at) > Number(ask.at) && e.data?.answers === ask.id && spec.options.includes(answer)) {
       return { answer, askEvent: ask.id, event: e.id, at: new Date(Number(e.at)).toISOString() }
     }
@@ -213,7 +217,7 @@ export function ownerItemAnswer(events, spec, ownerAccountId) {
 }
 
 function approvalAnswer(events, phrase, sinceMs, challenge, ownerAccountId) {
-  const answer = challenge && ownerItemAnswer(events, { ...challenge, sinceMs }, ownerAccountId)
+  const answer = challenge && boundItemAnswer(events, { ...challenge, sinceMs }, actor => isOwnerActor(actor, ownerAccountId))
   if (answer?.answer === 'Approve' || challenge?.buttonsOnly) return answer
   for (const e of events) {
     if (!isOwnerActor(e?.actor, ownerAccountId) || !APPROVAL_KINDS.has(e.kind) || typeof e.id !== 'string') continue

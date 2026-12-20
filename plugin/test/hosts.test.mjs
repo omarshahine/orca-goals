@@ -260,7 +260,15 @@ test('owner identity follows the local item client and is unavailable on an ambi
   }
   assert.equal(await createOrca(runner).call(['auth', 'status']), null)
   assert.deepEqual(await createOrca(runner, { local: true }).call(['auth', 'status']), status)
-  assert.deepEqual(seen, [['auth', 'status', '--json']])
+  process.env.ORCA_ENVIRONMENT = 'local'
+  const ambientLocal = createOrca(runner)
+  await ambientLocal.call(['bot', 'item', 'show', '1'])
+  assert.deepEqual(await ambientLocal.call(['auth', 'status']), status)
+  assert.deepEqual(seen, [
+    ['auth', 'status', '--json'],
+    ['bot', 'item', 'show', '1', '--environment', 'local', '--json'],
+    ['auth', 'status', '--json'],
+  ])
 })
 
 test('hosts: saved pairings seed the list, so a reachable server with no bots still shows', () => {

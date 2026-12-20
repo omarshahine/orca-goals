@@ -7,7 +7,7 @@ import { deliveryAwake, deliveryFull, deliveryClock, deliveryPolicy, spendDelive
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { join, relative } from 'node:path'
-import { finishItem, ITEM_BUTTON_GUIDANCE, itemAsk, itemClosed, itemEvents, itemHistory, itemInProgress, itemQuestionArgs, latestItemAsk, ownerAccountForEvents, ownerItemAnswer, restoreApprovalCards } from './approval.mjs'
+import { finishItem, ITEM_BUTTON_GUIDANCE, itemAsk, itemClosed, itemEvents, itemHistory, itemInProgress, itemQuestionArgs, isAttributedOwnerActor, isOwnerActor, latestItemAsk, ownerAccountForEvents, boundItemAnswer, restoreApprovalCards } from './approval.mjs'
 import { readJson, readText, writeInHome } from './files.mjs'
 import { GuardError, resolveWritable } from './guard.mjs'
 import { botIdIn, localDate } from './paths.mjs'
@@ -389,25 +389,27 @@ function replacementSpec(entry, spec) {
   return { ...spec, legacyContext: null, context: `${spec.context}\n\nThis question is back in Needs you.${spec.questions ? ` ${ITEM_BUTTON_GUIDANCE}` : ''}`, sinceMs: entry.deliveredAt }
 }
 
-function decisionAnswer(events, entry, spec, ownerAccountId) {
+function decisionAnswer(events, entry, spec, matchesActor) {
   const original = batchEvents(events, spec)
   const bound = { ...spec, askId: entry.askEvent }
   if (!itemAsk(original, bound)) return null
-  return ownerItemAnswer(original, bound, ownerAccountId) || ownerItemAnswer(batchEvents(events, spec, true), replacementSpec(entry, spec), ownerAccountId)
+  return boundItemAnswer(original, bound, matchesActor) || boundItemAnswer(batchEvents(events, spec, true), replacementSpec(entry, spec), matchesActor)
 }
 
 async function restoreDecisionAsk(home, orca, env, now, entry, spec, version, events, write, ownerAccountId) {
   const currentAsk = latestItemAsk(events)
   if (!currentAsk) return
   const state = readState(home, env)
-  const pending = (entry.batch?.ids || [entry.id]).flatMap(id => {
+  const pending = []
+  for (const id of entry.batch?.ids || [entry.id]) {
     const candidate = state.inbox[id]
     if (candidate?.status !== 'delivered' || candidate.askEvent !== entry.askEvent || candidate.item !== entry.item ||
-        !sourceCurrent(home, state, candidate, env, now, true)) return []
+        !sourceCurrent(home, state, candidate, env, now, true)) continue
     const question = deliverySpec(state, candidate, spec.botId)
-    if (decisionAnswer(events, candidate, question, ownerAccountId)) return []
-    return [{ prompt: question.question, options: question.options, recommended: question.recommended }]
-  })
+    if (ownerAccountId === null && decisionAnswer(events, candidate, question, isAttributedOwnerActor)) return
+    if (decisionAnswer(events, candidate, question, actor => isOwnerActor(actor, ownerAccountId))) continue
+    pending.push({ prompt: question.question, options: question.options, recommended: question.recommended })
+  }
   if (!pending.length) return
   const replacement = replacementSpec(entry, spec)
   const original = itemAsk(batchEvents(events, spec), { ...spec, askId: entry.askEvent })
@@ -628,7 +630,7 @@ export async function recordInboxAnswers({ home, orca, env = process.env, now = 
         if (result.wake_warning) warnings.add(result.wake_warning)
         if (result.item_restore_error) restoreErrors.push(result.item_restore_error)
         restoreDue ||= Boolean(result.item_restore_due)
-        updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], ...(archivedScans.has(entry.id) ? { lastAnswerScan: now.getTime() } : {}), answerRetryAt: result.item_restore_error ? now.getTime() + RETRY_MS : null } } }), env)
+        updateState(home, s => ({ ...s, inbox: { ...s.inbox, [entry.id]: { ...s.inbox[entry.id], ...(archivedScans.has(entry.id) && !result.owner_identity_pending ? { lastAnswerScan: now.getTime() } : {}), answerRetryAt: result.item_restore_error ? now.getTime() + RETRY_MS : null } } }), env)
       }
       catch (err) {
         // One inaccessible or changed suggestion must not block unrelated work.
@@ -894,7 +896,11 @@ export async function resolveDecision({ home, id, orca, itemOrca = orca, env = p
   const { item, events } = await itemHistory(itemOrca, entry.item)
   const eligibleEvents = cutoff === null ? events : events.filter(event => Number(event.at) < cutoff)
   const ownerAccountId = await ownerAccountForEvents(itemOrca, events)
-  const answer = decisionAnswer(eligibleEvents, entry, spec, ownerAccountId)
+  // A timely reply with an unverified account may become valid on the next scan.
+  if (ownerAccountId === null && decisionAnswer(eligibleEvents, entry, spec, isAttributedOwnerActor)) {
+    return { id, status: 'awaiting-owner', owner_identity_pending: true }
+  }
+  const answer = decisionAnswer(eligibleEvents, entry, spec, actor => isOwnerActor(actor, ownerAccountId))
   if (answer && entry.batch) answer.answer = answer.answer.replace(/ \([a-f0-9]{8}\)$/, '')
   if (!answer) {
     const resolvedExternally = state => proposalRef

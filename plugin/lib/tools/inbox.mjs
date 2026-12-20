@@ -58,6 +58,7 @@ export function inboxTools({ bot, home, session = {}, env = process.env, clock =
         }
         const result = await resolveDecision({ home, id, env, orca: cli(), now: clock() })
         publishLeads(home, env)
+        if (result.owner_identity_pending) return { ...result, next: 'The host sign-in could not be verified. Retry this decision when Orca can read the sign-in.' }
         if (result.status === 'awaiting-owner') return { ...result, next: 'Use the buttons on the decision card. A chat reply alone does not resolve it.' }
         return { ...result, next: result.status === 'stale' ? 'This retirement question is stale because its goal changed. Do not approve the old ask.' : result.goal_status === 'closed' ? result.cleanup?.error ? 'The goal is closed, but automation cleanup is incomplete. Retry goal_close or run any commands in cleanup.remove_by_hand.' : 'The owner approved retirement. The goal is closed; its files remain.' : 'Discuss confirmed suggestions with the owner. Further actions need their own approval.' }
       },
