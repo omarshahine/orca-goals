@@ -91,8 +91,8 @@ for (const [kind, reason] of [
       const call = w.orca.call.bind(w.orca)
       w.orca.call = async args => {
         if (args[2] !== 'list' || args.includes('--link')) return call(args)
-        const closed = args.includes('done')
-        const match = closed === (kind !== 'open item')
+        const closed = kind !== 'open item'
+        const match = args.includes('--all')
         return { items: match ? [{
           number: 21, title: idea.title, status: closed ? 'done' : 'in-progress',
           updatedAt: date(kind === 'old item' ? -31 : -1).getTime(),
@@ -314,7 +314,7 @@ for (const ownerChat of [true, false]) {
 test('the write tools check presentation fields and leave private proposal bodies alone', async () => {
   const w = world()
   const t = Object.fromEntries(allTools({ ...w, clock: () => start }).map(tool => [tool.name, tool.handler]))
-  assert.throws(() => t.lead_upsert({ kind: 'project', statement: 'The owner wants a checklist' }), /address the reader/)
+  await assert.rejects(() => t.lead_upsert({ kind: 'project', statement: 'The owner wants a checklist' }), /address the reader/)
   assert.throws(() => t.run_report({ job: 'ideas', status: 'ok', summary: 'The owner wanted a checklist' }), /address the reader/)
   assert.throws(() => t.run_report({ job: 'ideas', status: 'ok', summary: 'Reviewed input.', message: { subject: 'The owner wanted a checklist' } }), /address the reader/)
   assert.throws(() => t.run_report({ job: 'ideas', status: 'ok', summary: 'Reviewed input.', message: { subject: 'Review results', body: 'The owner said to review the result.' } }), /address the reader/)
@@ -327,7 +327,7 @@ test('the write tools check presentation fields and leave private proposal bodie
 })
 
 for (const failure of [false, true]) {
-  test(`a single ${failure ? 'failed' : 'bounded'} item scan serves all candidates and keeps delivery available`, async () => {
+  test(`a single ${failure ? 'failed' : 'bounded'} item scan holds delivery for retry`, async () => {
     const w = world()
     const lead = enqueueDecision(w.home, { kind: 'lead', subject: 'Review release notes', body: 'Background work.' }, w.env, start)
     const card = write(w)
@@ -343,8 +343,10 @@ for (const failure of [false, true]) {
       })), nextCursor: String(pages) }
     }
     const result = await delivery(w)
-    assert.equal(result.id, failure ? lead.id : card.decision)
-    assert.equal(result.deferred.length, failure ? 0 : 1)
+    assert.equal(result.status, 'hold')
+    assert.equal(askCount(w), 0)
+    assert.equal(state(w).inbox[lead.id].status, 'pending')
+    assert.equal(state(w).inbox[card.decision].status, 'pending')
     assert.equal(pages, failure ? 2 : 10)
     const warning = failure ? /could not be fully read/ : /exceeded the scan limit/
     assert.match(result.warnings[0], warning)

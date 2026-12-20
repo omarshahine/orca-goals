@@ -1,3 +1,4 @@
+import { checkCoverage, existingWork, excludeReviewItem, reviewSchema } from '../existing-work.mjs'
 import { refreshGoalIdeas } from '../idea-lifecycle.mjs'
 // A durable chat-to-standing-goal transaction. Candidate text never grants authority.
 import { randomUUID } from 'node:crypto'
@@ -99,12 +100,22 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
     }
     updateState(home, s => ({ ...s, jobSettings: { ...(s.jobSettings || {}), [CHECKIN_JOB]: { agent, ...launch } } }), env)
   }
+  async function planCoverage(p, review, link) {
+    const work = await existingWork({ home, env, orca: cli(), now: clock() })
+    const lead = readState(home, env).leads?.[p.lead_id]
+    const records = link ? await excludeReviewItem(work, cli(), botId(), link) : work
+    const match = checkCoverage(records, p.title, [...p.evidence, ...(lead?.evidence || [])], review, [p.action, p.scope, p.cadence].join(' '))
+    if (!match) return null
+    return { ...match, matches: match.source ? [match] : [], next: match.status === 'partial'
+      ? 'Capture a separate plan limited to the gap. Do not request approval for the broad plan.'
+      : match.status === 'covered' ? 'Already covered. Do not create a review item.' : 'Compare the scope and retry with coverage.' }
+  }
   return [
     {
       name: 'goal_capture',
       description: 'Search existing goals and save an unapproved standing-goal candidate from an explicit recurring request or implied repeated signals. Supply the concrete read-only action, cadence, scope, done-means, stop condition and cited evidence. It creates no item, goal or schedule; next offer the plan in chat with goal_setup. The matches array consistently identifies existing goals, candidates or reserved folders; existing is retained for legacy callers.',
-      inputSchema: { type: 'object', properties: { ...Object.fromEntries(Object.keys(fields).map(k => [k, { type: 'string' }])), kind: { type: 'string', enum: GOAL_KINDS }, cadence: { type: 'string', description: 'Daily/weekly RRULE in this host’s local time' }, evidence: { type: 'array', items: { type: 'string' } }, lead_id: { type: 'string' }, parent: { type: 'string', description: 'Optional existing root goal slug. No grandchildren or inherited authority.' } }, required: [...Object.keys(fields), 'kind', 'cadence', 'evidence'] },
-      handler: args => {
+      inputSchema: { type: 'object', properties: { coverage: reviewSchema, ...Object.fromEntries(Object.keys(fields).map(k => [k, { type: 'string' }])), kind: { type: 'string', enum: GOAL_KINDS }, cadence: { type: 'string', description: 'Daily/weekly RRULE in this host’s local time' }, evidence: { type: 'array', items: { type: 'string' } }, lead_id: { type: 'string' }, parent: { type: 'string', description: 'Optional existing root goal slug. No grandchildren or inherited authority.' } }, required: [...Object.keys(fields), 'kind', 'cadence', 'evidence'] },
+      handler: async args => {
         const p = Object.fromEntries(Object.entries(fields).map(([k, max]) => [k, text(args[k], k, max)]))
         if (!GOAL_KINDS.includes(args.kind)) throw new Error('unknown goal kind')
         p.kind = args.kind
@@ -128,6 +139,8 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
         const duplicate = g => g.slug === p.slug || normalized(g.title) === normalized(p.title) || (g.plan && normalized(g.plan.action) === normalized(p.action) && normalized(g.plan.scope) === normalized(p.scope))
         const existing = all.filter(g => g.status !== 'closed' && duplicate({ ...g, plan: state.goals?.[g.slug]?.standingPlan }))
         if (existing.length) return captureResult({ existing: existing.map(g => ({ slug: g.slug, title: g.title, status: g.status, item: g.item })), next: 'Use the existing goal; do not create another recurring schedule.' })
+        const match = await planCoverage(p, args.coverage)
+        if (match) return match
         // A restart keeps the old goal and audit history under its old identity.
         const baseSlug = p.slug
         for (let suffix = 2; state.goals?.[p.slug]?.status === 'closed' || (p.slug !== baseSlug && (state.goals?.[p.slug] || existsSync(join(home, 'goals', p.slug)) || Object.values(state.goalSetups || {}).some(r => r.status !== 'canceled' && r.plan.slug === p.slug))); suffix++) p.slug = `${baseSlug.slice(0, 58)}-${suffix}`
@@ -167,8 +180,8 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
     {
       name: 'goal_setup',
       description: 'In an owner chat, create/recover a review item for a saved immutable plan and return its Approve / Not now ask command. Retry after the owner answers; one approval covers the exact goal and cadence. Resume partial item/file/schedule creation with the same id. No model quote or direct chat yes can approve.',
-      inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
-      handler: async ({ id }) => {
+      inputSchema: { type: 'object', properties: { id: { type: 'string' }, coverage: reviewSchema }, required: ['id'] },
+      handler: async ({ id, coverage }) => {
         await checkChat()
         let r = record(home, id, env)
         if (r.status === 'canceled') return brief(r)
@@ -193,6 +206,10 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
           r = guard()
           const p = r.plan
           if (!r.approval) validateParent(home, readState(home, env), p.slug, p.parent || null)
+          if (!r.approval && !r.item) {
+            const match = await planCoverage(p, coverage, join(home, `mind/setups/${id}.md`))
+            if (match) return match
+          }
           const link = writeInHome(home, `mind/setups/${id}.md`, outline(p), env)
           if (!r.item) {
             const listed = await cli().call(['bot', 'item', 'list', ...orcaBotArgs(botId()), '--all', '--link', link, '--limit', '100'])

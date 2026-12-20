@@ -1,3 +1,4 @@
+import { existingWork, workSummary } from '../existing-work.mjs'
 import { dreamForgetEnabled } from '../enroll-settings.mjs'
 import { forgetFactIssue } from '../platform.mjs'
 import { botIdIn } from '../paths.mjs'
@@ -37,6 +38,10 @@ export function runContextTools({ bot, home, env = process.env, session = {}, or
 
       const handoff = job === 'dream' ? { memory_removal_mode: dreamCommands ? 'commands' : 'notes', ...queuedReview } : {}
 
+      if (['study', 'dream', 'ideas'].includes(job)) {
+        try { handoff.existing_work = workSummary(await existingWork({ home, env, orca: orca || defaultOrca(env), now: clock() })) }
+        catch (error) { handoff.coverage_warning = error.message }
+      }
       const warning = detail => {
         const current = readState(home, env).health?.[key]
         if (current?.id) { session.reportInputContracts.set(key, current.id); session.reportInputSnapshots.set(key, { ...current, inputs: readState(home, env).healthRuns?.[current.id]?.inputs || runInputs(readState(home, env), job) }) }

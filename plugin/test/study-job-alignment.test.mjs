@@ -25,7 +25,7 @@ test('quiet Study researches every active goal kind and separately publishes lea
  assert.deepEqual(new Set(batch.goals.map(g => g.kind)), new Set(['learning', 'project', 'habit']))
  for (const goal of batch.goals) t.research_write({ batch: batch.batch, slug: goal.slug, status: 'brief', summary: `Reviewed ${goal.kind} evidence.`, brief: `# ${goal.kind} research\nA useful cited observation.`, note: `Progress checked for ${goal.kind}.`, next_question: 'What evidence should be checked next?', evidence: [{ citation: `[goal:${goal.slug}]`, text: 'The owner-selected outcome.' }] })
  t.topic_upsert({ slug: 'learning', topic: 'Practice concepts', revision: 0, band: 'learning', last_evidence: 'A practice explanation was discussed [chat:fixture 2026-12-05]', evidence_type: 'research', next_review: '2026-12-10', prompts: ['Explain the idea from memory.', 'Give an example.'] })
- t.lead_upsert({ statement: 'Review useful practice examples weekly', kind: 'learning', confidence: 'high', evidence: ['Repeated practice discussion [chat:fixture 2026-12-05]'], confirm_if: 'The owner wants a recurring review.', reject_if: 'The discussion was a one-off.' })
+ await t.lead_upsert({ statement: 'Review useful practice examples weekly', kind: 'learning', confidence: 'high', evidence: ['Repeated practice discussion [chat:fixture 2026-12-05]'], confirm_if: 'The owner wants a recurring review.', reject_if: 'The discussion was a one-off.' })
  t.run_report({ job: 'study', status: 'ok', summary: 'Researched all active goals and updated learning evidence.' })
  assert.deepEqual(readState(w.home, w.env).goals, before)
  for (const kind of Object.keys(originals)) {

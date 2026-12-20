@@ -1,0 +1,150 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { readFileSync, mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { allTools } from '../lib/tools/index.mjs'
+import { readState, updateState } from '../lib/state.mjs'
+import { BOT_ID, OTHER_ID, fakeOrca, fakeSession, fakeWorld } from './helpers.mjs'
+
+const now = new Date('2026-12-05T10:00:00Z')
+const lead = {
+  statement: 'Keep device firmware current', kind: 'project', confidence: 'high',
+  evidence: ['You requested weekly updates [chat:example 2026-12-01]'],
+  confirm_if: 'You want recurring work', reject_if: 'Already scheduled',
+}
+const automation = { id: 'weekly', name: 'Weekly device updates', prompt: 'Update firmware every week.', bot: { botId: BOT_ID }, enabled: true }
+function world(automations = []) {
+  const w = fakeWorld()
+  const orca = fakeOrca({ automations })
+  orca.state.now = now.getTime()
+  const env = fakeSession(w).env
+  updateState(w.home, s => ({ ...s, deliveryPolicy: { timezone: 'UTC' } }), env)
+  const t = Object.fromEntries(allTools({ ...w, orca, env, clock: () => now }).map(tool => [tool.name, tool.handler]))
+  return { ...w, orca, t, state: () => readState(w.home, env), file: () => readFileSync(join(w.home, 'goals/LEADS.md'), 'utf8') }
+}
+
+test('a later bot reply retires the request at write time without a card', async () => {
+  const w = world()
+  const result = await w.t.lead_upsert({ ...lead, evidence: [...lead.evidence, 'Bot replied: I set it up as an automation. [chat:example 2026-12-02]'] })
+  assert.equal(result.status, 'retired')
+  assert.match(w.file(), /Already covered[\s\S]+Bot reply in evidence #2/)
+  assert.equal((await w.t.decision_list({})).decisions.length, 0)
+  assert.equal((await w.t.decision_deliver({})).status, 'hold')
+  assert.deepEqual(w.orca.state.items, {})
+})
+
+for (const reply of ['Bot: I have not set it up.', 'Bot: Should I set it up?', 'Bot: I scheduled it. [chat:example 2026-11-01]']) {
+  test(`no retirement for ${reply}`, async () => {
+    const w = world()
+    assert.equal((await w.t.lead_upsert({ ...lead, evidence: [...lead.evidence, reply + ' [chat:example]'] })).status, 'open')
+  })
+}
+
+for (const enabled of [true, false]) test(`name and prompt cover a lead, enabled=${enabled}`, async () => {
+  const w = world([{ ...automation, enabled }])
+  const result = await w.t.lead_upsert(lead)
+  assert.equal(result.status, 'retired')
+  assert.equal(result.coverage.source, 'automation:weekly')
+  assert.match(w.file(), /Weekly device updates/)
+  assert.equal(w.file().includes('(paused)'), !enabled)
+  assert.deepEqual(w.orca.state.items, {})
+})
+
+test('delivery checks new work, republishes the retired lead and spends no allowance', async () => {
+  const w = world()
+  const result = await w.t.lead_upsert(lead)
+  w.orca.state.automations.push(automation)
+  const delivery = await w.t.decision_deliver({})
+  assert.equal(delivery.status, 'hold')
+  assert.equal(w.state().leads[result.id].status, 'retired')
+  assert.match(w.file(), /Weekly device updates/)
+  assert.deepEqual(w.orca.state.items, {})
+  await w.t.lead_upsert({ ...lead, statement: 'Practice reading sheet music' })
+  assert.equal((await w.t.decision_deliver({})).status, 'delivered')
+})
+
+test('the inbox model compares scope against a fresh snapshot and asks only about the gap', async () => {
+  const w = world()
+  await w.t.lead_upsert({ ...lead, statement: 'Update firmware for sensors and switches' })
+  w.orca.state.automations.push({ ...automation, name: 'Sensor maintenance', prompt: 'Update sensor firmware.' })
+  const first = await w.t.decision_deliver({})
+  assert.equal(first.status, 'hold')
+  const coverage = { fingerprint: first.coverage_review.fingerprint, verdict: 'partial', source: 'automation:weekly', gap: 'Update switch firmware' }
+  w.orca.state.automations[0].prompt += ' Every week.'
+  const stale = await w.t.decision_deliver({ coverage })
+  assert.notEqual(stale.coverage_review.fingerprint, coverage.fingerprint)
+  assert.deepEqual(w.orca.state.items, {})
+  coverage.fingerprint = stale.coverage_review.fingerprint
+  const sent = await w.t.decision_deliver({ coverage })
+  assert.equal(sent.status, 'delivered')
+  const ask = w.orca.state.items[sent.item].find(e => e.id === sent.askEvent).data.ask
+  assert.match(ask.context, /Sensor maintenance/)
+  assert.match(ask.questions[0].prompt, /Update switch firmware/)
+  assert.doesNotMatch(ask.questions[0].prompt, /sensor/i)
+  assert.match(w.file(), /Gap: Update switch firmware/)
+})
+
+test('foreign automations stay private and unrelated work still delivers', async () => {
+  const w = world([{ ...automation, bot: { botId: OTHER_ID } }, { ...automation, id: 'reading', name: 'Weekly reading', prompt: 'Read a book' }])
+  for (const job of ['study', 'dream']) {
+    const context = await w.t.run_context({ job })
+    assert.deepEqual(context.existing_work.automations.map(a => a.title), ['Weekly reading'])
+  }
+  await w.t.lead_upsert(lead)
+  assert.equal((await w.t.decision_deliver({})).status, 'delivered')
+})
+
+test('active goal files are checked before enqueue', async () => {
+  const w = world()
+  mkdirSync(join(w.home, 'goals/updates'), { recursive: true })
+  writeFileSync(join(w.home, 'goals/updates/GOAL.md'), '---\ntitle: Update device firmware\n---\n')
+  assert.equal((await w.t.lead_upsert(lead)).coverage.source, 'goal:updates')
+})
+
+test('capture and initial setup review both check the live schedule', async () => {
+  const w = world()
+  const plan = { title: automation.name, kind: 'project', request: 'Review updates weekly.', action: 'Check firmware versions', scope: 'All devices', cadence: 'FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=0', done_means: 'A report', stop_condition: 'You cancel', evidence: lead.evidence }
+  const saved = await w.t.goal_capture(plan)
+  w.orca.state.automations.push(automation)
+  assert.equal((await w.t.goal_setup({ id: saved.id })).status, 'covered')
+  assert.equal((await w.t.goal_capture(plan)).status, 'covered')
+  assert.deepEqual(w.orca.state.items, {})
+})
+
+test('automation failure logs a hold and leaves the lead ready for retry', async () => {
+  const w = world()
+  await w.t.lead_upsert(lead)
+  const raw = w.orca.automationsRaw
+  w.orca.automationsRaw = async () => { throw new Error('offline') }
+  const held = await w.t.decision_deliver({})
+  assert.equal(held.status, 'hold')
+  assert.match(readFileSync(join(w.home, held.report), 'utf8'), /automation list.*retry/)
+  assert.deepEqual(w.orca.state.items, {})
+  w.orca.automationsRaw = raw
+  assert.equal((await w.t.decision_deliver({})).status, 'delivered')
+})
+
+test('an older open item still counts beyond the recent completion window', async () => {
+  const w = world()
+  const call = w.orca.call
+  w.orca.call = async args => {
+    if (args[2] !== 'list' || args.includes('--link')) return call(args)
+    const item = { number: 9, title: 'Update device firmware', updatedAt: '2026-08-01' }
+    if (args.includes('--all')) return { items: [{ ...item, status: 'done' }], nextCursor: 'older' }
+    return { items: [{ ...item, number: 10, status: 'in-progress' }] }
+  }
+  const result = await w.t.lead_upsert(lead)
+  assert.equal(result.coverage.source, 'item:10')
+  assert.match(w.file(), /Item #10 already tracks/)
+})
+
+test('a write-time partial judgment survives an unchanged live recheck', async () => {
+  const w = world([{ ...automation, name: 'Sensor firmware updates', prompt: 'Update sensors.' }])
+  const input = { ...lead, statement: 'Update sensor and switch firmware' }
+  const { coverage_review } = await w.t.lead_upsert(input)
+  const coverage = { fingerprint: coverage_review.fingerprint, verdict: 'partial', source: 'automation:weekly', gap: 'Update switch firmware' }
+  const result = await w.t.lead_upsert({ ...input, coverage })
+  assert.equal(result.status, 'open')
+  assert.equal((await w.t.decision_deliver({})).status, 'delivered')
+  assert.equal(w.state().leads[result.id].coverage.gap, coverage.gap)
+})

@@ -1,3 +1,4 @@
+import { checkCoverage, existingWork, reviewSchema } from '../existing-work.mjs'
 import { requireOwnerVoice } from '../suggestion-state.mjs'
 import { validationError } from '../validation.mjs'
 // Studying tools (R9, R10, R11, R25, R30): study_write, lead_upsert and
@@ -33,7 +34,7 @@ function cited(v, name) {
 }
 
 const normal = (s) => slugify(s).replace(/^the-owner-is-/, 'you-are-')
-const STATUSES = ['open', 'confirmed', 'rejected']
+const STATUSES = ['open', 'confirmed', 'rejected', 'retired']
 const isStr = (v) => typeof v === 'string' && v.length > 0
 
 // A stored lead is used only if it has the full shape. Anything else (a
@@ -70,6 +71,7 @@ export function renderLeads(leads, date) {
     const out = [`### ${l.statement} (\`${l.id}\`)`, '', `- Kind: ${l.kind}`, `- Confidence: ${l.confidence}`, '- Evidence:', ...l.evidence.map((e) => `  - ${e}`), `- Would confirm it: ${l.confirmIf}`, `- Would reject it: ${l.rejectIf}`, `- First inferred: ${l.created}; last updated: ${l.updated}`]
     // Read the historical personal field spelling without reintroducing it
     // into prompts or new state records. Stored decisions must survive upgrades.
+    if (l.coverage) out.push(`- Coverage: ${l.coverage.reason}${l.coverage.gap ? ' Gap: ' + l.coverage.gap : ''}`)
     if (l.decided) out.push(`- The owner decided ${l.decided}: "${l.ownerSaid ?? l['\u006f\u006d\u0061\u0072\u0053\u0061\u0069\u0064']}"`)
     if (l.reinferred) out.push(`- Re-inferred after the decision ${l.reinferred} time(s); kept as decided.`)
     return [...out, '']
@@ -83,6 +85,7 @@ export function renderLeads(leads, date) {
     '',
     ...section('Awaiting the owner', by('open'), '- None.'),
     ...section('Confirmed', by('confirmed'), '- None.'),
+    ...section('Already covered', by('retired'), '- None.'),
     ...section('Rejected', by('rejected'), '- None.'),
   ].join('\n')
 }
@@ -200,11 +203,12 @@ export function studyTools({ home, env = process.env, clock = () => new Date(), 
         confidence: { type: 'string', enum: CONFIDENCE },
         evidence: { type: 'array', items: { type: 'string' }, description: 'each line cites its source' },
         confirm_if: { type: 'string' },
+        coverage: reviewSchema,
         reject_if: { type: 'string' },
       },
       required: ['statement', 'kind', 'confidence', 'evidence', 'confirm_if', 'reject_if'],
     },
-    handler: ({ id, statement, kind, confidence, evidence, confirm_if, reject_if }) => {
+    handler: async ({ id, statement, kind, confidence, evidence, confirm_if, reject_if, coverage }) => {
       const st = text(statement, 'statement', 300)
       requireOwnerVoice(st, 'statement')
       const leadId = id === undefined ? slugify(st) : id
@@ -215,6 +219,9 @@ export function studyTools({ home, env = process.env, clock = () => new Date(), 
       const ev = evidence.slice(0, 20).map((e, i) => cited(e, `evidence ${i + 1}`))
       const confirmIf = text(confirm_if, 'confirm_if', 1000)
       const rejectIf = text(reject_if, 'reject_if', 1000)
+      const work = await existingWork({ home, env, orca: orca || defaultOrca(env), now: clock() })
+      const match = checkCoverage(work, st, ev, coverage)
+      if (match?.status === 'review') return match
       const d = today()
       let result = null
       updateState(
@@ -232,8 +239,8 @@ export function studyTools({ home, env = process.env, clock = () => new Date(), 
           } else {
             const prior = matches.find((l) => normal(l.statement) === normal(st)) || (Object.hasOwn(leads, leadId) ? leads[leadId] : null)
             const key = prior ? prior.id : leadId
-            leads[key] = { ...prior, id: key, statement: st, kind, confidence, evidence: ev, confirmIf, rejectIf, status: 'open', created: prior?.created || d, updated: d }
-            result = { id: key, status: 'open', kept: false }
+            leads[key] = { ...prior, id: key, statement: st, kind, confidence, evidence: ev, confirmIf, rejectIf, coverage: match, status: match?.status === 'covered' ? 'retired' : 'open', created: prior?.created || d, updated: d }
+            result = { id: key, status: leads[key].status, kept: false, ...(match ? { coverage: match } : {}) }
           }
           return { ...s, leads }
         },

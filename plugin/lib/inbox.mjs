@@ -1,3 +1,4 @@
+import { checkCoverage, existingWork, excludeReviewItem } from './existing-work.mjs'
 import { syncWakes } from './wakes.mjs'
 import { maintainIdeas, lookupIdea, IDEA_RETENTION, ideaAnswerDeadline, markGoalIdeasClosed, refreshGoalIdeas, readArchivedIdeaDecision, ideaRetirementCutoff } from './idea-lifecycle.mjs'
 // Durable owner decisions. Ordinary slots are spent only after Orca confirms
@@ -336,13 +337,14 @@ export function shortHeadline(text, max = 70) {
   return result || 'Discuss this idea'
 }
 function suggestionContext(entry) {
+  if (entry.coverage?.gap) return `${entry.coverage.reason} Remaining work: ${entry.coverage.gap}. Yes opens a discussion only.`
   const why = /(?:Why now|Why):\s*([^\n]+)/i.exec(entry.body)?.[1] || 'A saved suggestion is ready for discussion.'
   return `${shortHeadline(entry.subject)}\nWhy now: ${shortHeadline(why, 100)}\nYes opens a discussion only.`
 }
 function askFor(entry, botId) {
   if (entry.presentation === 2 && suggestion(entry)) return {
-    question: `Discuss the ${entry.kind} "${shortHeadline(entry.subject, 120)}"?`, context: suggestionContext(entry),
-    ...(entry.kind === 'lead' ? { legacyQuestion: `Discuss the idea "${shortHeadline(entry.subject, 120)}"?` } : {}),
+    question: `Discuss the ${entry.kind} "${shortHeadline(entry.coverage?.gap || entry.subject, 120)}"?`, context: suggestionContext(entry),
+    ...(entry.kind === 'lead' ? { legacyQuestion: `Discuss the idea "${shortHeadline(entry.coverage?.gap || entry.subject, 120)}"?` } : {}),
     options: ["Yes, let's talk", 'Not now', 'No'], botId, sinceMs: entry.createdAt - 1,
   }
   return { question: `${entry.kind === 'retirement' ? 'Stop this standing goal' : entry.kind === 'lead' ? 'Explore this standing goal' : 'Review this suggestion'} (${entry.id.slice(0, 8)})?`, context: contextFor(entry),  options: entry.kind === 'idea' ? ['Accept', 'Dismiss', 'Not now'] : entry.kind === 'retirement' ? ['Approve', 'Not now'] : entry.kind === 'lead' ? ['Yes', 'No', 'Not now'] : ['Review', 'Dismiss', 'Not now'], botId, sinceMs: entry.createdAt - 1 }
@@ -644,22 +646,37 @@ export async function recordInboxAnswers({ home, orca, env = process.env, now = 
   return { errors, restoreErrors: [...restoreErrors, ...approvals.errors], restoreDue: restoreDue || approvals.due }
 }
 
-export async function deliverInbox({ home, bot, orca, env = process.env, now = new Date(), token = null }) {
+export async function deliverInbox({ home, bot, orca, env = process.env, now = new Date(), token = null, coverage }) {
   maintainIdeas(home, env, now)
   const recovered = await recoverPosts(home, orca, env, now)
   const warnings = new Set()
   const { errors, restoreErrors } = await recordInboxAnswers({ home, orca, env, now, warnings })
   const skipped = []
+  let work
   let itemScan
   let workEvidence
   const check = async (state, entry, botId) => {
     if (approvalDecision(entry)) return null
     workEvidence ??= collectWork(home, [], env, now)
-    return suggestionConflict({ home, state, entry, now, workEvidence, readItems: async () => {
+    if (suggestion(entry)) {
+      let records
+      try {
+        work ??= await existingWork({ home, env, orca, now })
+        records = entry.item ? work : await excludeReviewItem(work, orca, botId, join(home, bodyPath(entry.deliveryKey || entry.id)))
+      } catch (error) { warnings.add(error.message); return { status: 'hold' } }
+      const lead = entry.source?.kind === 'lead' && state.leads?.[entry.source.id]
+      const saved = lead?.coverage || entry.coverage
+      const review = coverage || (saved?.gap && { ...saved, verdict: 'partial' })
+      const match = checkCoverage(records, lead?.statement || entry.subject, suggestionEvidence(home, state, entry), review)
+      if (match) return match
+    }
+    const reason = await suggestionConflict({ home, state, entry, now, workEvidence, readItems: async () => {
+      if (suggestion(entry)) return []
       itemScan ??= await readSuggestionItems(orca, botId, now)
       if (itemScan.warning) warnings.add(itemScan.warning)
       return itemScan.items
     } })
+    return reason ? { status: 'covered', reason } : null
   }
   let result
   let report
@@ -736,22 +753,36 @@ async function deliverPending({ home, orca, env, now, token, recovered, check, w
       }, env)
       entry = state.inbox[entry.id]
     }
-    const spec = deliverySpec(state, entry, botId)
-    const source = entry.source?.kind === 'idea' ? lookupIdea(home, state, entry.source.id) : null
     const citations = suggestionEvidence(home, state, entry)
-    const fullEvidence = source?.evidence || (entry.source?.kind === 'lead' ? citations : entry.source?.evidence || [])
-    const description = `${entry.subject}\n\n${entry.body}${fullEvidence.length ? `\n\nFull evidence:\n${fullEvidence.map(e => `- ${e}`).join('\n')}` : ''}\n`
-    const slug = entry.goal || entry.source?.slug
-    const title = state.goals?.[slug]?.title
-    const headline = title && entry.kind !== 'retirement' ? `${shortHeadline(title, 28)}: ${shortHeadline(entry.subject, 40)}` : shortHeadline(entry.subject)
     if (!entry.batch && !entry.posting) {
       const retired = state.retiredSuggestions?.[suggestionKey(entry)]
-      if ([headline, entry.subject, spec.question, source?.why_now, source?.expected_value].some(usesOwnerVoice)) {
-        warnings.add('A saved suggestion uses third-person wording. Its original wording was preserved.')
-      }
       // Skill writers distinguish re-inference from an explicit request or a changed payload.
       const needsEvidence = !entry.source?.key?.startsWith('skills/') && !hasNewEvidence(retired, citations, now)
-      const reason = needsEvidence ? 'This suggestion needs newer cited evidence before it can return.' : await check(state, entry, botId)
+      const match = needsEvidence ? null : await check(state, entry, botId)
+      if (match?.status === 'hold' || match?.status === 'review') {
+        return { status: 'hold', deferred, ...(match.coverage_review ? { coverage_review: match.coverage_review } : {}) }
+      }
+      const reason = needsEvidence ? 'This suggestion needs newer cited evidence before it can return.' : match?.status === 'covered' && match.reason
+      const leadId = entry.source?.kind === 'lead' && entry.source.id
+      const leadUpdate = s => {
+        const lead = leadId && s.leads?.[leadId]
+        if (!lead || needsEvidence || leadSnapshot(lead) !== entry.source.snapshot) return {}
+        return { leads: { ...s.leads, [leadId]: { ...lead, coverage: match, status: reason ? 'retired' : 'open' } } }
+      }
+      const publish = async () => {
+        if (!leadId) return
+        try { (await import('./tools/study.mjs')).publishLeads(home, env, localDate(now)) }
+        catch { warnings.add('Coverage saved but LEADS.md could not be refreshed.') }
+      }
+      if (!reason && (match?.gap || entry.coverage || leadId && state.leads[leadId]?.coverage)) {
+        state = updateState(home, s => {
+          const current = s.inbox[entry.id]
+          if (s.deliveryReservation?.token !== token || current.status !== 'pending' || current.posting) throw new Error('decision changed during coverage check')
+          return { ...s, ...leadUpdate(s), inbox: { ...s.inbox, [entry.id]: { ...current, coverage: match } } }
+        }, env)
+        entry = state.inbox[entry.id]
+        await publish()
+      }
       if (reason) {
         const skip = { subject: shortHeadline(entry.subject), reason }
         let closed = false
@@ -763,12 +794,25 @@ async function deliverPending({ home, orca, env, now, token, recovered, check, w
           const key = suggestionKey(current)
           return {
             ...s,
+            ...leadUpdate(s),
             ...(!needsEvidence && key ? { retiredSuggestions: retiredSuggestionsAfter(s, current, citations, now, 'closed') } : {}),
             inbox: { ...s.inbox, [entry.id]: { ...current, status: 'closed', deliverySkip: { ...skip, at: now.getTime() }, ...(decisionItem(s, current) ? { itemClose: queueClose(current) } : {}) } },
           }
         }, env)
+        if (closed) await publish()
         return closed ? { skip } : { status: 'hold', deferred }
       }
+    }
+    const spec = deliverySpec(state, entry, botId)
+    const source = entry.source?.kind === 'idea' ? lookupIdea(home, state, entry.source.id) : null
+    const fullEvidence = source?.evidence || (entry.source?.kind === 'lead' ? citations : entry.source?.evidence || [])
+    const subject = entry.coverage?.gap || entry.subject
+    const description = `${subject}\n\n${entry.coverage?.reason || entry.body}${fullEvidence.length ? `\n\nFull evidence:\n${fullEvidence.map(e => `- ${e}`).join('\n')}` : ''}\n`
+    const slug = entry.goal || entry.source?.slug
+    const title = state.goals?.[slug]?.title
+    const headline = title && entry.kind !== 'retirement' ? `${shortHeadline(title, 28)}: ${shortHeadline(subject, 40)}` : shortHeadline(subject)
+    if ([headline, entry.subject, spec.question, source?.why_now, source?.expected_value].some(usesOwnerVoice)) {
+      warnings.add('A saved suggestion uses third-person wording. Its original wording was preserved.')
     }
     const file = writeInHome(home, bodyPath(entry.deliveryKey || entry.batch?.ids[0] || entry.id), spec.context + '\n', env)
     const evidence = writeInHome(home, `mind/inbox/${entry.id}-evidence.md`, description, env)

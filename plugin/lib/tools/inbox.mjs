@@ -1,3 +1,4 @@
+import { reviewSchema } from '../existing-work.mjs'
 import { bindWakeReport } from '../health.mjs'
 import { defaultOrca, requireChat, itemEvents, isOwnerActor, ownerAccountForEvents } from '../approval.mjs'
 import { deliverInbox, enqueueProposal, resolveDecision, retireForgetDecisions, seedLeadInbox, seedRetirementInbox } from '../inbox.mjs'
@@ -30,11 +31,11 @@ export function inboxTools({ bot, home, session = {}, env = process.env, clock =
     {
       name: 'decision_deliver',
       description: 'Deliver at most one suggestion card as one item with one question and readable buttons. Report returned deferred subjects. The per-bot waking window and shared allowance apply (legacy one/day, new enrollments two/day). Failed delivery retains the entry and can retry. It never creates or executes a goal, applies a proposal or removes memory.',
-      inputSchema: { type: 'object', properties: { ad_hoc: { type: 'boolean', description: 'True for a one-time snooze wake.' }, token: { type: 'string', description: 'optional reservation returned by run_report' } } },
-      handler: ({ token, ad_hoc }) => {
+      inputSchema: { type: 'object', properties: { coverage: reviewSchema, ad_hoc: { type: 'boolean', description: 'True for a one-time snooze wake.' }, token: { type: 'string', description: 'optional reservation returned by run_report' } } },
+      handler: ({ token, ad_hoc, coverage }) => {
         if (ad_hoc) bindWakeReport(home, 'inbox-delivery', null, env, session)
         seedDecisionInbox(home, env, clock())
-        return deliverInbox({ home, bot, env, orca: cli(), now: clock(), token })
+        return deliverInbox({ home, bot, env, orca: cli(), now: clock(), token, coverage })
       },
     },
     {
