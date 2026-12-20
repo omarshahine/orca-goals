@@ -3,8 +3,8 @@
 // A quote the model supplies is not authorization. An approval is a comment
 // the owner posts on an Orca item, and Orca itself records who wrote it:
 // `orca bot item show <n> --json` lists the item's events, and each event has
-// an `actor` Orca sets, {kind: 'owner'} for the owner and {kind: 'bot', ...} for a
-// bot. The MCP server runs inside the bot's session (registered with
+// an `actor` Orca sets. Human item actions use {kind: 'owner'} and can
+// carry a person identifying the account that acted. The MCP server runs inside the bot's session (registered with
 // `orca bot tools add --bot <Name>`), so the CLI answers for that bot's items.
 //
 // 1. Launch context, not the model, says which session this is. Claude Code
@@ -43,7 +43,21 @@ const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/
 const CODE_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'
 const TTL_MS = 24 * 3600000
 const MAX_PAGES = 1000
-export const isOwnerActor = actor => actor?.kind === 'owner' && !Object.hasOwn(actor, 'person')
+export function isOwnerActor(actor, ownerAccountId) {
+  return actor?.kind === 'owner' && (!Object.hasOwn(actor, 'person') ||
+    (typeof ownerAccountId === 'string' && ownerAccountId.trim() !== '' &&
+      actor.person?.accountId === ownerAccountId))
+}
+
+export async function ownerAccountForEvents(orca, events) {
+  if (!events.some(e => e?.actor?.kind === 'owner' && Object.hasOwn(e.actor, 'person'))) return null
+  try {
+    const status = await orca.call(['auth', 'status'], { timeout: 3000 })
+    return status?.state === 'signed-in' && typeof status.userId === 'string' ? status.userId : null
+  } catch {
+    return null
+  }
+}
 export const ITEM_BUTTON_GUIDANCE = 'Use the buttons on this card to answer.'
 const APPROVAL_KINDS = new Set(['commented', 'answered'])
 
@@ -185,12 +199,12 @@ export async function itemQuestionArgs(orca, questions) {
     ...(recommend && q.recommended ? ['--recommended', String(q.recommended)] : [])])
 }
 
-export function ownerItemAnswer(events, spec) {
+export function ownerItemAnswer(events, spec, ownerAccountId) {
   const ask = itemAsk(events, spec)
   if (!ask) return null
   for (const e of [...events].sort((a, b) => Number(b.at) - Number(a.at))) {
     const answer = eventText(e)?.trim()
-    if (isOwnerActor(e?.actor) && APPROVAL_KINDS.has(e.kind) && typeof e.id === 'string' &&
+    if (isOwnerActor(e?.actor, ownerAccountId) && APPROVAL_KINDS.has(e.kind) && typeof e.id === 'string' &&
         Number(e.at) > Number(ask.at) && e.data?.answers === ask.id && spec.options.includes(answer)) {
       return { answer, askEvent: ask.id, event: e.id, at: new Date(Number(e.at)).toISOString() }
     }
@@ -198,16 +212,11 @@ export function ownerItemAnswer(events, spec) {
   return null
 }
 
-export async function findOwnerApproval(orca, item, phrase, sinceMs, challenge = null) {
-  const events = await itemEvents(orca, item)
-  return approvalAnswer(events, phrase, sinceMs, challenge)
-}
-
-function approvalAnswer(events, phrase, sinceMs, challenge) {
-  const answer = challenge && ownerItemAnswer(events, { ...challenge, sinceMs })
+function approvalAnswer(events, phrase, sinceMs, challenge, ownerAccountId) {
+  const answer = challenge && ownerItemAnswer(events, { ...challenge, sinceMs }, ownerAccountId)
   if (answer?.answer === 'Approve' || challenge?.buttonsOnly) return answer
   for (const e of events) {
-    if (!isOwnerActor(e?.actor) || !APPROVAL_KINDS.has(e.kind) || typeof e.id !== 'string') continue
+    if (!isOwnerActor(e?.actor, ownerAccountId) || !APPROVAL_KINDS.has(e.kind) || typeof e.id !== 'string') continue
     const at = Number(e.at)
     if (Number.isFinite(at) && at > sinceMs && eventText(e)?.trim() === String(phrase)) return { answer: 'Approve', event: e.id, at: new Date(at).toISOString() }
   }
@@ -351,7 +360,9 @@ export async function restoreApprovalCards(home, orca, env, now, hasTime, write)
       if (!itemInProgress(history.item) || !Number.isInteger(history.item.version)) continue
       const request = approvalRequest(home, env, a.item, code, a.phrase, a.describe, a.requestedAt, false)
       const challenge = { ...approvalChallenge(request, code, a.describe, a.requestedAt, botId), buttonsOnly: a.buttonsOnly }
-      if (!needsApprovalRestore(history, challenge) || approvalAnswer(history.events, a.phrase, a.requestedAt, challenge)) continue
+      if (!needsApprovalRestore(history, challenge)) continue
+      const ownerAccountId = await ownerAccountForEvents(orca, history.events)
+      if (approvalAnswer(history.events, a.phrase, a.requestedAt, challenge, ownerAccountId)) continue
       due = true
       if (!write) break
       restoring = true
@@ -410,7 +421,8 @@ export async function gate({ home, env = process.env, clock = () => new Date(), 
     // An in-flight ask posted before expiry was shown still binds to its code.
     const challenge = { ...approvalChallenge(request, code, description, a.requestedAt, readJson(join(home, 'bot.json'), {})?.id), buttonsOnly }
     const history = await itemHistory(cli, n)
-    const hit = approvalAnswer(history.events, a.phrase, a.requestedAt, challenge)
+    const ownerAccountId = await ownerAccountForEvents(cli, history.events)
+    const hit = approvalAnswer(history.events, a.phrase, a.requestedAt, challenge, ownerAccountId)
     if (hit?.answer === 'Not now') {
       updateState(home, s => s.approvals?.[code] ? ({ ...s, approvals: { ...s.approvals, [code]: { ...s.approvals[code], deferred: true } } }) : s, env)
       return { approved: false, ...(guardItem ? { deferred: true } : {}), ...(buttonsOnly ? {} : { phrase: a.phrase }), ask: 'The owner chose Not now. Do not repeat this approval request today.' }
@@ -442,7 +454,7 @@ export async function gate({ home, env = process.env, clock = () => new Date(), 
     state.expiredApprovals?.findLast(([, a]) => matches(a))
   const reason = expired && `The earlier approval (${expired[0]}) expired at ${approvalExpiry(expired[1].requestedAt)}. The owner must approve again.`
   // The item must be readable before a challenge is issued (fail closed).
-  await findOwnerApproval(cli, n, '\u0000no phrase\u0000', now)
+  await itemHistory(cli, n)
   let code, phrase
   updateState(
     home,

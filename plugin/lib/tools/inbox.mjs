@@ -1,5 +1,5 @@
 import { bindWakeReport } from '../health.mjs'
-import { defaultOrca, requireChat, itemEvents, isOwnerActor } from '../approval.mjs'
+import { defaultOrca, requireChat, itemEvents, isOwnerActor, ownerAccountForEvents } from '../approval.mjs'
 import { deliverInbox, enqueueProposal, resolveDecision, retireForgetDecisions, seedLeadInbox, seedRetirementInbox } from '../inbox.mjs'
 import { readState, updateState } from '../state.mjs'
 import { publishLeads } from './study.mjs'
@@ -48,7 +48,9 @@ export function inboxTools({ bot, home, session = {}, env = process.env, clock =
           let evidence = null
           try {
             await cli().itemShow(entry.item)
-            const owner = (await itemEvents(cli(), entry.item)).find(e => isOwnerActor(e?.actor) && typeof e.id === 'string' && Number(e.at) > entry.recoveryError.at)
+            const events = await itemEvents(cli(), entry.item)
+            const ownerAccountId = await ownerAccountForEvents(cli(), events)
+            const owner = events.find(e => isOwnerActor(e?.actor, ownerAccountId) && typeof e.id === 'string' && Number(e.at) > entry.recoveryError.at)
             if (owner) evidence = { event: owner.id, at: new Date(Number(owner.at)).toISOString(), reason: 'owner acted on the original item' }
           } catch (error) { if (['not_found', 'item_not_found'].includes(error.code)) evidence = { at: clock().toISOString(), reason: 'original item is gone' } }
           if (evidence) updateState(home, s => s.inbox?.[id]?.status === 'unrecoverable' ? { ...s, inbox: { ...s.inbox, [id]: { ...s.inbox[id], recoveryAcknowledged: evidence } } } : s, env)

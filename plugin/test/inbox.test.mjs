@@ -616,6 +616,10 @@ test('a chat-moved decision is restored once and accepts a bound owner button on
   const entry = enqueueDecision(w.home, { kind: 'repair', subject: 'Track a decision', body: 'Cited evidence.' }, w.env, early)
   const posted = await deliverInbox({ ...w, now: morning })
   const { item } = posted
+  const originalCall = w.orca.call
+  w.orca.call = async args => args[0] === 'auth'
+    ? { state: 'signed-in', userId: 'account-owner' }
+    : originalCall(args)
   const joined = { kind: 'owner', person: { accountId: 'slack:example', name: 'Example member' } }
   w.orca.comment(item, 'Review', { actor: joined, at: '2026-12-04T08:06:00' }).data.answers = posted.askEvent
   w.orca.comment(item, 'You said in chat: review it', { actor: { kind: 'bot', botId: BOT_ID }, at: '2026-12-04T08:07:00' })
@@ -629,7 +633,9 @@ test('a chat-moved decision is restored once and accepts a bound owner button on
   await recordInboxAnswers({ ...w, now })
   assert.equal(w.orca.state.items[item].at(-1).id, restored.id)
   assert.equal(readState(w.home, w.env).inbox[entry.id].askEvent, posted.askEvent)
-  w.orca.comment(item, 'Review', { at: '2026-12-04T08:09:00' }).data.answers = restored.id
+  w.orca.comment(item, 'Review', {
+    actor: { kind: 'owner', person: { accountId: 'account-owner' } }, at: '2026-12-04T08:09:00',
+  }).data.answers = restored.id
   const result = await resolveDecision({ ...w, id: entry.id, now })
   assert.equal(result.status, 'confirmed')
   assert.equal(result.answer.askEvent, restored.id)

@@ -245,6 +245,24 @@ test('local CLI calls are pinned to this computer, whatever ORCA_ENVIRONMENT say
   assert.match(read('../scripts/run-now.mjs'), /createOrca\(undefined, \{ local: true \}\)/)
 })
 
+test('owner identity follows the local item client and is unavailable on an ambient pairing', async (t) => {
+  const previous = process.env.ORCA_ENVIRONMENT
+  process.env.ORCA_ENVIRONMENT = 'example-server'
+  t.after(() => {
+    if (previous === undefined) delete process.env.ORCA_ENVIRONMENT
+    else process.env.ORCA_ENVIRONMENT = previous
+  })
+  const seen = []
+  const status = { state: 'signed-in', userId: 'account-owner' }
+  const runner = async args => {
+    seen.push(args)
+    return { code: 0, stdout: JSON.stringify({ ok: true, result: status }) }
+  }
+  assert.equal(await createOrca(runner).call(['auth', 'status']), null)
+  assert.deepEqual(await createOrca(runner, { local: true }).call(['auth', 'status']), status)
+  assert.deepEqual(seen, [['auth', 'status', '--json']])
+})
+
 test('hosts: saved pairings seed the list, so a reachable server with no bots still shows', () => {
   const environments = { environments: [{ id: 'id-example', name: 'Example Server' }, { id: 'id-empty', name: 'Empty Server' }] }
   const h = hostsFrom(botList, 'Example Laptop', environments)

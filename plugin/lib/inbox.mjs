@@ -7,7 +7,7 @@ import { deliveryAwake, deliveryFull, deliveryClock, deliveryPolicy, spendDelive
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { join, relative } from 'node:path'
-import { finishItem, ITEM_BUTTON_GUIDANCE, itemAsk, itemClosed, itemEvents, itemHistory, itemInProgress, itemQuestionArgs, latestItemAsk, ownerItemAnswer, restoreApprovalCards } from './approval.mjs'
+import { finishItem, ITEM_BUTTON_GUIDANCE, itemAsk, itemClosed, itemEvents, itemHistory, itemInProgress, itemQuestionArgs, latestItemAsk, ownerAccountForEvents, ownerItemAnswer, restoreApprovalCards } from './approval.mjs'
 import { readJson, readText, writeInHome } from './files.mjs'
 import { GuardError, resolveWritable } from './guard.mjs'
 import { botIdIn, localDate } from './paths.mjs'
@@ -389,14 +389,14 @@ function replacementSpec(entry, spec) {
   return { ...spec, legacyContext: null, context: `${spec.context}\n\nThis question is back in Needs you.${spec.questions ? ` ${ITEM_BUTTON_GUIDANCE}` : ''}`, sinceMs: entry.deliveredAt }
 }
 
-function decisionAnswer(events, entry, spec) {
+function decisionAnswer(events, entry, spec, ownerAccountId) {
   const original = batchEvents(events, spec)
   const bound = { ...spec, askId: entry.askEvent }
   if (!itemAsk(original, bound)) return null
-  return ownerItemAnswer(original, bound) || ownerItemAnswer(batchEvents(events, spec, true), replacementSpec(entry, spec))
+  return ownerItemAnswer(original, bound, ownerAccountId) || ownerItemAnswer(batchEvents(events, spec, true), replacementSpec(entry, spec), ownerAccountId)
 }
 
-async function restoreDecisionAsk(home, orca, env, now, entry, spec, version, events, write) {
+async function restoreDecisionAsk(home, orca, env, now, entry, spec, version, events, write, ownerAccountId) {
   const currentAsk = latestItemAsk(events)
   if (!currentAsk) return
   const state = readState(home, env)
@@ -405,7 +405,7 @@ async function restoreDecisionAsk(home, orca, env, now, entry, spec, version, ev
     if (candidate?.status !== 'delivered' || candidate.askEvent !== entry.askEvent || candidate.item !== entry.item ||
         !sourceCurrent(home, state, candidate, env, now, true)) return []
     const question = deliverySpec(state, candidate, spec.botId)
-    if (decisionAnswer(events, candidate, question)) return []
+    if (decisionAnswer(events, candidate, question, ownerAccountId)) return []
     return [{ prompt: question.question, options: question.options, recommended: question.recommended }]
   })
   if (!pending.length) return
@@ -893,7 +893,8 @@ export async function resolveDecision({ home, id, orca, itemOrca = orca, env = p
   const spec = deliverySpec(answerState, entry, botId)
   const { item, events } = await itemHistory(itemOrca, entry.item)
   const eligibleEvents = cutoff === null ? events : events.filter(event => Number(event.at) < cutoff)
-  const answer = decisionAnswer(eligibleEvents, entry, spec)
+  const ownerAccountId = await ownerAccountForEvents(itemOrca, events)
+  const answer = decisionAnswer(eligibleEvents, entry, spec, ownerAccountId)
   if (answer && entry.batch) answer.answer = answer.answer.replace(/ \([a-f0-9]{8}\)$/, '')
   if (!answer) {
     const resolvedExternally = state => proposalRef
@@ -947,7 +948,7 @@ export async function resolveDecision({ home, id, orca, itemOrca = orca, env = p
     }
     if (entry.status === 'delivered' && itemInProgress(item) && Number.isInteger(item.version)) {
       try {
-        const due = await restoreDecisionAsk(home, itemOrca, env, now, entry, spec, item.version, events, closeItems)
+        const due = await restoreDecisionAsk(home, itemOrca, env, now, entry, spec, item.version, events, closeItems, ownerAccountId)
         if (due && !closeItems) return { id, status: 'awaiting-owner', item_restore_due: true }
       } catch (error) {
         return { id, status: 'awaiting-owner', item_restore_error: `Could not restore decision item #${entry.item}: ${error.message}` }

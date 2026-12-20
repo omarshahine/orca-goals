@@ -182,6 +182,26 @@ test('one owner-bound approval creates the item, goal plan and schedule; retries
   assert.equal(w.orca.calls.length, calls)
 })
 
+for (const [scenario, userId, accountId, expected] of [
+  ['the host owner', 'account-owner', 'account-owner', true],
+  ['another person', 'account-owner', 'account-member', false],
+  ['an unverified person', undefined, 'account-owner', false],
+]) test(`a person-attributed setup answer from ${scenario} is checked against the host sign-in`, async () => {
+  const w = world()
+  const originalCall = w.orca.call
+  w.orca.call = async (args) => args[0] === 'auth'
+    ? { state: 'signed-in', userId }
+    : originalCall(args)
+  const candidate = w.t.goal_capture(plan())
+  const ask = await w.t.goal_setup({ id: candidate.id })
+  answer(w, ask, 'Approve', { kind: 'owner', device: 'example-device', person: { accountId, name: 'Example person' } })
+  w.orca.state.itemStatuses[ask.item] = 'in_progress'
+  const result = await w.t.goal_setup({ id: candidate.id })
+  assert.equal(result.status === 'ready', expected)
+  assert.equal(w.orca.state.automations.length, expected ? 1 : 0)
+  assert.equal(w.orca.calls.some(args => args.includes('needs-you') && args.includes('--expected-version')), !expected)
+})
+
 for (const invalid of ['model-quote', 'bot-answer']) test(`${invalid} cannot approve a standing plan`, async () => {
   const w = world()
   const candidate = w.t.goal_capture(plan())
