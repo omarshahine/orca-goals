@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
-import { deliverInbox, enqueueDecision, enqueueLead, resolveDecision } from '../lib/inbox.mjs'
+import { deliverInbox, enqueueDecision, enqueueLead, recordInboxAnswers, resolveDecision } from '../lib/inbox.mjs'
 import { writeIdeas } from '../lib/ideas.mjs'
 import { readState, updateState } from '../lib/state.mjs'
 import { allTools } from '../lib/tools/index.mjs'
@@ -200,6 +200,60 @@ for (const timely of [true, false]) {
     assert.equal(w.orca.state.itemStatuses[posted.item], timely ? 'done' : 'canceled')
   })
 }
+
+for (const [label, timing, firstStatus, resolvedAccount, expected] of [
+  ['lookup error followed by the owner', 'timely', null, 'account-owner', 'rejected'],
+  ['blank identity followed by a different account', 'timely', { state: 'signed-in', userId: ' ' }, 'account-other', 'expired'],
+  ['lookup error after a late reply', 'late', null, null, 'expired'],
+]) test(`decision expiry with ${label}`, async () => {
+  const w = world()
+  updateState(w.home, s => ({ ...s, deliveryPolicy: { ...s.deliveryPolicy, unansweredDays: 2 } }), w.env)
+  const card = write(w)
+  const posted = await delivery(w)
+  const at = new Date(date(2).getTime() + (timing === 'timely' ? -1 : 1)).toISOString()
+  const reply = w.orca.comment(posted.item, 'No', { at, actor: { kind: 'owner', person: { accountId: 'account-owner' } } })
+  reply.data.answers = posted.askEvent
+  const call = w.orca.call
+  let authStatus = firstStatus
+  w.orca.call = async (args, options) => {
+    if (args[0] !== 'auth') return call(args, options)
+    if (!authStatus) throw new Error('Synthetic identity lookup timeout')
+    return authStatus
+  }
+  w.orca.state.itemStatuses[posted.item] = 'in_progress'
+  const resolve = now => resolveDecision({ ...w, id: card.decision, now })
+  if (timing === 'timely') {
+    const beforeCutoff = new Date(date(2).getTime() - 1)
+    assert.equal((await resolve(beforeCutoff)).owner_identity_pending, true)
+    assert.equal(w.orca.state.itemStatuses[posted.item], 'in_progress')
+    assert.equal(askCount(w), 1)
+    await recordInboxAnswers({ ...w, now: date(3) })
+    assert.equal(state(w).inbox[card.decision].status, 'delivered')
+    assert.equal(state(w).inbox[card.decision].itemClose, undefined)
+    assert.equal(w.orca.state.itemStatuses[posted.item], 'in_progress')
+    authStatus = { state: 'signed-in', userId: resolvedAccount }
+  }
+  await recordInboxAnswers({ ...w, now: date(4) })
+  assert.equal(state(w).inbox[card.decision].status, expected)
+  assert.equal(w.orca.state.itemStatuses[posted.item], expected === 'rejected' ? 'done' : 'canceled')
+})
+
+test('a later legacy reply resolves a decision during a sign-in outage', async () => {
+  const w = world()
+  const card = write(w)
+  const posted = await delivery(w)
+  const unverified = w.orca.comment(posted.item, 'Not now', {
+    at: date(1).toISOString(), actor: { kind: 'owner', person: { accountId: 'account-owner' } },
+  })
+  unverified.data.answers = posted.askEvent
+  const legacy = w.orca.comment(posted.item, 'No', { at: date(2).toISOString() })
+  legacy.data.answers = posted.askEvent
+  w.orca.state.failOn = args => args[0] === 'auth'
+  const result = await resolveDecision({ ...w, id: card.decision, now: date(3) })
+  assert.equal(result.status, 'rejected')
+  assert.equal(result.answer.event, legacy.id)
+  assert.equal(w.orca.state.itemStatuses[posted.item], 'done')
+})
 
 test('changed lead text alone cannot revive its retired suggestion', async () => {
   const w = world()

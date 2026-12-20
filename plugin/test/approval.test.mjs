@@ -68,6 +68,20 @@ test("an owner comment on the item, after the challenge, with the phrase approve
   assert.ok(w.orca.calls.some((c) => c.join(' ') === `bot item show ${ITEM}`))
 })
 
+test('the typed phrase requires the host owner account when the event carries a person', async () => {
+  const w = world()
+  const originalCall = w.orca.call
+  let status
+  w.orca.call = async args => args[0] === 'auth' ? status : originalCall(args)
+  const phrase = await challenge(w)
+  w.orca.comment(ITEM, phrase, { actor: { kind: 'owner', person: { accountId: 'account-owner' } } })
+  assert.equal((await w.t.goal_create(goal)).needs_approval, true)
+  status = { state: 'signed-in', userId: 'account-member' }
+  assert.equal((await w.t.goal_create(goal)).needs_approval, true)
+  status = { state: 'signed-in', userId: 'account-owner' }
+  assert.equal((await w.t.goal_create(goal)).created, `goals/${SLUG}/`)
+})
+
 test('an "answered" owner event also approves', async () => {
   const w = world()
   const phrase = await challenge(w)

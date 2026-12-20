@@ -74,7 +74,13 @@ export function createOrca(runner = execRunner(), { local = false } = {}) {
   let historySupported = null
   let historyProbe = null
   async function call(rawArgs, options) {
-    const args = local ? pinLocal(rawArgs) : rawArgs
+    const authStatus = rawArgs[0] === 'auth' && rawArgs[1] === 'status'
+    // Orca auth status always queries the local host and rejects --environment.
+    // A client following an ambient route cannot use it to authenticate events.
+    const environment = process.env.ORCA_ENVIRONMENT
+    const localRoute = local || environment?.trim().toLowerCase() === 'local'
+    if (authStatus && !localRoute && (environment || process.env.ORCA_PAIRING_CODE || process.env.ORCA_REMOTE_PAIRING)) return null
+    const args = localRoute && !authStatus ? pinLocal(rawArgs) : rawArgs
     const res = await runner([...args, '--json'], options)
     let parsed
     try {

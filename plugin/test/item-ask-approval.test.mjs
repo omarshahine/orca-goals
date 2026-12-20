@@ -28,6 +28,56 @@ test('the latest bound owner answer supersedes Not now, regardless of event orde
   assert.ok((await w.tools.goal_create(w.args)).created)
 })
 
+for (const typed of [false, true]) test(`a newer attributed Not now holds an older approval (typed: ${typed})`, async () => {
+  const w = await setup()
+  const ask = postAsk(w)
+  const older = w.orca.comment(12, typed ? w.first.phrase : 'Approve', { at: '2026-12-04T10:02:00Z' })
+  if (!typed) older.data.answers = ask.id
+  w.orca.comment(12, 'Not now', {
+    at: '2026-12-04T10:03:00Z', actor: { kind: 'owner', person: { accountId: 'account-owner' } },
+  }).data.answers = ask.id
+  const call = w.orca.call
+  let identityAvailable = false
+  w.orca.call = async (args, options) => args[0] === 'auth'
+    ? (identityAvailable ? { state: 'signed-in', userId: 'account-owner' } : null)
+    : call(args, options)
+  w.orca.state.itemStatuses[12] = 'in_progress'
+
+  const pending = await w.tools.goal_create(w.args)
+  assert.equal(pending.owner_identity_pending, true)
+  assert.equal(pending.command, undefined)
+  assert.equal(w.orca.state.itemStatuses[12], 'in_progress')
+
+  identityAvailable = true
+  const deferred = await w.tools.goal_create(w.args)
+  assert.equal(deferred.created, undefined)
+  assert.match(deferred.ask, /owner chose Not now/)
+  assert.ok(!w.orca.calls.some(args => args.includes('--ask')))
+})
+
+test('a tied attributed Not now holds approval and wins after verification', async () => {
+  const w = await setup()
+  const ask = postAsk(w)
+  const at = '2026-12-04T10:02:00.123Z'
+  w.orca.comment(12, 'Approve', { at }).data.answers = ask.id
+  w.orca.comment(12, 'Not now', {
+    at, actor: { kind: 'owner', person: { accountId: 'account-owner' } },
+  }).data.answers = ask.id
+  const call = w.orca.call
+  let status = null
+  w.orca.call = async (args, options) => args[0] === 'auth' ? status : call(args, options)
+
+  const pending = await w.tools.goal_create(w.args)
+  assert.equal(pending.owner_identity_pending, true)
+  assert.equal(pending.created, undefined)
+  assert.equal(pending.command, undefined)
+
+  status = { state: 'signed-in', userId: 'account-owner' }
+  const deferred = await w.tools.goal_create(w.args)
+  assert.equal(deferred.created, undefined)
+  assert.match(deferred.ask, /owner chose Not now/)
+})
+
 test('approval scans more than fifty event pages, but refuses repeated cursors', async () => {
   const { itemEvents } = await import('../lib/approval.mjs')
   const cli = { itemShow: async (_item, after) => {
@@ -166,6 +216,46 @@ for (const reconcile of [false, true]) test(`chat-moved approval is restored wit
   assert.equal(call[call.indexOf('--recommended') + 1], '1')
   w.orca.comment(12, 'Approve', { at: '2026-12-04T10:04:00Z' }).data.answers = posted.id
   assert.ok((await w.tools.goal_create(w.args)).created)
+})
+
+for (const choice of ['Approve', 'Not now', 'typed phrase']) test(`unverified ${choice} survives approval restoration and retry`, async () => {
+  const { restoreApprovalCards } = await import('../lib/approval.mjs')
+  const now = new Date('2026-12-04T10:03:00Z')
+  const w = await setup()
+  const ask = postAsk(w)
+  const reply = w.orca.comment(12, choice === 'typed phrase' ? w.first.phrase : choice, {
+    at: '2026-12-04T10:02:00Z', actor: { kind: 'owner', person: { accountId: 'account-owner' } },
+  })
+  if (choice !== 'typed phrase') reply.data.answers = ask.id
+  w.orca.state.itemStatuses[12] = 'in_progress'
+  const call = w.orca.call
+  let identityAvailable = false
+  w.orca.call = async (args, options) => {
+    if (args[0] !== 'auth') return call(args, options)
+    if (!identityAvailable) throw new Error('Synthetic sign-in outage')
+    return { state: 'signed-in', userId: 'account-owner' }
+  }
+
+  const restore = write => restoreApprovalCards(w.home, w.orca, w.env, +now, () => true, write)
+  assert.deepEqual(await restore(false), { due: false, errors: [] })
+  assert.deepEqual(await restore(true), { due: false, errors: [] })
+  const pending = await w.tools.goal_create(w.args)
+  assert.equal(pending.owner_identity_pending, true)
+  assert.equal(pending.command, undefined)
+  assert.equal(w.orca.state.itemStatuses[12], 'in_progress')
+  assert.deepEqual(w.orca.state.items[12].filter(event => event.data?.ask).map(event => event.id), [ask.id])
+
+  identityAvailable = true
+  const resolved = await w.tools.goal_create(w.args)
+  if (choice === 'Not now') {
+    assert.equal(resolved.command, undefined)
+    assert.match(resolved.ask, /owner chose Not now/)
+  } else {
+    assert.ok(resolved.created)
+    const { readState } = await import('../lib/state.mjs')
+    assert.equal(readState(w.home, w.env).goals['example-goal'].approvals.created.event, reply.id)
+  }
+  assert.ok(!w.orca.calls.some(args => args.includes('--ask')))
 })
 
 test('approval restoration runs after precheck and reports a refused item write', async () => {
