@@ -199,7 +199,8 @@ for (const [scenario, userId, accountId, expected] of [
   const result = await w.t.goal_setup({ id: candidate.id })
   assert.equal(result.status === 'ready', expected)
   assert.equal(w.orca.state.automations.length, expected ? 1 : 0)
-  assert.equal(w.orca.calls.some(args => args.includes('needs-you') && args.includes('--expected-version')), !expected)
+  assert.equal(Boolean(result.owner_identity_pending), userId === undefined)
+  assert.equal(w.orca.calls.some(args => args.includes('needs-you') && args.includes('--expected-version')), userId !== undefined && !expected)
 })
 
 for (const invalid of ['model-quote', 'bot-answer']) test(`${invalid} cannot approve a standing plan`, async () => {
