@@ -216,15 +216,24 @@ export function boundItemAnswer(events, spec, matchesActor) {
   return null
 }
 
-function approvalAnswer(events, phrase, sinceMs, challenge, ownerAccountId) {
-  const answer = challenge && boundItemAnswer(events, { ...challenge, sinceMs }, actor => isOwnerActor(actor, ownerAccountId))
+function approvalAnswer(events, phrase, sinceMs, challenge, matchesActor) {
+  const answer = challenge && boundItemAnswer(events, { ...challenge, sinceMs }, matchesActor)
   if (answer?.answer === 'Approve' || challenge?.buttonsOnly) return answer
   for (const e of events) {
-    if (!isOwnerActor(e?.actor, ownerAccountId) || !APPROVAL_KINDS.has(e.kind) || typeof e.id !== 'string') continue
+    if (!matchesActor(e?.actor) || !APPROVAL_KINDS.has(e.kind) || typeof e.id !== 'string') continue
     const at = Number(e.at)
     if (Number.isFinite(at) && at > sinceMs && eventText(e)?.trim() === String(phrase)) return { answer: 'Approve', event: e.id, at: new Date(at).toISOString() }
   }
   return answer || null
+}
+
+async function readApprovalAnswer(orca, events, approval, challenge) {
+  const ownerAccountId = await ownerAccountForEvents(orca, events)
+  const answer = approvalAnswer(events, approval.phrase, approval.requestedAt, challenge,
+    actor => isOwnerActor(actor, ownerAccountId))
+  const identityPending = !answer && ownerAccountId === null &&
+    Boolean(approvalAnswer(events, approval.phrase, approval.requestedAt, challenge, isAttributedOwnerActor))
+  return { answer, identityPending }
 }
 
 export function defaultOrca(env = process.env) {
@@ -365,8 +374,8 @@ export async function restoreApprovalCards(home, orca, env, now, hasTime, write)
       const request = approvalRequest(home, env, a.item, code, a.phrase, a.describe, a.requestedAt, false)
       const challenge = { ...approvalChallenge(request, code, a.describe, a.requestedAt, botId), buttonsOnly: a.buttonsOnly }
       if (!needsApprovalRestore(history, challenge)) continue
-      const ownerAccountId = await ownerAccountForEvents(orca, history.events)
-      if (approvalAnswer(history.events, a.phrase, a.requestedAt, challenge, ownerAccountId)) continue
+      const { answer, identityPending } = await readApprovalAnswer(orca, history.events, a, challenge)
+      if (answer || identityPending) continue
       due = true
       if (!write) break
       restoring = true
@@ -425,8 +434,7 @@ export async function gate({ home, env = process.env, clock = () => new Date(), 
     // An in-flight ask posted before expiry was shown still binds to its code.
     const challenge = { ...approvalChallenge(request, code, description, a.requestedAt, readJson(join(home, 'bot.json'), {})?.id), buttonsOnly }
     const history = await itemHistory(cli, n)
-    const ownerAccountId = await ownerAccountForEvents(cli, history.events)
-    const hit = approvalAnswer(history.events, a.phrase, a.requestedAt, challenge, ownerAccountId)
+    const { answer: hit, identityPending } = await readApprovalAnswer(cli, history.events, a, challenge)
     if (hit?.answer === 'Not now') {
       updateState(home, s => s.approvals?.[code] ? ({ ...s, approvals: { ...s.approvals, [code]: { ...s.approvals[code], deferred: true } } }) : s, env)
       return { approved: false, ...(guardItem ? { deferred: true } : {}), ...(buttonsOnly ? {} : { phrase: a.phrase }), ask: 'The owner chose Not now. Do not repeat this approval request today.' }
@@ -449,6 +457,12 @@ export async function gate({ home, env = process.env, clock = () => new Date(), 
       return { approved: true, evidence: { phrase: a.phrase, item: n, event: hit.event, askEvent: hit.askEvent ?? null, at: hit.at, session: ctx.sessionId, ...(reviewKey ? { reviewItem: true } : {}) } }
     }
     if (a.deferred) return { approved: false, ...(guardItem ? { deferred: true } : {}), ...(buttonsOnly ? {} : { phrase: a.phrase }), ask: 'The owner chose Not now. Do not repeat this approval request today.' }
+    if (identityPending) {
+      return {
+        approved: false, owner_identity_pending: true, expires_at: request.expires_at,
+        ask: 'Orca could not verify the account on the existing reply. Retry this approval after the host sign-in is available.',
+      }
+    }
     if (needsApprovalRestore(history, challenge)) {
       return display(request, history.item, true)
     }

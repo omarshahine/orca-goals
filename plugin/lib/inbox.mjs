@@ -406,8 +406,8 @@ async function restoreDecisionAsk(home, orca, env, now, entry, spec, version, ev
     if (candidate?.status !== 'delivered' || candidate.askEvent !== entry.askEvent || candidate.item !== entry.item ||
         !sourceCurrent(home, state, candidate, env, now, true)) continue
     const question = deliverySpec(state, candidate, spec.botId)
-    if (ownerAccountId === null && decisionAnswer(events, candidate, question, isAttributedOwnerActor)) return
     if (decisionAnswer(events, candidate, question, actor => isOwnerActor(actor, ownerAccountId))) continue
+    if (ownerAccountId === null && decisionAnswer(events, candidate, question, isAttributedOwnerActor)) return
     pending.push({ prompt: question.question, options: question.options, recommended: question.recommended })
   }
   if (!pending.length) return
@@ -896,11 +896,11 @@ export async function resolveDecision({ home, id, orca, itemOrca = orca, env = p
   const { item, events } = await itemHistory(itemOrca, entry.item)
   const eligibleEvents = cutoff === null ? events : events.filter(event => Number(event.at) < cutoff)
   const ownerAccountId = await ownerAccountForEvents(itemOrca, events)
+  const answer = decisionAnswer(eligibleEvents, entry, spec, actor => isOwnerActor(actor, ownerAccountId))
   // A timely reply with an unverified account may become valid on the next scan.
-  if (ownerAccountId === null && decisionAnswer(eligibleEvents, entry, spec, isAttributedOwnerActor)) {
+  if (!answer && ownerAccountId === null && decisionAnswer(eligibleEvents, entry, spec, isAttributedOwnerActor)) {
     return { id, status: 'awaiting-owner', owner_identity_pending: true }
   }
-  const answer = decisionAnswer(eligibleEvents, entry, spec, actor => isOwnerActor(actor, ownerAccountId))
   if (answer && entry.batch) answer.answer = answer.answer.replace(/ \([a-f0-9]{8}\)$/, '')
   if (!answer) {
     const resolvedExternally = state => proposalRef

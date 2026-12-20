@@ -238,6 +238,23 @@ for (const [label, timing, firstStatus, resolvedAccount, expected] of [
   assert.equal(w.orca.state.itemStatuses[posted.item], expected === 'rejected' ? 'done' : 'canceled')
 })
 
+test('a later legacy reply resolves a decision during a sign-in outage', async () => {
+  const w = world()
+  const card = write(w)
+  const posted = await delivery(w)
+  const unverified = w.orca.comment(posted.item, 'Not now', {
+    at: date(1).toISOString(), actor: { kind: 'owner', person: { accountId: 'account-owner' } },
+  })
+  unverified.data.answers = posted.askEvent
+  const legacy = w.orca.comment(posted.item, 'No', { at: date(2).toISOString() })
+  legacy.data.answers = posted.askEvent
+  w.orca.state.failOn = args => args[0] === 'auth'
+  const result = await resolveDecision({ ...w, id: card.decision, now: date(3) })
+  assert.equal(result.status, 'rejected')
+  assert.equal(result.answer.event, legacy.id)
+  assert.equal(w.orca.state.itemStatuses[posted.item], 'done')
+})
+
 test('changed lead text alone cannot revive its retired suggestion', async () => {
   const w = world()
   const lead = { id: 'release-review', statement: 'You could review releases weekly', kind: 'project', confidence: 'high',
