@@ -251,8 +251,8 @@ async function readApprovalAnswer(orca, events, approval, challenge) {
     approvalAnswer(events, approval.phrase, approval.requestedAt, challenge, matchesActor))
 }
 
-export function defaultOrca(env = process.env) {
-  return createOrca(execRunner(findOrca(env)))
+export function defaultOrca(env = process.env, options) {
+  return createOrca(execRunner(findOrca(env)), options)
 }
 
 function itemNumber(v) {

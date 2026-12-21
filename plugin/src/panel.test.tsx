@@ -1,6 +1,6 @@
 // `orca plugin test` runs this with Orca's test kit; the worker is faked.
 import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
-import type { RemoteHost } from './protocol'
+import type { RemoteHost, TaskDetail } from './protocol'
 import { emptyBot, pairedHosts, pausedBot, pendingBot, remoteHost, unhealthyBot } from './fixtures'
 import * as panelModule from './panel'
 
@@ -949,10 +949,10 @@ test('an overview refresh reloads open job details, and a late reply from before
   let current = structuredClone(pendingBot)
   current.bots[0].jobs![0].health = { status: 'ok', finished: now - 3_600_000, reason: 'Before pause.' }
   let detailCalls = 0
-  let resolveStale: ((d: unknown) => void) | null = null
-  const detail = (reason: string, job = current.bots[0].jobs![0]) => ({
+  const stale: { resolve?: (detail: TaskDetail) => void } = {}
+  const detail = (reason: string, job = current.bots[0].jobs![0]): TaskDetail => ({
     job,
-    health: { ...job.health, reason },
+    health: { ...job.health, status: job.health?.status ?? 'unknown', reason },
     historyAvailable: true,
     historyLabel: 'Newest available Orca runs (up to 20)',
     historyError: null,
@@ -974,17 +974,18 @@ test('an overview refresh reloads open job details, and a late reply from before
         detailCalls++
         if (detailCalls === 1) return detail('Before pause.')
         // The reload after Pause answers only after the next refresh began.
-        if (detailCalls === 2) return new Promise(resolve => { resolveStale = resolve })
+        if (detailCalls === 2) return new Promise<TaskDetail>(resolve => { stale.resolve = resolve })
         return detail(current.bots[0].jobs![0].health!.reason as string)
       }
     }
   })
-  panel = await mount(panelModule, { host })
-  const dreamBtn = panel.findAll({ type: 'Button', text: 'Details' }).find(b => typeof b.props.tooltip === 'string' && b.props.tooltip.includes('Status code: ok'))!
-  await panel.press(dreamBtn)
+  const mounted = await mount(panelModule, { host })
+  panel = mounted
+  const dreamBtn = mounted.findAll({ type: 'Button', text: 'Details' }).find(b => typeof b.props.tooltip === 'string' && b.props.tooltip.includes('Status code: ok'))!
+  await mounted.press(dreamBtn)
   assert.equal(detailCalls, 1)
-  assert.ok(panel.find({ text: 'Before pause.' }))
-  assert.ok(!panel.find({ type: 'Badge', text: 'Off' }))
+  assert.ok(mounted.find({ text: 'Before pause.' }))
+  assert.ok(!mounted.find({ type: 'Badge', text: 'Off' }))
   // Pausing refreshes the overview: the cached enabled snapshot is dropped
   // and the open details reload.
   // Wait for state, not for a fixed number of ticks: the harness schedules
@@ -993,21 +994,22 @@ test('an overview refresh reloads open job details, and a late reply from before
     for (let i = 0; i < 200 && !ready(); i++) await new Promise(resolve => setTimeout(resolve, 1))
     assert.ok(ready())
   }
-  const pauseAction = panel.press({ role: 'button', text: 'Pause' })
-  await settle(() => detailCalls === 2 && !!panel.find({ type: 'Badge', text: 'Off' }))
+  const pauseAction = mounted.press({ role: 'button', text: 'Pause' })
+  await settle(() => detailCalls === 2 && !!mounted.find({ type: 'Badge', text: 'Off' }))
   current = structuredClone(current)
   current.bots[0].jobs![0].health = { status: 'failed_run', finished: now - 600_000, reason: 'Fresh failure after refresh.' }
-  const refresh = panel.press({ type: 'IconButton', label: 'Refresh' })
+  const refresh = mounted.press({ type: 'IconButton', label: 'Refresh' })
   await settle(() => detailCalls === 3)
-  resolveStale!(detail('Stale reply from before the refresh.', { ...current.bots[0].jobs![0], enabled: true }))
+  assert.ok(stale.resolve)
+  stale.resolve(detail('Stale reply from before the refresh.', { ...current.bots[0].jobs![0], enabled: true }))
   await refresh
   await pauseAction
-  await settle(() => !!panel.find({ text: 'Fresh failure after refresh.' }))
-  assert.ok(panel.find({ type: 'Badge', text: 'Failed' }))
-  assert.ok(panel.find({ type: 'Badge', text: 'Off' }))
-  assert.ok(panel.find({ text: 'Fresh failure after refresh.' }))
-  assert.ok(!panel.find({ text: /Stale reply/ }))
-  assert.deepEqual(panel.errors, [])
+  await settle(() => !!mounted.find({ text: 'Fresh failure after refresh.' }))
+  assert.ok(mounted.find({ type: 'Badge', text: 'Failed' }))
+  assert.ok(mounted.find({ type: 'Badge', text: 'Off' }))
+  assert.ok(mounted.find({ text: 'Fresh failure after refresh.' }))
+  assert.ok(!mounted.find({ text: /Stale reply/ }))
+  assert.deepEqual(mounted.errors, [])
 })
 
 test('a bot waiting out a failed or held apply shows the retry time, not applying now', async () => {

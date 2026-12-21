@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { readFileSync, writeFileSync } from 'node:fs'
+import fs, { readFileSync, writeFileSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -21,7 +22,8 @@ const publicCommands = [{ command: 'artifacts share', flags: ['file'] }, { comma
 
 function fixture({ title = 'Home' } = {}) {
   const w = fakeWorld()
-  const { env } = fakeSession(w, { title })
+  const session = fakeSession(w, { title })
+  const env = { ...session.env, ORCA_AGENT_SESSION_ID: session.id }
   const orca = fakeOrca()
   const posts = []
   orca.commandSchema = async () => ({ commands: [postCommand, ...publicCommands] })
@@ -291,7 +293,10 @@ test('discovery failures stay quiet and uncertain posts are not retried in the s
   let attempts = 0
   w.orca.postOwnerDigest = async () => { attempts++; throw new Error('unknown queue result') }
   await runOwnerDigest(w)
-  await runOwnerDigest(w)
+  assert.equal(attempts, 0)
+  const later = { ...w, now: new Date(+now + 30 * 60000) }
+  await runOwnerDigest(later)
+  await runOwnerDigest(later)
   assert.equal(attempts, 1)
 })
 
@@ -315,4 +320,133 @@ test('templates schedule phone delivery after the run report and setup in owner 
   const template = rel => readFileSync(new URL(`../templates/${rel}`, import.meta.url), 'utf8')
   assert.match(template('jobs/inbox-delivery.md'), /After `run_report`, call `owner_away_deliver/)
   assert.match(template('GOAL-CAPTURE.md'), /owner_away_setup/)
+})
+
+for (const failure of ['automation discovery', 'run history']) test(`digest-only prechecks back off after failed ${failure}`, async () => {
+  const w = fixture()
+  await approve(w)
+  const automationId = 'inbox-job'
+  const chatSessionId = w.env.ORCA_AGENT_SESSION_ID
+  w.orca.state.automations = [{ id: automationId, name: 'orca-goals: inbox-delivery', bot: { botId: BOT_ID } }]
+  const originalList = w.orca.listAutomations.bind(w.orca)
+  let attempts = 0
+  if (failure === 'automation discovery') {
+    w.orca.listAutomations = async () => {
+      attempts++
+      throw new Error('Discovery unavailable')
+    }
+  } else w.orca.automationRuns = async () => {
+    attempts++
+    throw new Error('History unavailable')
+  }
+  assert.deepEqual(await w.tools.owner_away_deliver({}), { checked: false })
+  assert.deepEqual(await w.tools.owner_away_deliver({}), { checked: false })
+  assert.equal(attempts, 1)
+  assert.equal(w.posts.length, 0)
+  w.orca.listAutomations = originalList
+  const precheck = { ...w, job: 'inbox-delivery' }
+  assert.equal((await runPrecheck({ ...precheck, now: new Date(+now + 60000) })).run, false)
+  const later = new Date(+now + 30 * 60000)
+  assert.equal((await runPrecheck({ ...precheck, now: later })).reason, 'owner phone digest due')
+  w.orca.automationRuns = async () => [{ automationId, chatSessionId, trigger: 'scheduled', status: 'dispatched' }]
+  const deliver = allTools({ ...w, clock: () => later }).find(tool => tool.name === 'owner_away_deliver')
+  assert.deepEqual(await deliver.handler({}), { checked: true })
+  assert.equal(w.posts.length, 1)
+})
+
+for (const weekly of [false, true]) test(`a ${weekly ? 'weekly' : 'daily'} digest scans memory only to check and claim a due send`, async t => {
+  const w = fixture()
+  await approve(w)
+  const automationId = 'inbox-job'
+  w.orca.state.automations = [{ id: automationId, name: 'orca-goals: inbox-delivery', bot: { botId: BOT_ID } }]
+  w.orca.automationRuns = async () => [{
+    automationId, chatSessionId: w.env.ORCA_AGENT_SESSION_ID, trigger: 'scheduled', status: 'dispatched',
+  }]
+  updateState(w.home, state => ({
+    ...state, ownerAway: { ...state.ownerAway, lastSummaryWeek: weekly ? undefined : '2026-11-30' },
+    inbox: { pending: { id: 'pending', status: 'pending', kind: 'repair', subject: 'Check a fixture' } },
+  }), w.env)
+  let scans = 0
+  const read = fs.readFileSync
+  t.mock.method(fs, 'readFileSync', (path, ...args) => {
+    if (path === join(w.home, 'MEMORY.md')) scans++
+    return read(path, ...args)
+  })
+  syncBuiltinESMExports()
+  try {
+    assert.deepEqual(await w.tools.owner_away_deliver({}), { checked: true })
+    assert.equal(scans, weekly ? 1 : 2)
+  } finally {
+    t.mock.restoreAll()
+    syncBuiltinESMExports()
+  }
+})
+
+test('an empty daily digest skips discovery and does not delay a later decision', async () => {
+  const w = fixture()
+  await approve(w)
+  const automationId = 'inbox-job'
+  const job = { id: automationId, name: 'orca-goals: inbox-delivery', bot: { botId: BOT_ID } }
+  let discovery = 0
+  w.orca.listAutomations = async () => {
+    if (++discovery === 1) throw new Error('Discovery unavailable')
+    return [job]
+  }
+  updateState(w.home, state => ({
+    ...state, ownerAway: { ...state.ownerAway, lastSummaryWeek: '2026-11-30' },
+  }), w.env)
+  assert.deepEqual(await w.tools.owner_away_deliver({}), { checked: false })
+  assert.equal(discovery, 0)
+  assert.equal(readState(w.home, w.env).ownerAway.discoveryRetry, undefined)
+
+  updateState(w.home, state => ({
+    ...state, inbox: { pending: { id: 'pending', status: 'pending', kind: 'repair', subject: 'Check a fixture' } },
+  }), w.env)
+  w.orca.listAutomations = async () => { discovery++; return [job] }
+  w.orca.automationRuns = async () => [{
+    automationId, chatSessionId: w.env.ORCA_AGENT_SESSION_ID, trigger: 'scheduled', status: 'dispatched',
+  }]
+  assert.deepEqual(await w.tools.owner_away_deliver({}), { checked: true })
+  assert.equal(discovery, 1)
+  assert.equal(w.posts[0].payload, '1 decision waiting')
+})
+
+test('a discovery failure does not back off a daily digest whose decision was withdrawn', async () => {
+  const w = fixture()
+  await approve(w)
+  updateState(w.home, state => ({
+    ...state, ownerAway: { ...state.ownerAway, lastSummaryWeek: '2026-11-30' },
+    inbox: { pending: { id: 'pending', status: 'pending', kind: 'repair', subject: 'Check a fixture' } },
+  }), w.env)
+  w.orca.listAutomations = async () => {
+    updateState(w.home, state => ({ ...state, inbox: {} }), w.env)
+    throw new Error('Discovery unavailable')
+  }
+  assert.deepEqual(await w.tools.owner_away_deliver({}), { checked: false })
+  assert.equal(readState(w.home, w.env).ownerAway.discoveryRetry, undefined)
+  assert.deepEqual(w.posts, [])
+})
+
+test('a digest claim honors memory holds added during discovery', async () => {
+  const w = fixture()
+  await approve(w)
+  const automationId = 'inbox-job'
+  updateState(w.home, state => ({
+    ...state, ownerAway: { ...state.ownerAway, lastSummaryWeek: '2026-11-30' },
+    goals: { maps: { status: 'active' } },
+    inbox: { pending: { id: 'pending', status: 'pending', kind: 'idea', goal: 'maps', subject: 'Review atlas planning' } },
+  }), w.env)
+  let discovery = 0
+  w.orca.listAutomations = async () => {
+    discovery++
+    writeFileSync(join(w.home, 'MEMORY.md'), 'Atlas planning is parked.\n')
+    return [{ id: automationId, name: 'orca-goals: inbox-delivery', bot: { botId: BOT_ID } }]
+  }
+  w.orca.automationRuns = async () => [{
+    automationId, chatSessionId: w.env.ORCA_AGENT_SESSION_ID, trigger: 'scheduled', status: 'dispatched',
+  }]
+  assert.deepEqual(await w.tools.owner_away_deliver({}), { checked: false })
+  assert.equal(discovery, 1)
+  assert.deepEqual(w.posts, [])
+  assert.equal(readState(w.home, w.env).ownerAway.lastDigestDay, undefined)
 })

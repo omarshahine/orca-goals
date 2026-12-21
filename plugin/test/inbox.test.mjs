@@ -740,7 +740,7 @@ test('a quiet precheck detects a moved card without writing and the real turn re
   assert.equal(w.orca.state.itemStatuses[item], 'needs-you')
 })
 
-for (const precheck of [true, false]) test(`automatic snooze reports failed wake creation during ${precheck ? 'precheck' : 'delivery'}`, async () => {
+for (const precheck of [true, false]) test(`delivery reports a failed wake creation ${precheck ? 'after a read-only precheck' : 'while recording a new answer'}`, async () => {
   const { readFileSync } = await import('node:fs')
   const { join } = await import('node:path')
   const w = world()
@@ -751,8 +751,62 @@ for (const precheck of [true, false]) test(`automatic snooze reports failed wake
   w.orca.commandSchema = async () => ({ commands: [{ command: 'automations create', usage: '--once --by' }] })
   w.orca.state.failOn = args => args.includes('--once')
   const now = new Date('2026-12-04T08:06:01')
-  const result = precheck ? await runPrecheck({ ...w, job: 'inbox-delivery', now }) : await deliverInbox({ ...w, now })
-  assert.match(result.warnings.join(' '), /Reconcile to retry the exact wake/)
-  assert.match(readFileSync(join(w.home, result.report), 'utf8'), /Reconcile to retry the exact wake/)
-  assert.equal(readState(w.home, w.env).inbox[entry.id].snoozeUntil, now.getTime() + 7 * 86400000)
+  if (precheck) {
+    const check = await runPrecheck({ ...w, job: 'inbox-delivery', now })
+    assert.equal(check.run, true)
+    assert.equal(check.warnings, undefined)
+    assert.equal(w.orca.calls.filter(args => args.includes('--once')).length, 0)
+  }
+  const result = await deliverInbox({ ...w, now })
+  assert.equal(w.orca.calls.filter(args => args.includes('--once')).length, 1)
+  assert.match(result.warnings.join(' '), /A later delivery will retry the exact wake/)
+  assert.match(readFileSync(join(w.home, result.report), 'utf8'), /A later delivery will retry the exact wake/)
+  const saved = readState(w.home, w.env).inbox[entry.id]
+  assert.equal(saved.snoozeUntil, now.getTime() + 7 * 86400000)
+  assert.equal(saved.snoozeWakePending, first.askEvent)
+  assert.equal(saved.snoozeWakeRetryAt, now.getTime() + 5 * 60000)
+
+  w.orca.state.failOn = null
+  await deliverInbox({ ...w, now: new Date(saved.snoozeWakeRetryAt - 1) })
+  assert.equal(w.orca.calls.filter(args => args.includes('--once')).length, 1)
+  const retryAt = new Date(saved.snoozeWakeRetryAt)
+  assert.equal((await runPrecheck({ ...w, job: 'inbox-delivery', now: retryAt })).reason, 'decision snooze wakes ready to schedule')
+  const retry = await deliverInbox({ ...w, now: retryAt })
+  assert.equal(retry.warnings, undefined)
+  const attempts = w.orca.calls.filter(args => args.includes('--once'))
+  assert.equal(attempts.length, 2)
+  assert.deepEqual(attempts[1], attempts[0])
+  const finished = readState(w.home, w.env).inbox[entry.id]
+  assert.equal(finished.snoozeWakePending, null)
+  assert.equal(finished.snoozeWakeRetryAt, null)
+})
+
+for (const discovery of ['failed', 'unsupported']) test(`a snooze wake handles ${discovery} capability discovery`, async () => {
+  const w = world()
+  const entry = enqueueDecision(w.home, { kind: 'repair', subject: 'Choose a next step', body: 'Cited evidence.' }, w.env, early)
+  const first = await deliverInbox({ ...w, now: morning })
+  const answer = w.orca.comment(first.item, 'Not now', { at: '2026-12-04T08:06:00' })
+  answer.data.answers = first.askEvent
+  w.orca.commandSchema = async () => {
+    if (discovery === 'failed') throw new Error('Discovery unavailable')
+    return { commands: [{ command: 'automations create', usage: '--schedule' }] }
+  }
+  const now = new Date('2026-12-04T08:06:01')
+  const result = await deliverInbox({ ...w, now })
+  const saved = readState(w.home, w.env).inbox[entry.id]
+  const attempts = () => w.orca.calls.filter(args => args.includes('--once')).length
+  assert.equal(attempts(), 0)
+  if (discovery === 'unsupported') {
+    assert.equal(result.warnings, undefined)
+    assert.equal(saved.snoozeWakePending, null)
+    assert.equal(saved.snoozeWakeRetryAt, null)
+    return
+  }
+  assert.match(result.warnings.join(' '), /retry the exact wake/)
+  assert.equal(saved.snoozeWakePending, first.askEvent)
+  assert.equal(saved.snoozeWakeRetryAt, now.getTime() + 5 * 60000)
+  w.orca.commandSchema = async () => ({ commands: [{ command: 'automations create', usage: '--once --by' }] })
+  await deliverInbox({ ...w, now: new Date(saved.snoozeWakeRetryAt) })
+  assert.equal(attempts(), 1)
+  assert.equal(readState(w.home, w.env).inbox[entry.id].snoozeWakePending, null)
 })

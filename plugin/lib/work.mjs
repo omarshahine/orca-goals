@@ -148,7 +148,7 @@ export function observeWork(home, sessions = [], env = process.env, { readStart,
   }, env)
 }
 
-export function collectWork(home, sessions = [], env = process.env, now = new Date()) {
+export function collectWork(home, sessions = [], env = process.env, now = new Date(), { persist = true } = {}) {
   const entries = []
   const dated = new Set(Object.values(readState(home, env).workEvidence || {}).filter(e => e.basis === 'read-window' && e.key).map(e => e.key))
   const form = dated.size ? textForm(home, env) : null
@@ -177,13 +177,18 @@ export function collectWork(home, sessions = [], env = process.env, now = new Da
       entries.push({ id, date: parsed.date, basis: 'run-report', source: `[report:mind/reports/${file} ${parsed.date}]`, summary: brief, provenance: 'reported-outcome', job: parsed.job, observedAt: now.getTime() })
     }
   }
-  updateState(home, s => {
-    const merged = { ...s.workEvidence }
+  const merge = state => {
+    const merged = { ...state.workEvidence }
     for (const e of entries) merged[e.id] ||= e
-    const retained = retainWork(merged, now.getTime())
+    return retainWork(merged, now.getTime())
+  }
+  if (persist) updateState(home, s => {
+    const retained = merge(s)
     return JSON.stringify(retained) === JSON.stringify(s.workEvidence || {}) ? s : { ...s, workEvidence: retained }
   }, env)
-  const records = Object.values(readState(home, env).workEvidence || {}).sort((a, b) => (a.date || '0000').localeCompare(b.date || '0000') || a.id.localeCompare(b.id))
+  const state = readState(home, env)
+  const records = Object.values(persist ? state.workEvidence || {} : merge(state)).sort((a, b) => (a.date || '0000').localeCompare(b.date || '0000') || a.id.localeCompare(b.id))
+  if (!persist) return records
   const body = '# Work evidence\n\nReported outcomes, not owner requests or independently verified external results. Undated observations do not establish a workday. A read-window date means the message first appeared between two chat reads on that same local day. Tool output is omitted.\n\n' + records.map(e => `## ${e.id}\n\n- Date: ${e.date || 'unknown'} (${e.basis})\n- Provenance: ${e.provenance}\n- Source: ${e.source}\n\n${e.summary}\n`).join('\n')
   if (readText(join(home, 'mind/work.md'), null) !== body) writeInHome(home, 'mind/work.md', body, env)
   return records
