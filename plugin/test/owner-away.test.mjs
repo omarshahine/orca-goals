@@ -22,7 +22,8 @@ const publicCommands = [{ command: 'artifacts share', flags: ['file'] }, { comma
 
 function fixture({ title = 'Home' } = {}) {
   const w = fakeWorld()
-  const { env } = fakeSession(w, { title })
+  const session = fakeSession(w, { title })
+  const env = { ...session.env, ORCA_AGENT_SESSION_ID: session.id }
   const orca = fakeOrca()
   const posts = []
   orca.commandSchema = async () => ({ commands: [postCommand, ...publicCommands] })
