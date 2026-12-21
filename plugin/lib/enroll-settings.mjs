@@ -26,10 +26,11 @@ export function enrollmentSettings(file, overrides = {}, { allowMissing = false 
     } else throw new Error(`Cannot read saved plugin settings at ${file}; use --settings <file> with an exported settings object (a host using only defaults can pass a file containing {})`)
   }
   if (!saved || typeof saved !== 'object' || Array.isArray(saved)) throw new Error('Saved plugin settings must be a JSON object')
+  const { bots = '@enrolled' } = saved
   const keys = [...Object.keys(DEFAULTS), 'skillReviewDaily']
   const baseline = Object.fromEntries(keys.filter(key => Object.hasOwn(saved, key)).map(key => [key, saved[key]]))
   const settings = { ...baseline, ...overrides }
-  validateBotListSettings({ bots: '@enrolled', ...DEFAULTS, ...settings })
+  validateBotListSettings({ ...DEFAULTS, ...settings, bots })
   const diff = Object.fromEntries(Object.entries(overrides).filter(([key, value]) => value !== (baseline[key] ?? DEFAULTS[key])).map(([key, value]) => [key, { before: baseline[key] ?? DEFAULTS[key], after: value }]))
   return { settings, diff, ...(warning ? { warning } : {}) }
 }

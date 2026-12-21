@@ -331,3 +331,14 @@ test('headless enrollment rejects a malformed Dream forget bot list', () => {
     assert.throws(() => enrollmentSettings(file), /Dream forget commands setting: bad bot list/)
   }
 })
+
+test('headless enrollment validates the saved managed-bot selector before filtering settings', () => {
+  const w = fakeWorld()
+  const file = join(w.root, 'settings.json')
+  for (const value of [null, ['Testbot'], '"Testbot']) {
+    writeFileSync(file, JSON.stringify({ bots: value }))
+    assert.throws(() => enrollmentSettings(file), /Bots setting: bad bot list/)
+  }
+  writeFileSync(file, JSON.stringify({ bots: '@enrolled' }))
+  assert.deepEqual(enrollmentSettings(file).settings, {})
+})

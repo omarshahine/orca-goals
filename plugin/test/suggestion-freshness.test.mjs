@@ -394,3 +394,29 @@ test('delivery reads fresh work reports without publishing work evidence', async
   assert.deepEqual(state(w).workEvidence, before)
   assert.equal(readFileSync(workNotes, 'utf8'), 'Existing work notes.\n')
 })
+
+test('a freshness-closed quarantine replacement allows another explicit proposal', async () => {
+  const w = world()
+  const writeProposal = allTools({ ...w, clock: () => start }).find(tool => tool.name === 'proposal_write').handler
+  const input = { kind: 'soul', markdown: '# Review release notes\nUse the checklist.' }
+  const quarantine = id => updateState(w.home, s => ({
+    ...s, inbox: { ...s.inbox, [id]: { ...s.inbox[id], status: 'unrecoverable' } },
+  }), w.env)
+  const original = writeProposal(input)
+  quarantine(original.decision)
+  const firstRetry = writeProposal(input)
+  quarantine(firstRetry.decision)
+  const secondRetry = writeProposal(input)
+  assert.equal(new Set([original.decision, firstRetry.decision, secondRetry.decision]).size, 3)
+  writeFileSync(join(w.home, 'MEMORY.md'), 'Rule: Review release notes.\n')
+  assert.match((await delivery(w)).deferred[0].reason, /MEMORY.md/)
+  assert.equal(state(w).inbox[secondRetry.decision].status, 'closed')
+
+  seedDecisionInbox(w.home, w.env, start)
+  assert.equal(Object.keys(state(w).inbox).length, 3)
+  writeFileSync(join(w.home, 'MEMORY.md'), '')
+  const fresh = writeProposal(input)
+  assert.equal(state(w).inbox[fresh.decision].status, 'pending')
+  assert.equal((await delivery(w)).id, fresh.decision)
+  assert.equal(state(w).inbox[secondRetry.decision].status, 'closed')
+})

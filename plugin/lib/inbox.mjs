@@ -87,6 +87,13 @@ export function sourceCurrent(home, state, entry, env, now, forAnswer = false, i
   return false
 }
 
+function decisionId(state, identity) {
+  let id = hash(identity).slice(0, 32)
+  // Quarantine retains the old post for health/audit but cannot suppress its source forever.
+  for (let retry = 1; state.inbox?.[id]?.status === 'unrecoverable'; retry++) id = hash(`${identity}:retry:${retry}`).slice(0, 32)
+  return id
+}
+
 export function enqueueDecision(home, input, env = process.env, now = new Date()) {
   if (!Object.hasOwn(PRIORITY, input.kind)) throw new Error('unknown inbox kind')
   for (const [field, max] of [['subject', 200], ['body', 4000]]) {
@@ -96,9 +103,7 @@ export function enqueueDecision(home, input, env = process.env, now = new Date()
   if (input.goal !== undefined && (typeof input.goal !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(input.goal) || !Object.hasOwn(state.goals || {}, input.goal))) throw new Error('inbox goal must name an existing goal')
   const goal = input.goal || null
   const identity = input.identity || JSON.stringify([input.kind, input.source || null, input.subject.trim(), input.body.trim()])
-  let id = hash(identity).slice(0, 32)
-  // Quarantine retains the old post for health/audit but cannot suppress its source forever.
-  for (let retry = 1; state.inbox?.[id]?.status === 'unrecoverable'; retry++) id = hash(`${identity}:retry:${retry}`).slice(0, 32)
+  const id = decisionId(state, identity)
   const existing = state.inbox?.[id]
   if (existing) return { ...(goal ? linkDecisionGoal(home, existing.id, goal, env) : existing), enqueued: false }
   const entry = { id, kind: input.kind, source: input.source || null, subject: input.subject.trim(), body: input.body.trim(), status: 'pending', createdAt: now.getTime(), priority: PRIORITY[input.kind], ...(goal ? { goal } : {}) }
@@ -152,9 +157,9 @@ export function enqueueProposal(home, path, key, env = process.env, now = new Da
     // A freshness skip has no owner answer. An explicit new proposal can
     // retry it against current evidence, while preserving the closed receipt.
     let previous
-    while ((previous = state.inbox?.[hash(identity).slice(0, 32)])?.status === 'closed' && previous.deliverySkip) {
+    while ((previous = state.inbox?.[decisionId(state, identity)])?.status === 'closed' && previous.deliverySkip) {
       const next = `${legacyIdentity}:after:${previous.id}`
-      if (!retryFreshness && !state.inbox?.[hash(next).slice(0, 32)]) return previous
+      if (!retryFreshness && !state.inbox?.[decisionId(state, next)]) return previous
       identity = next
     }
   }
