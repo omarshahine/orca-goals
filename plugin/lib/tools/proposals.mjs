@@ -415,7 +415,7 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
         const mode = { core_mode }
         if (core_mode === 'replace') mode.base_hash = coreBase(readCore(corePath(home, env, kind)))
         writeInHome(home, rel, renderFrontmatter({ status: 'proposed', kind, date: d, bot, ...mode }) + '\n' + nl(md), env)
-        session.lastProposalId = enqueueProposal(home, rel, proposalStatusFile(rel).key, env, clock()).id
+        session.lastProposalId = enqueueProposal(home, rel, proposalStatusFile(rel).key, env, clock(), { retryFreshness: true }).id
         return { written: rel, decision: session.lastProposalId }
       }
       if (kind !== 'skill') throw new Error('kind must be soul, user-core or skill')

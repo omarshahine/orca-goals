@@ -7,8 +7,11 @@ const DAY = 86400000
 const recentDays = 30
 const thirdPerson = /\bthe\s+owner(?:\s+(?:is|was|has|had|wants?|wanted|asked|asks?|prefers?|preferred|said|says?|needs?|needed|plans?|planned|requested|requests?|raised|suggested|decided|agreed)|['’]s\s+(?:goals?|priorit(?:y|ies)|objectives?|preferences?|plans?|requests?))\b/iu
 
+const ownerAsRecipient = /\b(?:tell|remind|inform|notify|ask|show|help)\s+the\s+owner\b(?!\s+of\b|['’]s)/iu
+
 export function usesOwnerVoice(text) {
-  return thirdPerson.test(String(text).normalize('NFKC').replace(/[*_~`]/g, ''))
+  const plain = String(text).normalize('NFKC').replace(/[*_~`]/g, '')
+  return thirdPerson.test(plain) || ownerAsRecipient.test(plain)
 }
 
 export function requireOwnerVoice(text, field) {

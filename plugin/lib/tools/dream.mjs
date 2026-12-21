@@ -180,7 +180,7 @@ export function dreamTools({ bot, home, env = process.env, clock = () => new Dat
       }
       if (job === 'ideas' && message) throw validationError('Ideas does not accept a report message of any kind; use idea_write for active-goal proposals')
       const state = readState(home, env)
-      const dreamCommands = job === 'dream' && dreamForgetEnabled(bot, home, env, state)
+      const dreamCommands = job === 'dream' && dreamForgetEnabled(home, env, state)
       // Repeats ignore new removals; fresh reports validate before any cleanup.
       if (dreamCommands) for (const fact of Array.isArray(forget) ? forget : []) {
         if (typeof fact !== 'string' || !fact.trim()) continue

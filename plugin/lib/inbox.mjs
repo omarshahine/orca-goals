@@ -136,7 +136,7 @@ export function enqueueLead(home, lead, env = process.env, now = new Date()) {
   return entry
 }
 
-export function enqueueProposal(home, path, key, env = process.env, now = new Date()) {
+export function enqueueProposal(home, path, key, env = process.env, now = new Date(), { retryFreshness = false } = {}) {
   const text = readText(resolveWritable(home, path, env), null)
   if (text === null) return null
   const body = text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').trim()
@@ -145,9 +145,19 @@ export function enqueueProposal(home, path, key, env = process.env, now = new Da
   const snapshot = hash(text)
   const payloadHash = skill && parseDoc(text).data.payload_hash
   const legacyIdentity = `proposal:${hash(body)}`
-  const state = skill ? readState(home, env) : null
-  const legacy = state?.inbox?.[hash(legacyIdentity).slice(0, 32)]
-  const identity = payloadHash ? `proposal:${key}:${payloadHash}:${snapshot}` : legacyIdentity
+  const state = readState(home, env)
+  const legacy = skill && state.inbox?.[hash(legacyIdentity).slice(0, 32)]
+  let identity = payloadHash ? `proposal:${key}:${payloadHash}:${snapshot}` : legacyIdentity
+  if (!skill) {
+    // A freshness skip has no owner answer. An explicit new proposal can
+    // retry it against current evidence, while preserving the closed receipt.
+    let previous
+    while ((previous = state.inbox?.[hash(identity).slice(0, 32)])?.status === 'closed' && previous.deliverySkip) {
+      const next = `${legacyIdentity}:after:${previous.id}`
+      if (!retryFreshness && !state.inbox?.[hash(next).slice(0, 32)]) return previous
+      identity = next
+    }
+  }
   if (legacy?.source?.snapshot === snapshot && legacy.status !== 'unrecoverable') return legacy
   return enqueueDecision(home, {
     kind: 'proposal',
@@ -566,6 +576,10 @@ export async function recordInboxAnswers({ home, orca, env = process.env, now = 
   // A killed or failed cleanup leaves its durable marker on the closed goal's
   // decision. Retry it even when there are no new asks to read or deliver.
   for (const entry of Object.values(readState(home, env).inbox || {})) {
+    if (closeItems && entry.snoozeWakePending) {
+      const warning = await syncSnoozeWake({ home, id: entry.id, orca, env, now })
+      if (warning) warnings.add(warning)
+    }
     if (closeItems && entry.itemClose) {
       const error = await closeDecisionItem(home, entry.id, orca, env, now)
       if (error) errors.push(error)
@@ -658,7 +672,7 @@ export async function deliverInbox({ home, bot, orca, env = process.env, now = n
   let workEvidence
   const check = async (state, entry, botId) => {
     if (approvalDecision(entry)) return null
-    workEvidence ??= collectWork(home, [], env, now)
+    workEvidence ??= collectWork(home, [], env, now, { persist: false })
     if (suggestion(entry)) {
       let records
       try {
@@ -803,7 +817,7 @@ async function deliverPending({ home, orca, env, now, token, recovered, check, w
             ...s,
             ...leadUpdate(s),
             ...(!needsEvidence && key ? { retiredSuggestions: retiredSuggestionsAfter(s, current, citations, now, 'closed') } : {}),
-            inbox: { ...s.inbox, [entry.id]: { ...current, status: 'closed', deliverySkip: { ...skip, at: now.getTime() }, ...(decisionItem(s, current) ? { itemClose: queueClose(current) } : {}) } },
+            inbox: { ...s.inbox, [entry.id]: { ...current, status: 'closed', deliverySkip: { ...skip, at: now.getTime(), ...(current.source?.kind === 'proposal' ? { evidence: retirementEvidence(citations, now.getTime()) } : {}) }, ...(decisionItem(s, current) ? { itemClose: queueClose(current) } : {}) } },
           }
         }, env)
         if (closed) await publish()
@@ -907,6 +921,35 @@ export function retireForgetDecisions(home, env = process.env) {
 export function pendingSnoozes(home, state, env, now) {
   return Object.values(state.inbox || {}).filter(e => e.status === 'pending' && Number.isFinite(e.snoozeUntil) &&
     !mutedForDelivery(state, e) && sourceCurrent(home, state, e, env, now, false, true))
+}
+
+const snoozeWakeDue = (entry, now) => entry?.snoozeWakePending && !(entry.snoozeWakeRetryAt > now.getTime())
+export const snoozeWakesDue = (home, env, now) =>
+  Object.values(readState(home, env).inbox || {}).some(entry => snoozeWakeDue(entry, now))
+
+async function syncSnoozeWake({ home, id, orca, env, now }) {
+  const retryAt = now.getTime() + RETRY_MS
+  let pending
+  const state = updateState(home, s => {
+    const entry = s.inbox?.[id]
+    pending = null
+    if (!snoozeWakeDue(entry, now)) return s
+    pending = entry.snoozeWakePending
+    return { ...s, inbox: { ...s.inbox, [id]: { ...entry, snoozeWakeRetryAt: retryAt } } }
+  }, env)
+  if (!pending) return
+  let warning
+  try {
+    await syncWakes({ orca, botId: botIdIn(home), decision: id, snoozes: pendingSnoozes(home, state, env, now).filter(e => e.id === id), paused: state.paused, now })
+  } catch {
+    warning = 'Snooze saved. Reconcile to retry the exact wake. Ordinary delivery still applies.'
+  }
+  updateState(home, s => {
+    const entry = s.inbox?.[id]
+    if (entry?.snoozeWakePending !== pending || entry.snoozeWakeRetryAt !== retryAt) return s
+    return { ...s, inbox: { ...s.inbox, [id]: { ...entry, snoozeWakePending: null, snoozeWakeRetryAt: null } } }
+  }, env)
+  return warning
 }
 
 export async function resolveDecision({ home, id, orca, itemOrca = orca, env = process.env, now = new Date(), closeItems = true }) {
@@ -1039,7 +1082,7 @@ export async function resolveDecision({ home, id, orca, itemOrca = orca, env = p
     const history = entry.kind === 'idea' ? [...(current.answerHistory || [])] : null
     if (history && current.answer && !history.some(a => a.event === current.answer.event)) history.push({ ...current.answer, item: current.answer.item || null })
     if (history && !history.some(a => a.event === answer.event)) history.push({ ...answer })
-    const next = { ...s, inbox: { ...s.inbox, [id]: { ...current, ...itemClose, ...(history ? { answerHistory: history } : {}), status: snooze ? 'pending' : status, snoozeUntil: snooze ? now.getTime() + WEEK_MS : null, ...(snooze ? { batch: null, item: null, askEvent: null, deliveryKey: `${entry.id}-after-${hash(entry.askEvent).slice(0, 16)}` } : {}), answer, answerError: null } } }
+    const next = { ...s, inbox: { ...s.inbox, [id]: { ...current, ...itemClose, ...(history ? { answerHistory: history } : {}), status: snooze ? 'pending' : status, snoozeUntil: snooze ? now.getTime() + WEEK_MS : null, snoozeWakePending: snooze ? current.askEvent : null, snoozeWakeRetryAt: null, ...(snooze ? { batch: null, item: null, askEvent: null, deliveryKey: `${entry.id}-after-${hash(entry.askEvent).slice(0, 16)}` } : {}), answer, answerError: null } } }
     if (entry.source?.kind === 'idea' && s.ideas?.[entry.source.id]) next.ideas = { ...s.ideas, [entry.source.id]: { ...s.ideas[entry.source.id], status: snooze ? 'open' : status, answer } }
     if (entry.source?.kind === 'proposal' && status === 'rejected') {
       const key = proposalRef.key
@@ -1060,13 +1103,9 @@ export async function resolveDecision({ home, id, orca, itemOrca = orca, env = p
     }
     return next
   }, env)
-  let wakeWarning
-  if (status === 'snoozed') {
-    try {
-      const state = readState(home, env)
-      await syncWakes({ orca, botId: botIdIn(home), decision: id, snoozes: pendingSnoozes(home, state, env, now).filter(e => e.id === id), paused: state.paused, now })
-    } catch { wakeWarning = 'Snooze saved. Reconcile to retry the exact wake. Ordinary delivery still applies.' }
-  }
+  const wakeWarning = status === 'snoozed' && closeItems
+    ? await syncSnoozeWake({ home, id, orca, env, now })
+    : null
   const error = closeItems ? await closeDecisionItem(home, id, orca, env, now) : null
   if (entry.source?.kind === 'proposal' && status === 'rejected') materialize(home, proposalRef, env)
   let cleanup = null

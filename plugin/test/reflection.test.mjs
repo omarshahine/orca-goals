@@ -4,6 +4,7 @@ import { botCommandLine, exactBotCommandLine, forgetFactIssue, HOST } from '../l
 import { test } from 'node:test'
 import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync, readdirSync, chmodSync } from 'node:fs'
 import { join } from 'node:path'
+import { dreamForgetEnabled } from '../lib/enroll-settings.mjs'
 import { findOrca } from '../lib/orca.mjs'
 import { allTools } from '../lib/tools/index.mjs'
 import { DREAM_SECTIONS } from '../lib/tools/dream.mjs'
@@ -841,3 +842,17 @@ for (const change of ['managed bots', 'forget bots', 'malformed list', 'unreadab
     assert.doesNotMatch(text, /bot memory forget|Command \(/)
   })
 }
+
+test('Dream resolves a renamed bot by its home ID and rejects the former name', () => {
+  const w = fakeWorld()
+  const consent = { dreamForgetCommands: true }
+  saveFixtureSettings(w)
+  assert.equal(dreamForgetEnabled(w.home, w.env, consent), true)
+  const metadata = join(w.home, 'bot.json')
+  writeFileSync(metadata, JSON.stringify({ id: BOT_ID, name: 'Renamed bot' }))
+  assert.equal(dreamForgetEnabled(w.home, w.env, consent), false)
+  saveFixtureSettings(w, { bots: 'Renamed bot', dreamForgetBots: 'Renamed bot' })
+  assert.equal(dreamForgetEnabled(w.home, w.env, consent), true)
+  saveFixtureSettings(w, { bots: 'Renamed bot', dreamForgetBots: ['Renamed bot'] })
+  assert.equal(dreamForgetEnabled(w.home, w.env, consent), false)
+})

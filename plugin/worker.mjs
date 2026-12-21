@@ -1,7 +1,7 @@
 // orca-goals plugin worker. It never thinks: it runs enrollment, reconcile,
 // pause, resume, run-now and unenroll through the orca CLI (KD7, KTD1), answers the
 // panel through orca.panels.handle and keeps the status bar count (R27, R28).
-import { settingBotList, validSettings } from './lib/settings-reply.mjs'
+import { validSettings, validateBotListSettings } from './lib/settings-reply.mjs'
 import { taskDetails } from './lib/task-details.mjs'
 import { LAUNCH_SETTING_KEYS } from './lib/jobs.mjs'
 import { existsSync, readdirSync, realpathSync } from 'node:fs'
@@ -74,18 +74,13 @@ async function readSettings(orca, env, strict = false) {
     if (strict) throw err
   }
   const settings = { bots: '@enrolled', ...DEFAULTS, ...s }
-  for (const [key, label] of [['bots', 'Bots'], ['knowledgeBots', 'Knowledge bots'], ['dreamForgetBots', 'Dream forget commands']]) {
-    if (failed) break
-    try {
-      settingBotList(settings[key])
-    } catch (err) {
-      failed = true
-      const message = `${label} setting: ${err.message}`
-      orca.log(`settings.get failed: ${message}`)
-      if (strict) throw key === 'dreamForgetBots' ? new Error(message) : err
-      if (key === 'bots') settings.bots = '@enrolled'
-    }
-  }
+  if (!failed) validateBotListSettings(settings, (err, label, key) => {
+    failed = true
+    const message = `${label} setting: ${err.message}`
+    orca.log(`settings.get failed: ${message}`)
+    if (strict) throw key === 'dreamForgetBots' ? new Error(message) : err
+    if (key === 'bots') settings.bots = '@enrolled'
+  })
   // Without a valid settings reply, the read-only fallback has no opt-ins.
   if (failed) {
     delete settings.knowledgeBots

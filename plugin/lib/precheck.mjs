@@ -21,7 +21,7 @@ import { readState, updateState } from './state.mjs'
 import { goalMirrorBindings, publishAllGoalStatus, listGoals, readGoal, recoverCheckin } from './tools/goals.mjs'
 import { leadRecords, publishLeads, renderStudying } from './tools/study.mjs'
 import { trackedPrecheck } from './health.mjs'
-import { deliveryDue, inboxItemClosuresDue, recordInboxAnswers, pausedSubjects, deferredSummary } from './inbox.mjs'
+import { deliveryDue, inboxItemClosuresDue, recordInboxAnswers, pausedSubjects, deferredSummary, snoozeWakesDue } from './inbox.mjs'
 import { researchDue, reuseResearch, researchProgress, RESEARCH_PROBE_MAX_AGE, researchNeedsRefresh, researchProbeCurrent } from './research.mjs'
 import { changeTopics, publishLearning } from './topics.mjs'
 import { studyInputs } from './study-inputs.mjs'
@@ -145,8 +145,9 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
     const subjects = pausedSubjects(home, env, now)
     const delivery = deliveryDue(home, env, now, subjects)
     const closeItems = inboxItemClosuresDue(home, env, now)
-    const digest = !delivery && !closeItems && !restoreDue && !force && !backfill && ownerDigestDue({ home, env, now, botId, subjects })
-    const run = delivery || closeItems || restoreDue || digest
+    const snoozeWake = snoozeWakesDue(home, env, now)
+    const digest = !snoozeWake && !delivery && !closeItems && !restoreDue && !force && !backfill && ownerDigestDue({ home, env, now, botId, subjects })
+    const run = delivery || closeItems || restoreDue || snoozeWake || digest
     const { deferred, allHeld } = deferredSummary(home, env, now, subjects)
     let report
     if (warnings.size || !run && allHeld) {
@@ -159,7 +160,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
       ].join('\n')
       report = saveDayReport(home, { base: reportBase(day, job), job, env, section }).rel
     }
-    return { run, ...(warnings.size ? { warnings: [...warnings] } : {}), ...(deferred.length ? { deferred } : {}), ...(report ? { report } : {}), reason: delivery ? 'owner decisions ready for delivery' : closeItems ? 'resolved decision items ready to close' : restoreDue ? 'unanswered item cards ready to restore' : digest ? 'owner phone digest due' : 'no deliverable owner decisions in this window', ...(run ? {} : { nothingToDeliver: true }), mirrors }
+    return { run, ...(warnings.size ? { warnings: [...warnings] } : {}), ...(deferred.length ? { deferred } : {}), ...(report ? { report } : {}), reason: delivery ? 'owner decisions ready for delivery' : closeItems ? 'resolved decision items ready to close' : restoreDue ? 'unanswered item cards ready to restore' : snoozeWake ? 'decision snooze wakes ready to schedule' : digest ? 'owner phone digest due' : 'no deliverable owner decisions in this window', ...(run ? {} : { nothingToDeliver: true }), mirrors }
   }
   // Re-render the projections from the newest state, so a copy left stale by
   // a crashed writer is repaired at the next run.

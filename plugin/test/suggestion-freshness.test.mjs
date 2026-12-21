@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
+import { seedDecisionInbox } from '../lib/tools/inbox.mjs'
 import { deliverInbox, enqueueDecision, enqueueLead, recordInboxAnswers, resolveDecision } from '../lib/inbox.mjs'
 import { writeIdeas } from '../lib/ideas.mjs'
 import { readState, updateState } from '../lib/state.mjs'
@@ -154,7 +155,7 @@ test('a freshness-skipped Idea can return with newer evidence after the matching
 
 test('voice validation distinguishes third-person goals from ownership references', () => {
   const w = world()
-  for (const title of ['The owner is reviewing releases', 'The owner’s goal is to review releases']) {
+  for (const title of ['The owner is reviewing releases', 'The owner’s goal is to review releases', 'Tell the owner about the checklist', 'Remind the owner']) {
     assert.throws(() => write(w, { ...idea, title }), /address the reader/)
   }
   for (const title of ['Contact the owner of the cabin', "Read the owner's manual"]) {
@@ -359,3 +360,37 @@ for (const failure of [false, true]) {
     assert.match(readFileSync(join(w.home, result.report), 'utf8'), warning)
   })
 }
+
+for (const kind of ['soul', 'user-core']) test(`a freshness-skipped ${kind} proposal can be written again`, async () => {
+  const w = world()
+  const writeProposal = allTools({ ...w, clock: () => start }).find(tool => tool.name === 'proposal_write').handler
+  const markdown = '# Review release notes\nUse the checklist.'
+  writeFileSync(join(w.home, 'MEMORY.md'), 'Rule: Review release notes.\n')
+  const first = writeProposal({ kind, markdown })
+  assert.match((await delivery(w)).deferred[0].reason, /MEMORY.md/)
+  const receipt = state(w).inbox[first.decision]
+  assert.equal(receipt.status, 'closed')
+  assert.equal(receipt.deliverySkip.evidence.at, start.getTime())
+  seedDecisionInbox(w.home, w.env, start)
+  assert.deepEqual(Object.keys(state(w).inbox), [first.decision])
+  writeFileSync(join(w.home, 'MEMORY.md'), '')
+  const retry = writeProposal({ kind, markdown })
+  assert.notEqual(retry.decision, first.decision)
+  assert.equal((await delivery(w)).id, retry.decision)
+  assert.equal(state(w).inbox[first.decision].status, 'closed')
+})
+
+test('delivery reads fresh work reports without publishing work evidence', async () => {
+  const w = world()
+  const before = state(w).workEvidence
+  const workNotes = join(w.home, 'mind/work.md')
+  const reportDir = join(w.home, 'mind/reports')
+  mkdirSync(reportDir, { recursive: true })
+  writeFileSync(workNotes, 'Existing work notes.\n')
+  writeFileSync(join(reportDir, '2026-12-04-goal-checkin.md'), '# goal-checkin run 2026-12-04\n\n## Summary\n\nImplemented a release checklist.\n')
+  write(w)
+  const result = await delivery(w)
+  assert.match(result.deferred[0].reason, /Recent work/)
+  assert.deepEqual(state(w).workEvidence, before)
+  assert.equal(readFileSync(workNotes, 'utf8'), 'Existing work notes.\n')
+})

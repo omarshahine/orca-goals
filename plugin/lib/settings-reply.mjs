@@ -18,3 +18,13 @@ export function settingBotList(value) {
   }
   return parseBotList(value)
 }
+
+// The worker, headless enrollment and Dream use the same list grammar.
+export function validateBotListSettings(settings, onError = (error, label) => {
+  throw new Error(`${label} setting: ${error.message}`)
+}) {
+  for (const [key, label] of [['bots', 'Bots'], ['knowledgeBots', 'Knowledge bots'], ['dreamForgetBots', 'Dream forget commands']]) {
+    try { settingBotList(settings[key]) }
+    catch (error) { return onError(error, label, key) }
+  }
+}

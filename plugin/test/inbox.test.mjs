@@ -740,7 +740,7 @@ test('a quiet precheck detects a moved card without writing and the real turn re
   assert.equal(w.orca.state.itemStatuses[item], 'needs-you')
 })
 
-for (const precheck of [true, false]) test(`automatic snooze reports failed wake creation during ${precheck ? 'precheck' : 'delivery'}`, async () => {
+for (const precheck of [true, false]) test(`delivery reports a failed wake creation ${precheck ? 'after a read-only precheck' : 'while recording a new answer'}`, async () => {
   const { readFileSync } = await import('node:fs')
   const { join } = await import('node:path')
   const w = world()
@@ -751,7 +751,14 @@ for (const precheck of [true, false]) test(`automatic snooze reports failed wake
   w.orca.commandSchema = async () => ({ commands: [{ command: 'automations create', usage: '--once --by' }] })
   w.orca.state.failOn = args => args.includes('--once')
   const now = new Date('2026-12-04T08:06:01')
-  const result = precheck ? await runPrecheck({ ...w, job: 'inbox-delivery', now }) : await deliverInbox({ ...w, now })
+  if (precheck) {
+    const check = await runPrecheck({ ...w, job: 'inbox-delivery', now })
+    assert.equal(check.run, true)
+    assert.equal(check.warnings, undefined)
+    assert.equal(w.orca.calls.filter(args => args.includes('--once')).length, 0)
+  }
+  const result = await deliverInbox({ ...w, now })
+  assert.equal(w.orca.calls.filter(args => args.includes('--once')).length, 1)
   assert.match(result.warnings.join(' '), /Reconcile to retry the exact wake/)
   assert.match(readFileSync(join(w.home, result.report), 'utf8'), /Reconcile to retry the exact wake/)
   assert.equal(readState(w.home, w.env).inbox[entry.id].snoozeUntil, now.getTime() + 7 * 86400000)

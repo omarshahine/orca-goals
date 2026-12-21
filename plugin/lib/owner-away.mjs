@@ -6,6 +6,8 @@ import { approvalDecision, pendingDecisionsFromState, sourceCurrent } from './in
 import { readState, updateState } from './state.mjs'
 import { listGoals } from './tools/goals.mjs'
 
+const DISCOVERY_BACKOFF_MS = 30 * 60000
+
 export async function ownerAwayCapabilities(orca) {
   try {
     const schema = await orca.commandSchema({ timeout: 5000 })
@@ -42,14 +44,21 @@ function waitingDecisionCount(home, env, state, now, subjects) {
   return delivered.length + (deliveryPolicy(state).limit === 0 ? pending.filter(approvalDecision).length : pending.length)
 }
 
+function digestWindow(home, state, botId, now) {
+  if (!eligible(home, state, botId, now)) return null
+  const away = state.ownerAway
+  if (away.discoveryRetry?.revision === away.digest.revision && away.discoveryRetry.at > now.getTime()) return null
+  const { day } = deliveryClock(state, now)
+  if (away.lastDigestDay >= day) return null
+  const week = monday(day)
+  return { day, week, weekly: !away.lastSummaryWeek || away.lastSummaryWeek < week }
+}
+
 export function ownerDigestDue({ home, env, now, botId, subjects }) {
   try {
     const state = readState(home, env)
-    if (!eligible(home, state, botId, now)) return false
-    const { day } = deliveryClock(state, now)
-    const { lastDigestDay, lastSummaryWeek } = state.ownerAway
-    if (lastDigestDay >= day) return false
-    return !lastSummaryWeek || lastSummaryWeek < monday(day) || waitingDecisionCount(home, env, state, now, subjects) > 0
+    const window = digestWindow(home, state, botId, now)
+    return Boolean(window && (window.weekly || waitingDecisionCount(home, env, state, now, subjects) > 0))
   } catch {
     return false
   }
@@ -73,23 +82,38 @@ function digestPayload(home, env, state, now, weekly) {
 
 // Orca assigns a fresh post ID on every CLI invocation. Claim the calendar
 // slot before posting so a crash or lost response cannot queue it twice.
-export async function runOwnerDigest({ home, env, orca, now, botId, clock = Date.now }) {
+export async function runOwnerDigest({ home, env, orca, now, botId, clock = Date.now, verify }) {
   let claim
   let attempted = false
   try {
-    if (!ownerDigestDue({ home, env, now, botId })) return
-    if (!(await ownerAwayCapabilities(orca)).digest) return
+    const initial = readState(home, env)
+    if (!digestWindow(home, initial, botId, now)) return false
+    const revision = initial.ownerAway.digest.revision
+    const backOff = () => updateState(home, state => {
+      if (!eligible(home, state, botId, new Date(clock())) || state.ownerAway.digest.revision !== revision) return state
+      return { ...state, ownerAway: { ...state.ownerAway, discoveryRetry: { revision, at: Number(clock()) + DISCOVERY_BACKOFF_MS } } }
+    }, env)
+    if (verify) {
+      try {
+        if (!(await verify())) return false
+      } catch {
+        backOff()
+        return false
+      }
+    }
+    if (!(await ownerAwayCapabilities(orca)).digest) {
+      backOff()
+      return false
+    }
     const token = randomUUID()
     let payload
     updateState(home, state => {
       claim = null
       const current = new Date(clock())
-      if (!eligible(home, state, botId, current)) return state
+      const window = digestWindow(home, state, botId, current)
+      if (!window || state.ownerAway.digest.revision !== revision) return state
+      const { day, week, weekly } = window
       const away = state.ownerAway
-      const { day } = deliveryClock(state, current)
-      if (away.lastDigestDay >= day) return state
-      const week = monday(day)
-      const weekly = !away.lastSummaryWeek || away.lastSummaryWeek < week
       payload = digestPayload(home, env, state, current, weekly)
       if (!payload) return state
       claim = { token, day, away }
@@ -98,15 +122,17 @@ export async function runOwnerDigest({ home, env, orca, now, botId, clock = Date
         ...(weekly ? { lastSummaryWeek: week, digestWeekClaim: token } : {}),
       } }
     }, env)
-    if (!claim) return
+    if (!claim) return false
     const latest = readState(home, env)
     const beforePost = new Date(clock())
     if (!eligible(home, latest, botId, beforePost) || latest.ownerAway.digestDayClaim !== claim.token ||
         latest.ownerAway.digest.revision !== claim.away.digest.revision || deliveryClock(latest, beforePost).day !== claim.day) return
     attempted = true
     await orca.postOwnerDigest(botId, payload)
+    return true
   } catch {
-    // Never expose connector errors. An attempted post may already be queued.
+    // An attempted post may already be queued.
+    return attempted
   } finally {
     if (claim && !attempted) {
       try {
