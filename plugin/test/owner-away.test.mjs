@@ -380,3 +380,48 @@ test('a daily digest tool call scans memory once', async t => {
     syncBuiltinESMExports()
   }
 })
+
+test('an empty daily digest skips discovery and does not delay a later decision', async () => {
+  const w = fixture()
+  await approve(w)
+  const automationId = 'inbox-job'
+  const job = { id: automationId, name: 'orca-goals: inbox-delivery', bot: { botId: BOT_ID } }
+  let discovery = 0
+  w.orca.listAutomations = async () => {
+    if (++discovery === 1) throw new Error('Discovery unavailable')
+    return [job]
+  }
+  updateState(w.home, state => ({
+    ...state, ownerAway: { ...state.ownerAway, lastSummaryWeek: '2026-11-30' },
+  }), w.env)
+  assert.deepEqual(await w.tools.owner_away_deliver({}), { checked: false })
+  assert.equal(discovery, 0)
+  assert.equal(readState(w.home, w.env).ownerAway.discoveryRetry, undefined)
+
+  updateState(w.home, state => ({
+    ...state, inbox: { pending: { id: 'pending', status: 'pending', kind: 'repair', subject: 'Check a fixture' } },
+  }), w.env)
+  w.orca.listAutomations = async () => { discovery++; return [job] }
+  w.orca.automationRuns = async () => [{
+    automationId, chatSessionId: w.env.ORCA_AGENT_SESSION_ID, trigger: 'scheduled', status: 'dispatched',
+  }]
+  assert.deepEqual(await w.tools.owner_away_deliver({}), { checked: true })
+  assert.equal(discovery, 1)
+  assert.equal(w.posts[0].payload, '1 decision waiting')
+})
+
+test('a discovery failure does not back off a daily digest whose decision was withdrawn', async () => {
+  const w = fixture()
+  await approve(w)
+  updateState(w.home, state => ({
+    ...state, ownerAway: { ...state.ownerAway, lastSummaryWeek: '2026-11-30' },
+    inbox: { pending: { id: 'pending', status: 'pending', kind: 'repair', subject: 'Check a fixture' } },
+  }), w.env)
+  w.orca.listAutomations = async () => {
+    updateState(w.home, state => ({ ...state, inbox: {} }), w.env)
+    throw new Error('Discovery unavailable')
+  }
+  assert.deepEqual(await w.tools.owner_away_deliver({}), { checked: false })
+  assert.equal(readState(w.home, w.env).ownerAway.discoveryRetry, undefined)
+  assert.deepEqual(w.posts, [])
+})

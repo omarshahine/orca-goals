@@ -960,18 +960,16 @@ async function syncSnoozeWake({ home, id, orca, env, now }) {
     return { ...s, inbox: { ...s.inbox, [id]: { ...entry, snoozeWakeRetryAt: retryAt } } }
   }, env)
   if (!pending) return
-  let warning
   try {
     await syncWakes({ orca, botId: botIdIn(home), decision: id, snoozes: pendingSnoozes(home, state, env, now).filter(e => e.id === id), paused: state.paused, now })
   } catch {
-    warning = 'Snooze saved. Reconcile to retry the exact wake. Ordinary delivery still applies.'
+    return 'Snooze saved. A later delivery will retry the exact wake. Ordinary delivery still applies.'
   }
   updateState(home, s => {
     const entry = s.inbox?.[id]
     if (entry?.snoozeWakePending !== pending || entry.snoozeWakeRetryAt !== retryAt) return s
     return { ...s, inbox: { ...s.inbox, [id]: { ...entry, snoozeWakePending: null, snoozeWakeRetryAt: null } } }
   }, env)
-  return warning
 }
 
 export async function resolveDecision({ home, id, orca, itemOrca = orca, env = process.env, now = new Date(), closeItems = true }) {

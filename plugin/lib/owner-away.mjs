@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { deliveryClock, deliveryPolicy } from './delivery-policy.mjs'
-import { approvalDecision, pendingDecisionsFromState, sourceCurrent } from './inbox.mjs'
+import { approvalDecision, pausedSubjects, pendingDecisionsFromState, sourceCurrent } from './inbox.mjs'
 import { readState, updateState } from './state.mjs'
 import { listGoals } from './tools/goals.mjs'
 
@@ -64,9 +64,7 @@ export function ownerDigestDue({ home, env, now, botId, subjects }) {
   }
 }
 
-function digestPayload(home, env, state, now, weekly) {
-  const waiting = waitingDecisionCount(home, env, state, now)
-  if (!weekly && !waiting) return null
+function digestPayload(home, env, state, weekly, waiting) {
   const count = `${waiting} decision${waiting === 1 ? '' : 's'} waiting`
   if (!weekly) return count
   const titles = listGoals(home, env).filter(goal => goal.status === 'active')
@@ -87,11 +85,19 @@ export async function runOwnerDigest({ home, env, orca, now, botId, clock = Date
   let attempted = false
   try {
     const initial = readState(home, env)
-    if (!digestWindow(home, initial, botId, now)) return false
+    const initialWindow = digestWindow(home, initial, botId, now)
+    if (!initialWindow) return false
+    // Share a single scan of parked subjects. Recount against current
+    // decisions and delivery policy when claiming a slot or backing off.
+    let subjects
+    const countWaiting = (state, at) => waitingDecisionCount(home, env, state, at, subjects ??= pausedSubjects(home, env, at))
+    if (!initialWindow.weekly && !countWaiting(initial, now)) return false
     const revision = initial.ownerAway.digest.revision
     const backOff = () => updateState(home, state => {
-      if (!eligible(home, state, botId, new Date(clock())) || state.ownerAway.digest.revision !== revision) return state
-      return { ...state, ownerAway: { ...state.ownerAway, discoveryRetry: { revision, at: Number(clock()) + DISCOVERY_BACKOFF_MS } } }
+      const current = new Date(clock())
+      const window = digestWindow(home, state, botId, current)
+      if (!window || state.ownerAway.digest.revision !== revision || !window.weekly && !countWaiting(state, current)) return state
+      return { ...state, ownerAway: { ...state.ownerAway, discoveryRetry: { revision, at: current.getTime() + DISCOVERY_BACKOFF_MS } } }
     }, env)
     if (verify) {
       try {
@@ -114,8 +120,9 @@ export async function runOwnerDigest({ home, env, orca, now, botId, clock = Date
       if (!window || state.ownerAway.digest.revision !== revision) return state
       const { day, week, weekly } = window
       const away = state.ownerAway
-      payload = digestPayload(home, env, state, current, weekly)
-      if (!payload) return state
+      const waiting = countWaiting(state, current)
+      if (!weekly && !waiting) return state
+      payload = digestPayload(home, env, state, weekly, waiting)
       claim = { token, day, away }
       return { ...state, ownerAway: {
         ...away, lastDigestDay: day, digestDayClaim: token,
