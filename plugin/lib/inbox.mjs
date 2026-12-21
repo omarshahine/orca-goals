@@ -141,7 +141,27 @@ export function enqueueLead(home, lead, env = process.env, now = new Date()) {
   return entry
 }
 
-export function enqueueProposal(home, path, key, env = process.env, now = new Date(), { retryFreshness = false } = {}) {
+// Follow prior retries so a proposal file can name the receipt it replaces.
+const proposalIdentity = body => `proposal:${hash(body.trim())}`
+
+function coreProposalSlot(state, base) {
+  let identity = base
+  let previous = state.inbox?.[decisionId(state, identity)]
+  while (previous?.status === 'closed' && previous.deliverySkip) {
+    const next = `${base}:after:${previous.id}`
+    const successor = state.inbox?.[decisionId(state, next)]
+    if (!successor) return { identity: next, receipt: previous }
+    identity = next
+    previous = successor
+  }
+  return { identity }
+}
+
+export function coreProposalRetry(home, body, env) {
+  return coreProposalSlot(readState(home, env), proposalIdentity(body)).receipt?.id
+}
+
+export function enqueueProposal(home, path, key, env = process.env, now = new Date()) {
   const text = readText(resolveWritable(home, path, env), null)
   if (text === null) return null
   const body = text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').trim()
@@ -149,19 +169,16 @@ export function enqueueProposal(home, path, key, env = process.env, now = new Da
   const evidence = skill && /^## Evidence it repeats\s*\n([\s\S]*?)(?=^## |(?![\s\S]))/m.exec(body)?.[1]
   const snapshot = hash(text)
   const payloadHash = skill && parseDoc(text).data.payload_hash
-  const legacyIdentity = `proposal:${hash(body)}`
+  const legacyIdentity = proposalIdentity(body)
   const state = readState(home, env)
   const legacy = skill && state.inbox?.[hash(legacyIdentity).slice(0, 32)]
   let identity = payloadHash ? `proposal:${key}:${payloadHash}:${snapshot}` : legacyIdentity
   if (!skill) {
-    // A freshness skip has no owner answer. An explicit new proposal can
-    // retry it against current evidence, while preserving the closed receipt.
-    let previous
-    while ((previous = state.inbox?.[decisionId(state, identity)])?.status === 'closed' && previous.deliverySkip) {
-      const next = `${legacyIdentity}:after:${previous.id}`
-      if (!retryFreshness && !state.inbox?.[decisionId(state, next)]) return previous
-      identity = next
-    }
+    const slot = coreProposalSlot(state, legacyIdentity)
+    // The retry marker is written with the proposal, so a later inbox scan
+    // can resume an interrupted write without reopening older copies.
+    if (slot.receipt && parseDoc(text).data.inbox_retry_after !== `decision:${slot.receipt.id}`) return slot.receipt
+    identity = slot.identity
   }
   if (legacy?.source?.snapshot === snapshot && legacy.status !== 'unrecoverable') return legacy
   return enqueueDecision(home, {

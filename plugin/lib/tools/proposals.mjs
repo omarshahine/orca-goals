@@ -31,7 +31,7 @@ import { workEvidence } from '../work.mjs'
 import { localDate, userCorePath } from '../paths.mjs'
 import { readState, updateState } from '../state.mjs'
 import { hasNewEvidence, requireOwnerVoice } from '../suggestion-state.mjs'
-import { enqueueProposal } from '../inbox.mjs'
+import { coreProposalRetry, enqueueProposal } from '../inbox.mjs'
 
 const hash = text => createHash('sha256').update(text).digest('hex')
 const corePath = (home, env, kind) => kind === 'soul' ? join(home, 'SOUL.md') : userCorePath(env)
@@ -412,10 +412,11 @@ export function proposalTools({ bot, home, env = process.env, clock = () => new 
         const title = /^#{1,6}\s+([^\r\n]+)/.exec(md.trim())?.[1]
         if (title) requireOwnerVoice(title, 'proposal title')
         const rel = uniqueRel(home, `proposals/${kind}/${d}`, '.md', env)
-        const mode = { core_mode }
+        const retryAfter = coreProposalRetry(home, md, env)
+        const mode = { core_mode, ...(retryAfter ? { inbox_retry_after: `decision:${retryAfter}` } : {}) }
         if (core_mode === 'replace') mode.base_hash = coreBase(readCore(corePath(home, env, kind)))
         writeInHome(home, rel, renderFrontmatter({ status: 'proposed', kind, date: d, bot, ...mode }) + '\n' + nl(md), env)
-        session.lastProposalId = enqueueProposal(home, rel, proposalStatusFile(rel).key, env, clock(), { retryFreshness: true }).id
+        session.lastProposalId = enqueueProposal(home, rel, proposalStatusFile(rel).key, env, clock()).id
         return { written: rel, decision: session.lastProposalId }
       }
       if (kind !== 'skill') throw new Error('kind must be soul, user-core or skill')

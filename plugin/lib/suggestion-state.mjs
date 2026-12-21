@@ -7,7 +7,8 @@ const DAY = 86400000
 const recentDays = 30
 const thirdPerson = /\bthe\s+owner(?:\s+(?:is|was|has|had|wants?|wanted|asked|asks?|prefers?|preferred|said|says?|needs?|needed|plans?|planned|requested|requests?|raised|suggested|decided|agreed)|['’]s\s+(?:goals?|priorit(?:y|ies)|objectives?|preferences?|plans?|requests?))\b/iu
 
-const ownerAsRecipient = /\b(?:tell|remind|inform|notify|ask|show|help)\s+the\s+owner\b(?!\s+of\b|['’]s)/iu
+// Require a clause ending or a clear complement after the recipient.
+const ownerAsRecipient = /\b(?:tell|remind|inform|notify|ask|show|help)\s+the\s+owner(?=\s*(?:$|[,.:;!?]|\n)|\s+(?:about|to|that|how|what|when|where|why|whether|if|the|a|an|this|these|their|your)\b)/iu
 
 export function usesOwnerVoice(text) {
   const plain = String(text).normalize('NFKC').replace(/[*_~`]/g, '')
