@@ -53,11 +53,19 @@ async function githubDiscovery(orca, botId) {
   }
 }
 
+// null means the probe did not establish support either way.
 async function supportsWait(orca) {
   try {
-    const create = (await orca.commandSchema()).commands.find(c => c.command === 'automations create')
-    return create.usage.includes('--once') && create.usage.includes('--by')
-  } catch { return false }
+    const { commands } = await orca.commandSchema()
+    if (!Array.isArray(commands)) return null
+    const create = commands.find(c => c?.command === 'automations create')
+    if (!create) return false
+    if (typeof create.usage === 'string') return create.usage.includes('--once') && create.usage.includes('--by')
+    if (Array.isArray(create.flags)) return create.flags.includes('once') && create.flags.includes('by')
+    return null
+  } catch (error) {
+    return ['unknown_command', 'unknown_option', 'unsupported'].includes(error?.code) ? false : null
+  }
 }
 
 function matches(a, spec) {
@@ -128,7 +136,12 @@ export async function planWakes({ orca, botId, automations, goals, snoozes, slug
   let waits
   for (const spec of desired.values()) {
     if (spec.github && githubStatus !== 'connected') continue
-    if ('by' in spec && (!(spec.by > now.getTime()) || !(waits ??= await supportsWait(orca)))) continue
+    if ('by' in spec) {
+      if (!(spec.by > now.getTime())) continue
+      if (waits === undefined) waits = await supportsWait(orca)
+      if (waits === null && decision) throw new Error('One-time wake discovery is unavailable')
+      if (!waits) continue
+    }
     steps.push({ kind: 'create-wake', name: spec.name, slug: spec.slug, scope: spec.github ?? spec.by, args: wakeArgs(botId, spec, paused) })
   }
   return steps

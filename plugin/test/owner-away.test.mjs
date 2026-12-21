@@ -353,7 +353,7 @@ for (const failure of ['automation discovery', 'run history']) test(`digest-only
   assert.equal(w.posts.length, 1)
 })
 
-test('a daily digest tool call scans memory once', async t => {
+for (const weekly of [false, true]) test(`a ${weekly ? 'weekly' : 'daily'} digest scans memory only to check and claim a due send`, async t => {
   const w = fixture()
   await approve(w)
   const automationId = 'inbox-job'
@@ -362,7 +362,7 @@ test('a daily digest tool call scans memory once', async t => {
     automationId, chatSessionId: w.env.ORCA_AGENT_SESSION_ID, trigger: 'scheduled', status: 'dispatched',
   }]
   updateState(w.home, state => ({
-    ...state, ownerAway: { ...state.ownerAway, lastSummaryWeek: '2026-11-30' },
+    ...state, ownerAway: { ...state.ownerAway, lastSummaryWeek: weekly ? undefined : '2026-11-30' },
     inbox: { pending: { id: 'pending', status: 'pending', kind: 'repair', subject: 'Check a fixture' } },
   }), w.env)
   let scans = 0
@@ -374,7 +374,7 @@ test('a daily digest tool call scans memory once', async t => {
   syncBuiltinESMExports()
   try {
     assert.deepEqual(await w.tools.owner_away_deliver({}), { checked: true })
-    assert.equal(scans, 1)
+    assert.equal(scans, weekly ? 1 : 2)
   } finally {
     t.mock.restoreAll()
     syncBuiltinESMExports()
@@ -424,4 +424,28 @@ test('a discovery failure does not back off a daily digest whose decision was wi
   assert.deepEqual(await w.tools.owner_away_deliver({}), { checked: false })
   assert.equal(readState(w.home, w.env).ownerAway.discoveryRetry, undefined)
   assert.deepEqual(w.posts, [])
+})
+
+test('a digest claim honors memory holds added during discovery', async () => {
+  const w = fixture()
+  await approve(w)
+  const automationId = 'inbox-job'
+  updateState(w.home, state => ({
+    ...state, ownerAway: { ...state.ownerAway, lastSummaryWeek: '2026-11-30' },
+    goals: { maps: { status: 'active' } },
+    inbox: { pending: { id: 'pending', status: 'pending', kind: 'idea', goal: 'maps', subject: 'Review atlas planning' } },
+  }), w.env)
+  let discovery = 0
+  w.orca.listAutomations = async () => {
+    discovery++
+    writeFileSync(join(w.home, 'MEMORY.md'), 'Atlas planning is parked.\n')
+    return [{ id: automationId, name: 'orca-goals: inbox-delivery', bot: { botId: BOT_ID } }]
+  }
+  w.orca.automationRuns = async () => [{
+    automationId, chatSessionId: w.env.ORCA_AGENT_SESSION_ID, trigger: 'scheduled', status: 'dispatched',
+  }]
+  assert.deepEqual(await w.tools.owner_away_deliver({}), { checked: false })
+  assert.equal(discovery, 1)
+  assert.deepEqual(w.posts, [])
+  assert.equal(readState(w.home, w.env).ownerAway.lastDigestDay, undefined)
 })
