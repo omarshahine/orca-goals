@@ -1044,3 +1044,48 @@ test('enrollment refreshes the job split and applies or revokes the Dream forget
   await reconcile({ dreamForgetBots: '' })
   assert.equal(readState(w.home, w.env).dreamForgetCommands, false)
 })
+
+test('archived scans rotate past identity-pending answers and retry them when sign-in returns', async () => {
+  const { maintainIdeas } = await import('../lib/idea-lifecycle.mjs')
+  const { recordInboxAnswers } = await import('../lib/inbox.mjs')
+  const w = world()
+  const card = write(w, idea('Archived reply rotation')).ideas[0]
+  const posted = await deliverInbox({ ...w, now })
+  useLegacyIdeaReceipt(w, card.decision)
+  const archivedAt = new Date(now.getTime() + 31 * 86400000)
+  maintainIdeas(w.home, w.env, archivedAt)
+  const entry = readState(w.home, w.env).inbox[card.decision]
+  const laterId = 'zz-legacy'
+  const legacyItem = w.orca.addItem(posted.item + 1)
+  w.orca.state.items[legacyItem] = [...w.orca.state.items[posted.item]]
+  const addReply = (item, actor) => {
+    const answer = w.orca.comment(item, 'No', { actor, at: archivedAt.toISOString() })
+    answer.data.answers = posted.askEvent
+    return answer.id
+  }
+  const pending = addReply(posted.item, { kind: 'owner', person: { accountId: 'fixture-owner' } })
+  const legacy = addReply(legacyItem, { kind: 'owner' })
+  const pendingIds = ['first', 'second', 'third', 'fourth']
+  updateState(w.home, s => ({
+    ...s,
+    inbox: Object.fromEntries([
+      ...pendingIds.map(id => [id, { ...entry, id, source: null }]),
+      [laterId, { ...entry, id: laterId, item: legacyItem, source: null }],
+    ]),
+  }), w.env)
+  let signedIn = false
+  const call = w.orca.call
+  w.orca.call = async args => args[0] === 'auth'
+    ? signedIn ? { state: 'signed-in', userId: 'fixture-owner' } : { state: 'signed-out' }
+    : call(args)
+  const scan = offset => recordInboxAnswers({ ...w, now: new Date(+archivedAt + offset) })
+  const entries = () => readState(w.home, w.env).inbox
+  await scan(1)
+  assert.ok(pendingIds.every(id => entries()[id].answerScanAt && !entries()[id].answer))
+  assert.equal(entries()[laterId].answer, undefined)
+  await scan(2)
+  assert.equal(entries()[laterId].answer?.event, legacy)
+  signedIn = true
+  await scan(3)
+  assert.ok(pendingIds.every(id => entries()[id].answer?.event === pending))
+})

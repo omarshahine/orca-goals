@@ -47,7 +47,7 @@ function readCore(path) {
 const coreBase = text => text === null ? 'missing' : hash(text)
 
 function legacyCoreAddition(contents, enrollment) {
-  const quoted = contents.match(/^>(?: .*)?(?:\n>(?: .*)?)*$/gm) ?? []
+  const quoted = contents.match(/^>.*(?:\n>.*)*/gm) ?? []
   if (enrollment || quoted.length) {
     if (!enrollment && quoted.length !== 1) return null
     return quoted[0]?.replace(/^> ?/gm, '')

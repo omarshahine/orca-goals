@@ -237,7 +237,7 @@ export function launchOf(a, applied = {}) {
   const setup = a?.bot?.agentSetup || null
   // Orca lists agentId even for inherited launches. An absent setup on
   // those rows is positive evidence, not a reason to revive a cached pin.
-  if (!setup && a?.agentId && a.bot && a.model == null && a.bot.model == null) {
+  if (!setup && a?.agentId && a.bot && a.model == null && a.bot.model == null && a.effort == null && a.bot.effort == null) {
     return { agent: a.agentId, model: null, effort: null, listed: true }
   }
   const model = a?.model ?? a?.bot?.model ?? setup?.launch?.model

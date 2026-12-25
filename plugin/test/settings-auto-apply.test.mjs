@@ -774,6 +774,44 @@ test('a held apply with unchanged settings clears the applied fingerprint and is
   assert.equal(view.bots[0].settingsPending, false)
 })
 
+test('a failed wait schema lookup clears the settings fingerprint and retries with unchanged settings', async (t) => {
+  t.after(deactivate)
+  const settings = { bots: '', knowledgeBots: '' }
+  const w = world(settings)
+  w.start()
+  settings.bots = w.bot
+  w.change()
+  assert.equal((await w.nextAuto()).ok, true)
+  const followUpAt = new Date(Date.now() + 86400000).toISOString()
+  mkdirSync(join(w.home, 'goals', 'fixture'), { recursive: true })
+  writeFileSync(join(w.home, 'goals', 'fixture', 'GOAL.md'), '# Fixture goal\n')
+  updateState(w.home, s => ({ ...s, goals: { fixture: {
+    status: 'active', checkin: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0', followUpAt,
+  } } }), w.env)
+  const wait = () => w.cli.state.automations.find(a => a.name === 'orca-goals: goal-followup fixture')
+
+  // Confirmed lack of support is a successful apply on an older host.
+  w.cli.commandSchema = async () => ({ commands: [{ command: 'automations create', usage: '--schedule' }] })
+  const unsupported = await w.requests['mind.apply']()
+  assert.equal(unsupported.ok, true)
+  assert.ok(readState(w.home, w.env).appliedSettings)
+  assert.equal(wait(), undefined)
+
+  w.cli.commandSchema = async () => { throw new Error('Temporary discovery failure') }
+  const failed = await w.requests['mind.apply']()
+  assert.equal(failed.ok, true)
+  assert.match(JSON.stringify(failed), /One-time wake discovery is unavailable/)
+  assert.equal(readState(w.home, w.env).appliedSettings, undefined)
+  assert.equal(wait(), undefined)
+
+  w.cli.commandSchema = async () => ({ commands: [{ command: 'automations create', usage: '--once --by' }] })
+  w.advance(11 * 60 * 1000)
+  w.change()
+  assert.equal((await w.nextAuto()).attempted, 1)
+  assert.equal(wait()?.once.by, Date.parse(followUpAt))
+  assert.ok(readState(w.home, w.env).appliedSettings)
+})
+
 test('a partial apply followed by reverting the setting is applied again, so Knowledge turns off', async (t) => {
   t.after(deactivate)
   const settings = { bots: '', knowledgeBots: '' }

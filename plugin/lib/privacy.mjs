@@ -7,7 +7,7 @@ import { resolveWritable } from './guard.mjs'
 import { retryTransient } from './platform.mjs'
 
 // Bump whenever built-in redaction patterns change so retained sources rescrub.
-export const REDACT_VERSION = 2
+export const REDACT_VERSION = 3
 
 // Credential-bearing query names vary by provider, casing and separator.
 // Normalize before matching so prefixes/suffixes cannot hide a credential.
@@ -17,9 +17,11 @@ function credentialQueryKey(key) {
   return !['postcode', 'barcode', 'keyword', 'keywords', 'keys', 'sortkey', 'author', 'authority', 'signup', 'codec', 'countrycode', 'currencycode'].includes(normalized) && /token|secret|signature|password|key|credential|^(?:sig|auth|code)|(?:sig|auth|code)$/.test(normalized)
 }
 
+const ORCA_PAIRING_LINK = /\borca:\/\/pair(?=$|[/?#\s<>"'`()])[^\s<>"'`]*/gi
+
 export function redact(text, literals = [], preserveLength = false) {
   const hide = value => preserveLength ? '*'.repeat(value.length) : '[REDACTED]'
-  let out = String(text)
+  let out = String(text).replace(ORCA_PAIRING_LINK, hide)
   for (const value of literals) if (typeof value === 'string' && value.length >= 4) out = out.split(value).join(hide(value))
   return out
     .replace(/https?:\/\/[^\s<>"')]+/gi, value => {
@@ -192,7 +194,15 @@ export function redactHashes(text, hashes = [], preserveLength = false, fingerpr
     }
     if (found) tokenMatches.push(token)
   }
+  // Find pairing links in the original text. A scrub rule matching just the
+  // scheme must not hide the prefix from built-in redaction and leave the link.
+  const links = text.matchAll(ORCA_PAIRING_LINK)
+  let link = links.next().value
   for (let start = 0; start < text.length; start++) {
+    if (link?.index === start) {
+      embeddedMatches.push({ from: start, to: start + link[0].length })
+      link = links.next().value
+    }
     for (const length of lengths) {
       if (start + length > text.length) continue
       const value = text.slice(start, start + length)
