@@ -610,7 +610,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
           }
           steps.push(st.kind)
         }
-        if (details.length || retry || saved.github || saved.followUpAt) {
+        if (details.length || retry) {
           steps.push(...await syncWakes({ orca: cli(), botId, warnings, goals: [readGoal(home, g.slug, env)], slug: g.slug, readGoal: slug => readGoal(home, slug, env), paused, now: clock() }))
         }
         // goal_close may have run while the CLI was busy, after its own

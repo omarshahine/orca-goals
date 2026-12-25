@@ -135,11 +135,11 @@ test('null source titles survive recollection and a source scrub rewrite', () =>
  assert.equal(Object.values(readState(w.home, w.env).coverage.sources)[0].title, null)
 })
 
-test('pairing links are masked in new digests and in retained coverage from version 2', () => {
+test('pairing links are masked in new digests and in retained coverage from version 3', () => {
  const w = fakeWorld()
  const link = 'orca://pair?exchange=made(up)fixture'
  const placeholder = 'x'.repeat(link.length)
- const text = value => 'Pair using `' + value + '` when ready.'
+ const text = value => String.raw`Pair:\n` + value + ' when ready.'
  const mask = '*'.repeat(link.length)
  const sessions = value => [{ id: 'pairing-fixture', messages: [{ role: 'assistant', text: text(value), at: +now }] }]
  archiveSources(w.home, sessions(placeholder), w.env)
@@ -153,7 +153,7 @@ test('pairing links are masked in new digests and in retained coverage from vers
  fs.writeFileSync(join(dir, archive + '.json'), body)
  updateState(w.home, s => ({
   ...s,
-  coverage: { ...s.coverage, scrubVersion: 2, sources: { [source.id]: {
+  coverage: { ...s.coverage, scrubVersion: 3, sources: { [source.id]: {
    ...source, archive, hash: sha(source.hashEncoding === 'json-string' ? JSON.stringify(original) : original),
   } } },
  }), w.env)
@@ -171,4 +171,32 @@ test('pairing links are masked in new digests and in retained coverage from vers
  assert.equal(looksSecret(text(link)), true)
  const prefixRule = { hash: sha('orca'), length: 'orca'.length }
  assert.equal(redactHashes(text(link), [prefixRule], true), text(mask))
+})
+
+test('pairing link masks preserve offsets beside text, escaped whitespace and markup', () => {
+ const link = 'orca://pair?exchange=made(up)fixture'
+ const mask = '*'.repeat(link.length)
+ const prefixRule = { hash: sha('orca'), length: 'orca'.length }
+ const contexts = {
+  letter: value => `a${value} tail`,
+  digit: value => `7${value} tail`,
+  underscore: value => `_${value} tail`,
+  'literal newline escape': value => String.raw`Pair:\n${value} tail`,
+  'literal tab escape': value => String.raw`Pair:\t${value} tail`,
+  JSON: value => JSON.stringify({ output: `Pair:\n${value}` }),
+  Markdown: value => `[Pair](${value}) tail`,
+  'adjacent Markdown and bare links': value => `[Pair](${value})${value}`,
+  'double quotes': value => `"${value}" tail`,
+  'single quotes': value => `'${value}' tail`,
+  backticks: value => '`' + value + '` tail',
+  'end of text': value => `Pair: ${value}`,
+ }
+ for (const [name, context] of Object.entries(contexts)) {
+  const original = context(link)
+  assert.equal(redact(original, [], true), context(mask), name)
+  assert.equal(redactHashes(original, [prefixRule], true), context(mask), name)
+  assert.equal(redact(original), context('[REDACTED]'), name)
+  assert.equal(redactHashes(original, [prefixRule]), context('[REDACTED]'), name)
+  assert.equal(looksSecret(original), true, name)
+ }
 })
