@@ -165,7 +165,30 @@ Differences from section 3, chosen for this milestone:
 
 Search sync fingerprints records, full revision rows, sources and fences, including restored history with an unchanged current head. It replaces only changed or pending records unless vault identity, fence content or an existing source changes, which require a full rebuild. Historical revision and source file metadata are also checked before reuse, so lost evidence removes prior wording and leaves the record pending. A manifest change also rechecks current revision file metadata, leaving missing current files pending rather than ranked. Owner evidence in historical manifest rows or verified files blocks bot edits, while missing historical files do not prevent owner exclusion. Publication syncs record and source files before the manifest commits. Reads validate history counts without materializing every revision; history pages read bounded rows and report authors and timestamps from verified files. Cached verification includes device and ctime, and database sidecars pass the same path guard as their database.
 
-Next: PR-D (HTTPS and upkeep acquisition).
+Next: PR-E (review surface and scoped email).
+
+### M2 acquisition result (PR-D)
+
+PR-D adds `fetch.mjs`, owner source grants (`knowledge_control` `source_grant` and `source_revoke`), `knowledge_ingest` kinds `url` and `chat`, and `knowledge_read` section `source`. It adds no tool and no job: chat capture is one optional step in the existing `memory-upkeep` job. Tests: [`plugin/test/knowledge-sources.test.mjs`](../../plugin/test/knowledge-sources.test.mjs), with made-up sources and a local HTTPS test server.
+
+**Decision: automatic chat capture through upkeep (owner, 2026-12-08).** The owner approves each chat, so a chat grant may let the hourly `memory-upkeep` job save that chat's new messages. Seven conditions apply, and each has a test:
+
+1. **Explicit consent.** Automatic capture is its own field of a chat grant (`upkeep`), off unless set. A chat grant without it is refused in this version. The approval text names the chat (title and ID), says that new messages are saved automatically by the hourly memory-upkeep job, names the provider that can read them (or says local only) and gives the end date. The item approval is bound to every field, `upkeep` included.
+2. **No carry-over.** Grants carry a version. Grants from before this version, or without `upkeep`, capture nothing; they need a new approval.
+3. **Checked at write time.** Each capture checks, inside the write: a current grant (present, not expired, not revoked) for the exact chat ID and this bot; Knowledge on (the flag is read again, not the launch value); and a live run, found again in Orca, of this bot's own automation named `orca-goals: memory-upkeep`, bound to the calling session. The chunk must have been read with `digest_read` in that session. After a revoke, disable or exclusion the next write saves nothing.
+4. **Add only.** The path only retains passages. It cannot correct, replace, exclude, create records or grants, and it returns counts and a status, never text.
+5. **Granted ranges only.** A chunk that mixes chats saves only ranges of granted chats. Nothing about other chats is kept: no text, no IDs, no titles, only a count. A range that cannot be tied to one exact chat (for example an older digest) is skipped, and the result is marked `partial`.
+6. **One copy, independent receipts.** The same chunk twice stores one copy (`reused`). Capture receipts live in their own `captures` table, apart from coverage receipts: a failed capture leaves a `failed` receipt and never marks the memory-bank chunk consumed, and a consumed or finished memory-bank batch never turns a failed capture into a success. `knowledge_status` shows failed and partial chunks with their reasons.
+7. **No return of excluded content.** Ranges that repeat excluded or corrected wording are skipped (and the result is `partial`). Purge does not exist yet; when it arrives it must fence the same way.
+
+Other choices:
+
+- **HTTPS fetch.** One explicit URL per call, under a grant for that exact normalized URL; no crawl, no sign-in, no cookies, no credentials in URLs, `https` only. The host is resolved and every answer checked before connecting, again on every redirect, and the connection goes to the checked address (the socket lookup returns it; the connected peer is checked again). Refused: private, loopback, link-local, CGNAT, multicast, documentation, benchmark and reserved IPv4; and in IPv6 loopback, unspecified, unique-local, link-local, multicast, documentation, NAT64, 6to4, Teredo and every IPv4-mapped or IPv4-compatible form. Redirects must stay on the same origin (at most 5); another site needs its own grant. Budgets: 2 MiB of body, 15 s in total (DNS included), 2,048 URL characters. Only identity-encoded HTML, plain text and Markdown are kept; HTML is reduced to text without scripts, styles or comments. A cut page is kept with `complete: false`; the source keeps its URL, final URL and fetch date.
+- **Exposure per source.** Each grant is `local_only` or `agent_readable` pinned to this bot's provider, and every source it produces inherits that. `local_only` text and text captured for another provider never reach a model. A provider change needs a new grant.
+- **Retention.** Retained passages are vault files, so they outlive the 14-day coverage archive. Chat passages are excerpts (`complete: false`) with their chat, batch, chunk and ranges.
+- **Revoke.** Revoking a grant stops new saves; kept passages stay until a purge (PR-E or later).
+- **Migration.** An existing store gains `grants` and `captures` and a source origin key in one transaction on open; sources are kept.
+- **Not built.** File roots, email, purge and the review surface. Chat capture runs only in the memory-upkeep job, not on request.
 
 ### Campaign
 
@@ -177,7 +200,7 @@ Copilot CLI workers implement these PRs in order. Each PR covers one review sess
 
 3. **PR-C: ranked local search (M2, first part).** Done in 1.2.14; see the M2 search result above. Depends on PR-B. Add `knowledge_search`, FTS5 rank, exact lookup, snapshot cursors, and `knowledge_reindex` through the pinned adapter. Use the `sqlite.mjs` adapter from PR-B (Node 22.13+ for Knowledge) and add the disposable `index.sqlite`. Load SQLite only when Knowledge is on. Exit tests cover rank, Unicode, exclusions before rank, stale cursors, index rebuild without durable-state loss, and default-off startup without native-library load.
 
-4. **PR-D: HTTPS and upkeep acquisition (M2, remaining part).** Depends on PR-C. Add HTTPS inputs and approved acquisition through upkeep adapters, without another hourly collector. Exit tests cover DNS/redirect/private-address denial, response budgets, source-specific provider exposure, passage retention beyond 14 days, and independent receipts. Partial/truncated inputs stay explicit. A successful memory-bank phase never acknowledges failed Knowledge capture.
+4. **PR-D: HTTPS and upkeep acquisition (M2, remaining part).** Built; see the M2 acquisition result above. Depends on PR-C. Add HTTPS inputs and approved acquisition through upkeep adapters, without another hourly collector. Exit tests cover DNS/redirect/private-address denial, response budgets, source-specific provider exposure, passage retention beyond 14 days, and independent receipts. Partial/truncated inputs stay explicit. A successful memory-bank phase never acknowledges failed Knowledge capture.
 
 5. **PR-E: review surface and scoped email (M3).** Depends on PR-D. Add read-only records/source/history inspection and exact-scope email import through current connectors. Exit tests cover scope/account revocation, provider exposure denial, complete versus partial coverage, correction/exclusion display, backup/restore, and no email sends or permission expansion. Repeat the first user test through the review surface. Preserve native memory, skills, and prior tools.
 

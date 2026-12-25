@@ -56,12 +56,34 @@ export function passage(text, start, end) {
 
 // --- Schema ------------------------------------------------------------------
 
-const TABLES = `
-CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
-CREATE TABLE IF NOT EXISTS sources (
+// origin_key names where a source came from (empty for a text capture,
+// url:<grant URL>, chat:<chat id>); origin holds its JSON details (URL,
+// final URL, fetch date, chat ranges). One text is stored once per provider
+// and origin.
+const SOURCES_COLUMNS = `
   id TEXT PRIMARY KEY, provider TEXT NOT NULL, hash TEXT NOT NULL, bytes INTEGER NOT NULL, lines INTEGER NOT NULL,
   title TEXT NOT NULL, exposure TEXT NOT NULL CHECK (exposure IN ('agent_readable', 'local_only')), complete INTEGER NOT NULL,
-  captured_at TEXT NOT NULL, session TEXT, UNIQUE (provider, hash)) STRICT;
+  captured_at TEXT NOT NULL, session TEXT, origin_key TEXT NOT NULL DEFAULT '', origin TEXT, UNIQUE (provider, hash, origin_key)`
+
+// Owner source grants (PR-D) and memory-upkeep capture receipts, kept apart
+// from the memory bank's own coverage receipts.
+const ACQUISITION_TABLES = `
+CREATE TABLE IF NOT EXISTS grants (
+  id TEXT PRIMARY KEY, version INTEGER NOT NULL, kind TEXT NOT NULL, resource TEXT NOT NULL,
+  exposure TEXT NOT NULL CHECK (exposure IN ('agent_readable', 'local_only')), provider TEXT, upkeep INTEGER NOT NULL,
+  bot_id TEXT NOT NULL, expires_at TEXT NOT NULL, item INTEGER NOT NULL, event TEXT NOT NULL, approved_at TEXT NOT NULL,
+  revoked TEXT, UNIQUE (item, event)) STRICT;
+CREATE INDEX IF NOT EXISTS grants_resource ON grants (kind, resource);
+CREATE TABLE IF NOT EXISTS captures (
+  batch TEXT NOT NULL, chunk TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('captured', 'partial', 'skipped', 'failed')),
+  result TEXT NOT NULL, reason TEXT, attempts INTEGER NOT NULL, first_at TEXT NOT NULL, at TEXT NOT NULL,
+  PRIMARY KEY (batch, chunk)) STRICT;
+CREATE INDEX IF NOT EXISTS captures_at ON captures (at);
+`
+
+const TABLES = `
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS sources (${SOURCES_COLUMNS}) STRICT;
 CREATE TABLE IF NOT EXISTS records (
   id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('active', 'excluded')),
   revision INTEGER NOT NULL, hash TEXT NOT NULL, author TEXT NOT NULL CHECK (author IN ('bot', 'owner')),
@@ -74,9 +96,31 @@ CREATE TABLE IF NOT EXISTS fences (text_key TEXT PRIMARY KEY, kind TEXT NOT NULL
 CREATE TABLE IF NOT EXISTS requests (ns TEXT NOT NULL, request_id TEXT NOT NULL, digest TEXT NOT NULL, result TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY (ns, request_id)) STRICT;
 CREATE INDEX IF NOT EXISTS requests_at ON requests (at);
 CREATE TABLE IF NOT EXISTS receipts (item INTEGER NOT NULL, event TEXT NOT NULL, expires_at TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (item, event)) STRICT;
-`
+${ACQUISITION_TABLES}`
 
 export const REQUIRED_TABLES = ['meta', 'sources', 'records', 'revisions', 'fences', 'requests', 'receipts']
+export const ACQUISITION = ['grants', 'captures']
+
+// A PR-B or PR-C store gains the PR-D tables and source columns in one
+// transaction, in place: the schema marker stays, so an earlier version
+// still opens it. Once marked, a missing table is damage.
+function migrate(db, tables) {
+  const marked = db.get("SELECT value FROM meta WHERE key = 'acquisition'")?.value === '1'
+  const missing = ACQUISITION.filter(t => !tables.has(t))
+  const columns = new Set(db.all('PRAGMA table_info(sources)').map(c => c.name))
+  if (marked) {
+    if (missing.length || !columns.has('origin_key')) throw new StoreError(`Knowledge state is damaged (missing ${[...missing, ...(columns.has('origin_key') ? [] : ['sources.origin_key'])].join(', ')}); nothing was changed`, 'state_unreadable')
+    return
+  }
+  if (!columns.has('origin_key')) {
+    db.exec(`CREATE TABLE sources_next (${SOURCES_COLUMNS}) STRICT`)
+    db.run('INSERT INTO sources_next (id, provider, hash, bytes, lines, title, exposure, complete, captured_at, session) SELECT id, provider, hash, bytes, lines, title, exposure, complete, captured_at, session FROM sources')
+    db.exec('DROP TABLE sources')
+    db.exec('ALTER TABLE sources_next RENAME TO sources')
+  }
+  db.exec(ACQUISITION_TABLES)
+  db.run("INSERT INTO meta (key, value) VALUES ('acquisition', '1') ON CONFLICT (key) DO UPDATE SET value = '1'")
+}
 
 // Create the schema only in a genuinely empty database. An existing one must
 // have every required table, its schema marker and a generation; anything
@@ -97,6 +141,7 @@ export function prepare(db, io = null) {
       db.exec(TABLES)
       db.run("INSERT INTO meta (key, value) VALUES ('schema', ?)", STATE_SCHEMA)
       db.run("INSERT INTO meta (key, value) VALUES ('generation', '0')")
+      db.run("INSERT INTO meta (key, value) VALUES ('acquisition', '1')")
       return
     }
     const missing = REQUIRED_TABLES.filter(t => !tables.has(t))
@@ -105,6 +150,7 @@ export function prepare(db, io = null) {
     if (!row) throw new StoreError('Knowledge state is damaged (no schema marker); nothing was changed', 'state_unreadable')
     if (row.value !== STATE_SCHEMA) throw new StoreError(`Knowledge state has schema ${row.value}, not ${STATE_SCHEMA}; nothing was changed`, 'state_unreadable')
     if (!Number.isInteger(generation(db))) throw new StoreError('Knowledge state is damaged (generation); nothing was changed', 'state_unreadable')
+    migrate(db, tables)
   })
 }
 
@@ -359,7 +405,7 @@ export function ingest(ctx, { args, facts, now, secretCheck }) {
     for (const key of captureKeys(title)) refuseFenced(db, key, 'source.title')
     const hash = sha256(text)
     const bytes = Buffer.byteLength(text)
-    let src = db.get('SELECT * FROM sources WHERE provider = ? AND hash = ?', facts.provider, hash)
+    let src = db.get("SELECT * FROM sources WHERE provider = ? AND hash = ? AND origin_key = ''", facts.provider, hash)
     const reused = Boolean(src)
     if (!src) {
       const stored = Boolean(db.get('SELECT 1 AS x FROM sources WHERE hash = ? LIMIT 1', hash))
@@ -381,6 +427,215 @@ export function ingest(ctx, { args, facts, now, secretCheck }) {
     bump(db)
     return result
   })
+}
+
+// --- Grants and acquisition (PR-D) -------------------------------------------
+
+// Grants carry a version. Automatic capture needs a grant of this version or
+// later with upkeep on: an older grant never gained it without a new approval.
+export const GRANT_VERSION = 1
+
+const grantView = row => ({ id: row.id, kind: row.kind, resource: row.resource, exposure: row.exposure, provider: row.provider, upkeep: Boolean(row.upkeep), expires_at: row.expires_at, approved_at: row.approved_at, item: row.item, revoked: Boolean(row.revoked) })
+
+// Store one owner-approved grant. The approval event makes it idempotent. A
+// newer grant for the same source replaces the older one, so one source never
+// has two answers about exposure or automatic capture.
+export function addGrant(ctx, grant, now) {
+  const { db } = ctx
+  return db.immediate(() => {
+    const same = db.get('SELECT * FROM grants WHERE item = ? AND event = ?', grant.item, grant.event)
+    if (same) return { grant: grantView(same), replayed: true }
+    const live = Number(db.get('SELECT COUNT(*) AS n FROM grants WHERE revoked IS NULL AND expires_at > ?', now.toISOString()).n)
+    if (live >= LIMITS.grantsActive) throw new StoreError(`this bot already has ${LIMITS.grantsActive} active source grants; revoke one first`, 'capacity')
+    const id = randomUUID()
+    const superseded = JSON.stringify({ superseded_by: id, at: now.toISOString() })
+    db.run('UPDATE grants SET revoked = ? WHERE kind = ? AND resource = ? AND bot_id = ? AND revoked IS NULL', superseded, grant.kind, grant.resource, grant.bot_id)
+    db.run('INSERT INTO grants (id, version, kind, resource, exposure, provider, upkeep, bot_id, expires_at, item, event, approved_at, revoked) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)',
+      id, GRANT_VERSION, grant.kind, grant.resource, grant.exposure, grant.provider || null, grant.upkeep ? 1 : 0, grant.bot_id, grant.expires_at, grant.item, grant.event, grant.approved_at)
+    bump(db)
+    return { grant: grantView(getGrant(db, id)) }
+  })
+}
+
+const getGrant = (db, id) => db.get('SELECT * FROM grants WHERE id = ?', id) || null
+
+export function grant(ctx, id) {
+  const row = getGrant(ctx.db, id)
+  return row ? grantView(row) : null
+}
+
+// The current grant for one exact source of this bot, or null: newest,
+// not revoked, not expired.
+export function currentGrant(db, { kind, resource, botId, now }) {
+  const row = db.get('SELECT * FROM grants WHERE kind = ? AND resource = ? AND bot_id = ? AND revoked IS NULL AND expires_at > ? ORDER BY approved_at DESC, rowid DESC LIMIT 1', kind, resource, botId, now.toISOString())
+  return row || null
+}
+
+// Owner revocation: nothing new is captured under the grant. Passages already
+// kept stay until a purge (a later version).
+export function revokeGrant(ctx, { id, approval }) {
+  const { db } = ctx
+  return db.immediate(() => {
+    const row = getGrant(db, id)
+    if (!row) throw new StoreError(`grant ${id} is not in this bot's Knowledge`, 'not_found')
+    if (row.revoked) return { grant: grantView(row), replayed: true }
+    db.run('UPDATE grants SET revoked = ? WHERE id = ? AND revoked IS NULL', JSON.stringify({ item: approval.item, event: approval.event, at: approval.at }), id)
+    bump(db)
+    return { grant: grantView(getGrant(db, id)) }
+  })
+}
+
+// Grants for knowledge_status: counts always, the list only for a caller
+// that may read content.
+export function grantSummary(ctx, now, { list = false } = {}) {
+  const rows = ctx.db.all('SELECT * FROM grants ORDER BY approved_at DESC, rowid DESC')
+  const t = now.toISOString()
+  const active = rows.filter(r => !r.revoked && r.expires_at > t)
+  return {
+    active: active.length,
+    upkeep: active.filter(r => r.upkeep).length,
+    revoked: rows.filter(r => r.revoked).length,
+    expired: rows.filter(r => !r.revoked && r.expires_at <= t).length,
+    ...(list ? { grants: active.slice(0, 50).map(grantView) } : {}),
+  }
+}
+
+// Retain one text as a source with its origin. Shared by URL and chat
+// capture; the caller runs it inside a mutation.
+function retain(ctx, { text, title, provider, exposure, complete, originKey, origin, now, session }) {
+  const { db, io } = ctx
+  const hash = sha256(text)
+  const bytes = Buffer.byteLength(text)
+  let src = db.get('SELECT * FROM sources WHERE provider = ? AND hash = ? AND origin_key = ?', provider, hash, originKey)
+  const reused = Boolean(src)
+  if (!src) {
+    const stored = Boolean(db.get('SELECT 1 AS x FROM sources WHERE hash = ? LIMIT 1', hash))
+    if (!stored && retainedBytes(db) + bytes > LIMITS.botRetainedBytes) throw new StoreError(`retaining this source would exceed the ${LIMITS.botRetainedBytes}-byte Knowledge limit for this bot; nothing was stored`, 'capacity')
+    const id = randomUUID()
+    db.run('INSERT INTO sources (id, provider, hash, bytes, lines, title, exposure, complete, captured_at, session, origin_key, origin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', id, provider, hash, bytes, lineCount(text), title, exposure, complete ? 1 : 0, now.toISOString(), session || null, originKey, JSON.stringify(origin))
+    src = getSource(db, id)
+  } else if (src.bytes !== bytes || src.lines !== lineCount(text)) throw new StoreError('the retained source row does not match this text; nothing was changed', 'damaged')
+  ctx.published = true
+  publish(io, sourcePath(hash), text)
+  const check = inspect(io, sourcePath(hash), { fresh: true })
+  if (!check.ok || check.hash !== hash || check.bytes !== bytes) throw new StoreError('the source file could not be written intact; nothing was stored', 'store_error')
+  return { src, reused }
+}
+
+const oneLine = (text, max) => text.replace(/\s+/g, ' ').trim().slice(0, max)
+
+// A retry of an ingest that already committed, checked before any network
+// fetch so a retry never fetches again.
+export function ingestReplay(ctx, { args, facts, now }) {
+  const digest = digestOf({ tool: 'ingest', provider: facts.provider, args })
+  return ctx.db.immediate(() => replay(ctx.db, nsIngest(facts.provider), args.request_id, digest, now))
+}
+
+// knowledge_ingest for a URL: a page fetched under an owner grant for that
+// exact URL. The grant is checked again inside the transaction (revoked,
+// expired or replaced since the fetch means nothing is kept). The text keeps
+// its URL, final URL and fetch date; a cut page is marked incomplete.
+export function ingestUrl(ctx, { args, facts, grantId, page, now, secretCheck }) {
+  const { db } = ctx
+  const ns = nsIngest(facts.provider)
+  const digest = digestOf({ tool: 'ingest', provider: facts.provider, args })
+  return mutate(ctx, () => {
+    const seen = replay(db, ns, args.request_id, digest, now)
+    if (seen) return seen
+    const g = currentGrant(db, { kind: 'url', resource: page.url, botId: facts.launch.botId, now })
+    if (!g || g.id !== grantId) throw new StoreError('the owner grant for this URL was revoked, replaced or expired during the fetch; nothing was kept', 'grant_missing')
+    if (g.exposure === 'agent_readable' && g.provider !== facts.provider) throw new StoreError('provider changed since the owner granted this URL; renewed approval required', 'access_denied')
+    const title = oneLine(page.title || '', LIMITS.titleChars) || oneLine(page.final_url, LIMITS.titleChars)
+    if (secretCheck(page.text) || secretCheck(title)) throw new PolicyError('the page looks like it holds a credential or secret; Knowledge never retains those, so nothing was kept')
+    for (const key of captureKeys(page.text)) refuseFenced(db, key, 'the page')
+    for (const key of textKeys(title)) refuseFenced(db, key, 'the page title')
+    const origin = { kind: 'url', grant: g.id, url: page.url, final_url: page.final_url, fetched_at: page.fetched_at, content_type: page.content_type, truncated: page.truncated }
+    const { src, reused } = retain(ctx, { text: page.text, title, provider: facts.provider, exposure: g.exposure, complete: !page.truncated, originKey: `url:${page.url}`, origin, now, session: facts.session?.id })
+    const local = g.exposure !== 'agent_readable'
+    const result = { source_id: src.id, hash: src.hash, bytes: src.bytes, lines: src.lines, complete: Boolean(src.complete), truncated: Boolean(page.truncated), reused, exposure: src.exposure, url: page.url, final_url: page.final_url, fetched_at: JSON.parse(src.origin).fetched_at, ...(local ? { note: 'local_only: the text stays on this computer and no model reads it' } : { title: src.title }) }
+    remember(db, ns, args.request_id, digest, result, now)
+    bump(db)
+    return result
+  })
+}
+
+// One memory-upkeep chunk into Knowledge (automatic capture). Only ranges
+// tied to one exact chat with a current grant of this version and bot, with
+// upkeep on, are kept; nothing is kept about any other chat. A range that
+// cannot be tied to one chat, repeats fenced wording or looks like a secret
+// is skipped and the capture is marked partial. It only adds passages and
+// returns counts, never text. Its receipt (captures) is separate from the
+// memory bank's coverage receipts.
+export function captureChat(ctx, { batch, chunk, messages, facts, now, secretCheck }) {
+  const { db } = ctx
+  const botId = facts.launch.botId
+  return mutate(ctx, () => {
+    const counts = { captured: 0, not_granted: 0, skipped: 0 }
+    const reasons = new Set()
+    const groups = new Map()
+    for (const m of messages) {
+      const chat = typeof m.chat === 'string' && m.chat && m.reference === `chat:${m.chat}` ? m.chat : null
+      if (!chat) { counts.skipped++; reasons.add('a range could not be tied to one exact chat'); continue }
+      const g = currentGrant(db, { kind: 'chat', resource: chat, botId, now })
+      if (!g || !g.upkeep || g.version < GRANT_VERSION) { counts.not_granted++; continue }
+      if (g.exposure === 'agent_readable' && g.provider !== facts.provider) { counts.skipped++; reasons.add('provider changed since the owner granted a chat; renewed approval required'); continue }
+      const text = typeof m.text === 'string' ? m.text.replace(/\s+$/, '') : ''
+      if (!text.trim()) continue
+      if (secretCheck(text)) { counts.skipped++; reasons.add('a range looked like it held a credential'); continue }
+      if ([...captureKeys(text)].some(k => fenced(db, k))) { counts.skipped++; reasons.add('a range repeats wording the owner excluded or corrected'); continue }
+      if (!groups.has(chat)) groups.set(chat, { grant: g, title: typeof m.title === 'string' ? m.title : '', parts: [], ranges: [] })
+      const group = groups.get(chat)
+      const at = Number.isFinite(m.at) && m.at > 0 ? new Date(m.at).toISOString() : 'unknown time'
+      group.parts.push(`[${at} ${typeof m.provenance === 'string' ? m.provenance : 'unknown'}]\n${text}`)
+      group.ranges.push({ from: m.from, to: m.to, at, provenance: m.provenance || null })
+      counts.captured++
+    }
+    let sources = 0
+    let reused = 0
+    for (const [chat, group] of groups) {
+      const text = `${group.parts.join('\n\n')}\n`
+      if (Buffer.byteLength(text) > LIMITS.sourceBytes) throw new StoreError(`a chat range is over ${LIMITS.sourceBytes} bytes; nothing was stored`, 'too_large')
+      const title = oneLine(`Chat: ${group.title || chat}`, LIMITS.titleChars)
+      for (const key of textKeys(title)) refuseFenced(db, key, 'the chat title')
+      const origin = { kind: 'chat', grant: group.grant.id, chat, batch, chunk, ranges: group.ranges, excerpt: true }
+      const out = retain(ctx, { text, title, provider: facts.provider, exposure: group.grant.exposure, complete: false, originKey: `chat:${chat}`, origin, now, session: facts.session?.id })
+      sources++
+      if (out.reused) reused++
+    }
+    const partial = counts.skipped > 0
+    const status = partial ? 'partial' : sources ? 'captured' : 'skipped'
+    const result = { status, sources, reused, ranges: counts, ...(partial ? { partial: true, reasons: [...reasons] } : {}) }
+    saveCapture(db, { batch, chunk, status, result, reason: partial ? [...reasons].join('; ') : null, now })
+    if (sources) bump(db)
+    return result
+  })
+}
+
+function saveCapture(db, { batch, chunk, status, result, reason, now }) {
+  const t = now.toISOString()
+  db.run('INSERT INTO captures (batch, chunk, status, result, reason, attempts, first_at, at) VALUES (?, ?, ?, ?, ?, 1, ?, ?) ON CONFLICT (batch, chunk) DO UPDATE SET status = excluded.status, result = excluded.result, reason = excluded.reason, attempts = captures.attempts + 1, at = excluded.at', batch, chunk, status, JSON.stringify(result), reason, t, t)
+  db.run('DELETE FROM captures WHERE rowid IN (SELECT rowid FROM captures ORDER BY at DESC, rowid DESC LIMIT -1 OFFSET ?)', LIMITS.retryEntries)
+}
+
+// A failed capture gets its own receipt in its own transaction, after the
+// failed one rolled back. The reason is the error text, never source text.
+export function failCapture(ctx, { batch, chunk, reason, now }) {
+  const text = String(reason || 'capture failed').replace(/\s+/g, ' ').slice(0, 200)
+  ctx.db.immediate(() => saveCapture(ctx.db, { batch, chunk, status: 'failed', result: { status: 'failed', sources: 0 }, reason: text, now }))
+}
+
+export function captureOf(ctx, batch, chunk) {
+  const row = ctx.db.get('SELECT * FROM captures WHERE batch = ? AND chunk = ?', batch, chunk)
+  return row ? { batch: row.batch, chunk: row.chunk, status: row.status, attempts: row.attempts, reason: row.reason, at: row.at } : null
+}
+
+// Capture receipts for knowledge_status: counts, and the latest failed or
+// partial chunks with their reasons (no text).
+export function captureSummary(ctx) {
+  const db = ctx.db
+  const counts = Object.fromEntries(db.all('SELECT status, COUNT(*) AS n FROM captures GROUP BY status').map(r => [r.status, Number(r.n)]))
+  const open = db.all("SELECT batch, chunk, status, reason, attempts, at FROM captures WHERE status IN ('failed', 'partial') ORDER BY at DESC, rowid DESC LIMIT ?", LIMITS.captureFailuresShown)
+  return { captured: counts.captured || 0, partial: counts.partial || 0, skipped: counts.skipped || 0, failed: counts.failed || 0, attention: open }
 }
 
 // Check a delta's text, links and evidence. Throws on the first problem;
@@ -629,8 +884,61 @@ export function read(ctx, opts) {
   return ctx.db.snapshot(() => readSnapshot(ctx, opts))
 }
 
+// Where a source came from, for reads: the URL and fetch date of a page, or
+// the chat of an upkeep capture. A text capture has no origin.
+function originView(src) {
+  if (!src.origin) return null
+  let o
+  try { o = JSON.parse(src.origin) } catch { return { damaged: true } }
+  if (o.kind === 'url') return { kind: 'url', url: o.url, final_url: o.final_url, fetched_at: o.fetched_at, truncated: Boolean(o.truncated) }
+  if (o.kind === 'chat') return { kind: 'chat', chat: o.chat, excerpt: true, captured_by: 'memory-upkeep' }
+  return null
+}
+
+// knowledge_read section "source": a window of one retained source by line,
+// for this provider only. local_only and other-provider sources return their
+// metadata without text; lines repeating excluded wording are withheld.
+function sourceSnapshot(ctx, { args, facts }) {
+  const { db } = ctx
+  const got = checkSource(ctx, args.id, { fresh: true })
+  if (!got.ok) {
+    if (!getSource(db, args.id)) throw new StoreError(`source ${args.id} is not in this bot's Knowledge`, 'not_found')
+    return { source_id: args.id, generation: generation(db), withheld: true, reason: got.reason }
+  }
+  const src = got.src
+  const head = { source_id: src.id, hash: src.hash, generation: generation(db), lines: src.lines, bytes: src.bytes, complete: Boolean(src.complete), captured_at: src.captured_at, exposure: src.exposure }
+  if (src.exposure !== 'agent_readable') return { ...head, text: null, withheld: 'this source is local_only; its text never reaches a model' }
+  if (src.provider !== facts.provider) return { ...head, text: null, withheld: 'this source was captured for another provider; its text is withheld' }
+  const lines = (got.text.endsWith('\n') ? got.text.slice(0, -1) : got.text).split('\n')
+  const offset = Math.min(args.offset || 0, lines.length)
+  const limit = args.limit || LIMITS.readWindowChars
+  const origin = originView(src)
+  const out = { ...head, ...(excludedHit(db, textKeys(src.title)) ? { title_withheld: 'it repeats wording the owner excluded' } : { title: src.title }), ...(origin ? { origin } : {}), start_line: offset + 1, text: '', withheld_lines: 0, next_offset: null, authority: AUTHORITY }
+  const parts = []
+  let chars = 0
+  for (let i = offset; i < lines.length; i++) {
+    let line = lines[i]
+    if (got.lineKeys[i] && excludedHit(db, [got.lineKeys[i]])) { line = '[withheld: wording the owner excluded]'; out.withheld_lines++ }
+    if (parts.length && chars + line.length + 1 > limit) { out.next_offset = i; break }
+    parts.push(line)
+    chars += line.length + 1
+    out.text = parts.join('\n')
+    out.end_line = i + 1
+    if (!fit(out)) {
+      parts.pop()
+      out.text = parts.join('\n')
+      out.end_line = i
+      if (!parts.length) throw new StoreError(`line ${i + 1} does not fit in one response`, 'too_large')
+      out.next_offset = i
+      break
+    }
+  }
+  return out
+}
+
 function readSnapshot(ctx, { args, facts, now, linkStatus }) {
   const { db, io } = ctx
+  if (args.section === 'source') return sourceSnapshot(ctx, { args, facts })
   const row = db.get('SELECT * FROM records WHERE id = ?', args.id)
   if (!row) throw new StoreError(`record ${args.id} is not in this bot's Knowledge`, 'not_found')
   if (row.status !== 'active') return { id: row.id, excluded: true, reason: 'the owner excluded this record' }
@@ -689,7 +997,7 @@ function readSnapshot(ctx, { args, facts, now, linkStatus }) {
     else if (src.exposure !== 'agent_readable') item = { ...locator, text: null, withheld: 'this source is local_only; its text never reaches a model' }
     else if (src.provider !== facts.provider) item = { ...locator, text: null, withheld: 'this source was captured for another provider; its text is withheld' }
     else if (excludedHit(db, passageKeys(got, e))) item = { ...locator, text: null, withheld: 'this passage repeats wording the owner excluded' }
-    else item = { ...locator, ...(excludedHit(db, textKeys(src.title)) ? { source_title_withheld: 'it repeats wording the owner excluded' } : { source_title: src.title }), complete: Boolean(src.complete), captured_at: src.captured_at, text: passage(got.text, e.start_line, e.end_line) }
+    else item = { ...locator, ...(excludedHit(db, textKeys(src.title)) ? { source_title_withheld: 'it repeats wording the owner excluded' } : { source_title: src.title }), complete: Boolean(src.complete), captured_at: src.captured_at, ...(src.origin ? { origin: originView(src) } : {}), text: passage(got.text, e.start_line, e.end_line) }
     const size = item.text ? item.text.length : 0
     if (out.passages.length && chars + size > limit) { out.next_offset = i; break }
     out.passages.push(item)
@@ -761,6 +1069,8 @@ export function summary(ctx, now) {
       bytes: retainedBytes(db),
       retry_receipts: n('SELECT COUNT(*) AS n FROM requests'),
       receipts: receipts(ctx, now).length,
+      grants: grantSummary(ctx, now),
+      captures: captureSummary(ctx),
     }
   } catch (err) { return { readable: false, reason: err.message } }
 }

@@ -262,7 +262,7 @@ test('validators accept only complete host responses', () => {
   for (const bad of [[], {}, { runs: [] }, { runs: 'x', nextCursor: null }, { runs: [{ id: 'run-1' }], nextCursor: null }, { runs: [row('r1', undefined)], nextCursor: null }, { runs: [row('r1', SID, { automationId: 'auto-b' })], nextCursor: null }, { runs: [row('r1', SID, { trigger: undefined })], nextCursor: null }, { runs: [null], nextCursor: null }]) {
     assert.equal(validRunsPage(bad, 'auto-a').ok, false, JSON.stringify(bad))
   }
-  assert.deepEqual(validAutomations({ automations: [{ id: 'a', bot: { botId: BOT_ID } }, { id: 'b', bot: null }, { id: 'c' }, { id: 'd', bot: { botId: OTHER_ID } }] }, BOT_ID), { ok: true, value: [{ id: 'a' }] })
+  assert.deepEqual(validAutomations({ automations: [{ id: 'a', bot: { botId: BOT_ID } }, { id: 'b', bot: null }, { id: 'c' }, { id: 'd', bot: { botId: OTHER_ID } }] }, BOT_ID), { ok: true, value: [{ id: 'a', name: null }] })
   for (const bad of [{}, [], { automations: {} }, { automations: [{ bot: { botId: BOT_ID } }] }, { automations: [{ id: 'a', bot: {} }] }, { automations: [{ id: 'a', bot: 'x' }] }]) assert.equal(validAutomations(bad, BOT_ID).ok, false, JSON.stringify(bad))
   assert.equal(validAutomations({ automations: [] }, null).ok, false)
   assert.equal(validChats({ chats: [{ id: 'c', title: 'Home', closed: false }] }).ok, true)
@@ -275,7 +275,7 @@ test('none needs complete, valid history for every automation; bound needs a val
   // Paging: a match on the second page binds, and a complete unmatched history is none.
   const long = rows(150)
   long[120] = row('run-old', SID, { trigger: 'event', status: 'dispatched' })
-  assert.deepEqual(await scan(runWorld({ 'auto-a': long })), { state: 'bound', id: 'run-old', automationId: 'auto-a', trigger: 'event', live: true, chatSessionId: SID })
+  assert.deepEqual(await scan(runWorld({ 'auto-a': long })), { state: 'bound', id: 'run-old', automationId: 'auto-a', automation: null, trigger: 'event', live: true, chatSessionId: SID })
   assert.deepEqual(await scan(runWorld({ 'auto-a': rows(150) })), { state: 'none' })
   assert.deepEqual(await scan(runWorld({ 'auto-a': [row('r-skip', null, { status: 'skipped_precheck' })] })), { state: 'none' })
   assert.deepEqual(await scan(runWorld({})), { state: 'none' })

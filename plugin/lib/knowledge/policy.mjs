@@ -27,6 +27,9 @@ export const LIMITS = Object.freeze({
   searchDefault: 10,
   searchCandidates: 500,
   snippetChars: 280,
+  grantDays: 30,
+  grantsActive: 200,
+  captureFailuresShown: 20,
 })
 
 // Operations the authority policy knows. Only status returns no corpus content.
@@ -42,7 +45,9 @@ export const RECEIPT_KINDS = ['session', 'run']
 export const RECORD_KINDS = ['page', 'claim']
 export const CLAIM_KINDS = ['fact', 'preference', 'decision', 'commitment', 'belief']
 export const ORIGINS = ['source', 'inference']
-export const CONTROL_OPERATIONS = ['receipt', 'correct', 'exclude']
+export const CONTROL_OPERATIONS = ['receipt', 'source_grant', 'source_revoke', 'correct', 'exclude']
+// PR-D grants URL and chat sources; file roots and email arrive later.
+export const GRANTABLE_KINDS = ['chat', 'url']
 export const PROVIDER = /^[a-z][a-z0-9-]{0,31}$/
 export const REQUEST_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
@@ -133,10 +138,14 @@ export function validateGrantChange(change) {
     resource: { type: 'string', max: 2048, required: true },
     exposure: { type: 'enum', values: EXPOSURES, required: true },
     provider: { type: 'string', pattern: PROVIDER },
+    upkeep: { type: 'boolean' },
     expires_at: { type: 'iso', required: true },
   }, 'change')
   if (change.exposure === 'agent_readable' && !change.provider) throw new PolicyError('change.provider is required for agent_readable exposure')
   if (change.exposure === 'local_only' && change.provider) throw new PolicyError('change.provider applies only to agent_readable exposure')
+  // Automatic capture by the memory-upkeep job is a separate, explicit part
+  // of a chat grant, off unless the owner approves it.
+  if (change.upkeep !== undefined && change.kind !== 'chat') throw new PolicyError('change.upkeep applies only to a chat grant')
   return change
 }
 
@@ -166,12 +175,20 @@ export function validateReceipt(receipt) {
 
 const title = { type: 'string', max: LIMITS.titleChars, line: true }
 
-// knowledge_ingest: { request_id, source }. PR-B accepts explicit text
-// captures only; files, chat batches and URLs need source grants (PR-D).
+// knowledge_ingest: { request_id, source }. An explicit text capture, an
+// HTTPS URL under an owner grant, or one memory-upkeep chunk whose chats the
+// owner granted (PR-D).
+export const INGEST_KINDS = ['text', 'url', 'chat']
+const COVERAGE_ID = /^[a-f0-9]{64}$/
 export function validateIngest(args) {
   strictObject(args, { request_id: { type: 'string', pattern: REQUEST_ID, required: true }, source: { type: 'object', required: true } }, 'input')
-  strictObject(args.source, { kind: { type: 'enum', values: ['text'], required: true }, text: { type: 'text', required: true }, title: { ...title, required: true } }, 'source')
-  if (Buffer.byteLength(args.source.text) > LIMITS.sourceBytes) throw new PolicyError(`source.text is over ${LIMITS.sourceBytes} bytes; split it, nothing is truncated`)
+  const kind = args.source?.kind
+  if (kind === 'url') strictObject(args.source, { kind: { type: 'enum', values: INGEST_KINDS, required: true }, url: { type: 'string', max: 2048, line: true, required: true } }, 'source')
+  else if (kind === 'chat') strictObject(args.source, { kind: { type: 'enum', values: INGEST_KINDS, required: true }, batch: { type: 'string', pattern: COVERAGE_ID, required: true }, chunk: { type: 'string', pattern: COVERAGE_ID, required: true } }, 'source')
+  else {
+    strictObject(args.source, { kind: { type: 'enum', values: INGEST_KINDS, required: true }, text: { type: 'text', required: true }, title: { ...title, required: true } }, 'source')
+    if (Buffer.byteLength(args.source.text) > LIMITS.sourceBytes) throw new PolicyError(`source.text is over ${LIMITS.sourceBytes} bytes; split it, nothing is truncated`)
+  }
   return args
 }
 
@@ -225,10 +242,11 @@ export function validateRead(args) {
   strictObject(args, {
     id: { type: 'string', pattern: UUID, required: true },
     revision: { type: 'integer' },
-    section: { type: 'enum', values: ['record', 'evidence', 'history'] },
+    section: { type: 'enum', values: ['record', 'evidence', 'history', 'source'] },
     offset: { type: 'integer', min: 0 },
     limit: { type: 'integer', maxValue: LIMITS.readWindowChars },
   }, 'input')
+  if (args.section === 'source' && args.revision !== undefined) throw new PolicyError('a source has no revision; section "source" takes id (the source_id), offset and limit')
   return args
 }
 
@@ -271,6 +289,17 @@ export function validateControl(args) {
     expected_hash: { type: 'string', pattern: HASH },
     change: { type: 'object' },
   }, 'input')
+  if (args.operation === 'source_grant') {
+    if (args.target !== undefined || args.expected_hash !== undefined) throw new PolicyError('a source grant takes no target or expected_hash')
+    validateGrantChange(args.change)
+    if (!GRANTABLE_KINDS.includes(args.change.kind)) throw new PolicyError(`${args.change.kind} grants arrive in a later version; this one grants ${GRANTABLE_KINDS.join(' and ')} sources`)
+    return args
+  }
+  if (args.operation === 'source_revoke') {
+    if (!args.target) throw new PolicyError('source_revoke needs target (the grant id)')
+    if (args.expected_hash !== undefined || args.change !== undefined) throw new PolicyError('source_revoke takes only target')
+    return args
+  }
   if (args.operation === 'receipt') {
     if (args.target !== undefined || args.expected_hash !== undefined) throw new PolicyError('a receipt takes no target or expected_hash')
     strictObject(args.change, {

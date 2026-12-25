@@ -1,0 +1,565 @@
+// Knowledge PR-D (M2): owner source grants, checked HTTPS pages and automatic
+// chat capture by the memory-upkeep job (docs/design/knowledge.md). All data
+// is synthetic; pages come from a local test server, never a real site.
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:https'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { archiveSources, consumeCoverageChunk, finishCoverage, maintainCoverage, prepareCoverage, readCoverageChunk } from '../lib/coverage.mjs'
+import { readState } from '../lib/state.mjs'
+import { FETCH_LIMITS, FetchError, addressRefusal, fetchUrl, normalizeUrl } from '../lib/knowledge/fetch.mjs'
+import { UPKEEP_AUTOMATION, openStore, orcaGoalsHost } from '../lib/knowledge/host.mjs'
+import { knowledgeTools } from '../lib/knowledge/index.mjs'
+import { LIMITS } from '../lib/knowledge/policy.mjs'
+import { read as storeRead } from '../lib/knowledge/store.mjs'
+import { allTools } from '../lib/tools/index.mjs'
+import { BOT_ID, fakeOrca, fakeWorld, testTempDir } from './helpers.mjs'
+
+const CHAT = 'chat-open-0001'
+const RUN_CHAT = 'chat-run-0002'
+const GRANTED = 'chat-plans-0003'
+const OTHER = 'chat-other-0004'
+const ITEM = 7
+const HOST = 'docs.example.test'
+const DAY = 24 * 3600000
+
+// --- Address policy ------------------------------------------------------------
+
+test('private, local and reserved addresses are refused in IPv4, IPv6 and mapped forms', () => {
+  const refused = [
+    '127.0.0.1', '10.1.2.3', '172.16.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '224.0.0.1', '255.255.255.255', '198.18.0.1', '192.0.2.1',
+    '::1', '::', 'fe80::1', 'fc00::1', 'fd12:3456::1', 'ff02::1', '2001:db8::1', '64:ff9b::a00:1', '2002:a00:1::1',
+    '::ffff:127.0.0.1', '::ffff:7f00:1', '::ffff:10.0.0.1', '::ffff:8.8.8.8', '::127.0.0.1', '0:0:0:0:0:ffff:c0a8:0101',
+    'not-an-address', '',
+  ]
+  for (const a of refused) assert.ok(addressRefusal(a), a)
+  for (const a of ['8.8.8.8', '93.184.215.14', '2606:4700::1111', '2a00:1450:4001::200e']) assert.equal(addressRefusal(a), null, a)
+})
+
+test('only https URLs without credentials are accepted, in one normal form', () => {
+  assert.equal(normalizeUrl('https://Docs.Example.Test/a?b=1#frag'), 'https://docs.example.test/a?b=1')
+  for (const bad of ['http://docs.example.test/', 'https://user:pw@docs.example.test/', 'file:///etc/hosts', 'ftp://docs.example.test/', 'not a url', 'https://' + 'a'.repeat(FETCH_LIMITS.urlChars)]) {
+    assert.throws(() => normalizeUrl(bad), FetchError, bad)
+  }
+})
+
+// --- Local HTTPS server ----------------------------------------------------------
+
+const certs = (() => {
+  if (spawnSync('openssl', ['version']).status !== 0) return null
+  const dir = testTempDir()
+  const out = spawnSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', join(dir, 'k.pem'), '-out', join(dir, 'c.pem'), '-days', '1', '-subj', `/CN=${HOST}`, '-addext', `subjectAltName=DNS:${HOST},DNS:other.example.test`])
+  if (out.status !== 0) return null
+  return { key: readFileSync(join(dir, 'k.pem')), cert: readFileSync(join(dir, 'c.pem')) }
+})()
+const skip = certs ? false : 'openssl is not available to make a test certificate'
+
+const PAGE = '<html><head><title>Garden plan</title><script>steal()</script><style>p{}</style></head><body><h1>Plan</h1><p>Plant the tomatoes in May &amp; water them weekly.</p><!-- hidden note --></body></html>'
+
+async function server(routes) {
+  const srv = createServer({ key: certs.key, cert: certs.cert }, (req, res) => {
+    const route = routes[req.url] || (() => { res.writeHead(404); res.end() })
+    route(req, res)
+  })
+  await new Promise(r => srv.listen(0, '127.0.0.1', r))
+  srv.unref()
+  const port = srv.address().port
+  return { srv, port, url: path => `https://${HOST}:${port}${path}`, close: () => new Promise(r => { srv.closeAllConnections?.(); srv.close(r) }) }
+}
+
+// The test server stands in for a public site: only its loopback address is
+// let through; every other address keeps the real policy.
+const allowLoopback = a => a === '127.0.0.1' ? null : addressRefusal(a)
+function resolver(answers) {
+  const calls = []
+  const fn = async host => {
+    calls.push(host)
+    const next = typeof answers === 'function' ? answers(host, calls.length) : answers
+    return next
+  }
+  fn.calls = calls
+  return fn
+}
+const loop = [{ address: '127.0.0.1', family: 4 }]
+
+test('an HTTPS page is fetched once, at the checked address, and kept as sanitized text with URL and date', { skip }, async () => {
+  const s = await server({ '/plan': (req, res) => { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(PAGE) } })
+  try {
+    const resolve = resolver(loop)
+    const page = await fetchUrl(s.url('/plan#top'), { resolve, allow: allowLoopback, ca: certs.cert, now: () => new Date('2026-12-08T12:00:00Z') })
+    assert.deepEqual(resolve.calls, [HOST])
+    assert.equal(page.url, s.url('/plan'))
+    assert.equal(page.fetched_at, '2026-12-08T12:00:00.000Z')
+    assert.equal(page.title, 'Garden plan')
+    assert.match(page.text, /Plant the tomatoes in May & water them weekly\./)
+    assert.doesNotMatch(page.text, /steal|hidden note|p\{\}/)
+    assert.equal(page.truncated, false)
+  } finally { await s.close() }
+})
+
+test('DNS is checked on every redirect: a rebinding to a private address is refused', { skip }, async () => {
+  const s = await server({
+    '/start': (req, res) => { res.writeHead(302, { location: '/next' }); res.end() },
+    '/next': (req, res) => { res.writeHead(200, { 'content-type': 'text/plain' }); res.end('should not be read') },
+  })
+  try {
+    for (const second of [[{ address: '10.0.0.1', family: 4 }], [{ address: '::ffff:127.0.0.1', family: 6 }], [{ address: '::1', family: 6 }], [{ address: '127.0.0.1', family: 4 }, { address: 'fd00::1', family: 6 }]]) {
+      const resolve = resolver((host, n) => n === 1 ? loop : second)
+      await assert.rejects(() => fetchUrl(s.url('/start'), { resolve, allow: allowLoopback, ca: certs.cert }), err => err instanceof FetchError && /refused address/.test(err.message), JSON.stringify(second))
+      assert.equal(resolve.calls.length, 2)
+    }
+    // Same-site redirects that stay public are followed.
+    const ok = await fetchUrl(s.url('/start'), { resolve: resolver(loop), allow: allowLoopback, ca: certs.cert })
+    assert.equal(ok.final_url, s.url('/next'))
+    assert.equal(ok.redirects, 1)
+  } finally { await s.close() }
+})
+
+test('the real address policy refuses the local server itself, and private literals in URLs', { skip }, async () => {
+  const s = await server({ '/plan': (req, res) => { res.writeHead(200, { 'content-type': 'text/plain' }); res.end('x') } })
+  try {
+    await assert.rejects(() => fetchUrl(s.url('/plan'), { resolve: resolver(loop), ca: certs.cert }), /refused address/)
+    for (const literal of [`https://127.0.0.1:${s.port}/plan`, `https://[::1]:${s.port}/plan`, `https://[::ffff:127.0.0.1]:${s.port}/plan`, `https://[::ffff:7f00:1]:${s.port}/plan`]) {
+      const resolve = resolver(loop)
+      await assert.rejects(() => fetchUrl(literal, { resolve, ca: certs.cert }), /refused address/, literal)
+      assert.equal(resolve.calls.length, 0)
+    }
+  } finally { await s.close() }
+})
+
+test('redirects to another site, to http, or too many redirects are refused', { skip }, async () => {
+  const s = await server({
+    '/away': (req, res) => { res.writeHead(301, { location: 'https://other.example.test/x' }); res.end() },
+    '/plain': (req, res) => { res.writeHead(302, { location: `http://${HOST}/x` }); res.end() },
+    '/loop': (req, res) => { res.writeHead(302, { location: '/loop' }); res.end() },
+  })
+  try {
+    const o = { resolve: resolver(loop), allow: allowLoopback, ca: certs.cert }
+    await assert.rejects(() => fetchUrl(s.url('/away'), o), /another site/)
+    await assert.rejects(() => fetchUrl(s.url('/plain'), o), /leaves https/)
+    await assert.rejects(() => fetchUrl(s.url('/loop'), o), /redirects/)
+  } finally { await s.close() }
+})
+
+test('response budgets: bytes are capped and marked truncated, time is bounded, only plain text types are kept', { skip }, async () => {
+  const s = await server({
+    '/big': (req, res) => { res.writeHead(200, { 'content-type': 'text/plain' }); res.end('word '.repeat(4000)) },
+    '/slow': (req, res) => { res.writeHead(200, { 'content-type': 'text/plain' }); res.write('start ') },
+    '/hang': () => {},
+    '/binary': (req, res) => { res.writeHead(200, { 'content-type': 'application/octet-stream' }); res.end('x') },
+    '/zip': (req, res) => { res.writeHead(200, { 'content-type': 'text/plain', 'content-encoding': 'gzip' }); res.end('x') },
+  })
+  try {
+    const o = { resolve: resolver(loop), allow: allowLoopback, ca: certs.cert }
+    const big = await fetchUrl(s.url('/big'), { ...o, limits: { ...FETCH_LIMITS, bodyBytes: 1000 } })
+    assert.equal(big.truncated, true)
+    assert.ok(big.bytes <= 1000)
+    const cut = await fetchUrl(s.url('/big'), { ...o, maxTextBytes: 300 })
+    assert.equal(cut.truncated, true)
+    assert.ok(Buffer.byteLength(cut.text) <= 300)
+    for (const path of ['/slow', '/hang']) await assert.rejects(() => fetchUrl(s.url(path), { ...o, limits: { ...FETCH_LIMITS, totalMs: 300 } }), err => err.code === 'fetch_timeout', path)
+    const slowDns = { ...o, resolve: () => new Promise(() => {}), limits: { ...FETCH_LIMITS, totalMs: 200 } }
+    await assert.rejects(() => fetchUrl(s.url('/big'), slowDns), err => err.code === 'fetch_timeout')
+    await assert.rejects(() => fetchUrl(s.url('/binary'), o), err => err.code === 'fetch_refused')
+    await assert.rejects(() => fetchUrl(s.url('/zip'), o), /encoded/)
+  } finally { await s.close() }
+})
+
+// --- Tool world --------------------------------------------------------------------
+
+function world({ agent = 'codex', enabled = true, fetchOptions = {} } = {}) {
+  const w = fakeWorld()
+  writeFileSync(join(w.home, 'bot.json'), JSON.stringify({ id: BOT_ID, name: w.bot, agent }))
+  mkdirSync(join(w.home, 'mind'), { recursive: true })
+  writeFileSync(join(w.home, 'mind/knowledge.json'), JSON.stringify({ enabled }))
+  const orca = fakeOrca({ automations: [{ id: 'auto-a', name: UPKEEP_AUTOMATION, bot: { botId: BOT_ID } }, { id: 'auto-b', name: 'orca-goals: dream', bot: { botId: BOT_ID } }] })
+  orca.state.runs = { 'auto-a': [], 'auto-b': [] }
+  orca.state.chats = [{ id: CHAT, title: 'Home' }, { id: RUN_CHAT, title: 'orca-goals: memory upkeep' }, { id: GRANTED, title: 'Garden plans' }, { id: OTHER, title: 'Private other topic' }]
+  orca.addItem(ITEM)
+  const clock = { t: Date.parse('2026-12-08T12:00:00Z') }
+  const env = { ...w.env, CLAUDE_CODE_SESSION_ID: '', ORCA_AGENT_SESSION_ID: CHAT }
+  // One session object per chat, as one tool process serves one chat.
+  const sessions = {}
+  const sessionOf = id => (sessions[id] ||= { readChunks: new Set() })
+  const tools = (sessionId = CHAT) => Object.fromEntries(knowledgeTools(orcaGoalsHost({ bot: w.bot, home: w.home, env: { ...env, ORCA_AGENT_SESSION_ID: sessionId }, orca, session: sessionOf(sessionId), clock: () => new Date(clock.t), fetchOptions })).map(t => [t.name, t.handler]))
+  return { w, orca, clock, env, sessionOf, tools, k: tools() }
+}
+
+async function approved(wd, call) {
+  const first = await call()
+  assert.equal(first.needs_approval, true, JSON.stringify(first))
+  wd.clock.t += 60000
+  wd.orca.comment(ITEM, first.phrase, { at: new Date(wd.clock.t).toISOString() })
+  wd.clock.t += 60000
+  const out = await call()
+  assert.notEqual(out.needs_approval, true, JSON.stringify(out))
+  return out
+}
+const expiry = (wd, days = 20) => new Date(wd.clock.t + days * DAY).toISOString()
+async function openSession(wd, k = wd.k, operations = ['read', 'write']) {
+  const args = { item: ITEM, operation: 'receipt', change: { kind: 'session', operations, expires_at: new Date(wd.clock.t + DAY).toISOString() } }
+  const out = await approved(wd, () => k.knowledge_control(structuredClone(args)))
+  assert.ok(out.receipt, JSON.stringify(out))
+  return out
+}
+const grantChat = (wd, change = {}) => {
+  const args = { item: ITEM, operation: 'source_grant', change: { kind: 'chat', resource: GRANTED, exposure: 'agent_readable', provider: 'codex', upkeep: true, expires_at: expiry(wd), ...change } }
+  return approved(wd, () => wd.k.knowledge_control(structuredClone(args)))
+}
+const db = async wd => openStore(wd.w.home, wd.env)
+const count = (ctx, table, where = '') => Number(ctx.db.get(`SELECT COUNT(*) AS n FROM ${table} ${where}`).n)
+
+// One upkeep run of auto-a in RUN_CHAT, and a digest batch over the given chats.
+function upkeepRun(wd, chats, { chunkSize = 4000 } = {}) {
+  const run = { id: `run-${wd.clock.t}`, automationId: 'auto-a', status: 'dispatched', trigger: 'scheduled', chatSessionId: RUN_CHAT }
+  wd.orca.state.runs['auto-a'] = [run]
+  delete wd.sessionOf(RUN_CHAT).knowledgeVerified
+  const at = wd.clock.t - 3600000
+  archiveSources(wd.w.home, chats.map(c => ({ lastActivityAt: at, ...c, messages: c.messages.map(text => ({ at, role: 'user', text })) })), wd.env, null, { now: wd.clock.t })
+  const batch = prepareCoverage(wd.w.home, 'memory-upkeep', { sinceMs: 0, env: wd.env, chunkSize, now: wd.clock.t })
+  const read = chunk => { readCoverageChunk(wd.w.home, 'memory-upkeep', batch.id, chunk, wd.env); wd.sessionOf(RUN_CHAT).readChunks.add(`memory-upkeep:${batch.id}:${chunk}`) }
+  return { run, batch, read, k: wd.tools(RUN_CHAT) }
+}
+const capture = (r, chunk, n = 1) => r.k.knowledge_ingest({ request_id: `cap-${chunk.slice(0, 8)}-${n}`, source: { kind: 'chat', batch: r.batch.id, chunk } })
+
+const GARDEN = 'We agreed to plant tomatoes along the south fence in May.'
+const SECRET_TOPIC = 'Confidential: the other topic is discussed only here.'
+
+// --- Off by default ----------------------------------------------------------
+
+test('Knowledge off: no Knowledge tools, no store, and memory tools keep working', async () => {
+  const w = fakeWorld()
+  const tools = allTools({ bot: w.bot, home: w.home, env: { ...w.env, CLAUDE_CODE_SESSION_ID: '' }, orca: fakeOrca() })
+  assert.equal(tools.some(t => t.name.startsWith('knowledge_')), false)
+  assert.ok(tools.some(t => t.name === 'memory_search'))
+  assert.ok(tools.some(t => t.name === 'digest_read'))
+  assert.equal(existsSync(join(w.home, 'mind/knowledge')), false)
+})
+
+test('a flag turned off after launch stops grants and captures at write time', async () => {
+  const wd = world()
+  writeFileSync(join(wd.w.home, 'mind/knowledge.json'), JSON.stringify({ enabled: false }))
+  await assert.rejects(() => wd.k.knowledge_control({ item: ITEM, operation: 'source_grant', change: { kind: 'url', resource: 'https://docs.example.test/', exposure: 'local_only', expires_at: expiry(wd) } }), /Knowledge is off/)
+  await assert.rejects(() => wd.k.knowledge_ingest({ request_id: 'u1', source: { kind: 'url', url: 'https://docs.example.test/' } }), /Knowledge is off/)
+  assert.equal(existsSync(join(wd.w.home, 'mind/knowledge')), false)
+})
+
+// --- URL grants and ingest -------------------------------------------------------
+
+test('a URL needs its own owner grant; the page is kept with URL and fetch date; revoke stops the next fetch', { skip }, async () => {
+  const s = await server({ '/plan': (req, res) => { res.writeHead(200, { 'content-type': 'text/html' }); res.end(PAGE) }, '/other': (req, res) => { res.writeHead(200, { 'content-type': 'text/plain' }); res.end('other') } })
+  try {
+    const resolve = resolver(loop)
+    const wd = world({ fetchOptions: { resolve, allow: allowLoopback, ca: certs.cert } })
+    await openSession(wd)
+    const url = s.url('/plan')
+    await assert.rejects(() => wd.k.knowledge_ingest({ request_id: 'u0', source: { kind: 'url', url } }), /no current owner grant/)
+    assert.equal(resolve.calls.length, 0)
+    // agent_readable is pinned to this bot's provider.
+    await assert.rejects(() => wd.k.knowledge_control({ item: ITEM, operation: 'source_grant', change: { kind: 'url', resource: url, exposure: 'agent_readable', provider: 'claude', expires_at: expiry(wd) } }), /pinned to this bot's provider/)
+    await assert.rejects(() => wd.k.knowledge_control({ item: ITEM, operation: 'source_grant', change: { kind: 'url', resource: url, exposure: 'local_only', expires_at: expiry(wd, 31) } }), /at most 30 days/)
+    await assert.rejects(() => wd.k.knowledge_control({ item: ITEM, operation: 'source_grant', change: { kind: 'url', resource: url, exposure: 'local_only', upkeep: true, expires_at: expiry(wd) } }), /only to a chat grant/)
+    const ask = await wd.k.knowledge_control({ item: ITEM, operation: 'source_grant', change: { kind: 'url', resource: url, exposure: 'agent_readable', provider: 'codex', expires_at: expiry(wd) } })
+    assert.equal(ask.needs_approval, true)
+    const asked = JSON.stringify(wd.orca.state.items[ITEM])
+    for (const words of [url, 'codex model can read', 'no sign-in, no private network']) assert.ok(asked.includes(words) || JSON.stringify(ask).includes(words), words)
+    const granted = await grantUrl(wd, url, 'agent_readable')
+    assert.equal(granted.grant.kind, 'url')
+    const out = await wd.k.knowledge_ingest({ request_id: 'u1', source: { kind: 'url', url } })
+    assert.equal(resolve.calls.length, 1)
+    assert.equal(out.complete, true)
+    const read = await wd.k.knowledge_read({ id: out.source_id, section: 'source' })
+    assert.equal(read.origin.url, url)
+    assert.equal(read.origin.fetched_at, new Date(wd.clock.t).toISOString())
+    assert.match(read.text, /tomatoes in May/)
+    // A retry returns the first result without fetching again.
+    assert.equal((await wd.k.knowledge_ingest({ request_id: 'u1', source: { kind: 'url', url } })).source_id, out.source_id)
+    assert.equal(resolve.calls.length, 1)
+    // The grant covers this exact URL only.
+    await assert.rejects(() => wd.k.knowledge_ingest({ request_id: 'u2', source: { kind: 'url', url: s.url('/other') } }), /no current owner grant/)
+    await approved(wd, () => wd.k.knowledge_control({ item: ITEM, operation: 'source_revoke', target: granted.grant.id }))
+    await assert.rejects(() => wd.k.knowledge_ingest({ request_id: 'u3', source: { kind: 'url', url } }), /no current owner grant/)
+    // The kept passage stays readable after revoke.
+    assert.match((await wd.k.knowledge_read({ id: out.source_id, section: 'source' })).text, /tomatoes/)
+  } finally { await s.close() }
+})
+
+function grantUrl(wd, url, exposure) {
+  const change = { kind: 'url', resource: url, exposure, ...(exposure === 'agent_readable' ? { provider: 'codex' } : {}), expires_at: expiry(wd) }
+  return approved(wd, () => wd.k.knowledge_control({ item: ITEM, operation: 'source_grant', change: structuredClone(change) }))
+}
+
+test('provider exposure per source: local_only text and other-provider text never reach a model', { skip }, async () => {
+  const s = await server({ '/a': (req, res) => { res.writeHead(200, { 'content-type': 'text/plain' }); res.end('Local only page text.') }, '/b': (req, res) => { res.writeHead(200, { 'content-type': 'text/plain' }); res.end('Readable page text.') } })
+  try {
+    const wd = world({ fetchOptions: { resolve: resolver(loop), allow: allowLoopback, ca: certs.cert } })
+    await openSession(wd)
+    await grantUrl(wd, s.url('/a'), 'local_only')
+    await grantUrl(wd, s.url('/b'), 'agent_readable')
+    const a = await wd.k.knowledge_ingest({ request_id: 'pa', source: { kind: 'url', url: s.url('/a') } })
+    const b = await wd.k.knowledge_ingest({ request_id: 'pb', source: { kind: 'url', url: s.url('/b') } })
+    assert.equal(a.title, undefined)
+    const ra = await wd.k.knowledge_read({ id: a.source_id, section: 'source' })
+    assert.equal(ra.text, null)
+    assert.match(ra.withheld, /local_only/)
+    assert.match((await wd.k.knowledge_read({ id: b.source_id, section: 'source' })).text, /Readable page/)
+    // A reader under another provider gets no text.
+    const ctx = await db(wd)
+    try {
+      const rb = storeRead(ctx, { args: { id: b.source_id, section: 'source' }, facts: { provider: 'claude', session: { id: CHAT } }, now: new Date(wd.clock.t), linkStatus: () => ({ memory: {}, entity: {} }) })
+      assert.equal(rb.text, null)
+      assert.match(rb.withheld, /another provider/)
+      // A grant pinned to another provider does not let this bot fetch.
+      ctx.db.run("UPDATE grants SET provider = 'claude' WHERE exposure = 'agent_readable'")
+    } finally { ctx.db.close() }
+    await assert.rejects(() => wd.k.knowledge_ingest({ request_id: 'pc', source: { kind: 'url', url: s.url('/b') } }), /provider changed/)
+  } finally { await s.close() }
+})
+
+test('grants are issued only in an owner chat, never in an automation run', async () => {
+  const wd = world()
+  const r = upkeepRun(wd, [{ id: GRANTED, title: 'Garden plans', messages: [GARDEN] }])
+  await assert.rejects(() => r.k.knowledge_control({ item: ITEM, operation: 'source_grant', change: { kind: 'chat', resource: GRANTED, exposure: 'local_only', upkeep: true, expires_at: expiry(wd) } }), /only in an owner chat|outside automation runs/)
+})
+
+// --- Condition 1: explicit consent ----------------------------------------------
+
+test('condition 1: automatic capture is an explicit, separately approved part of a chat grant', async () => {
+  const wd = world()
+  const base = { kind: 'chat', resource: GRANTED, exposure: 'agent_readable', provider: 'codex', expires_at: expiry(wd) }
+  await assert.rejects(() => wd.k.knowledge_control({ item: ITEM, operation: 'source_grant', change: { ...base } }), /set change.upkeep to true/)
+  await assert.rejects(() => wd.k.knowledge_control({ item: ITEM, operation: 'source_grant', change: { ...base, upkeep: false } }), /set change.upkeep to true/)
+  await assert.rejects(() => wd.k.knowledge_control({ item: ITEM, operation: 'source_grant', change: { ...base, upkeep: true, resource: RUN_CHAT } }), /job chats cannot be granted/)
+  await assert.rejects(() => wd.k.knowledge_control({ item: ITEM, operation: 'source_grant', change: { ...base, upkeep: true, resource: 'chat-missing-9999' } }), /not one of this bot's chats/)
+  const ask = await wd.k.knowledge_control({ item: ITEM, operation: 'source_grant', change: { ...base, upkeep: true } })
+  assert.equal(ask.needs_approval, true)
+  const text = JSON.stringify(wd.orca.state.items[ITEM]) + JSON.stringify(ask) + JSON.stringify(readState(wd.w.home, wd.env).approvals || {})
+  for (const words of ['Garden plans', GRANTED, 'saved automatically by the hourly memory-upkeep job', 'The codex model can read', base.expires_at]) assert.ok(text.includes(words), words)
+  // The approval is bound to the upkeep field: the owner's answer covers this grant only.
+  wd.clock.t += 60000
+  wd.orca.comment(ITEM, ask.phrase, { at: new Date(wd.clock.t).toISOString() })
+  wd.clock.t += 60000
+  const local = await wd.k.knowledge_control({ item: ITEM, operation: 'source_grant', change: { ...base, exposure: 'local_only', provider: undefined, upkeep: true } })
+  assert.equal(local.needs_approval, true)
+  const done = await wd.k.knowledge_control({ item: ITEM, operation: 'source_grant', change: { ...base, upkeep: true } })
+  assert.equal(done.grant.upkeep, true)
+  assert.equal(done.grant.resource, GRANTED)
+})
+
+// --- Conditions 2 to 7: capture through upkeep -------------------------------------
+
+test('conditions 4 and 6: capture only adds passages, returns counts, and keeps one copy of a chunk', async () => {
+  const wd = world()
+  await grantChat(wd)
+  const r = upkeepRun(wd, [{ id: GRANTED, title: 'Garden plans', messages: [GARDEN] }])
+  const chunk = r.batch.chunks[0].id
+  await assert.rejects(() => capture(r, chunk), /digest_read/)
+  r.read(chunk)
+  const first = await capture(r, chunk)
+  assert.deepEqual(Object.keys(first).sort(), ['ranges', 'reused', 'sources', 'status'])
+  assert.equal(first.status, 'captured')
+  assert.equal(JSON.stringify(first).includes('tomatoes'), false)
+  const again = await capture(r, chunk, 2)
+  assert.equal(again.reused, 1)
+  const ctx = await db(wd)
+  try {
+    assert.equal(count(ctx, 'sources', "WHERE origin_key LIKE 'chat:%'"), 1)
+    assert.equal(count(ctx, 'records'), 0)
+    assert.equal(count(ctx, 'grants'), 1)
+    assert.equal(ctx.db.get('SELECT attempts FROM captures').attempts, 2)
+  } finally { ctx.db.close() }
+  // The chat kind carries no text, title or record fields.
+  for (const extra of [{ text: 'x' }, { title: 'x' }, { url: 'https://docs.example.test/' }]) await assert.rejects(() => r.k.knowledge_ingest({ request_id: 'bad-1', source: { kind: 'chat', batch: r.batch.id, chunk, ...extra } }), { code: 'validation_error' })
+})
+
+test('condition 5: a mixed chunk keeps only granted ranges, nothing of other chats, and marks unattributed ranges partial', async () => {
+  const wd = world()
+  await grantChat(wd)
+  const r = upkeepRun(wd, [
+    { id: GRANTED, title: 'Garden plans', messages: [GARDEN] },
+    { id: OTHER, title: 'Private other topic', messages: [SECRET_TOPIC] },
+    { id: 'legacy-0005', kind: 'legacy-digest', title: 'Old digest', messages: ['An old digest line without one exact chat.'] },
+  ])
+  assert.equal(r.batch.chunks.length, 1)
+  const chunk = r.batch.chunks[0].id
+  r.read(chunk)
+  const out = await capture(r, chunk)
+  assert.equal(out.status, 'partial')
+  assert.equal(out.partial, true)
+  assert.deepEqual(out.ranges, { captured: 1, not_granted: 1, skipped: 1 })
+  const ctx = await db(wd)
+  try {
+    const rows = ctx.db.all('SELECT * FROM sources')
+    assert.equal(rows.length, 1)
+    const stored = JSON.stringify(ctx.db.all('SELECT * FROM sources')) + JSON.stringify(ctx.db.all('SELECT * FROM captures'))
+    const files = rows.map(row => readFileSync(join(wd.w.home, 'mind/knowledge/sources', `${row.hash}.txt`), 'utf8')).join('')
+    for (const hidden of [OTHER, 'Private other topic', 'Confidential', 'legacy-0005', 'Old digest']) assert.equal((stored + files).includes(hidden), false, hidden)
+    assert.ok(files.includes(GARDEN))
+  } finally { ctx.db.close() }
+})
+
+test('condition 2: a grant from before this version, or without upkeep, captures nothing', async () => {
+  const wd = world()
+  await grantChat(wd)
+  const ctx = await db(wd)
+  try { ctx.db.run('UPDATE grants SET version = 0') } finally { ctx.db.close() }
+  const r = upkeepRun(wd, [{ id: GRANTED, title: 'Garden plans', messages: [GARDEN] }])
+  const chunk = r.batch.chunks[0].id
+  r.read(chunk)
+  const out = await capture(r, chunk)
+  assert.equal(out.status, 'skipped')
+  assert.deepEqual(out.ranges, { captured: 0, not_granted: 1, skipped: 0 })
+  const c2 = await db(wd)
+  try {
+    c2.db.run('UPDATE grants SET version = 1, upkeep = 0')
+    assert.equal(count(c2, 'sources'), 0)
+  } finally { c2.db.close() }
+  assert.equal((await capture(r, chunk, 2)).ranges.not_granted, 1)
+})
+
+test('condition 3: capture is checked at write time against the run, bot, grant and flag', async () => {
+  const wd = world()
+  await grantChat(wd)
+  const r = upkeepRun(wd, [{ id: GRANTED, title: 'Garden plans', messages: [GARDEN] }])
+  const chunk = r.batch.chunks[0].id
+  r.read(chunk)
+  // Not from an owner chat.
+  await assert.rejects(() => wd.k.knowledge_ingest({ request_id: 'own-1', source: { kind: 'chat', batch: r.batch.id, chunk } }), /memory-upkeep job/)
+  // Not from another automation's run.
+  wd.orca.state.runs['auto-a'] = []
+  wd.orca.state.runs['auto-b'] = [{ ...r.run, automationId: 'auto-b' }]
+  const fresh = () => { delete wd.sessionOf(RUN_CHAT).knowledgeVerified }
+  fresh()
+  await assert.rejects(() => capture(r, chunk), /memory-upkeep job/)
+  fresh()
+  // Not from a finished run.
+  wd.orca.state.runs['auto-b'] = []
+  wd.orca.state.runs['auto-a'] = [{ ...r.run, status: 'completed' }]
+  await assert.rejects(() => capture(r, chunk), /live run/)
+  wd.orca.state.runs['auto-a'] = [r.run]
+  fresh()
+  // Expired grant.
+  wd.clock.t += 21 * DAY
+  assert.equal((await capture(r, chunk, 2)).ranges.not_granted, 1)
+  wd.clock.t -= 21 * DAY
+  // Another bot's grant.
+  let ctx = await db(wd)
+  try { ctx.db.run("UPDATE grants SET bot_id = 'bot-elsewhere'") } finally { ctx.db.close() }
+  assert.equal((await capture(r, chunk, 3)).ranges.not_granted, 1)
+  ctx = await db(wd)
+  try { ctx.db.run('UPDATE grants SET bot_id = ?', BOT_ID) } finally { ctx.db.close() }
+  assert.equal((await capture(r, chunk, 4)).status, 'captured')
+  // Revoked: the next write saves nothing.
+  const id = (await db(wd).then(c => { try { return c.db.get('SELECT id FROM grants').id } finally { c.db.close() } }))
+  await approved(wd, () => wd.k.knowledge_control({ item: ITEM, operation: 'source_revoke', target: id }))
+  const r2 = upkeepRun(wd, [{ id: GRANTED, title: 'Garden plans', messages: ['A newer garden note after the revoke.'] }])
+  r2.read(r2.batch.chunks[0].id)
+  const revoked = await capture(r2, r2.batch.chunks[0].id)
+  assert.equal(revoked.ranges.captured, 0)
+  assert.ok(revoked.ranges.not_granted >= 1)
+  // Disabled: the next write fails.
+  writeFileSync(join(wd.w.home, 'mind/knowledge.json'), JSON.stringify({ enabled: false }))
+  await assert.rejects(() => capture(r2, r2.batch.chunks[0].id, 2), /Knowledge is off/)
+})
+
+test('condition 6: capture receipts and memory-bank receipts are independent', { skip: process.getuid?.() === 0 && 'root ignores directory permissions' }, async () => {
+  const wd = world()
+  await grantChat(wd)
+  const r = upkeepRun(wd, [{ id: GRANTED, title: 'Garden plans', messages: [GARDEN] }])
+  const chunk = r.batch.chunks[0].id
+  r.read(chunk)
+  // The vault cannot take the passage file, so the capture fails.
+  const dir = join(wd.w.home, 'mind/knowledge/sources')
+  mkdirSync(dir, { recursive: true })
+  chmodSync(dir, 0o555)
+  try { await assert.rejects(() => capture(r, chunk)) } finally { chmodSync(dir, 0o755) }
+  // The failed capture has its own receipt; the memory bank's is untouched.
+  let ctx = await db(wd)
+  try { assert.equal(ctx.db.get('SELECT status FROM captures WHERE chunk = ?', chunk).status, 'failed') } finally { ctx.db.close() }
+  assert.equal(readState(wd.w.home, wd.env).coverage.receipts?.['memory-upkeep']?.[chunk], undefined)
+  // The memory bank finishing does not turn the capture into a success.
+  consumeCoverageChunk(wd.w.home, 'memory-upkeep', r.batch.id, chunk, wd.env)
+  finishCoverage(wd.w.home, 'memory-upkeep', r.batch.id, wd.env)
+  ctx = await db(wd)
+  try { assert.equal(ctx.db.get('SELECT status FROM captures WHERE chunk = ?', chunk).status, 'failed') } finally { ctx.db.close() }
+  const status = await wd.k.knowledge_status({})
+  assert.equal(status.store.captures?.failed ?? status.captures?.failed, 1)
+  // And a successful capture does not consume the memory bank's chunk.
+  const r2 = upkeepRun(wd, [{ id: GRANTED, title: 'Garden plans', messages: ['A second garden note.'] }])
+  const c2 = r2.batch.chunks[0].id
+  r2.read(c2)
+  assert.equal((await capture(r2, c2)).status, 'captured')
+  assert.equal(readState(wd.w.home, wd.env).coverage.receipts?.['memory-upkeep']?.[c2], undefined)
+})
+
+test('condition 7: excluded content does not come back through a later capture', async () => {
+  const wd = world()
+  await openSession(wd)
+  await grantChat(wd)
+  const r = upkeepRun(wd, [{ id: GRANTED, title: 'Garden plans', messages: [GARDEN] }])
+  const chunk = r.batch.chunks[0].id
+  r.read(chunk)
+  await capture(r, chunk)
+  const ctx = await db(wd)
+  let src
+  try { src = ctx.db.get("SELECT id FROM sources WHERE origin_key LIKE 'chat:%'").id } finally { ctx.db.close() }
+  const read = await wd.k.knowledge_read({ id: src, section: 'source' })
+  const line = read.text.split('\n').findIndex(l => l.includes('tomatoes')) + 1
+  const written = await wd.k.knowledge_write({ request_id: 'w-1', records: [{ kind: 'claim', claim_kind: 'decision', origin: 'source', title: 'Tomatoes by the fence', body: 'Tomatoes go along the south fence in May.', evidence: [{ source_id: src, start_line: line, end_line: line }] }] })
+  await approved(wd, () => wd.k.knowledge_control({ item: ITEM, operation: 'exclude', target: written.records[0].id, expected_hash: written.records[0].hash }))
+  // The excluded wording turns up again in the granted chat.
+  wd.clock.t += 3600000
+  const r2 = upkeepRun(wd, [{ id: GRANTED, title: 'Garden plans', messages: ['Tomatoes go along the south fence in May.'] }])
+  const c2 = r2.batch.chunks[0].id
+  r2.read(c2)
+  const out = await capture(r2, c2)
+  assert.equal(out.status, 'partial')
+  assert.match(out.reasons.join(' '), /excluded/)
+  const c = await db(wd)
+  try { assert.equal(count(c, 'sources', "WHERE origin_key LIKE 'chat:%'"), 1) } finally { c.db.close() }
+})
+
+test('kept passages outlive the 14-day coverage archive', async () => {
+  const wd = world()
+  await grantChat(wd, { expires_at: expiry(wd, 30) })
+  const r = upkeepRun(wd, [{ id: GRANTED, title: 'Garden plans', messages: [GARDEN] }])
+  const chunk = r.batch.chunks[0].id
+  r.read(chunk)
+  await capture(r, chunk)
+  consumeCoverageChunk(wd.w.home, 'memory-upkeep', r.batch.id, chunk, wd.env)
+  finishCoverage(wd.w.home, 'memory-upkeep', r.batch.id, wd.env)
+  wd.clock.t += 40 * DAY
+  maintainCoverage(wd.w.home, wd.env, { now: wd.clock.t })
+  assert.equal(Object.keys(readState(wd.w.home, wd.env).coverage.sources || {}).length, 0)
+  await openSession(wd)
+  const ctx = await db(wd)
+  let src
+  try { src = ctx.db.get("SELECT id FROM sources WHERE origin_key LIKE 'chat:%'").id } finally { ctx.db.close() }
+  const read = await wd.k.knowledge_read({ id: src, section: 'source' })
+  assert.match(read.text, /tomatoes along the south fence/)
+  assert.equal(read.complete, false)
+  assert.equal(read.origin.chat, GRANTED)
+})
+
+test('a store from before PR-D migrates in place and keeps its sources', async () => {
+  const wd = world()
+  await openSession(wd)
+  const src = await wd.k.knowledge_ingest({ request_id: 'old-1', source: { kind: 'text', title: 'Old note', text: 'An older owner note.\n' } })
+  const ctx = await db(wd)
+  try {
+    ctx.db.exec(`CREATE TABLE sources_old (id TEXT PRIMARY KEY, provider TEXT NOT NULL, hash TEXT NOT NULL, bytes INTEGER NOT NULL, lines INTEGER NOT NULL, title TEXT NOT NULL, exposure TEXT NOT NULL CHECK (exposure IN ('agent_readable', 'local_only')), complete INTEGER NOT NULL, captured_at TEXT NOT NULL, session TEXT, UNIQUE (provider, hash)) STRICT`)
+    ctx.db.run('INSERT INTO sources_old SELECT id, provider, hash, bytes, lines, title, exposure, complete, captured_at, session FROM sources')
+    ctx.db.exec('DROP TABLE sources; ALTER TABLE sources_old RENAME TO sources; DROP TABLE grants; DROP TABLE captures')
+    ctx.db.run("DELETE FROM meta WHERE key = 'acquisition'")
+  } finally { ctx.db.close() }
+  const read = await wd.tools().knowledge_read({ id: src.source_id, section: 'source' })
+  assert.match(read.text, /older owner note/)
+  const again = await db(wd)
+  try {
+    assert.equal(again.db.get("SELECT value FROM meta WHERE key = 'acquisition'").value, '1')
+    assert.equal(count(again, 'grants'), 0)
+  } finally { again.db.close() }
+  await grantChat(wd)
+})
