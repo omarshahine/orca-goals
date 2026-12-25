@@ -6,7 +6,8 @@ import { createHash } from 'node:crypto'
 import { fakeWorld, fakeOrca, BOT_ID } from './helpers.mjs'
 import { readState, updateState } from '../lib/state.mjs'
 import { archiveSources, maintainCoverage, scrubCoverage } from '../lib/coverage.mjs'
-import { REDACT_VERSION, redact } from '../lib/privacy.mjs'
+import { REDACT_VERSION, redact, redactHashes } from '../lib/privacy.mjs'
+import { looksSecret } from '../lib/knowledge/host.mjs'
 import { writeInHome } from '../lib/files.mjs'
 import { fsOps } from '../lib/platform.mjs'
 import { runNow } from '../lib/enroll.mjs'
@@ -132,4 +133,70 @@ test('null source titles survive recollection and a source scrub rewrite', () =>
  assert.equal(Object.values(readState(w.home, w.env).coverage.sources)[0].title, null)
  scrubCoverage(w.home, ['fixture-sensitive-value'], w.env)
  assert.equal(Object.values(readState(w.home, w.env).coverage.sources)[0].title, null)
+})
+
+test('pairing links are masked in new digests and in retained coverage from version 3', () => {
+ const w = fakeWorld()
+ const link = 'orca://pair?exchange=made(up)fixture'
+ const placeholder = 'x'.repeat(link.length)
+ const text = value => String.raw`Pair:\n` + value + ' when ready.'
+ const mask = '*'.repeat(link.length)
+ const sessions = value => [{ id: 'pairing-fixture', messages: [{ role: 'assistant', text: text(value), at: +now }] }]
+ archiveSources(w.home, sessions(placeholder), w.env)
+ const [source] = Object.values(readState(w.home, w.env).coverage.sources)
+ const dir = join(w.home, 'mind/coverage/sources')
+ const path = join(dir, source.archive + '.json')
+ const blob = JSON.parse(fs.readFileSync(path, 'utf8'))
+ const original = blob.text.replace(placeholder, link)
+ const body = JSON.stringify({ ...blob, text: original }) + '\n'
+ const archive = sha(body)
+ fs.writeFileSync(join(dir, archive + '.json'), body)
+ updateState(w.home, s => ({
+  ...s,
+  coverage: { ...s.coverage, scrubVersion: 3, sources: { [source.id]: {
+   ...source, archive, hash: sha(source.hashEncoding === 'json-string' ? JSON.stringify(original) : original),
+  } } },
+ }), w.env)
+
+ maintainCoverage(w.home, w.env)
+ const coverage = readState(w.home, w.env).coverage
+ assert.equal(coverage.scrubVersion, REDACT_VERSION)
+ const retained = coverage.sources[source.id]
+ assert.equal(JSON.parse(fs.readFileSync(join(dir, retained.archive + '.json'), 'utf8')).text, text(mask))
+ assert.equal(fs.existsSync(join(dir, archive + '.json')), false)
+ assert.equal(redact(text(link)), text('[REDACTED]'))
+ assert.equal(redact(text(link), [], true), text(mask))
+ const result = writeDigest(w.home, 0, { env: w.env, now, sessions: sessions(link) })
+ assert.doesNotMatch(fs.readFileSync(result.path, 'utf8'), /orca:\/\/pair/)
+ assert.equal(looksSecret(text(link)), true)
+ const prefixRule = { hash: sha('orca'), length: 'orca'.length }
+ assert.equal(redactHashes(text(link), [prefixRule], true), text(mask))
+})
+
+test('pairing link masks preserve offsets beside text, escaped whitespace and markup', () => {
+ const link = 'orca://pair?exchange=made(up)fixture'
+ const mask = '*'.repeat(link.length)
+ const prefixRule = { hash: sha('orca'), length: 'orca'.length }
+ const contexts = {
+  letter: value => `a${value} tail`,
+  digit: value => `7${value} tail`,
+  underscore: value => `_${value} tail`,
+  'literal newline escape': value => String.raw`Pair:\n${value} tail`,
+  'literal tab escape': value => String.raw`Pair:\t${value} tail`,
+  JSON: value => JSON.stringify({ output: `Pair:\n${value}` }),
+  Markdown: value => `[Pair](${value}) tail`,
+  'adjacent Markdown and bare links': value => `[Pair](${value})${value}`,
+  'double quotes': value => `"${value}" tail`,
+  'single quotes': value => `'${value}' tail`,
+  backticks: value => '`' + value + '` tail',
+  'end of text': value => `Pair: ${value}`,
+ }
+ for (const [name, context] of Object.entries(contexts)) {
+  const original = context(link)
+  assert.equal(redact(original, [], true), context(mask), name)
+  assert.equal(redactHashes(original, [prefixRule], true), context(mask), name)
+  assert.equal(redact(original), context('[REDACTED]'), name)
+  assert.equal(redactHashes(original, [prefixRule]), context('[REDACTED]'), name)
+  assert.equal(looksSecret(original), true, name)
+ }
 })

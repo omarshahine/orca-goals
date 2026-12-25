@@ -610,7 +610,9 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
           }
           steps.push(st.kind)
         }
-        if (details.length || retry) steps.push(...await syncWakes({ orca: cli(), botId, warnings, goals: [readGoal(home, g.slug, env)], slug: g.slug, paused, now: clock() }))
+        if (details.length || retry) {
+          steps.push(...await syncWakes({ orca: cli(), botId, warnings, goals: [readGoal(home, g.slug, env)], slug: g.slug, readGoal: slug => readGoal(home, slug, env), paused, now: clock() }))
+        }
         // goal_close may have run while the CLI was busy, after its own
         // cleanup listed the jobs. Re-read the goal and remove what we just
         // made if it is no longer active (R16).
@@ -618,7 +620,7 @@ export function goalTools({ bot, home, env = process.env, clock = () => new Date
         if (!now || now.status !== 'active') {
           const removed = []
           for (const a of await cli().listAutomations()) {
-            if (!a.bot || a.bot.botId !== botId || ![spec.name, `${JOB_PREFIX} goal-event ${g.slug}`, `${JOB_PREFIX} goal-followup ${g.slug}`].includes(a.name)) continue
+            if (!a.bot || a.bot.botId !== botId || a.name !== spec.name) continue
             await cli().call(['automations', 'remove', a.id])
             removed.push(a.id)
           }

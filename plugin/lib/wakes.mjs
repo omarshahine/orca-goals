@@ -2,7 +2,7 @@
 // The recurring job remains independent even when discovery is unavailable.
 import { createHash } from 'node:crypto'
 import { orcaBotArgs } from './bot-names.mjs'
-import { createJobAutomation, findJob, SLUG } from './jobs.mjs'
+import { createJobAutomation, findJob, launchOf, SLUG } from './jobs.mjs'
 import { jobName } from './paths.mjs'
 
 const EVENTS = ['pr_pushed', 'review', 'pr_merged']
@@ -12,6 +12,8 @@ const MAX_WAIT = 360 * 86400000
 const DISPATCH_GRACE = 60 * 60000
 const GOAL_WAKE = /^orca-goals: goal-(?:event|followup) ([a-z0-9][a-z0-9-]{0,63})$/
 const INBOX_WAKE = /^orca-goals: inbox-wake ([a-f0-9]{32})$/
+const decisionKeyOf = id => createHash('sha256').update(id).digest('hex').slice(0, 32)
+export const snoozeWakeName = id => jobName(`inbox-wake ${decisionKeyOf(id)}`)
 
 export function normalizeScheduleOptions(github, followUp) {
   const options = {}
@@ -72,7 +74,8 @@ function matches(a, spec) {
   // The CLI lists a null schedule. Internal definitions use a far-future
   // sentinel instead. Either represents an event-only or deadline-only job.
   if (a.rrule != null && a.dtstart !== Date.UTC(9999, 0, 1)) return false
-  if (a.prompt !== spec.prompt || a.bot.runsIn !== 'new' || a.bot.resultsTo !== 'none' || a.bot.agentSetup || a.precheck) return false
+  const { model, effort } = launchOf(a)
+  if (a.prompt !== spec.prompt || a.bot.runsIn !== 'new' || a.bot.resultsTo !== 'none' || a.bot.agentSetup || model != null || effort != null || a.precheck) return false
   if (spec.by) return !a.on?.length && new Date(a.once?.by).getTime() === spec.by
   return !a.once && a.on?.length === EVENTS.length && EVENTS.every(event => a.on.some(rule =>
     rule.source === 'github' && rule.event === event &&
@@ -90,7 +93,6 @@ function wakeArgs(botId, spec, paused) {
 export async function planWakes({ orca, botId, automations, goals, snoozes, slug, decision, paused, now }) {
   const desired = new Map()
   let githubStatus
-  const key = id => createHash('sha256').update(id).digest('hex').slice(0, 32)
   for (const g of goals || []) {
     if (slug && slug !== g?.slug) continue
     if (g?.status !== 'active' || !g.checkin || !SLUG.test(g.slug)) continue
@@ -112,12 +114,12 @@ export async function planWakes({ orca, botId, automations, goals, snoozes, slug
   for (const entry of snoozes || []) {
     if (decision && decision !== entry.id) continue
     if (entry.snoozeUntil <= now.getTime() - DISPATCH_GRACE) continue
-    const name = jobName(`inbox-wake ${key(entry.id)}`)
+    const name = snoozeWakeName(entry.id)
     desired.set(name, { name, by: entry.snoozeUntil, prompt: 'One-time snooze wake. Follow mind/jobs/inbox-delivery.md with ad_hoc: true.' })
   }
   const steps = []
-  if (githubStatus === 'unknown') steps.push({ kind: 'wake-warning', note: 'GitHub trigger discovery is unavailable. Matching watches stay in place. Reconcile again to retry missing watches.' })
-  const decisionKey = decision && key(decision)
+  if (githubStatus === 'unknown') steps.push({ kind: 'wake-warning', trigger: 'github', note: 'GitHub trigger discovery is unavailable. Matching watches stay in place. Reconcile again to retry missing watches.' })
+  const decisionKey = decision && decisionKeyOf(decision)
   for (const a of automations) {
     if (!botId || a.bot?.botId !== botId) continue
     const goal = GOAL_WAKE.exec(a.name)?.[1]
@@ -138,8 +140,13 @@ export async function planWakes({ orca, botId, automations, goals, snoozes, slug
     if (spec.github && githubStatus !== 'connected') continue
     if ('by' in spec) {
       if (!(spec.by > now.getTime())) continue
-      if (waits === undefined) waits = await supportsWait(orca)
-      if (waits === null && decision) throw new Error('One-time wake discovery is unavailable')
+      if (waits === undefined) {
+        waits = await supportsWait(orca)
+        if (waits === null) {
+          if (decision) throw new Error('One-time wake discovery is unavailable')
+          steps.push({ kind: 'wake-warning', trigger: 'wait', note: 'One-time wake discovery is unavailable. Reconcile again to retry missing waits.' })
+        }
+      }
       if (!waits) continue
     }
     steps.push({ kind: 'create-wake', name: spec.name, slug: spec.slug, scope: spec.github ?? spec.by, args: wakeArgs(botId, spec, paused) })
@@ -152,11 +159,28 @@ export async function createWake(orca, botId, step) {
   return (await createJobAutomation(orca, step.args)).automation.id
 }
 
+export function goalWakeCurrent(goal, step) {
+  const scope = step.args.includes('--on') ? goal?.github?.toLowerCase() : Date.parse(goal?.followUpAt)
+  return goal?.status === 'active' && Boolean(goal.checkin) && scope === step.scope
+}
+
+export async function removeCreatedWake(orca, botId, step, id) {
+  if (findJob(await orca.listAutomations(), botId, step.name).some(a => a.id === id)) {
+    await orca.call(['automations', 'remove', id])
+  }
+}
+
 export async function syncWakes(options) {
   const { orca, botId } = options
   const steps = await planWakes({ ...options, automations: await orca.listAutomations() })
   for (const step of steps) {
-    if (step.kind === 'create-wake') await createWake(orca, botId, step)
+    if (step.kind === 'create-wake') {
+      const id = await createWake(orca, botId, step)
+      if (id && step.slug && options.readGoal && !goalWakeCurrent(options.readGoal(step.slug), step)) {
+        await removeCreatedWake(orca, botId, step, id)
+        options.warnings?.push('The goal schedule changed during creation. Reconcile again to check the new wake.')
+      }
+    }
     else if (step.args) await orca.call(step.args)
     else if (step.note) options.warnings?.push(step.note)
   }

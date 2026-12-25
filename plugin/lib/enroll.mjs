@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import { atomicWriteAbs, botAgentOf, ensureDirIn, readJson, readText, removeInHome, writeInHome, yamlScalar } from './files.mjs'
-import { planWakes, createWake } from './wakes.mjs'
+import { planWakes, createWake, goalWakeCurrent } from './wakes.mjs'
 import { pendingSnoozes } from './inbox.mjs'
 import { mirrorChanges, writeMirrors } from './mirror.mjs'
 import { CHECKIN_JOB, DEFAULTS, LAUNCH_SETTING_KEYS, launchRecord, SYSTEM_JOBS, WEEKDAYS, checkinName, checkinSpec, createArgs, createJobAutomation, findJob, jobSpec, launchFor, launchOf, launchSettingsKey, parseAgentModels, recordLaunch, reconcileJob, resolveLaunch, rrule, stableNode } from './jobs.mjs'
@@ -379,8 +379,8 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
       case 'create-wake': {
         const state = readState(home, env)
         const fresh = await planWakes({ orca, botId: p.botId, automations: [], goals: listGoals(home, env), snoozes: pendingSnoozes(home, state, env, now), paused: state.paused, now })
-        const warning = fresh.find(step => step.kind === 'wake-warning')
-        if (s.args.includes('--on') && warning) {
+        const warning = fresh.find(step => step.kind === 'wake-warning' && step.trigger === (s.args.includes('--on') ? 'github' : 'wait'))
+        if (warning) {
           Object.assign(s, warning)
           delete s.args
           break
@@ -392,7 +392,7 @@ export async function apply(p, { orca, pluginRoot, env = process.env, now = new 
           // Compare only this wake's approved scope, independent of discovery.
           const goal = listGoals(home, env).find(g => g.slug === s.slug)
           const scope = s.args.includes('--on') ? goal?.github?.toLowerCase() : Date.parse(goal?.followUpAt)
-          if (goal?.status !== 'active' || !goal.checkin || scope !== s.scope) {
+          if (!goalWakeCurrent(goal, s)) {
             const live = await viaOrca(() => orca.listAutomations())
             if (findJob(live, p.botId, s.name).some(a => a.id === id)) await orcaCall(['automations', 'remove', id])
             if (goal?.status === 'active' && goal.checkin && scope) {

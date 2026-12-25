@@ -254,7 +254,7 @@ test('a Dream-style SOUL proposal without a mode adds to the existing document',
   assert.equal((await w.rawDecide(args)).status, 'applied')
 })
 
-test('a legacy core proposal verifies the quoted lines without its title or explanatory prose', async () => {
+test('a legacy core proposal verifies quoted lines with optional spaces without its title or explanatory prose', async () => {
   const w = tools()
   const path = 'proposals/soul/2026-11-30.md'
   writeInHome(w.home, path, `---
@@ -267,7 +267,7 @@ kind: soul
 Add these lines to the existing guidance:
 
 > Keep examples brief.
-> Use generic examples.
+>Use generic examples.
 
 The surrounding guidance still applies.
 `, w.env)

@@ -699,3 +699,70 @@ test('older hosts retain only the cadence when additional triggers are unavailab
   assert.equal(w.orca.state.automations.length, 1)
   assert.equal(record(w.home).github, args.github)
 })
+
+for (const mode of ['schedule', 'resume']) test(`goal ${mode} removes only the wake created for a superseded scope`, async () => {
+  const w = world()
+  await createSwift(w)
+  const github = 'example/project#42'
+  const followUpAt = '2026-12-02T10:00:00Z'
+  const schedule = 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0'
+  const change = (s, patch) => ({ ...s, goals: { ...s.goals, [SLUG]: { ...s.goals[SLUG], ...patch } } })
+  if (mode === 'resume') {
+    await withApproval(() => w.t.goal_control({ slug: SLUG, action: 'pause' }), w.orca, swift.item)
+    updateState(w.home, s => change(s, { checkin: schedule, github, followUpAt }), w.env)
+  }
+  let stale
+  const call = w.orca.call
+  w.orca.commandSchema = async () => ({ commands: [{ command: 'automations create', usage: '--once --by' }] })
+  w.orca.call = async args => {
+    if (args[1] === 'trigger-options') return { connected: ['github'], events: { github: ['review', 'pr_pushed', 'pr_merged'] } }
+    const result = await call(args)
+    if (args[1] === 'create' && (mode === 'schedule' ? args.includes('--on') : args.includes('--once'))) {
+      stale = result.automation.id
+      const created = w.orca.state.automations.find(a => a.id === stale)
+      const replacement = mode === 'schedule'
+        ? { ...created, id: 'replacement', on: created.on.map(rule => ({ ...rule, subject: 'example/project#43' })) }
+        : { ...created, id: 'replacement', once: { by: Date.parse('2026-12-03T10:00:00Z') } }
+      updateState(w.home, s => change(s, mode === 'schedule' ? { github: 'example/project#43' } : { followUpAt: new Date(replacement.once.by).toISOString() }), w.env)
+      w.orca.state.automations.push(replacement)
+    }
+    return result
+  }
+  const result = await withApproval(() => mode === 'schedule'
+    ? w.t.goal_checkin_schedule({ slug: SLUG, schedule, github, follow_up_at: followUpAt })
+    : w.t.goal_control({ slug: SLUG, action: 'resume' }), w.orca, swift.item)
+  assert.ok(stale)
+  assert.equal(w.orca.state.automations.some(a => a.id === stale), false)
+  assert.ok(w.orca.state.automations.some(a => a.id === 'replacement'))
+  assert.match(result.warnings.join(' '), /schedule changed during creation/)
+})
+
+test('enrollment after an agent switch removes every flat wake override and preserves inherited wakes', async () => {
+  const w = world()
+  await enroll(w)
+  await createSwift(w)
+  const args = { slug: SLUG, schedule: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0', github: 'example/project', follow_up_at: '2026-12-02T10:00:00Z' }
+  const call = w.orca.call
+  w.orca.call = async argv => argv[1] === 'trigger-options'
+    ? { connected: ['github'], events: { github: ['review', 'pr_pushed', 'pr_merged'] } }
+    : call(argv)
+  w.orca.commandSchema = async () => ({ commands: [{ command: 'automations create', usage: '--once --by' }] })
+  const result = await withApproval(() => w.t.goal_checkin_schedule(args), w.orca, swift.item)
+  assert.equal(result.error, undefined)
+  const planOptions = { ...w, pluginRoot, nodePath: '/usr/local/bin/node', now: clock() }
+  const wait = w.orca.state.automations.find(a => a.once)
+  for (const [where, field] of [['flat', 'model'], ['bot', 'model'], ['flat', 'effort'], ['bot', 'effort']]) {
+    const watch = w.orca.state.automations.find(a => a.on)
+    const host = where === 'bot' ? watch.bot : watch
+    host[field] = field === 'model' ? 'fixture-model' : 'high'
+    const agent = w.orca.state.tools.agent === 'codex' ? 'claude' : 'codex'
+    w.orca.state.tools.agent = agent
+    watch.agentId = wait.agentId = agent
+    await apply(await plan(planOptions), planOptions)
+    const replacement = w.orca.state.automations.find(a => a.on)
+    assert.notEqual(replacement.id, watch.id, `${where} ${field}`)
+    assert.equal(replacement[field], undefined)
+    assert.equal(replacement.bot[field], undefined)
+    assert.ok(w.orca.state.automations.some(a => a.id === wait.id))
+  }
+})

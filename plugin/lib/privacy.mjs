@@ -7,7 +7,7 @@ import { resolveWritable } from './guard.mjs'
 import { retryTransient } from './platform.mjs'
 
 // Bump whenever built-in redaction patterns change so retained sources rescrub.
-export const REDACT_VERSION = 2
+export const REDACT_VERSION = 4
 
 // Credential-bearing query names vary by provider, casing and separator.
 // Normalize before matching so prefixes/suffixes cannot hide a credential.
@@ -17,9 +17,41 @@ function credentialQueryKey(key) {
   return !['postcode', 'barcode', 'keyword', 'keywords', 'keys', 'sortkey', 'author', 'authority', 'signup', 'codec', 'countrycode', 'currencycode'].includes(normalized) && /token|secret|signature|password|key|credential|^(?:sig|auth|code)|(?:sig|auth|code)$/.test(normalized)
 }
 
+const ORCA_PAIRING_LINK = /orca:\/\/pair(?=$|[/?#\s<>"'`()])/gi
+const PAIRING_LINK_STOP = /[\s<>"'`]/
+
+function* pairingLinkRanges(text) {
+  const pattern = new RegExp(ORCA_PAIRING_LINK)
+  let match
+  while ((match = pattern.exec(text))) {
+    const from = match.index
+    const markdown = text.slice(Math.max(0, from - 2), from) === ']('
+    let depth = 0
+    let to = pattern.lastIndex
+    for (; to < text.length && !PAIRING_LINK_STOP.test(text[to]); to++) {
+      if (!markdown) continue
+      // A balanced pair belongs to the destination. The first unmatched
+      // closing parenthesis ends the surrounding Markdown link.
+      if (text[to] === '(') depth++
+      if (text[to] === ')') {
+        if (depth === 0) break
+        depth--
+      }
+    }
+    pattern.lastIndex = to
+    yield { from, to }
+  }
+}
+
 export function redact(text, literals = [], preserveLength = false) {
   const hide = value => preserveLength ? '*'.repeat(value.length) : '[REDACTED]'
-  let out = String(text)
+  text = String(text)
+  let out = '', cursor = 0
+  for (const { from, to } of pairingLinkRanges(text)) {
+    out += text.slice(cursor, from) + hide(text.slice(from, to))
+    cursor = to
+  }
+  out += text.slice(cursor)
   for (const value of literals) if (typeof value === 'string' && value.length >= 4) out = out.split(value).join(hide(value))
   return out
     .replace(/https?:\/\/[^\s<>"')]+/gi, value => {
@@ -192,7 +224,15 @@ export function redactHashes(text, hashes = [], preserveLength = false, fingerpr
     }
     if (found) tokenMatches.push(token)
   }
+  // Find pairing links in the original text. A scrub rule matching just the
+  // scheme must not hide the prefix from built-in redaction and leave the link.
+  const links = pairingLinkRanges(text)
+  let link = links.next().value
   for (let start = 0; start < text.length; start++) {
+    if (link?.from === start) {
+      embeddedMatches.push(link)
+      link = links.next().value
+    }
     for (const length of lengths) {
       if (start + length > text.length) continue
       const value = text.slice(start, start + length)

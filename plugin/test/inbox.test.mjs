@@ -810,3 +810,44 @@ for (const discovery of ['failed', 'unsupported']) test(`a snooze wake handles $
   assert.equal(attempts(), 1)
   assert.equal(readState(w.home, w.env).inbox[entry.id].snoozeWakePending, null)
 })
+
+for (const transition of ['answered', 'muted', 'invalidated']) test(`an early ${transition} decision removes only its snooze wait`, async () => {
+  const w = world()
+  const { syncWakes } = await import('../lib/wakes.mjs')
+  const goal = { title: 'Sample goal', status: 'active' }
+  updateState(w.home, s => ({ ...s, goals: { sample: goal } }), w.env)
+  const entry = enqueueDecision(w.home, { goal: 'sample', kind: 'repair', subject: 'Choose a next step', body: 'Fixture evidence.' }, w.env, early)
+  const first = await deliverInbox({ ...w, now: morning })
+  const snoozedAt = new Date('2026-12-04T08:06:00')
+  w.orca.comment(first.item, 'Not now', { at: snoozedAt.toISOString() }).data.answers = first.askEvent
+  w.orca.commandSchema = async () => ({ commands: [{ command: 'automations create', usage: '--once --by' }] })
+  assert.equal((await resolveDecision({ ...w, id: entry.id, now: snoozedAt })).status, 'snoozed')
+  const [wake] = w.orca.state.automations
+  const sibling = { id: 'unrelated', snoozeUntil: wake.once.by + 86400000, status: 'pending' }
+  await syncWakes({ ...w, now: morning, botId: BOT_ID, decision: sibling.id, snoozes: [sibling] })
+  const sameBot = w.orca.state.automations.find(a => a.id !== wake.id)
+  const otherBot = { ...wake, id: 'other-wake', bot: { ...wake.bot, botId: 'other-bot' } }
+  w.orca.state.automations.push(otherBot)
+  updateState(w.home, s => ({
+    ...s,
+    goals: { sample: { ...goal, muted: transition === 'muted', status: transition === 'invalidated' ? 'closed' : 'active' } },
+    inbox: { ...s.inbox, [sibling.id]: sibling },
+  }), w.env)
+  let now = new Date(+snoozedAt + 60000)
+  if (transition === 'answered') {
+    // Orca can still be dispatching the wait while ordinary delivery posts
+    // the next ask after the snooze deadline.
+    now = new Date(wake.once.by + 60000)
+    w.orca.state.now = +now
+    const next = await deliverInbox({ ...w, now })
+    assert.equal(next.status, 'delivered')
+    now = new Date(+now + 1000)
+    w.orca.comment(next.item, 'Review', { at: now.toISOString() }).data.answers = next.askEvent
+    assert.ok(w.orca.state.automations.some(a => a.id === wake.id))
+    assert.equal((await resolveDecision({ ...w, id: entry.id, now })).status, 'confirmed')
+  } else {
+    assert.equal((await runPrecheck({ ...w, job: 'inbox-delivery', now })).run, true)
+    await recordInboxAnswers({ ...w, now })
+  }
+  assert.deepEqual(w.orca.state.automations, [sameBot, otherBot])
+})

@@ -145,7 +145,7 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
     const subjects = pausedSubjects(home, env, now)
     const delivery = deliveryDue(home, env, now, subjects)
     const closeItems = inboxItemClosuresDue(home, env, now)
-    const snoozeWake = snoozeWakesDue(home, env, now)
+    const snoozeWake = snoozeWakesDue(home, env, now, ownAutomations, botId)
     const digest = !snoozeWake && !delivery && !closeItems && !restoreDue && !force && !backfill && ownerDigestDue({ home, env, now, botId, subjects })
     const run = delivery || closeItems || restoreDue || snoozeWake || digest
     const { deferred, allHeld } = deferredSummary(home, env, now, subjects)

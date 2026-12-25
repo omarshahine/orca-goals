@@ -92,9 +92,8 @@ export function setupTools({ home, bot, env = process.env, clock = () => new Dat
     }
     guard()
     if (g.github || g.followUpAt) {
-      await syncWakes({ orca: cli(), botId: botId(), goals: [g], slug, warnings, paused: state.paused, now: clock() })
+      await syncWakes({ orca: cli(), botId: botId(), goals: [g], slug, readGoal: slug => readGoal(home, slug, env), warnings, paused: state.paused, now: clock() })
       if (readGoal(home, slug, env)?.status !== 'active') {
-        await syncWakes({ orca: cli(), botId: botId(), goals: [], slug, now: clock() })
         throw new Error('goal paused or stopped during scheduling')
       }
     }
