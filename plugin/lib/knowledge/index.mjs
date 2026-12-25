@@ -247,9 +247,16 @@ async function ownerChat(host, what) {
   return facts
 }
 
-const exposureText = g => g.exposure === 'agent_readable'
-  ? `The ${g.provider} model can read the saved text through Knowledge tools; another provider needs a new approval.`
-  : 'Local only: the saved text stays on this computer and no model reads it.'
+// Who reads what, and when. A chat is read by the upkeep job's model before
+// it is saved (as the job already does for the memory); a URL is fetched by
+// Knowledge itself and no model sees the page during the fetch.
+const UPKEEP_READS = 'To save them, the hourly memory-upkeep job of this bot reads the new messages with its model, as it already does for the memory.'
+const exposureText = g => {
+  const before = g.kind === 'chat' ? `${UPKEEP_READS} ` : 'No model sees the page while it is fetched. '
+  return before + (g.exposure === 'agent_readable'
+    ? `After that, the ${g.provider} model can read the saved copy through Knowledge tools; another provider needs a new approval.`
+    : 'After that, the saved copy stays on this computer and is not given to any model.')
+}
 
 // The approval text the owner sees for a grant, in plain words.
 export const RETENTION_TEXT = 'The end date stops new fetches and new saves; text that is already saved stays until the owner removes it.'
@@ -272,6 +279,7 @@ async function issueGrant(host, args) {
   let chatTitle = null
   if (change.kind === 'url') {
     resource = normalizeUrl(change.resource)
+    if (host.secretCheck(resource)) throw new PolicyError('change.resource looks like it holds a credential; Knowledge never grants those')
   } else {
     // Consent to automatic capture is explicit: never implied by a chat grant.
     if (change.upkeep !== true) throw new PolicyError('this version saves chat passages only through the hourly memory-upkeep job; set change.upkeep to true to ask the owner for automatic capture of this chat')
@@ -313,6 +321,8 @@ async function ingestUrl(host, args) {
   const ctx = await host.store()
   const seen = store.ingestReplay(ctx, { args, facts, now: host.clock() })
   if (seen) return seen
+  // Closed: refused before any network fetch.
+  store.refuseClosed(ctx.db)
   const g = store.currentGrant(ctx.db, { kind: 'url', resource: url, botId: facts.launch.botId, now: host.clock() })
   if (!g) throw new AccessDenied(`no current owner grant for ${url}; ask the owner with knowledge_control source_grant (kind "url")`)
   if (g.exposure === 'agent_readable' && g.provider !== facts.provider) throw new AccessDenied('provider changed since the owner granted this URL; renewed approval required')

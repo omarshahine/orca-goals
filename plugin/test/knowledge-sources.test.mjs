@@ -340,7 +340,7 @@ test('condition 1: automatic capture is an explicit, separately approved part of
   const ask = await wd.k.knowledge_control({ item: ITEM, operation: 'source_grant', change: { ...base, upkeep: true } })
   assert.equal(ask.needs_approval, true)
   const text = JSON.stringify(wd.orca.state.items[ITEM]) + JSON.stringify(ask) + JSON.stringify(readState(wd.w.home, wd.env).approvals || {})
-  for (const words of ['Garden plans', GRANTED, 'saved automatically by the hourly memory-upkeep job', 'The codex model can read', base.expires_at]) assert.ok(text.includes(words), words)
+  for (const words of ['Garden plans', GRANTED, 'saved automatically by the hourly memory-upkeep job', 'reads the new messages with its model', 'the codex model can read the saved copy', base.expires_at]) assert.ok(text.includes(words), words)
   // The approval is bound to the upkeep field: the owner's answer covers this grant only.
   wd.clock.t += 60000
   wd.orca.comment(ITEM, ask.phrase, { at: new Date(wd.clock.t).toISOString() })
@@ -849,9 +849,10 @@ test('a chat title that looks like it holds a credential is hidden from the appr
   assert.equal(asked.includes('abcdefgh'), false)
 })
 
-test('an exclusion whose cited source cannot be read stays unfinished, withholds that source, and finishes once it is back', async () => {
+test('an unfinished exclusion closes all source text, is listed in status, and finishes once its file is back', async () => {
   const wd = world()
   await openSession(wd)
+  const other = await wd.k.knowledge_ingest({ request_id: 'miss-o', source: { kind: 'text', title: 'Shed note', text: 'The shed roof is green.\n' } })
   const src = await wd.k.knowledge_ingest({ request_id: 'miss-a', source: { kind: 'text', title: 'Gate note', text: 'Keep the side gate locked at night.\nThe hose stays by the shed.\n' } })
   const written = await wd.k.knowledge_write({ request_id: 'miss-w', records: [{ kind: 'claim', claim_kind: 'decision', origin: 'source', title: 'Gate rule', body: 'The gate is locked after dark.', evidence: [{ source_id: src.source_id, start_line: 1, end_line: 1 }] }] })
   const file = join(wd.w.home, 'mind/knowledge/sources', `${src.hash}.txt`)
@@ -859,11 +860,22 @@ test('an exclusion whose cited source cannot be read stays unfinished, withholds
   const out = await approved(wd, () => wd.k.knowledge_control({ item: ITEM, operation: 'exclude', target: written.records[0].id, expected_hash: written.records[0].hash }))
   assert.equal(out.excluded, true)
   assert.match(out.unresolved, /could not be read/)
-  renameSync(`${file}.away`, file)
-  // Back on disk, but still withheld until a change finishes the exclusion.
-  const early = await wd.k.knowledge_read({ id: src.source_id, section: 'source' })
+  // Closed: every source, not only the cited one; new text is refused;
+  // records still read; status names the record.
+  const early = await wd.k.knowledge_read({ id: other.source_id, section: 'source' })
   assert.equal(early.withheld, true)
-  assert.match(early.reason, /owner exclusion/)
+  assert.match(early.reason, /exclusion is not finished because a file is missing or damaged/)
+  await assert.rejects(() => wd.k.knowledge_ingest({ request_id: 'miss-x', source: { kind: 'text', title: 'New', text: 'A new note.\n' } }), /exclusion is not finished/)
+  // Refused before the grant lookup and any fetch.
+  await assert.rejects(() => wd.k.knowledge_ingest({ request_id: 'miss-u', source: { kind: 'url', url: 'https://docs.example.test/a' } }), /exclusion is not finished/)
+  const kept = await wd.k.knowledge_write({ request_id: 'miss-r', records: [{ kind: 'claim', claim_kind: 'decision', origin: 'source', title: 'Shed', body: 'The shed is green.', evidence: [{ source_id: other.source_id, start_line: 1, end_line: 1 }] }] }).catch(err => err)
+  assert.match(String(kept.message), /exclusion is not finished/)
+  const status = await wd.k.knowledge_status({})
+  assert.deepEqual(status.store.unfinished_exclusions.records, [written.records[0].id])
+  renameSync(`${file}.away`, file)
+  // Status (like any change) finishes it once the file is back.
+  assert.equal((await wd.k.knowledge_status({})).store.unfinished_exclusions, undefined)
+  assert.match((await wd.k.knowledge_read({ id: other.source_id, section: 'source' })).text, /roof is green/)
   await wd.k.knowledge_ingest({ request_id: 'miss-b', source: { kind: 'text', title: 'Other', text: 'An unrelated note.\n' } })
   const read = await wd.k.knowledge_read({ id: src.source_id, section: 'source' })
   assert.equal(read.text.includes('side gate'), false)
@@ -1020,4 +1032,66 @@ test('a missing archive file of another chat does not stop the capture; a missin
   const granted = archiveOf(GRANTED)
   renameSync(granted, `${granted}.away`)
   await assert.rejects(() => capture(r2, c2))
+})
+
+// --- Review round 4 fixes ---------------------------------------------------------
+
+test('a source cited only by a revision whose file is missing is closed by the exclusion; records still read', async () => {
+  const wd = world()
+  await openSession(wd)
+  const a = await wd.k.knowledge_ingest({ request_id: 'ab-a', source: { kind: 'text', title: 'A', text: 'The old code is 4417.\nA plain second line.\n' } })
+  const b = await wd.k.knowledge_ingest({ request_id: 'ab-b', source: { kind: 'text', title: 'B', text: 'The new plan is ready.\n' } })
+  const c = await wd.k.knowledge_ingest({ request_id: 'ab-c', source: { kind: 'text', title: 'C', text: 'The porch light is blue.\n' } })
+  const keep = await wd.k.knowledge_write({ request_id: 'ab-k', records: [{ kind: 'claim', claim_kind: 'decision', origin: 'source', title: 'Porch', body: 'The porch light is blue.', evidence: [{ source_id: c.source_id, start_line: 1, end_line: 1 }] }] })
+  const delta = { kind: 'claim', claim_kind: 'decision', origin: 'source', title: 'Code' }
+  const first = await wd.k.knowledge_write({ request_id: 'ab-1', records: [{ ...delta, body: 'An old code was set.', evidence: [{ source_id: a.source_id, start_line: 1, end_line: 1 }] }] })
+  const id = first.records[0].id
+  const next = await wd.k.knowledge_write({ request_id: 'ab-2', records: [{ ...delta, body: 'A new plan was made.', evidence: [{ source_id: b.source_id, start_line: 1, end_line: 1 }], id, expected_revision: 1, expected_hash: first.records[0].hash }] })
+  const file = join(wd.w.home, 'mind/knowledge/records', `${first.records[0].hash}.md`)
+  renameSync(file, `${file}.away`)
+  const out = await approved(wd, () => wd.k.knowledge_control({ item: ITEM, operation: 'exclude', target: id, expected_hash: next.records[0].hash }))
+  assert.match(out.unresolved, /not finished/)
+  const read = await wd.k.knowledge_read({ id: a.source_id, section: 'source' })
+  assert.equal(JSON.stringify(read).includes('4417'), false)
+  assert.equal(read.withheld, true)
+  // Records and their text still read while source text is closed.
+  assert.match((await wd.k.knowledge_read({ id: keep.records[0].id })).body, /porch light/)
+  const ev = await wd.k.knowledge_read({ id: keep.records[0].id, section: 'evidence' })
+  assert.equal(ev.passages[0].text, null)
+  assert.match(ev.passages[0].withheld, /exclusion is not finished/)
+  const found = await wd.k.knowledge_search({ query: 'porch light' })
+  assert.equal(found.results[0].id, keep.records[0].id)
+  assert.match(found.results[0].passage_withheld, /exclusion is not finished/)
+  renameSync(`${file}.away`, file)
+  await wd.k.knowledge_status({})
+  const after = await wd.k.knowledge_read({ id: a.source_id, section: 'source' })
+  assert.equal(after.text.includes('4417'), false)
+  assert.match(after.text, /plain second line/)
+})
+
+test('settle tries every unfinished exclusion: 20 that cannot finish do not stop the 21st', async () => {
+  const wd = world()
+  await openSession(wd)
+  const away = []
+  const ids = []
+  for (let i = 0; i < 21; i++) {
+    const src = await wd.k.knowledge_ingest({ request_id: `many-s${i}`, source: { kind: 'text', title: `Note ${i}`, text: `Private line number ${i}.\n` } })
+    const w = await wd.k.knowledge_write({ request_id: `many-w${i}`, records: [{ kind: 'claim', claim_kind: 'decision', origin: 'source', title: `Rule ${i}`, body: `Rule body ${i}.`, evidence: [{ source_id: src.source_id, start_line: 1, end_line: 1 }] }] })
+    const file = join(wd.w.home, 'mind/knowledge/sources', `${src.hash}.txt`)
+    renameSync(file, `${file}.away`)
+    away.push(file)
+    ids.push(w.records[0])
+  }
+  for (let i = 0; i < 21; i++) await approved(wd, () => wd.k.knowledge_control({ item: ITEM, operation: 'exclude', target: ids[i].id, expected_hash: ids[i].hash }))
+  assert.equal((await wd.k.knowledge_status({})).store.unfinished_exclusions.count, 21)
+  renameSync(`${away[20]}.away`, away[20])
+  const status = (await wd.k.knowledge_status({})).store.unfinished_exclusions
+  assert.equal(status.count, 20)
+  assert.equal(status.records.includes(ids[20].id), false)
+})
+
+test('a URL is checked for length after normalization, before any grant', () => {
+  const url = `https://docs.example.test/${'\u00e9'.repeat(1000)}`
+  assert.ok(url.length <= FETCH_LIMITS.urlChars)
+  assert.throws(() => normalizeUrl(url), /once encoded/)
 })

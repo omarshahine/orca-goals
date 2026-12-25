@@ -44,6 +44,9 @@ export function normalizeUrl(input) {
   if (url.username || url.password) throw new FetchError('URLs with user names or passwords are never fetched', 'validation_error')
   if (!url.hostname) throw new FetchError('the URL has no host', 'validation_error')
   url.hash = ''
+  // The canonical form is what a grant stores and an ingest sends back, so
+  // its length is checked too (percent-encoding can make it longer).
+  if (url.href.length > FETCH_LIMITS.urlChars) throw new FetchError(`the URL is longer than ${FETCH_LIMITS.urlChars} characters once encoded`, 'validation_error')
   return url.href
 }
 

@@ -313,10 +313,13 @@ function getRecord(db, id) {
 const metaView = m => m && { id: m.id, revision: m.revision, kind: m.kind, title: m.title, ...Object.fromEntries(META_FIELDS.filter(f => m[f] !== undefined).map(f => [f, m[f]])), evidence: m.evidence, author: m.author, correction: m.correction || null }
 const recordView = r => ({ id: r.id, revision: r.revision, kind: r.kind, title: r.title, ...Object.fromEntries(META_FIELDS.filter(f => r[f] !== undefined).map(f => [f, r[f]])), evidence: r.evidence, author: r.author, correction: r.author === 'owner' ? r.corrected || null : null })
 
-export function checkSource(ctx, sourceId, { fresh, pending = false }) {
+// internal: the caller only derives fence keys from the text and never
+// returns it (record checks, the search index, finishing an exclusion), so
+// the closed state does not apply.
+export function checkSource(ctx, sourceId, { fresh, internal = false }) {
   const src = getSource(ctx.db, sourceId)
   if (!src) return { ok: false, reason: `source ${sourceId} is not in this bot's Knowledge` }
-  if (!pending && unsettled(ctx.db, sourceId)) return { ok: false, reason: `source ${sourceId} is withheld until an owner exclusion that cites it can be finished` }
+  if (!internal && closed(ctx.db)) return { ok: false, reason: CLOSED }
   const f = inspect(ctx.io, sourcePath(src.hash), { fresh })
   if (!f.ok) return { ok: false, reason: `source ${sourceId} is missing from the vault` }
   if (f.hash !== src.hash) return { ok: false, reason: `source ${sourceId} is damaged (hash mismatch)` }
@@ -353,7 +356,7 @@ export function verified(ctx, rec, linkStatus, { fresh = true } = {}) {
   const keys = new Set([...(agree.file.bodyKeys || []), ...textKeys(rec.title), ...(rec.aliases || []).flatMap(a => [...textKeys(a)])])
   const seen = new Map()
   for (const e of rec.evidence || []) {
-    if (!seen.has(e.source_id)) seen.set(e.source_id, checkSource(ctx, e.source_id, { fresh }))
+    if (!seen.has(e.source_id)) seen.set(e.source_id, checkSource(ctx, e.source_id, { fresh, internal: true }))
     const got = seen.get(e.source_id)
     if (!got.ok) return { ok: false, reason: `evidence unavailable: ${got.reason}; the record is withheld` }
     if (got.src.hash !== e.source_hash) return { ok: false, reason: 'evidence changed since the record cited it; the record is withheld' }
@@ -416,6 +419,7 @@ export function ingest(ctx, { args, facts, now, secretCheck }) {
   return mutate(ctx, () => {
     const seen = replay(db, ns, args.request_id, digest, now)
     if (seen) return seen
+    refuseClosed(db)
     const { text, title } = args.source
     if (secretCheck(text) || secretCheck(title)) throw new PolicyError('the source looks like it holds a credential or secret; Knowledge never retains those. Remove it and capture again')
     for (const key of captureKeys(text)) refuseFenced(db, key, 'source.text')
@@ -565,6 +569,7 @@ export function ingestUrl(ctx, { args, facts, grantId, page, now, secretCheck })
   return mutate(ctx, () => {
     const seen = replay(db, ns, args.request_id, digest, now)
     if (seen) return seen
+    refuseClosed(db)
     const g = currentGrant(db, { kind: 'url', resource: page.url, botId: facts.launch.botId, now })
     if (!g || g.id !== grantId) throw new StoreError('the owner grant for this URL was revoked, replaced or expired during the fetch; nothing was kept', 'grant_missing')
     if (g.exposure === 'agent_readable' && g.provider !== facts.provider) throw new StoreError('provider changed since the owner granted this URL; renewed approval required', 'access_denied')
@@ -601,6 +606,7 @@ export function captureChat(ctx, { batch, chunk, messages, other = 0, unattribut
   const { db } = ctx
   const botId = facts.launch.botId
   return mutate(ctx, () => {
+    refuseClosed(db)
     const counts = { captured: 0, not_granted: other, before_grant: 0, skipped: unattributed }
     const reasons = new Set(unattributed ? ['a range could not be tied to one exact chat'] : [])
     const groups = new Map()
@@ -763,9 +769,8 @@ function mutate(ctx, fn) {
   ctx.staged = []
   ctx.published = false
   try {
-    // Unfinished exclusions are tried before and after each change, so
-    // evidence that a change restores is fenced in the same transaction.
-    return ctx.db.immediate(() => { settle(ctx); const out = fn(); settle(ctx); return out })
+    settleNow(ctx)
+    return ctx.db.immediate(fn)
   } catch (err) {
     if (ctx.published) { try { collectGarbage(ctx) } catch {} }
     throw err
@@ -838,21 +843,21 @@ export function checkControl(ctx, { operation, target, expected_hash, change, li
 // What every revision of a record says, as fence keys: each revision's whole
 // body (kept in the rows, so known even when a file is unreadable), its
 // paragraphs and lines, plus each revision's title and the evidence it cites
-// (an exclusion fences those; a correction keeps the title). A revision file
-// that cannot be read leaves a pending marker.
+// (an exclusion fences those; a correction keeps the title). missing counts
+// revision files that cannot be read.
 function recordKeys(ctx, rec) {
   const keys = new Set(rec.history.map(h => h.text_key))
   const evidence = [...(rec.evidence || [])]
   const titles = [rec.title]
-  const pending = new Set()
+  let missing = 0
   for (const h of rec.history) {
     const f = inspect(ctx.io, recordPath(h.hash), { fresh: true })
-    if (!f.ok || f.hash !== h.hash) { pending.add(`${PENDING}rev:${h.revision}:${rec.id}`); continue }
+    if (!f.ok || f.hash !== h.hash) { missing++; continue }
     for (const k of captureKeys(bodyOf(f.text))) keys.add(k)
     titles.push(f.meta?.title)
     if (Array.isArray(f.meta?.evidence)) evidence.push(...f.meta.evidence)
   }
-  return { keys, titles, evidence, pending }
+  return { keys, titles, evidence, missing }
 }
 
 // An owner correction: a new revision that replaces the answer. Earlier
@@ -875,44 +880,65 @@ export function correct(ctx, { target, expected_hash, change, approval, now, lin
   })
 }
 
-// An exclusion whose evidence could not be read stays unfinished: a marker
-// row per unreadable source (that source is withheld everywhere, see
-// checkSource) or revision file. Every later change first tries to finish
-// it, so restored evidence is fenced before anything can store or read it.
+// An exclusion whose revision files or cited sources cannot all be read is
+// unfinished: one marker row per record. While any exclusion is unfinished,
+// which source lines it must block is unknown, so all source text is closed:
+// source reads, evidence and search passages are withheld and nothing new
+// that keeps text is stored (CLOSED). Records and their search still work.
+// Every change and every status call first tries to finish each one.
 const PENDING = 'pending:'
-const unsettled = (db, sourceId) => Boolean(db.get('SELECT 1 AS x FROM fences WHERE text_key > ? AND text_key < ? LIMIT 1', `${PENDING}${sourceId}:`, `${PENDING}${sourceId}:\uffff`))
+export const CLOSED = 'an exclusion is not finished because a file is missing or damaged; source text is closed until it is restored (knowledge_status lists the records)'
+export const closed = db => Boolean(db.get('SELECT 1 AS x FROM fences WHERE text_key > ? AND text_key < ? LIMIT 1', PENDING, `${PENDING}\uffff`))
+export function refuseClosed(db) {
+  if (closed(db)) throw new StoreError(CLOSED, 'exclusion_unfinished')
+}
+export const unfinished = db => db.all('SELECT DISTINCT record_id FROM fences WHERE text_key > ? AND text_key < ? ORDER BY record_id', PENDING, `${PENDING}\uffff`).map(r => r.record_id)
 
 // Every fence of an excluded record, in one place: every revision's body
 // (whole, paragraphs, lines) and title, the current title, and each cited
 // passage whole and line by line. Exclusion, the finishing of an unfinished
 // exclusion (settle) and the store upgrade all run this. Returns the number
-// of pending markers left (unreadable revision files or cited sources).
+// of revision files and cited sources that could not be read; when it is not
+// zero the record keeps its marker.
 function fenceExcluded(ctx, rec) {
   const { db } = ctx
-  const { keys, titles, evidence, pending } = recordKeys(ctx, rec)
+  let { keys, titles, evidence, missing } = recordKeys(ctx, rec)
   for (const t of titles) for (const k of textKeys(t)) keys.add(k)
   const sources = new Map()
   for (const e of evidence) {
     if (!e || typeof e.source_id !== 'string' || !Number.isInteger(e.start_line) || !Number.isInteger(e.end_line)) continue
-    if (!sources.has(e.source_id)) sources.set(e.source_id, checkSource(ctx, e.source_id, { fresh: true, pending: true }))
+    if (!sources.has(e.source_id)) {
+      const got = checkSource(ctx, e.source_id, { fresh: true, internal: true })
+      sources.set(e.source_id, got)
+      if (!got.ok && getSource(db, e.source_id)) missing++
+    }
     const got = sources.get(e.source_id)
     if (got.ok) for (const k of passageKeys(got, e)) keys.add(k)
-    else if (getSource(db, e.source_id)) pending.add(`${PENDING}${e.source_id}:${rec.id}`)
   }
   for (const k of keys) db.run("INSERT INTO fences (text_key, kind, record_id) VALUES (?, 'excluded', ?) ON CONFLICT (text_key) DO UPDATE SET kind = 'excluded', record_id = excluded.record_id", k, rec.id)
   db.run('DELETE FROM fences WHERE record_id = ? AND text_key > ? AND text_key < ?', rec.id, PENDING, `${PENDING}\uffff`)
-  for (const k of pending) db.run("INSERT INTO fences (text_key, kind, record_id) VALUES (?, 'excluded', ?)", k, rec.id)
-  return pending.size
+  if (missing) db.run("INSERT INTO fences (text_key, kind, record_id) VALUES (?, 'excluded', ?)", `${PENDING}${rec.id}`, rec.id)
+  return missing
 }
 
+// Try every unfinished exclusion; each one that can finish does. Their
+// number is bounded by the owner's own exclusions.
 function settle(ctx) {
   const { db } = ctx
-  for (const { record_id: id } of db.all('SELECT DISTINCT record_id FROM fences WHERE text_key > ? AND text_key < ? LIMIT 20', PENDING, `${PENDING}\uffff`)) {
+  let done = 0
+  for (const id of unfinished(db)) {
     const row = db.get('SELECT * FROM records WHERE id = ?', id)
     let rec = null
     try { rec = row && toRecord(db, row) } catch {}
-    if (rec && fenceExcluded(ctx, rec) === 0) bump(db)
+    if (rec && fenceExcluded(ctx, rec) === 0) done++
   }
+  if (done) bump(db)
+}
+
+// Outside any transaction: finish what can be finished, committed on its
+// own, so a change refused for the closed state still records the progress.
+export function settleNow(ctx) {
+  if (closed(ctx.db)) ctx.db.immediate(() => settle(ctx))
 }
 
 // An owner exclusion: the record stops appearing in reads and lists, every
@@ -928,7 +954,7 @@ export function exclude(ctx, { target, expected_hash, approval }) {
     const open = fenceExcluded(ctx, rec)
     db.run("UPDATE records SET status = 'excluded', excluded = ?, updated_at = ? WHERE id = ? AND revision = ?", JSON.stringify({ item: approval.item, event: approval.event, at: approval.at }), approval.at, target, rec.revision)
     bump(db)
-    return { id: target, excluded: true, ...(open ? { unresolved: `${open} cited source(s) or revision file(s) could not be read, so the cited lines are not blocked yet; the sources it cites are withheld until they can be read and the exclusion is finished` } : {}) }
+    return { id: target, excluded: true, ...(open ? { unresolved: `${open} revision file(s) or cited source(s) could not be read, so the exclusion is not finished: all source text is closed until they are restored` } : {}) }
   })
 }
 
@@ -1156,7 +1182,7 @@ function readSnapshot(ctx, { args, facts, now, linkStatus }) {
     const src = got.src
     const locator = { index: i, source_id: e.source_id, source_hash: e.source_hash, start_line: e.start_line, end_line: e.end_line }
     let item
-    if (!got.ok) item = { ...locator, text: null, withheld: 'source unavailable' }
+    if (!got.ok) item = { ...locator, text: null, withheld: got.reason === CLOSED ? CLOSED : 'source unavailable' }
     else if (src.exposure !== 'agent_readable') item = { ...locator, text: null, withheld: 'this source is local_only; its text never reaches a model' }
     else if (src.provider !== facts.provider) item = { ...locator, text: null, withheld: 'this source was captured for another provider; its text is withheld' }
     else if (excludedHit(db, passageKeys(got, e))) item = { ...locator, text: null, withheld: 'this passage repeats wording the owner excluded' }
@@ -1222,6 +1248,9 @@ export function summary(ctx, now) {
   try {
     const { db } = ctx
     const n = sql => Number(db.get(sql).n)
+    // A restored file finishes its exclusion here too, so the owner sees it.
+    try { settleNow(ctx) } catch {}
+    const open = unfinished(db)
     return {
       readable: true,
       storage: 'sqlite',
@@ -1234,6 +1263,7 @@ export function summary(ctx, now) {
       receipts: receipts(ctx, now).length,
       grants: grantSummary(ctx, now),
       captures: captureSummary(ctx),
+      ...(open.length ? { unfinished_exclusions: { count: open.length, records: open.slice(0, 20), ...(open.length > 20 ? { more: open.length - 20 } : {}), note: CLOSED } } : {}),
     }
   } catch (err) { return { readable: false, reason: err.message } }
 }
