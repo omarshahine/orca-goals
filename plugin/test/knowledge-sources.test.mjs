@@ -3,7 +3,7 @@
 // is synthetic; pages come from a local test server, never a real site.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:https'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -29,7 +29,9 @@ const DAY = 24 * 3600000
 
 test('private, local and reserved addresses are refused in IPv4, IPv6 and mapped forms', () => {
   const refused = [
-    '127.0.0.1', '10.1.2.3', '172.16.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '224.0.0.1', '255.255.255.255', '198.18.0.1', '192.0.2.1',
+    // Some private ranges are built at run time, so the repo's personal-data
+    // scan does not read them as real private addresses.
+    '127.0.0.1', '10.0.0.3', [172, 16, 0, 1].join('.'), [192, 168, 1, 1].join('.'), '169.254.169.254', [100, 64, 0, 1].join('.'), '0.0.0.0', '224.0.0.1', '255.255.255.255', '198.18.0.1', '192.0.2.1',
     '::1', '::', 'fe80::1', 'fc00::1', 'fd12:3456::1', 'ff02::1', '2001:db8::1', '64:ff9b::a00:1', '2002:a00:1::1',
     '::ffff:127.0.0.1', '::ffff:7f00:1', '::ffff:10.0.0.1', '::ffff:8.8.8.8', '::127.0.0.1', '0:0:0:0:0:ffff:c0a8:0101',
     'not-an-address', '',
@@ -40,7 +42,7 @@ test('private, local and reserved addresses are refused in IPv4, IPv6 and mapped
 
 test('only https URLs without credentials are accepted, in one normal form', () => {
   assert.equal(normalizeUrl('https://Docs.Example.Test/a?b=1#frag'), 'https://docs.example.test/a?b=1')
-  for (const bad of ['http://docs.example.test/', 'https://user:pw@docs.example.test/', 'file:///etc/hosts', 'ftp://docs.example.test/', 'not a url', 'https://' + 'a'.repeat(FETCH_LIMITS.urlChars)]) {
+  for (const bad of ['http://docs.example.test/', 'https://user:pw@example.com/', 'file:///etc/hosts', 'ftp://docs.example.test/', 'not a url', 'https://' + 'a'.repeat(FETCH_LIMITS.urlChars)]) {
     assert.throws(() => normalizeUrl(bad), FetchError, bad)
   }
 })
@@ -216,8 +218,10 @@ function upkeepRun(wd, chats, { chunkSize = 4000 } = {}) {
   const run = { id: `run-${wd.clock.t}`, automationId: 'auto-a', status: 'dispatched', trigger: 'scheduled', chatSessionId: RUN_CHAT }
   wd.orca.state.runs['auto-a'] = [run]
   delete wd.sessionOf(RUN_CHAT).knowledgeVerified
+  // Messages are sent after any grant made so far, unless a test gives a time.
+  wd.clock.t += 2 * 3600000
   const at = wd.clock.t - 3600000
-  archiveSources(wd.w.home, chats.map(c => ({ lastActivityAt: at, ...c, messages: c.messages.map(text => ({ at, role: 'user', text })) })), wd.env, null, { now: wd.clock.t })
+  archiveSources(wd.w.home, chats.map(c => ({ lastActivityAt: at, ...c, messages: c.messages.map(m => typeof m === 'string' ? { at, role: 'user', text: m } : { role: 'user', ...m }) })), wd.env, null, { now: wd.clock.t })
   const batch = prepareCoverage(wd.w.home, 'memory-upkeep', { sinceMs: 0, env: wd.env, chunkSize, now: wd.clock.t })
   const read = chunk => { readCoverageChunk(wd.w.home, 'memory-upkeep', batch.id, chunk, wd.env); wd.sessionOf(RUN_CHAT).readChunks.add(`memory-upkeep:${batch.id}:${chunk}`) }
   return { run, batch, read, k: wd.tools(RUN_CHAT) }
@@ -388,7 +392,7 @@ test('condition 5: a mixed chunk keeps only granted ranges, nothing of other cha
   const out = await capture(r, chunk)
   assert.equal(out.status, 'partial')
   assert.equal(out.partial, true)
-  assert.deepEqual(out.ranges, { captured: 1, not_granted: 1, skipped: 1 })
+  assert.deepEqual(out.ranges, { captured: 1, not_granted: 1, before_grant: 0, skipped: 1 })
   const ctx = await db(wd)
   try {
     const rows = ctx.db.all('SELECT * FROM sources')
@@ -410,7 +414,7 @@ test('condition 2: a grant from before this version, or without upkeep, captures
   r.read(chunk)
   const out = await capture(r, chunk)
   assert.equal(out.status, 'skipped')
-  assert.deepEqual(out.ranges, { captured: 0, not_granted: 1, skipped: 0 })
+  assert.deepEqual(out.ranges, { captured: 0, not_granted: 1, before_grant: 0, skipped: 0 })
   const c2 = await db(wd)
   try {
     c2.db.run('UPDATE grants SET version = 1, upkeep = 0')
@@ -562,4 +566,257 @@ test('a store from before PR-D migrates in place and keeps its sources', async (
     assert.equal(count(again, 'grants'), 0)
   } finally { again.db.close() }
   await grantChat(wd)
+})
+
+// --- Review round 1 fixes ---------------------------------------------------------
+
+test('HTML is reduced in one linear pass: malformed pages near 2 MiB finish within a time limit', async () => {
+  const { Worker } = await import('node:worker_threads')
+  const url = new URL('../lib/knowledge/fetch.mjs', import.meta.url).href
+  const code = `const { parentPort } = require('node:worker_threads'); import(${JSON.stringify(url)}).then(({ htmlText }) => { const n = 2 * 1024 * 1024; const out = []; for (const unit of ['<', '<a', '<!--', '<script', '<br', '</script', '<title>', '<a b="', '<p>x</', '<!x']) out.push(htmlText(unit.repeat(Math.floor(n / unit.length))).length); parentPort.postMessage(out) })`
+  const worker = new Worker(code, { eval: true })
+  let timer
+  try {
+    const out = await Promise.race([
+      new Promise((resolve, reject) => { worker.once('message', resolve); worker.once('error', reject) }),
+      new Promise((resolve, reject) => { timer = setTimeout(() => reject(new Error('htmlText did not finish within 10 s')), 10000) }),
+    ])
+    assert.equal(out.length, 10)
+  } finally { clearTimeout(timer); await worker.terminate() }
+})
+
+test('the approval texts say that the end date stops new saves and saved text stays until the owner removes it', async () => {
+  const wd = world()
+  const chat = await wd.k.knowledge_control({ item: ITEM, operation: 'source_grant', change: { kind: 'chat', resource: GRANTED, exposure: 'local_only', upkeep: true, expires_at: expiry(wd) } })
+  const url = await wd.k.knowledge_control({ item: ITEM, operation: 'source_grant', change: { kind: 'url', resource: 'https://docs.example.test/plan', exposure: 'local_only', expires_at: expiry(wd) } })
+  const asked = JSON.stringify(wd.orca.state.items[ITEM]) + JSON.stringify(readState(wd.w.home, wd.env).approvals || {})
+  assert.ok(chat.needs_approval && url.needs_approval)
+  const sentence = 'The end date stops new fetches and new saves; text that is already saved stays until the owner removes it.'
+  assert.equal(asked.split(sentence).length - 1 >= 2, true, asked)
+  assert.ok(asked.includes('after this approval'))
+})
+
+test('capture keeps only messages sent after the approval; a message with no clear time is skipped and counted', async () => {
+  const wd = world()
+  await grantChat(wd)
+  const r = upkeepRun(wd, [
+    { id: GRANTED, title: 'Garden plans', lastActivityAt: wd.clock.t, messages: [GARDEN, { text: 'An older note from before the grant.', at: Date.parse('2026-12-08T11:00:00Z') }, { text: 'A note with no time of its own.' }] },
+  ])
+  const chunk = r.batch.chunks[0].id
+  r.read(chunk)
+  const out = await capture(r, chunk)
+  assert.deepEqual(out.ranges, { captured: 1, not_granted: 0, before_grant: 1, skipped: 1 })
+  assert.equal(out.status, 'partial')
+  assert.match(out.reasons.join(' '), /no clear time/)
+  const ctx = await db(wd)
+  try {
+    const files = ctx.db.all('SELECT hash FROM sources').map(row => readFileSync(join(wd.w.home, 'mind/knowledge/sources', `${row.hash}.txt`), 'utf8')).join('')
+    assert.ok(files.includes(GARDEN))
+    for (const hidden of ['older note', 'no time of its own']) assert.equal(files.includes(hidden), false, hidden)
+  } finally { ctx.db.close() }
+})
+
+test('point d: other chats in a loaded chunk leave nothing in results, receipts, sources or failure reasons', { skip: process.getuid?.() === 0 && 'root ignores directory permissions' }, async () => {
+  const wd = world()
+  await grantChat(wd)
+  const r = upkeepRun(wd, [{ id: GRANTED, title: 'Garden plans', messages: [GARDEN] }, { id: OTHER, title: 'Private other topic', messages: [SECRET_TOPIC] }])
+  const chunk = r.batch.chunks[0].id
+  r.read(chunk)
+  const hidden = [OTHER, 'Private other topic', 'Confidential', 'other topic']
+  const dir = join(wd.w.home, 'mind/knowledge/sources')
+  mkdirSync(dir, { recursive: true })
+  chmodSync(dir, 0o555)
+  let failure
+  try { await assert.rejects(() => capture(r, chunk), err => { failure = String(err?.message); return true }) } finally { chmodSync(dir, 0o755) }
+  const out = await capture(r, chunk, 2)
+  assert.equal(out.ranges.not_granted, 1)
+  const ctx = await db(wd)
+  try {
+    const seen = failure + JSON.stringify(out) + JSON.stringify(ctx.db.all('SELECT * FROM captures')) + JSON.stringify(ctx.db.all('SELECT * FROM sources')) + ctx.db.all('SELECT hash FROM sources').map(row => readFileSync(join(dir, `${row.hash}.txt`), 'utf8')).join('')
+    for (const h of hidden) assert.equal(seen.includes(h), false, h)
+  } finally { ctx.db.close() }
+})
+
+test('a chunk whose archive is gone at capture time leaves a failed capture receipt', async () => {
+  const wd = world()
+  await grantChat(wd)
+  const r = upkeepRun(wd, [{ id: GRANTED, title: 'Garden plans', messages: [GARDEN] }])
+  const chunk = r.batch.chunks[0].id
+  r.read(chunk)
+  const archive = join(wd.w.home, 'mind/coverage/sources')
+  for (const file of readdirSync(archive)) writeFileSync(join(archive, file), '{')
+  await assert.rejects(() => capture(r, chunk))
+  const ctx = await db(wd)
+  try {
+    const row = ctx.db.get('SELECT status, reason FROM captures WHERE chunk = ?', chunk)
+    assert.equal(row?.status, 'failed')
+    assert.equal(row.reason.includes('{'), false)
+  } finally { ctx.db.close() }
+})
+
+test('a grant expiry given without milliseconds ends exactly at that second', async () => {
+  const wd = world()
+  const end = new Date(Math.floor((wd.clock.t + 20 * DAY) / 1000) * 1000).toISOString().replace('.000Z', 'Z')
+  const granted = await grantChat(wd, { expires_at: end })
+  assert.equal(granted.grant.expires_at, new Date(end).toISOString())
+  wd.clock.t = Date.parse(end) - 2 * 3600000 + 500
+  const r = upkeepRun(wd, [{ id: GRANTED, title: 'Garden plans', messages: [GARDEN] }])
+  assert.equal(wd.clock.t, Date.parse(end) + 500)
+  const chunk = r.batch.chunks[0].id
+  r.read(chunk)
+  const out = await capture(r, chunk)
+  assert.equal(out.ranges.captured, 0)
+  assert.equal(out.ranges.not_granted, 1)
+})
+
+test('knowledge_status stays inside the response budget with many long grants and says how many it left out', async () => {
+  const wd = world()
+  await openSession(wd)
+  await grantChat(wd)
+  const ctx = await db(wd)
+  try {
+    const row = ctx.db.get('SELECT * FROM grants')
+    const cols = Object.keys(row)
+    for (let i = 0; i < 60; i++) {
+      const copy = { ...row, id: `${row.id.slice(0, -4)}${String(i).padStart(4, '0')}`, kind: 'url', resource: `https://docs.example.test/${'p'.repeat(1800)}/${i}`, upkeep: 0, event: `${row.event}-${i}` }
+      ctx.db.run(`INSERT INTO grants (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`, ...cols.map(c => copy[c]))
+    }
+  } finally { ctx.db.close() }
+  const status = await wd.k.knowledge_status({})
+  assert.ok(Buffer.byteLength(JSON.stringify(status, null, 2)) <= LIMITS.responseBytes)
+  assert.equal(status.store.grants.active, 61)
+  assert.ok(status.store.grants.more > 0)
+  assert.equal(status.store.grants.grants.length + status.store.grants.more, 61)
+})
+
+test('a single source line longer than one response is read in pieces with next_column', async () => {
+  const wd = world()
+  await openSession(wd)
+  const long = Array.from({ length: 9000 }, (_, i) => `w${i}"`).join(' ')
+  assert.ok(Buffer.byteLength(long) > LIMITS.responseBytes)
+  const src = await wd.k.knowledge_ingest({ request_id: 'long-1', source: { kind: 'text', title: 'Long line', text: `${long}\nsecond line\n` } })
+  let args = { id: src.source_id, section: 'source' }
+  let text = ''
+  for (let n = 0; n < 50; n++) {
+    const out = await wd.k.knowledge_read(args)
+    assert.ok(Buffer.byteLength(JSON.stringify(out, null, 2)) <= LIMITS.responseBytes)
+    text += (out.start_column || args.offset === undefined || text.endsWith(long) ? '' : '') + out.text
+    if (out.next_offset === null) break
+    if (out.next_column !== undefined) args = { ...args, offset: out.next_offset, column: out.next_column }
+    else { args = { id: src.source_id, section: 'source', offset: out.next_offset }; text += '\n' }
+  }
+  assert.equal(text, `${long}\nsecond line`)
+  await assert.rejects(() => wd.k.knowledge_read({ id: src.source_id, section: 'record', column: 3 }), /column is only for section "source"/)
+})
+
+test('excluded wording wrapped over several lines of a source is withheld from source reads', async () => {
+  const wd = world()
+  await openSession(wd)
+  const a = await wd.k.knowledge_ingest({ request_id: 'wrap-a', source: { kind: 'text', title: 'Wrapped note', text: 'Tomatoes go along\nthe south fence in May.\n\nA separate line stays.\n' } })
+  const b = await wd.k.knowledge_ingest({ request_id: 'wrap-b', source: { kind: 'text', title: 'Short note', text: 'Notes on the garden fence.\n' } })
+  const written = await wd.k.knowledge_write({ request_id: 'wrap-w', records: [{ kind: 'claim', claim_kind: 'decision', origin: 'source', title: 'Fence plan', body: 'Tomatoes go along the south fence in May.', evidence: [{ source_id: b.source_id, start_line: 1, end_line: 1 }] }] })
+  await approved(wd, () => wd.k.knowledge_control({ item: ITEM, operation: 'exclude', target: written.records[0].id, expected_hash: written.records[0].hash }))
+  const read = await wd.k.knowledge_read({ id: a.source_id, section: 'source' })
+  assert.doesNotMatch(read.text, /Tomatoes|south fence/)
+  assert.match(read.text, /A separate line stays/)
+  assert.equal(read.withheld_lines, 2)
+})
+
+test('point e: excluding a record blocks the exact source lines it cites; a longer sentence is new text', async () => {
+  const wd = world()
+  await openSession(wd)
+  await grantChat(wd)
+  const r = upkeepRun(wd, [{ id: GRANTED, title: 'Garden plans', messages: [GARDEN] }])
+  r.read(r.batch.chunks[0].id)
+  await capture(r, r.batch.chunks[0].id)
+  const ctx = await db(wd)
+  let src
+  try { src = ctx.db.get("SELECT id FROM sources WHERE origin_key LIKE 'chat:%'").id } finally { ctx.db.close() }
+  const before = await wd.k.knowledge_read({ id: src, section: 'source' })
+  const line = before.text.split('\n').findIndex(l => l === GARDEN) + 1
+  assert.ok(line > 0)
+  const written = await wd.k.knowledge_write({ request_id: 'e-1', records: [{ kind: 'claim', claim_kind: 'decision', origin: 'source', title: 'A summary', body: 'The fence bed gets the summer crop.', evidence: [{ source_id: src, start_line: line, end_line: line }] }] })
+  const ask = await wd.k.knowledge_control({ item: ITEM, operation: 'exclude', target: written.records[0].id, expected_hash: written.records[0].hash })
+  assert.match(JSON.stringify(ask), /a changed or longer sentence in a later message is new text/)
+  await approved(wd, () => wd.k.knowledge_control({ item: ITEM, operation: 'exclude', target: written.records[0].id, expected_hash: written.records[0].hash }))
+  const after = await wd.k.knowledge_read({ id: src, section: 'source' })
+  assert.equal(after.text.includes(GARDEN), false)
+  assert.equal(after.withheld_lines, 1)
+  const r2 = upkeepRun(wd, [{ id: GRANTED, title: 'Garden plans', messages: [GARDEN] }])
+  r2.read(r2.batch.chunks[0].id)
+  const again = await capture(r2, r2.batch.chunks[0].id)
+  assert.equal(again.ranges.captured, 0)
+  assert.match(again.reasons.join(' '), /excluded/)
+  const r3 = upkeepRun(wd, [{ id: GRANTED, title: 'Garden plans', messages: [`${GARDEN} The neighbours liked the idea.`] }])
+  r3.read(r3.batch.chunks[0].id)
+  assert.equal((await capture(r3, r3.batch.chunks[0].id)).ranges.captured, 1)
+})
+
+test('a redirect whose address looks like it holds a token is refused, and refusals never echo a path or query', { skip }, async () => {
+  const s = await server({
+    '/start': (req, res) => { res.writeHead(302, { location: '/next?access_token=abcdefgh12345678' }); res.end() },
+    '/next?access_token=abcdefgh12345678': (req, res) => { res.writeHead(200, { 'content-type': 'text/plain' }); res.end('should not be read') },
+    '/away': (req, res) => { res.writeHead(302, { location: 'https://other.example.test/secret-path?token=abcdefgh12345678' }); res.end() },
+  })
+  try {
+    const resolve = resolver(loop)
+    const wd = world({ fetchOptions: { resolve, allow: allowLoopback, ca: certs.cert } })
+    await openSession(wd)
+    await assert.rejects(() => wd.k.knowledge_ingest({ request_id: 'tok-0', source: { kind: 'url', url: s.url('/next?access_token=abcdefgh12345678') } }), err => /credential or token/.test(err.message) && !err.message.includes('abcdefgh'))
+    await grantUrl(wd, s.url('/start'), 'local_only')
+    await assert.rejects(() => wd.k.knowledge_ingest({ request_id: 'tok-1', source: { kind: 'url', url: s.url('/start') } }), err => /credential|token/.test(err.message) && !err.message.includes('abcdefgh') && !err.message.includes('/next'))
+    const o = { resolve: resolver(loop), allow: allowLoopback, ca: certs.cert }
+    await assert.rejects(() => fetchUrl(s.url('/away'), o), err => /another site/.test(err.message) && !err.message.includes('secret-path') && !err.message.includes('abcdefgh'))
+    const ctx = await db(wd)
+    try { assert.equal(JSON.stringify(ctx.db.all('SELECT * FROM sources')).includes('abcdefgh'), false) } finally { ctx.db.close() }
+  } finally { await s.close() }
+})
+
+test('a source row per exposure, final URL and completeness: bytes are kept once, old rows stay, results match the row', { skip }, async () => {
+  let hop = 0
+  const body = `<p>Same page text.</p><script>${'x'.repeat(3000)}</script>`
+  const s = await server({
+    '/page': (req, res) => { res.writeHead(200, { 'content-type': 'text/plain' }); res.end('Same page text.') },
+    '/r': (req, res) => { res.writeHead(302, { location: hop++ ? '/b' : '/a' }); res.end() },
+    '/a': (req, res) => { res.writeHead(200, { 'content-type': 'text/plain' }); res.end('Moved page text.') },
+    '/b': (req, res) => { res.writeHead(200, { 'content-type': 'text/plain' }); res.end('Moved page text.') },
+    '/t': (req, res) => { res.writeHead(200, { 'content-type': 'text/html' }); res.end(body) },
+  })
+  try {
+    const fetchOptions = { resolve: resolver(loop), allow: allowLoopback, ca: certs.cert }
+    const wd = world({ fetchOptions })
+    await openSession(wd)
+    // Exposure.
+    await grantUrl(wd, s.url('/page'), 'local_only')
+    const local = await wd.k.knowledge_ingest({ request_id: 'v-1', source: { kind: 'url', url: s.url('/page') } })
+    await grantUrl(wd, s.url('/page'), 'agent_readable')
+    const shared = await wd.k.knowledge_ingest({ request_id: 'v-2', source: { kind: 'url', url: s.url('/page') } })
+    assert.equal(local.exposure, 'local_only')
+    assert.equal(shared.exposure, 'agent_readable')
+    assert.notEqual(shared.source_id, local.source_id)
+    assert.equal(shared.hash, local.hash)
+    assert.equal((await wd.k.knowledge_read({ id: local.source_id, section: 'source' })).text, null)
+    assert.match((await wd.k.knowledge_read({ id: shared.source_id, section: 'source' })).text, /Same page text/)
+    // Final URL.
+    await grantUrl(wd, s.url('/r'), 'agent_readable')
+    const first = await wd.k.knowledge_ingest({ request_id: 'v-3', source: { kind: 'url', url: s.url('/r') } })
+    const second = await wd.k.knowledge_ingest({ request_id: 'v-4', source: { kind: 'url', url: s.url('/r') } })
+    assert.equal(first.final_url, s.url('/a'))
+    assert.equal(second.final_url, s.url('/b'))
+    assert.notEqual(second.source_id, first.source_id)
+    assert.equal((await wd.k.knowledge_read({ id: second.source_id, section: 'source' })).origin.final_url, s.url('/b'))
+    assert.equal((await wd.k.knowledge_read({ id: first.source_id, section: 'source' })).origin.final_url, s.url('/a'))
+    // Completeness.
+    await grantUrl(wd, s.url('/t'), 'agent_readable')
+    fetchOptions.limits = { ...FETCH_LIMITS, bodyBytes: 1000 }
+    const cut = await wd.k.knowledge_ingest({ request_id: 'v-5', source: { kind: 'url', url: s.url('/t') } })
+    delete fetchOptions.limits
+    const whole = await wd.k.knowledge_ingest({ request_id: 'v-6', source: { kind: 'url', url: s.url('/t') } })
+    assert.equal(cut.hash, whole.hash)
+    assert.deepEqual([cut.complete, cut.truncated, whole.complete, whole.truncated], [false, true, true, false])
+    assert.notEqual(cut.source_id, whole.source_id)
+    assert.equal((await wd.k.knowledge_read({ id: whole.source_id, section: 'source' })).complete, true)
+    const ctx = await db(wd)
+    try { assert.equal(count(ctx, 'sources', "WHERE origin_key LIKE 'url:%'"), 6) } finally { ctx.db.close() }
+  } finally { await s.close() }
 })

@@ -32,7 +32,9 @@
 //   enabledNow()         -> boolean, the per-bot flag read now (write-time checks)
 //   fetchPage(url, opts) -> Promise<page>, one checked HTTPS fetch (fetch.mjs)
 //   botChat(id)          -> Promise<{ id, title } | null>, one of this bot's chats
-//   upkeepChunk(b, c)    -> the messages of a memory-upkeep chunk this session read
+//   upkeepChunkRead(b, c) -> whether this session read that memory-upkeep chunk
+//   upkeepChunk(b, c, keep) -> { messages, other, unattributed }: the ranges of
+//                           chats keep() accepts; other chats only as a count
 //   upkeepAutomation     -> the exact name of the bot's memory-upkeep automation
 import { authoritySummary, decide } from './authority.mjs'
 import { KNOWLEDGE_SCHEMA, LIMITS, PolicyError, SEARCH_MODES, validateControl, validateIngest, validateList, validateRead, validateReceipt, validateSearch, validateWrite } from './policy.mjs'
@@ -118,6 +120,19 @@ export async function knowledgeStatus(host) {
     limits: { ...LIMITS },
     authority,
     warnings,
+  }
+  // The grant list is budgeted with the whole response: grants that do not
+  // fit are left out and counted, so status always answers.
+  const listed = out.store.grants?.grants
+  if (Array.isArray(listed)) {
+    const size = () => Buffer.byteLength(JSON.stringify(out, null, 2))
+    const total = out.store.grants.active
+    out.store.grants.more = Math.max(0, total - listed.length)
+    while (listed.length && size() > LIMITS.responseBytes) {
+      listed.pop()
+      out.store.grants.more = total - listed.length
+    }
+    if (!out.store.grants.more) delete out.store.grants.more
   }
   const bytes = Buffer.byteLength(JSON.stringify(out, null, 2))
   if (bytes > LIMITS.responseBytes) throw new Error(`knowledge_status response is ${bytes} bytes, over the ${LIMITS.responseBytes}-byte limit`)
@@ -209,7 +224,7 @@ async function ownerChange(host, args) {
   const target = store.checkControl(ctx, { ...args, linkStatus: host.linkStatus, secretCheck: host.secretCheck, facts })
   const params = { operation: args.operation, target: args.target, expected_hash: args.expected_hash, ...(args.change ? { change: args.change } : {}) }
   const describe = args.operation === 'exclude'
-    ? `exclude Knowledge record ${target.id} (revision ${target.revision}, hash ${target.hash.slice(0, 12)}). Reads, lists and retries stop returning it, and its wording cannot be stored again. Its bytes stay on disk until a purge.`
+    ? `exclude Knowledge record ${target.id} (revision ${target.revision}, hash ${target.hash.slice(0, 12)}). Reads, lists and retries stop returning it, and its wording cannot be stored again. The exact source lines it cites are blocked too, for reading and for new captures, and other records that cite them are withheld; a changed or longer sentence in a later message is new text and may still be saved. Its bytes stay on disk until a purge.`
     : correctionText(target, args.change)
   const approval = await host.approve({ item: args.item, verb: 'knowledge', target: args.operation, params, describe })
   if (!approval.approved) return { needs_approval: true, ...approval }
@@ -237,9 +252,10 @@ const exposureText = g => g.exposure === 'agent_readable'
   : 'Local only: the saved text stays on this computer and no model reads it.'
 
 // The approval text the owner sees for a grant, in plain words.
+export const RETENTION_TEXT = 'The end date stops new fetches and new saves; text that is already saved stays until the owner removes it.'
 export function grantText(g, chatTitle) {
-  if (g.kind === 'chat') return `save passages from the chat "${chatTitle}" (${g.resource}) in this bot's Knowledge. New messages in that chat are saved automatically by the hourly memory-upkeep job until ${g.expires_at}. ${exposureText(g)} Nothing from other chats is saved. Revoke it any time with knowledge_control source_revoke.`
-  return `fetch ${g.resource} over HTTPS when asked and keep its text in this bot's Knowledge, with the URL and fetch date, until ${g.expires_at}. Only this exact address and same-site redirects; no other pages, no sign-in, no private network. ${exposureText(g)} Revoke it any time with knowledge_control source_revoke.`
+  if (g.kind === 'chat') return `save passages from the chat "${chatTitle}" (${g.resource}) in this bot's Knowledge. Messages sent in that chat after this approval are saved automatically by the hourly memory-upkeep job until ${g.expires_at}; earlier messages are not saved. ${RETENTION_TEXT} ${exposureText(g)} Nothing from other chats is saved. Revoke it any time with knowledge_control source_revoke.`
+  return `fetch ${g.resource} over HTTPS when asked, until ${g.expires_at}, and save its text in this bot's Knowledge with the URL and fetch date. ${RETENTION_TEXT} Only this exact address and same-site redirects; no other pages, no sign-in, no private network. ${exposureText(g)} Revoke it any time with knowledge_control source_revoke.`
 }
 
 // knowledge_control source_grant: the owner approves one exact source.
@@ -264,7 +280,9 @@ async function issueGrant(host, args) {
     chatTitle = chat.title
   }
   await host.storageReady()
-  const bound = { kind: change.kind, resource, exposure: change.exposure, provider: change.exposure === 'agent_readable' ? facts.provider : null, upkeep: change.kind === 'chat' ? change.upkeep === true : false, expires_at: change.expires_at, bot_id: facts.launch.botId, version: store.GRANT_VERSION }
+  // One canonical instant (with milliseconds), so stored expiries compare
+  // correctly with the clock's ISO strings.
+  const bound = { kind: change.kind, resource, exposure: change.exposure, provider: change.exposure === 'agent_readable' ? facts.provider : null, upkeep: change.kind === 'chat' ? change.upkeep === true : false, expires_at: new Date(expires).toISOString(), bot_id: facts.launch.botId, version: store.GRANT_VERSION }
   const approval = await host.approve({ item: args.item, verb: 'knowledge', target: `${change.kind}-grant`, params: bound, describe: grantText(bound, chatTitle) })
   if (!approval.approved) return { needs_approval: true, ...approval }
   if (!host.enabledNow()) throw new AccessDenied('Knowledge is off for this bot')
@@ -278,7 +296,7 @@ async function revokeSource(host, args) {
   const g = store.grant(ctx, args.target)
   if (!g) throw new store.StoreError(`grant ${args.target} is not in this bot's Knowledge`, 'not_found')
   if (g.revoked) return { grant: g, replayed: true }
-  const approval = await host.approve({ item: args.item, verb: 'knowledge', target: 'grant-revoke', params: { target: g.id }, describe: `revoke the Knowledge grant ${g.id} (${g.kind} ${g.resource}). Nothing new is saved from it${g.upkeep ? ' and the memory-upkeep job stops saving that chat' : ''}. Passages already kept stay until a purge.` })
+  const approval = await host.approve({ item: args.item, verb: 'knowledge', target: 'grant-revoke', params: { target: g.id }, describe: `revoke the Knowledge grant ${g.id} (${g.kind} ${g.resource}). Nothing new is saved from it${g.upkeep ? ' and the memory-upkeep job stops saving that chat' : ''}. Text that is already saved stays until the owner removes it.` })
   if (!approval.approved) return { needs_approval: true, ...approval }
   return store.revokeGrant(ctx, { id: g.id, approval: { item: approval.evidence.item, event: approval.evidence.event, at: approval.evidence.at } })
 }
@@ -289,6 +307,8 @@ async function ingestUrl(host, args) {
   if (!host.enabledNow()) throw new AccessDenied('Knowledge is off for this bot')
   const facts = await allow(host, 'write')
   const url = normalizeUrl(args.source.url)
+  // Never granted, never echoed back in a message.
+  if (host.secretCheck(url)) throw new PolicyError('the URL looks like it holds a credential or token; Knowledge never fetches those')
   const ctx = await host.store()
   const seen = store.ingestReplay(ctx, { args, facts, now: host.clock() })
   if (seen) return seen
@@ -318,13 +338,24 @@ async function captureChat(host, args) {
   const run = await host.findRun(facts.run.id)
   if (run.state !== 'bound' || !host.upkeepAutomation || run.automation !== host.upkeepAutomation || !run.live || !facts.session?.id || run.chatSessionId !== facts.session.id) throw new AccessDenied('chat capture runs only in a live run of this bot\'s own memory-upkeep job')
   const { batch, chunk } = args.source
-  const messages = host.upkeepChunk(batch, chunk)
+  // Authorization first, with no receipt: a chunk this session never read is
+  // refused. From here on every failure, a missing or damaged archive
+  // included, leaves a failed capture receipt.
+  if (!host.upkeepChunkRead(batch, chunk)) throw new PolicyError('read this memory-upkeep chunk with digest_read in this session before capturing it')
   const ctx = await host.store()
   try {
+    // Ranges of chats without a current upkeep grant are dropped as the
+    // chunk is read; the grant is checked again inside the write.
+    const keep = chat => Boolean(store.currentGrant(ctx.db, { kind: 'chat', resource: chat, botId: facts.launch.botId, now: host.clock() })?.upkeep)
+    const read = host.upkeepChunk(batch, chunk, keep)
     if (!host.enabledNow()) throw new AccessDenied('Knowledge is off for this bot')
-    return store.captureChat(ctx, { batch, chunk, messages, facts, now: host.clock(), secretCheck: host.secretCheck })
+    return store.captureChat(ctx, { batch, chunk, ...read, facts, now: host.clock(), secretCheck: host.secretCheck })
   } catch (err) {
-    try { store.failCapture(ctx, { batch, chunk, reason: err?.message, now: host.clock() }) } catch {}
+    // Only Knowledge's own messages are kept; any other error (the archive
+    // read, for one) is recorded by kind, so no text of the chunk lands in
+    // the receipt.
+    const own = err instanceof PolicyError || err instanceof store.StoreError || err instanceof AccessDenied
+    try { store.failCapture(ctx, { batch, chunk, reason: own ? err.message : 'the memory-upkeep chunk could not be read or saved', now: host.clock() }) } catch {}
     throw err
   }
 }
@@ -386,8 +417,8 @@ export function knowledgeTools(host) {
     },
   }, {
     name: 'knowledge_read',
-    description: 'Read one record: section "record" (body and citations, in windows), "evidence" (the cited passages from the original sources) or "history" (revisions). Section "source" reads one retained source by its source_id instead, from line offset, with its URL and fetch date or chat origin; local_only and other-provider sources return no text. Excluded records return no content; records with missing or damaged evidence, or links to excluded memory or relationships, are withheld. Needs an owner receipt covering read.',
-    inputSchema: { type: 'object', properties: { id: { type: 'string' }, revision: { type: 'integer' }, section: { type: 'string', enum: ['record', 'evidence', 'history', 'source'] }, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: LIMITS.readWindowChars } }, required: ['id'], additionalProperties: false },
+    description: 'Read one record: section "record" (body and citations, in windows), "evidence" (the cited passages from the original sources) or "history" (revisions). Section "source" reads one retained source by its source_id instead, from line offset (and column, to continue a long line from next_column), with its URL and fetch date or chat origin; local_only and other-provider sources return no text. Excluded records return no content; records with missing or damaged evidence, or links to excluded memory or relationships, are withheld. Needs an owner receipt covering read.',
+    inputSchema: { type: 'object', properties: { id: { type: 'string' }, revision: { type: 'integer' }, section: { type: 'string', enum: ['record', 'evidence', 'history', 'source'] }, offset: { type: 'integer', minimum: 0 }, column: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: LIMITS.readWindowChars } }, required: ['id'], additionalProperties: false },
     handler: async (args) => {
       validateRead(args)
       const facts = await allow(host, 'read')

@@ -56,10 +56,11 @@ export function passage(text, start, end) {
 
 // --- Schema ------------------------------------------------------------------
 
-// origin_key names where a source came from (empty for a text capture,
-// url:<grant URL>, chat:<chat id>); origin holds its JSON details (URL,
-// final URL, fetch date, chat ranges). One text is stored once per provider
-// and origin.
+// origin_key names where a source came from (empty for a text capture, else
+// see originKey: url:<grant URL> or chat:<chat id>, with exposure,
+// completeness and final URL); origin holds its JSON details (URL, final
+// URL, fetch date, chat ranges). One text is stored once per provider and
+// origin key.
 const SOURCES_COLUMNS = `
   id TEXT PRIMARY KEY, provider TEXT NOT NULL, hash TEXT NOT NULL, bytes INTEGER NOT NULL, lines INTEGER NOT NULL,
   title TEXT NOT NULL, exposure TEXT NOT NULL CHECK (exposure IN ('agent_readable', 'local_only')), complete INTEGER NOT NULL,
@@ -500,6 +501,13 @@ export function grantSummary(ctx, now, { list = false } = {}) {
   }
 }
 
+// The origin key of an acquired source: where it came from, and the facts a
+// reader relies on. Bytes are stored once per text, but a different
+// exposure, completeness or final URL is a different source row, so a reused
+// row always says exactly what this acquisition was. Earlier rows stay, for
+// the records that cite them.
+const originKey = ({ kind, resource, exposure, complete, finalUrl }) => [`${kind}:${resource}`, exposure, complete ? 'complete' : 'partial', ...(finalUrl ? [finalUrl] : [])].join('\n')
+
 // Retain one text as a source with its origin. Shared by URL and chat
 // capture; the caller runs it inside a mutation.
 function retain(ctx, { text, title, provider, exposure, complete, originKey, origin, now, session }) {
@@ -547,45 +555,55 @@ export function ingestUrl(ctx, { args, facts, grantId, page, now, secretCheck })
     if (g.exposure === 'agent_readable' && g.provider !== facts.provider) throw new StoreError('provider changed since the owner granted this URL; renewed approval required', 'access_denied')
     const title = oneLine(page.title || '', LIMITS.titleChars) || oneLine(page.final_url, LIMITS.titleChars)
     if (secretCheck(page.text) || secretCheck(title)) throw new PolicyError('the page looks like it holds a credential or secret; Knowledge never retains those, so nothing was kept')
+    if (secretCheck(page.final_url)) throw new PolicyError('the page was reached at an address that looks like it holds a credential or token; nothing was kept')
     for (const key of captureKeys(page.text)) refuseFenced(db, key, 'the page')
     for (const key of textKeys(title)) refuseFenced(db, key, 'the page title')
     const origin = { kind: 'url', grant: g.id, url: page.url, final_url: page.final_url, fetched_at: page.fetched_at, content_type: page.content_type, truncated: page.truncated }
-    const { src, reused } = retain(ctx, { text: page.text, title, provider: facts.provider, exposure: g.exposure, complete: !page.truncated, originKey: `url:${page.url}`, origin, now, session: facts.session?.id })
-    const local = g.exposure !== 'agent_readable'
-    const result = { source_id: src.id, hash: src.hash, bytes: src.bytes, lines: src.lines, complete: Boolean(src.complete), truncated: Boolean(page.truncated), reused, exposure: src.exposure, url: page.url, final_url: page.final_url, fetched_at: JSON.parse(src.origin).fetched_at, ...(local ? { note: 'local_only: the text stays on this computer and no model reads it' } : { title: src.title }) }
+    const key = originKey({ kind: 'url', resource: page.url, exposure: g.exposure, complete: !page.truncated, finalUrl: page.final_url })
+    const { src, reused } = retain(ctx, { text: page.text, title, provider: facts.provider, exposure: g.exposure, complete: !page.truncated, originKey: key, origin, now, session: facts.session?.id })
+    const local = src.exposure !== 'agent_readable'
+    // Everything below describes the source row, so a reused row and its
+    // later reads agree; this fetch's own date is reported apart.
+    const kept = JSON.parse(src.origin)
+    const result = { source_id: src.id, hash: src.hash, bytes: src.bytes, lines: src.lines, complete: Boolean(src.complete), truncated: Boolean(kept.truncated), reused, exposure: src.exposure, url: kept.url, final_url: kept.final_url, fetched_at: kept.fetched_at, ...(reused ? { checked_at: page.fetched_at } : {}), ...(local ? { note: 'local_only: the text stays on this computer and no model reads it' } : { title: src.title }) }
     remember(db, ns, args.request_id, digest, result, now)
     bump(db)
     return result
   })
 }
 
-// One memory-upkeep chunk into Knowledge (automatic capture). Only ranges
-// tied to one exact chat with a current grant of this version and bot, with
-// upkeep on, are kept; nothing is kept about any other chat. A range that
-// cannot be tied to one chat, repeats fenced wording or looks like a secret
-// is skipped and the capture is marked partial. It only adds passages and
-// returns counts, never text. Its receipt (captures) is separate from the
-// memory bank's coverage receipts.
-export function captureChat(ctx, { batch, chunk, messages, facts, now, secretCheck }) {
+// One memory-upkeep chunk into Knowledge (automatic capture). The host has
+// already dropped the ranges of chats without an upkeep grant (other) and of
+// no exact chat (unattributed); both arrive as counts only. Of the rest, only
+// ranges of a chat with a current grant of this version and bot, with upkeep
+// on, sent after the owner approved that grant, are kept. A range whose
+// message time is missing or unclear cannot show consent and is skipped. A
+// skipped range (no exact chat, unclear time, fenced wording, a credential)
+// marks the capture partial. It only adds passages and returns counts, never
+// text. Its receipt (captures) is separate from the memory bank's coverage
+// receipts.
+export function captureChat(ctx, { batch, chunk, messages, other = 0, unattributed = 0, facts, now, secretCheck }) {
   const { db } = ctx
   const botId = facts.launch.botId
   return mutate(ctx, () => {
-    const counts = { captured: 0, not_granted: 0, skipped: 0 }
-    const reasons = new Set()
+    const counts = { captured: 0, not_granted: other, before_grant: 0, skipped: unattributed }
+    const reasons = new Set(unattributed ? ['a range could not be tied to one exact chat'] : [])
     const groups = new Map()
     for (const m of messages) {
-      const chat = typeof m.chat === 'string' && m.chat && m.reference === `chat:${m.chat}` ? m.chat : null
-      if (!chat) { counts.skipped++; reasons.add('a range could not be tied to one exact chat'); continue }
+      const chat = m.chat
       const g = currentGrant(db, { kind: 'chat', resource: chat, botId, now })
       if (!g || !g.upkeep || g.version < GRANT_VERSION) { counts.not_granted++; continue }
       if (g.exposure === 'agent_readable' && g.provider !== facts.provider) { counts.skipped++; reasons.add('provider changed since the owner granted a chat; renewed approval required'); continue }
+      // Consent covers messages sent after the approval, by their own time.
+      if (m.timeBasis !== 'message-time' || !Number.isFinite(m.eventAt) || m.eventAt <= 0) { counts.skipped++; reasons.add('a message had no clear time, so it could not be shown to come after the grant'); continue }
+      if (!(m.eventAt > Date.parse(g.approved_at))) { counts.before_grant++; continue }
       const text = typeof m.text === 'string' ? m.text.replace(/\s+$/, '') : ''
       if (!text.trim()) continue
       if (secretCheck(text)) { counts.skipped++; reasons.add('a range looked like it held a credential'); continue }
       if ([...captureKeys(text)].some(k => fenced(db, k))) { counts.skipped++; reasons.add('a range repeats wording the owner excluded or corrected'); continue }
       if (!groups.has(chat)) groups.set(chat, { grant: g, title: typeof m.title === 'string' ? m.title : '', parts: [], ranges: [] })
       const group = groups.get(chat)
-      const at = Number.isFinite(m.at) && m.at > 0 ? new Date(m.at).toISOString() : 'unknown time'
+      const at = new Date(m.eventAt).toISOString()
       group.parts.push(`[${at} ${typeof m.provenance === 'string' ? m.provenance : 'unknown'}]\n${text}`)
       group.ranges.push({ from: m.from, to: m.to, at, provenance: m.provenance || null })
       counts.captured++
@@ -598,7 +616,7 @@ export function captureChat(ctx, { batch, chunk, messages, facts, now, secretChe
       const title = oneLine(`Chat: ${group.title || chat}`, LIMITS.titleChars)
       for (const key of textKeys(title)) refuseFenced(db, key, 'the chat title')
       const origin = { kind: 'chat', grant: group.grant.id, chat, batch, chunk, ranges: group.ranges, excerpt: true }
-      const out = retain(ctx, { text, title, provider: facts.provider, exposure: group.grant.exposure, complete: false, originKey: `chat:${chat}`, origin, now, session: facts.session?.id })
+      const out = retain(ctx, { text, title, provider: facts.provider, exposure: group.grant.exposure, complete: false, originKey: originKey({ kind: 'chat', resource: chat, exposure: group.grant.exposure, complete: false }), origin, now, session: facts.session?.id })
       sources++
       if (out.reused) reused++
     }
@@ -829,14 +847,37 @@ export function correct(ctx, { target, expected_hash, change, approval, now, lin
   })
 }
 
+// The exact source lines every revision of a record cites, as fence keys:
+// each cited passage whole and line by line. Unreadable sources are skipped;
+// their text cannot be read or matched anyway.
+function citedKeys(ctx, rec) {
+  const evidence = [...(rec.evidence || [])]
+  for (const h of rec.history) {
+    const f = inspect(ctx.io, recordPath(h.hash), { fresh: true })
+    if (f.ok && f.hash === h.hash && Array.isArray(f.meta?.evidence)) evidence.push(...f.meta.evidence)
+  }
+  const keys = new Set()
+  const sources = new Map()
+  for (const e of evidence) {
+    if (!e || typeof e.source_id !== 'string' || !Number.isInteger(e.start_line) || !Number.isInteger(e.end_line)) continue
+    if (!sources.has(e.source_id)) sources.set(e.source_id, checkSource(ctx, e.source_id, { fresh: true }))
+    const got = sources.get(e.source_id)
+    if (got.ok) for (const k of passageKeys(got, e)) keys.add(k)
+  }
+  return keys
+}
+
 // An owner exclusion: the record stops appearing in reads and lists, every
-// revision's answer is fenced, and edits are refused. Retained bytes stay
-// until a purge (a later milestone).
+// revision's answer is fenced, and edits are refused. The exact source lines
+// it cites are fenced too, so they are withheld from source reads and a new
+// capture repeating one of them is skipped. A changed or longer sentence is
+// new text and is not blocked. Retained bytes stay until a purge (a later
+// milestone).
 export function exclude(ctx, { target, expected_hash, approval }) {
   const { db } = ctx
   return db.immediate(() => {
     const rec = ownerTarget(ctx, target, expected_hash)
-    for (const k of [...revisionKeys(ctx, rec), ...textKeys(rec.title)]) db.run("INSERT INTO fences (text_key, kind, record_id) VALUES (?, 'excluded', ?) ON CONFLICT (text_key) DO UPDATE SET kind = 'excluded', record_id = excluded.record_id", k, target)
+    for (const k of [...revisionKeys(ctx, rec), ...textKeys(rec.title), ...citedKeys(ctx, rec)]) db.run("INSERT INTO fences (text_key, kind, record_id) VALUES (?, 'excluded', ?) ON CONFLICT (text_key) DO UPDATE SET kind = 'excluded', record_id = excluded.record_id", k, target)
     db.run("UPDATE records SET status = 'excluded', excluded = ?, updated_at = ? WHERE id = ? AND revision = ?", JSON.stringify({ item: approval.item, event: approval.event, at: approval.at }), approval.at, target, rec.revision)
     bump(db)
     return { id: target, excluded: true }
@@ -895,9 +936,51 @@ function originView(src) {
   return null
 }
 
+// The excluded keys among the given keys, in one bounded pass.
+function excludedOf(db, keys) {
+  const list = [...new Set(keys)].filter(Boolean)
+  const hit = new Set()
+  for (let i = 0; i < list.length; i += 500) {
+    const part = list.slice(i, i + 500)
+    for (const r of db.all(`SELECT text_key FROM fences WHERE kind = 'excluded' AND text_key IN (${part.map(() => '?').join(', ')})`, ...part)) hit.add(r.text_key)
+  }
+  return hit
+}
+
+// Which lines of a source repeat excluded wording: a line by itself, or a
+// paragraph (a run of non-blank lines) as a whole, so wording wrapped over
+// several lines is withheld too.
+function withheldLines(db, lines, lineKeys) {
+  const paras = []
+  for (let i = 0; i < lines.length; i++) {
+    if (!lines[i].trim()) continue
+    let j = i
+    while (j + 1 < lines.length && lines[j + 1].trim()) j++
+    if (j > i) paras.push([i, j, textKey(lines.slice(i, j + 1).join('\n'))])
+    i = j
+  }
+  const hit = excludedOf(db, [...lineKeys, ...paras.map(p => p[2])])
+  const out = lineKeys.map(k => Boolean(k && hit.has(k)))
+  for (const [i, j, k] of paras) if (hit.has(k)) for (let n = i; n <= j; n++) out[n] = true
+  return out
+}
+
+// A prefix of at most n UTF-16 units that does not split a surrogate pair.
+const piece = (s, n) => {
+  let end = Math.min(n, s.length)
+  if (end > 0 && end < s.length && /[\uD800-\uDBFF]/.test(s[end - 1])) end--
+  return s.slice(0, end)
+}
+
+const WITHHELD_LINE = '[withheld: wording the owner excluded]'
+
 // knowledge_read section "source": a window of one retained source by line,
 // for this provider only. local_only and other-provider sources return their
-// metadata without text; lines repeating excluded wording are withheld.
+// metadata without text. A source whose whole text the owner excluded
+// returns no text; lines repeating excluded wording, alone or as part of a
+// paragraph, are withheld. A line longer than the window or the response is
+// returned in pieces: next_column says where the next read (offset, column)
+// continues.
 function sourceSnapshot(ctx, { args, facts }) {
   const { db } = ctx
   const got = checkSource(ctx, args.id, { fresh: true })
@@ -909,29 +992,52 @@ function sourceSnapshot(ctx, { args, facts }) {
   const head = { source_id: src.id, hash: src.hash, generation: generation(db), lines: src.lines, bytes: src.bytes, complete: Boolean(src.complete), captured_at: src.captured_at, exposure: src.exposure }
   if (src.exposure !== 'agent_readable') return { ...head, text: null, withheld: 'this source is local_only; its text never reaches a model' }
   if (src.provider !== facts.provider) return { ...head, text: null, withheld: 'this source was captured for another provider; its text is withheld' }
+  if (excludedHit(db, [textKey(got.text)])) return { ...head, text: null, withheld: 'the whole text repeats wording the owner excluded' }
   const lines = (got.text.endsWith('\n') ? got.text.slice(0, -1) : got.text).split('\n')
+  const withheld = withheldLines(db, lines, got.lineKeys)
   const offset = Math.min(args.offset || 0, lines.length)
+  const column = offset < lines.length && !withheld[offset] ? Math.min(args.column || 0, lines[offset].length) : 0
   const limit = args.limit || LIMITS.readWindowChars
   const origin = originView(src)
-  const out = { ...head, ...(excludedHit(db, textKeys(src.title)) ? { title_withheld: 'it repeats wording the owner excluded' } : { title: src.title }), ...(origin ? { origin } : {}), start_line: offset + 1, text: '', withheld_lines: 0, next_offset: null, authority: AUTHORITY }
+  const out = { ...head, ...(excludedHit(db, textKeys(src.title)) ? { title_withheld: 'it repeats wording the owner excluded' } : { title: src.title }), ...(origin ? { origin } : {}), start_line: offset + 1, ...(column ? { start_column: column } : {}), text: '', withheld_lines: 0, next_offset: null, authority: AUTHORITY }
   const parts = []
   let chars = 0
   for (let i = offset; i < lines.length; i++) {
-    let line = lines[i]
-    if (got.lineKeys[i] && excludedHit(db, [got.lineKeys[i]])) { line = '[withheld: wording the owner excluded]'; out.withheld_lines++ }
-    if (parts.length && chars + line.length + 1 > limit) { out.next_offset = i; break }
-    parts.push(line)
-    chars += line.length + 1
-    out.text = parts.join('\n')
-    out.end_line = i + 1
-    if (!fit(out)) {
-      parts.pop()
-      out.text = parts.join('\n')
-      out.end_line = i
-      if (!parts.length) throw new StoreError(`line ${i + 1} does not fit in one response`, 'too_large')
+    const start = i === offset ? column : 0
+    const rest = withheld[i] ? WITHHELD_LINE : lines[i].slice(start)
+    const room = limit - chars - (parts.length ? 1 : 0)
+    if (rest.length > room && (parts.length || withheld[i])) {
+      if (!parts.length) throw new StoreError('limit is too small for one withheld line marker', 'too_large')
       out.next_offset = i
       break
     }
+    let cut = rest.length > room ? piece(rest, room) : rest
+    parts.push(cut)
+    out.text = parts.join('\n')
+    out.end_line = i + 1
+    if (!fit(out)) {
+      if (parts.length > 1) {
+        parts.pop()
+        out.text = parts.join('\n')
+        out.end_line = i
+        out.next_offset = i
+        break
+      }
+      // One piece alone is too big for the response: shrink it.
+      while (!fit(out)) {
+        cut = piece(cut, Math.floor(cut.length / 2))
+        if (!cut || withheld[i]) throw new StoreError(`line ${i + 1} does not fit in one response`, 'too_large')
+        parts[0] = cut
+        out.text = cut
+      }
+    }
+    if (withheld[i]) out.withheld_lines++
+    if (cut.length < rest.length) {
+      out.next_offset = i
+      out.next_column = start + cut.length
+      break
+    }
+    chars += cut.length + 1
   }
   return out
 }

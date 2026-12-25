@@ -245,8 +245,10 @@ export function validateRead(args) {
     section: { type: 'enum', values: ['record', 'evidence', 'history', 'source'] },
     offset: { type: 'integer', min: 0 },
     limit: { type: 'integer', maxValue: LIMITS.readWindowChars },
+    column: { type: 'integer', min: 0 },
   }, 'input')
-  if (args.section === 'source' && args.revision !== undefined) throw new PolicyError('a source has no revision; section "source" takes id (the source_id), offset and limit')
+  if (args.section === 'source' && args.revision !== undefined) throw new PolicyError('a source has no revision; section "source" takes id (the source_id), offset, column and limit')
+  if (args.column !== undefined && args.section !== 'source') throw new PolicyError('column is only for section "source": it continues a long line from next_column')
   return args
 }
 

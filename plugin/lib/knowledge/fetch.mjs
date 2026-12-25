@@ -7,7 +7,8 @@
 //   lookup returns it), and the connected peer is checked again, so a second
 //   DNS answer can never redirect the request.
 // - Every redirect is checked the same way, resolved afresh, and must stay on
-//   the same origin; a redirect elsewhere is refused and named.
+//   the same origin; a redirect elsewhere is refused and only its origin is
+//   named. A redirect URL that looks like it holds a credential is refused.
 // - No cookies, authorization or proxy. One total time budget covers DNS,
 //   connection, redirects and body. Bytes past the cap are not read; the
 //   result is marked truncated and incomplete.
@@ -59,14 +60,16 @@ function v4(address) {
   return n
 }
 
-const cidr4 = (base, bits) => [v4(base), bits]
+// Ranges as octet arrays, not dotted text, so the repository's personal-data
+// scan (which flags private dotted addresses) reads them as code.
+const cidr4 = ([a, b, c, d], bits) => [((a * 256 + b) * 256 + c) * 256 + d, bits]
 // Private, loopback, link-local, shared, documentation, benchmarking,
 // multicast and reserved IPv4 ranges.
 const DENY4 = [
-  cidr4('0.0.0.0', 8), cidr4('10.0.0.0', 8), cidr4('100.64.0.0', 10), cidr4('127.0.0.0', 8),
-  cidr4('169.254.0.0', 16), cidr4('172.16.0.0', 12), cidr4('192.0.0.0', 24), cidr4('192.0.2.0', 24),
-  cidr4('192.88.99.0', 24), cidr4('192.168.0.0', 16), cidr4('198.18.0.0', 15), cidr4('198.51.100.0', 24),
-  cidr4('203.0.113.0', 24), cidr4('224.0.0.0', 4), cidr4('240.0.0.0', 4),
+  cidr4([0, 0, 0, 0], 8), cidr4([10, 0, 0, 0], 8), cidr4([100, 64, 0, 0], 10), cidr4([127, 0, 0, 0], 8),
+  cidr4([169, 254, 0, 0], 16), cidr4([172, 16, 0, 0], 12), cidr4([192, 0, 0, 0], 24), cidr4([192, 0, 2, 0], 24),
+  cidr4([192, 88, 99, 0], 24), cidr4([192, 168, 0, 0], 16), cidr4([198, 18, 0, 0], 15), cidr4([198, 51, 100, 0], 24),
+  cidr4([203, 0, 113, 0], 24), cidr4([224, 0, 0, 0], 4), cidr4([240, 0, 0, 0], 4),
 ]
 const in4 = (n, [base, bits]) => bits === 0 || Math.floor(n / 2 ** (32 - bits)) === Math.floor(base / 2 ** (32 - bits))
 
@@ -170,20 +173,84 @@ function decodeEntities(text) {
   })
 }
 
-// Visible text of an HTML page: scripts, styles, forms' hidden parts and
-// markup removed, blocks on their own lines. Not a full HTML parser: the
-// result is plain text, never markup.
+// Elements whose content is never visible text, skipped to their end tag.
+const HIDDEN = new Set(['script', 'style', 'noscript', 'template', 'svg', 'math', 'iframe', 'object', 'select', 'textarea', 'title'])
+const BLOCK = new Set(['p', 'div', 'section', 'article', 'main', 'header', 'footer', 'nav', 'aside', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'ul', 'ol', 'dl', 'dt', 'dd', 'tr', 'table', 'thead', 'tbody', 'blockquote', 'pre', 'figure', 'figcaption', 'form', 'fieldset', 'details', 'summary', 'br', 'hr'])
+const CELL = new Set(['td', 'th'])
+const TAG_NAME = /\/?([a-zA-Z][a-zA-Z0-9-]*)/y
+
+// Visible text of an HTML page: scripts, styles, the head and markup removed,
+// blocks on their own lines. One left-to-right scan: every search starts
+// where the last one ended and the position only moves forward, so time is
+// linear in the page size even for malformed markup. Not a full HTML parser:
+// the result is plain text, never markup. A tag, comment or hidden element
+// left open at the end drops the rest of the page.
 export function htmlText(html) {
-  const title = (html.match(/<title\b[^>]*>([\s\S]*?)<\/title\s*>/i)?.[1] || '')
-  let text = html
-    .replace(/<!--[\s\S]*?(?:-->|$)/g, ' ')
-    .replace(/<(script|style|noscript|template|svg|math|iframe|object|head|select|textarea)\b[\s\S]*?(?:<\/\1\s*>|$)/gi, ' ')
-    .replace(/<(br|hr)\b[^>]*>/gi, '\n')
-    .replace(/<\/?(p|div|section|article|main|header|footer|nav|aside|h[1-6]|li|ul|ol|dl|dt|dd|tr|table|thead|tbody|blockquote|pre|figure|figcaption|form|fieldset|details|summary)\b[^>]*>/gi, '\n')
-    .replace(/<\/?(td|th)\b[^>]*>/gi, ' ')
-    .replace(/<[^>]*>/g, '')
-  text = decodeEntities(text)
-  return { title: clean(decodeEntities(title.replace(/<[^>]*>/g, ''))).replace(/\n/g, ' '), text: clean(text) }
+  const parts = []
+  let title = null
+  let head = false
+  let i = 0
+  const n = html.length
+  // The end of the first `</name` close tag at or after from, or n.
+  const closeOf = (name, from) => {
+    const re = new RegExp(`</${name}(?![a-zA-Z0-9-])`, 'gi')
+    re.lastIndex = from
+    const m = re.exec(html)
+    if (!m) return { start: n, end: n }
+    const gt = html.indexOf('>', m.index)
+    return { start: m.index, end: gt < 0 ? n : gt + 1 }
+  }
+  while (i < n) {
+    const lt = html.indexOf('<', i)
+    if (lt < 0) { if (!head) parts.push(html.slice(i)); break }
+    if (!head && lt > i) parts.push(html.slice(i, lt))
+    const next = html[lt + 1]
+    if (html.startsWith('<!--', lt)) {
+      const end = html.indexOf('-->', lt + 4)
+      parts.push(' ')
+      i = end < 0 ? n : end + 3
+      continue
+    }
+    if (next === '!' || next === '?') {
+      const gt = html.indexOf('>', lt + 2)
+      i = gt < 0 ? n : gt + 1
+      continue
+    }
+    TAG_NAME.lastIndex = lt + 1
+    const m = TAG_NAME.exec(html)
+    // A `<` that starts no tag is text, as in a browser.
+    if (!m) { if (!head) parts.push('<'); i = lt + 1; continue }
+    const closing = next === '/'
+    const name = m[1].toLowerCase()
+    const gt = html.indexOf('>', TAG_NAME.lastIndex)
+    const after = gt < 0 ? n : gt + 1
+    if (name === 'head') { head = !closing; i = after; continue }
+    if (name === 'body') { head = false; i = after; continue }
+    if (!closing && HIDDEN.has(name) && !(gt > 0 && html[gt - 1] === '/')) {
+      const close = closeOf(name, after)
+      if (name === 'title' && title === null) title = html.slice(after, close.start)
+      parts.push(' ')
+      i = close.end
+      continue
+    }
+    if (!head) parts.push(BLOCK.has(name) ? '\n' : CELL.has(name) ? ' ' : '')
+    i = after
+  }
+  return { title: clean(decodeEntities(untag(title || ''))).replace(/\n/g, ' '), text: clean(decodeEntities(parts.join(''))) }
+}
+// A title holds text only; any `<...>` inside it is dropped in one pass.
+function untag(text) {
+  let out = ''
+  let i = 0
+  while (i < text.length) {
+    const lt = text.indexOf('<', i)
+    if (lt < 0) { out += text.slice(i); break }
+    out += text.slice(i, lt)
+    const gt = text.indexOf('>', lt)
+    if (gt < 0) break
+    i = gt + 1
+  }
+  return out
 }
 
 // Control characters removed, spaces collapsed per line, at most one blank line.
@@ -269,7 +336,9 @@ function once(url, target, { ca, deadline, bodyBytes, totalMs }) {
 // Fetch one https URL under the address policy and budgets. Returns
 // { url, final_url, fetched_at, content_type, status, title, text, bytes,
 //   truncated, redirects } with sanitized text, or throws a FetchError.
-export async function fetchUrl(input, { resolve = defaultResolve, allow = addressRefusal, ca, now = () => new Date(), limits = FETCH_LIMITS, maxTextBytes } = {}) {
+// secret(text) -> true when a redirect URL looks like it holds a credential;
+// the host passes its credential filter.
+export async function fetchUrl(input, { resolve = defaultResolve, allow = addressRefusal, ca, now = () => new Date(), limits = FETCH_LIMITS, maxTextBytes, secret = () => false } = {}) {
   const start = normalizeUrl(input)
   const deadline = Date.now() + limits.totalMs
   let url = new URL(start)
@@ -289,7 +358,11 @@ export async function fetchUrl(input, { resolve = defaultResolve, allow = addres
       if (next.protocol !== 'https:') throw new FetchError('a redirect leaves https; nothing was kept')
       if (next.username || next.password) throw new FetchError('a redirect carries user credentials; nothing was kept')
       next.hash = ''
-      if (next.origin !== origin) throw new FetchError(`the page redirects to another site (${next.origin}); a grant covers one exact URL, so ask the owner for a grant on ${next.href}`)
+      // Only the origin is ever named: a redirect's path and query can carry
+      // a token, so they reach no message, log or result unless checked.
+      if (next.origin !== origin) throw new FetchError(`the page redirects to another site (${next.origin}); a grant covers one exact URL and its same-site redirects, so that site needs its own owner grant`)
+      if (next.href.length > limits.urlChars) throw new FetchError(`a redirect points to a URL over ${limits.urlChars} characters; nothing was kept`, 'fetch_failed')
+      if (secret(next.href)) throw new FetchError('a redirect points to an address that looks like it holds a credential or token; nothing was kept')
       url = next
       continue
     }

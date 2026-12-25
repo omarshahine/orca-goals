@@ -427,7 +427,7 @@ export function orcaGoalsHost({ bot, home, env = process.env, session = {}, orca
     upkeepAutomation: UPKEEP_AUTOMATION,
     // One HTTPS page (fetch.mjs): DNS and every redirect checked, the
     // connection pinned to the checked address, bytes and time bounded.
-    fetchPage: (url, { maxTextBytes } = {}) => fetchUrl(url, { ...fetchOptions, now: clock, maxTextBytes }),
+    fetchPage: (url, { maxTextBytes } = {}) => fetchUrl(url, { secret: looksSecret, ...fetchOptions, now: clock, maxTextBytes }),
     // One of this bot's chats by exact ID, or null. orca-goals job chats are
     // never grantable sources.
     async botChat(id) {
@@ -442,11 +442,26 @@ export function orcaGoalsHost({ bot, home, env = process.env, session = {}, orca
       if (!chat || chat.title.startsWith(JOB_PREFIX)) return null
       return { id: chat.id, title: chat.title }
     },
-    // One memory-upkeep digest chunk this session already read with
-    // digest_read; anything else is refused.
-    upkeepChunk(batch, chunk) {
+    // Whether this session read a memory-upkeep digest chunk with digest_read.
+    upkeepChunkRead: (batch, chunk) => Boolean(session.readChunks?.has(`${UPKEEP_JOB}:${batch}:${chunk}`)),
+    // One memory-upkeep digest chunk this session already read, reduced at
+    // once to the ranges of chats keep(chatId) accepts. The archive stores
+    // chunks of many chats together; the ranges of every other chat are
+    // dropped here, before anything checks, counts, logs or returns them,
+    // and only their number leaves. Ranges tied to no exact chat leave as a
+    // count too.
+    upkeepChunk(batch, chunk, keep) {
       if (!session.readChunks?.has(`${UPKEEP_JOB}:${batch}:${chunk}`)) throw new PolicyError('read this memory-upkeep chunk with digest_read in this session before capturing it')
-      return readCoverageChunk(home, UPKEEP_JOB, batch, chunk, env).messages
+      const messages = []
+      let other = 0
+      let unattributed = 0
+      for (const m of readCoverageChunk(home, UPKEEP_JOB, batch, chunk, env).messages) {
+        const chat = typeof m.chat === 'string' && m.chat && m.reference === `chat:${m.chat}` ? m.chat : null
+        if (!chat) { unattributed++; continue }
+        if (!keep(chat)) { other++; continue }
+        messages.push({ chat, title: m.title, text: m.text, from: m.from, to: m.to, provenance: m.provenance, eventAt: m.eventAt, timeBasis: m.timeBasis })
+      }
+      return { messages, other, unattributed }
     },
     // Relative to the bot home, so status never shows host paths.
     storePath: () => STORE_REL,
