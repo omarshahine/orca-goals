@@ -455,11 +455,11 @@ export function orcaGoalsHost({ bot, home, env = process.env, session = {}, orca
       const messages = []
       let other = 0
       let unattributed = 0
-      for (const m of readCoverageChunk(home, UPKEEP_JOB, batch, chunk, env).messages) {
+      for (const m of readCoverageChunk(home, UPKEEP_JOB, batch, chunk, env, { whole: true }).messages) {
         const chat = typeof m.chat === 'string' && m.chat && m.reference === `chat:${m.chat}` ? m.chat : null
         if (!chat) { unattributed++; continue }
         if (!keep(chat)) { other++; continue }
-        messages.push({ chat, title: m.title, text: m.text, from: m.from, to: m.to, provenance: m.provenance, eventAt: m.eventAt, timeBasis: m.timeBasis })
+        messages.push({ chat, title: m.title, text: m.text, whole: m.whole, from: m.from, to: m.to, provenance: m.provenance, eventAt: m.eventAt, timeBasis: m.timeBasis })
       }
       return { messages, other, unattributed }
     },

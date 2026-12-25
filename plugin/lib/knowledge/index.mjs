@@ -254,7 +254,7 @@ const exposureText = g => g.exposure === 'agent_readable'
 // The approval text the owner sees for a grant, in plain words.
 export const RETENTION_TEXT = 'The end date stops new fetches and new saves; text that is already saved stays until the owner removes it.'
 export function grantText(g, chatTitle) {
-  if (g.kind === 'chat') return `save passages from the chat "${chatTitle}" (${g.resource}) in this bot's Knowledge. Messages sent in that chat after this approval are saved automatically by the hourly memory-upkeep job until ${g.expires_at}; earlier messages are not saved. ${RETENTION_TEXT} ${exposureText(g)} Nothing from other chats is saved. Revoke it any time with knowledge_control source_revoke.`
+  if (g.kind === 'chat') return `save passages from ${chatTitle === null ? `the chat ${g.resource} (title hidden: it looks like it holds a credential)` : `the chat "${chatTitle}" (${g.resource})`} in this bot's Knowledge. Messages sent in that chat after this approval are saved automatically by the hourly memory-upkeep job until ${g.expires_at}; earlier messages are not saved. ${RETENTION_TEXT} ${exposureText(g)} Nothing from other chats is saved. Revoke it any time with knowledge_control source_revoke.`
   return `fetch ${g.resource} over HTTPS when asked, until ${g.expires_at}, and save its text in this bot's Knowledge with the URL and fetch date. ${RETENTION_TEXT} Only this exact address and same-site redirects; no other pages, no sign-in, no private network. ${exposureText(g)} Revoke it any time with knowledge_control source_revoke.`
 }
 
@@ -277,7 +277,8 @@ async function issueGrant(host, args) {
     if (change.upkeep !== true) throw new PolicyError('this version saves chat passages only through the hourly memory-upkeep job; set change.upkeep to true to ask the owner for automatic capture of this chat')
     const chat = await host.botChat(change.resource)
     if (!chat) throw new PolicyError(`chat ${change.resource} is not one of this bot's chats (orca-goals job chats cannot be granted)`)
-    chatTitle = chat.title
+    // A title that looks like it holds a credential never reaches the ask.
+    chatTitle = host.secretCheck(chat.title) ? null : chat.title
   }
   await host.storageReady()
   // One canonical instant (with milliseconds), so stored expiries compare

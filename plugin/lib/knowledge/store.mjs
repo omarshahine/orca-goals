@@ -298,9 +298,10 @@ function getRecord(db, id) {
 const metaView = m => m && { id: m.id, revision: m.revision, kind: m.kind, title: m.title, ...Object.fromEntries(META_FIELDS.filter(f => m[f] !== undefined).map(f => [f, m[f]])), evidence: m.evidence, author: m.author, correction: m.correction || null }
 const recordView = r => ({ id: r.id, revision: r.revision, kind: r.kind, title: r.title, ...Object.fromEntries(META_FIELDS.filter(f => r[f] !== undefined).map(f => [f, r[f]])), evidence: r.evidence, author: r.author, correction: r.author === 'owner' ? r.corrected || null : null })
 
-export function checkSource(ctx, sourceId, { fresh }) {
+export function checkSource(ctx, sourceId, { fresh, pending = false }) {
   const src = getSource(ctx.db, sourceId)
   if (!src) return { ok: false, reason: `source ${sourceId} is not in this bot's Knowledge` }
+  if (!pending && unsettled(ctx.db, sourceId)) return { ok: false, reason: `source ${sourceId} is withheld until an owner exclusion that cites it can be finished` }
   const f = inspect(ctx.io, sourcePath(src.hash), { fresh })
   if (!f.ok) return { ok: false, reason: `source ${sourceId} is missing from the vault` }
   if (f.hash !== src.hash) return { ok: false, reason: `source ${sourceId} is damaged (hash mismatch)` }
@@ -489,15 +490,14 @@ export function revokeGrant(ctx, { id, approval }) {
 // Grants for knowledge_status: counts always, the list only for a caller
 // that may read content.
 export function grantSummary(ctx, now, { list = false } = {}) {
-  const rows = ctx.db.all('SELECT * FROM grants ORDER BY approved_at DESC, rowid DESC')
   const t = now.toISOString()
-  const active = rows.filter(r => !r.revoked && r.expires_at > t)
+  const c = ctx.db.get('SELECT COUNT(*) FILTER (WHERE revoked IS NULL AND expires_at > ?) AS active, COUNT(*) FILTER (WHERE revoked IS NULL AND expires_at > ? AND upkeep) AS upkeep, COUNT(*) FILTER (WHERE revoked IS NOT NULL) AS revoked, COUNT(*) FILTER (WHERE revoked IS NULL AND expires_at <= ?) AS expired FROM grants', t, t, t)
   return {
-    active: active.length,
-    upkeep: active.filter(r => r.upkeep).length,
-    revoked: rows.filter(r => r.revoked).length,
-    expired: rows.filter(r => !r.revoked && r.expires_at <= t).length,
-    ...(list ? { grants: active.slice(0, 50).map(grantView) } : {}),
+    active: Number(c.active),
+    upkeep: Number(c.upkeep),
+    revoked: Number(c.revoked),
+    expired: Number(c.expired),
+    ...(list ? { grants: ctx.db.all('SELECT * FROM grants WHERE revoked IS NULL AND expires_at > ? ORDER BY approved_at DESC, rowid DESC LIMIT 50', t).map(grantView) } : {}),
   }
 }
 
@@ -566,7 +566,10 @@ export function ingestUrl(ctx, { args, facts, grantId, page, now, secretCheck })
     // later reads agree; this fetch's own date is reported apart.
     const kept = JSON.parse(src.origin)
     const result = { source_id: src.id, hash: src.hash, bytes: src.bytes, lines: src.lines, complete: Boolean(src.complete), truncated: Boolean(kept.truncated), reused, exposure: src.exposure, url: kept.url, final_url: kept.final_url, fetched_at: kept.fetched_at, ...(reused ? { checked_at: page.fetched_at } : {}), ...(local ? { note: 'local_only: the text stays on this computer and no model reads it' } : { title: src.title }) }
-    remember(db, ns, args.request_id, digest, result, now)
+    // The retry receipt leaves the page title out: wording the owner
+    // excludes later must not come back through a retry.
+    const { title: _title, ...receipt } = result
+    remember(db, ns, args.request_id, digest, receipt, now)
     bump(db)
     return result
   })
@@ -599,8 +602,11 @@ export function captureChat(ctx, { batch, chunk, messages, other = 0, unattribut
       if (!(m.eventAt > Date.parse(g.approved_at))) { counts.before_grant++; continue }
       const text = typeof m.text === 'string' ? m.text.replace(/\s+$/, '') : ''
       if (!text.trim()) continue
-      if (secretCheck(text)) { counts.skipped++; reasons.add('a range looked like it held a credential'); continue }
-      if ([...captureKeys(text)].some(k => fenced(db, k))) { counts.skipped++; reasons.add('a range repeats wording the owner excluded or corrected'); continue }
+      // A range may be a slice of a longer message: both checks see the
+      // whole message too, so wording split over two chunks is still found.
+      const whole = typeof m.whole === 'string' ? m.whole : text
+      if (secretCheck(text) || secretCheck(whole)) { counts.skipped++; reasons.add('a range looked like it held a credential'); continue }
+      if ([...captureKeys(text), ...captureKeys(whole)].some(k => fenced(db, k))) { counts.skipped++; reasons.add('a range repeats wording the owner excluded or corrected'); continue }
       if (!groups.has(chat)) groups.set(chat, { grant: g, title: typeof m.title === 'string' ? m.title : '', parts: [], ranges: [] })
       const group = groups.get(chat)
       const at = new Date(m.eventAt).toISOString()
@@ -613,7 +619,7 @@ export function captureChat(ctx, { batch, chunk, messages, other = 0, unattribut
     for (const [chat, group] of groups) {
       const text = `${group.parts.join('\n\n')}\n`
       if (Buffer.byteLength(text) > LIMITS.sourceBytes) throw new StoreError(`a chat range is over ${LIMITS.sourceBytes} bytes; nothing was stored`, 'too_large')
-      const title = oneLine(`Chat: ${group.title || chat}`, LIMITS.titleChars)
+      const title = oneLine(`Chat: ${group.title && !secretCheck(group.title) ? group.title : `${chat} (title hidden)`}`, LIMITS.titleChars)
       for (const key of textKeys(title)) refuseFenced(db, key, 'the chat title')
       const origin = { kind: 'chat', grant: group.grant.id, chat, batch, chunk, ranges: group.ranges, excerpt: true }
       const out = retain(ctx, { text, title, provider: facts.provider, exposure: group.grant.exposure, complete: false, originKey: originKey({ kind: 'chat', resource: chat, exposure: group.grant.exposure, complete: false }), origin, now, session: facts.session?.id })
@@ -745,7 +751,9 @@ function mutate(ctx, fn) {
   ctx.staged = []
   ctx.published = false
   try {
-    return ctx.db.immediate(fn)
+    // Unfinished exclusions are tried before and after each change, so
+    // evidence that a change restores is fenced in the same transaction.
+    return ctx.db.immediate(() => { settle(ctx); const out = fn(); settle(ctx); return out })
   } catch (err) {
     if (ctx.published) { try { collectGarbage(ctx) } catch {} }
     throw err
@@ -848,23 +856,52 @@ export function correct(ctx, { target, expected_hash, change, approval, now, lin
 }
 
 // The exact source lines every revision of a record cites, as fence keys:
-// each cited passage whole and line by line. Unreadable sources are skipped;
-// their text cannot be read or matched anyway.
+// each cited passage whole and line by line. A revision file or a cited
+// source that cannot be read is returned as a pending marker instead.
 function citedKeys(ctx, rec) {
   const evidence = [...(rec.evidence || [])]
+  const pending = new Set()
   for (const h of rec.history) {
     const f = inspect(ctx.io, recordPath(h.hash), { fresh: true })
-    if (f.ok && f.hash === h.hash && Array.isArray(f.meta?.evidence)) evidence.push(...f.meta.evidence)
+    if (f.ok && f.hash === h.hash) evidence.push(...(Array.isArray(f.meta?.evidence) ? f.meta.evidence : []))
+    else pending.add(`${PENDING}rev:${h.revision}:${rec.id}`)
   }
   const keys = new Set()
   const sources = new Map()
   for (const e of evidence) {
     if (!e || typeof e.source_id !== 'string' || !Number.isInteger(e.start_line) || !Number.isInteger(e.end_line)) continue
-    if (!sources.has(e.source_id)) sources.set(e.source_id, checkSource(ctx, e.source_id, { fresh: true }))
+    if (!sources.has(e.source_id)) sources.set(e.source_id, checkSource(ctx, e.source_id, { fresh: true, pending: true }))
     const got = sources.get(e.source_id)
     if (got.ok) for (const k of passageKeys(got, e)) keys.add(k)
+    else if (getSource(ctx.db, e.source_id)) pending.add(`${PENDING}${e.source_id}:${rec.id}`)
   }
-  return keys
+  return { keys, pending }
+}
+
+// An exclusion whose cited evidence could not be read stays unfinished: a
+// marker row per unreadable source (that source is withheld everywhere, see
+// checkSource) or revision file. Every later change first tries to finish
+// it, so restored evidence is fenced before anything can store or read it.
+const PENDING = 'pending:'
+const unsettled = (db, sourceId) => Boolean(db.get('SELECT 1 AS x FROM fences WHERE text_key > ? AND text_key < ? LIMIT 1', `${PENDING}${sourceId}:`, `${PENDING}${sourceId}:\uffff`))
+
+function fenceCited(ctx, rec) {
+  const { db } = ctx
+  const { keys, pending } = citedKeys(ctx, rec)
+  for (const k of keys) db.run("INSERT INTO fences (text_key, kind, record_id) VALUES (?, 'excluded', ?) ON CONFLICT (text_key) DO UPDATE SET kind = 'excluded', record_id = excluded.record_id", k, rec.id)
+  db.run('DELETE FROM fences WHERE record_id = ? AND text_key > ? AND text_key < ?', rec.id, PENDING, `${PENDING}\uffff`)
+  for (const k of pending) db.run("INSERT INTO fences (text_key, kind, record_id) VALUES (?, 'excluded', ?)", k, rec.id)
+  return pending.size
+}
+
+function settle(ctx) {
+  const { db } = ctx
+  for (const { record_id: id } of db.all('SELECT DISTINCT record_id FROM fences WHERE text_key > ? AND text_key < ? LIMIT 20', PENDING, `${PENDING}\uffff`)) {
+    const row = db.get('SELECT * FROM records WHERE id = ?', id)
+    let rec = null
+    try { rec = row && toRecord(db, row) } catch {}
+    if (rec && fenceCited(ctx, rec) === 0) bump(db)
+  }
 }
 
 // An owner exclusion: the record stops appearing in reads and lists, every
@@ -877,10 +914,11 @@ export function exclude(ctx, { target, expected_hash, approval }) {
   const { db } = ctx
   return db.immediate(() => {
     const rec = ownerTarget(ctx, target, expected_hash)
-    for (const k of [...revisionKeys(ctx, rec), ...textKeys(rec.title), ...citedKeys(ctx, rec)]) db.run("INSERT INTO fences (text_key, kind, record_id) VALUES (?, 'excluded', ?) ON CONFLICT (text_key) DO UPDATE SET kind = 'excluded', record_id = excluded.record_id", k, target)
+    for (const k of [...revisionKeys(ctx, rec), ...textKeys(rec.title)]) db.run("INSERT INTO fences (text_key, kind, record_id) VALUES (?, 'excluded', ?) ON CONFLICT (text_key) DO UPDATE SET kind = 'excluded', record_id = excluded.record_id", k, target)
+    const open = fenceCited(ctx, rec)
     db.run("UPDATE records SET status = 'excluded', excluded = ?, updated_at = ? WHERE id = ? AND revision = ?", JSON.stringify({ item: approval.item, event: approval.event, at: approval.at }), approval.at, target, rec.revision)
     bump(db)
-    return { id: target, excluded: true }
+    return { id: target, excluded: true, ...(open ? { unresolved: `${open} cited source(s) or revision file(s) could not be read, so the cited lines are not blocked yet; the sources it cites are withheld until they can be read and the exclusion is finished` } : {}) }
   })
 }
 
@@ -965,10 +1003,12 @@ function withheldLines(db, lines, lineKeys) {
   return out
 }
 
-// A prefix of at most n UTF-16 units that does not split a surrogate pair.
+// A prefix of at most n UTF-16 units that does not split a surrogate pair;
+// never empty for a non-empty s, so a page always moves forward.
 const piece = (s, n) => {
   let end = Math.min(n, s.length)
   if (end > 0 && end < s.length && /[\uD800-\uDBFF]/.test(s[end - 1])) end--
+  if (end === 0 && s.length) end = /[\uD800-\uDBFF]/.test(s[0]) && s.length > 1 ? 2 : 1
   return s.slice(0, end)
 }
 
@@ -1008,35 +1048,42 @@ function sourceSnapshot(ctx, { args, facts }) {
     const room = limit - chars - (parts.length ? 1 : 0)
     if (rest.length > room && (parts.length || withheld[i])) {
       if (!parts.length) throw new StoreError('limit is too small for one withheld line marker', 'too_large')
-      out.next_offset = i
       break
     }
     let cut = rest.length > room ? piece(rest, room) : rest
     parts.push(cut)
-    out.text = parts.join('\n')
-    out.end_line = i + 1
+    if (withheld[i]) out.withheld_lines++
+    // The page is measured as it would be returned, cursor included: the
+    // next line, or this line's next column when it is cut.
+    const place = () => {
+      out.text = parts.join('\n')
+      out.end_line = i + 1
+      delete out.next_column
+      if (cut.length < rest.length) { out.next_offset = i; out.next_column = start + cut.length } else out.next_offset = i + 1 < lines.length ? i + 1 : null
+    }
+    place()
     if (!fit(out)) {
       if (parts.length > 1) {
+        // Back to the page as it was before this line, already measured.
         parts.pop()
+        if (withheld[i]) out.withheld_lines--
         out.text = parts.join('\n')
         out.end_line = i
         out.next_offset = i
+        delete out.next_column
         break
       }
-      // One piece alone is too big for the response: shrink it.
+      // One piece alone is too big for the response: shrink it, always
+      // keeping at least one whole character.
       while (!fit(out)) {
-        cut = piece(cut, Math.floor(cut.length / 2))
-        if (!cut || withheld[i]) throw new StoreError(`line ${i + 1} does not fit in one response`, 'too_large')
+        const smaller = piece(cut, Math.floor(cut.length / 2))
+        if (withheld[i] || smaller.length >= cut.length) throw new StoreError(`line ${i + 1} does not fit in one response`, 'too_large')
+        cut = smaller
         parts[0] = cut
-        out.text = cut
+        place()
       }
     }
-    if (withheld[i]) out.withheld_lines++
-    if (cut.length < rest.length) {
-      out.next_offset = i
-      out.next_column = start + cut.length
-      break
-    }
+    if (cut.length < rest.length) break
     chars += cut.length + 1
   }
   return out

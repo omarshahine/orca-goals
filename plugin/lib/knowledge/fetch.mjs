@@ -197,7 +197,7 @@ export function htmlText(html) {
     re.lastIndex = from
     const m = re.exec(html)
     if (!m) return { start: n, end: n }
-    const gt = html.indexOf('>', m.index)
+    const gt = tagEnd(html, m.index)
     return { start: m.index, end: gt < 0 ? n : gt + 1 }
   }
   while (i < n) {
@@ -222,7 +222,7 @@ export function htmlText(html) {
     if (!m) { if (!head) parts.push('<'); i = lt + 1; continue }
     const closing = next === '/'
     const name = m[1].toLowerCase()
-    const gt = html.indexOf('>', TAG_NAME.lastIndex)
+    const gt = tagEnd(html, TAG_NAME.lastIndex)
     const after = gt < 0 ? n : gt + 1
     if (name === 'head') { head = !closing; i = after; continue }
     if (name === 'body') { head = false; i = after; continue }
@@ -238,6 +238,21 @@ export function htmlText(html) {
   }
   return { title: clean(decodeEntities(untag(title || ''))).replace(/\n/g, ' '), text: clean(decodeEntities(parts.join(''))) }
 }
+// The `>` that ends a tag at or after from, or -1. A quoted attribute value
+// (a quote right after `=`) may hold `>`; the scan steps over it.
+function tagEnd(html, from) {
+  let quote = null
+  let eq = false
+  for (let j = from; j < html.length; j++) {
+    const c = html[j]
+    if (quote) { if (c === quote) quote = null; continue }
+    if (c === '>') return j
+    if ((c === '"' || c === "'") && eq) { quote = c; eq = false } else if (c === '=') eq = true
+    else if (!/\s/.test(c)) eq = false
+  }
+  return -1
+}
+
 // A title holds text only; any `<...>` inside it is dropped in one pass.
 function untag(text) {
   let out = ''
@@ -367,6 +382,8 @@ export async function fetchUrl(input, { resolve = defaultResolve, allow = addres
       continue
     }
     if (res.status < 200 || res.status > 299) throw new FetchError(`the server answered ${res.status}; nothing was kept`, 'fetch_failed')
+    // Knowledge never asks for a range, so a partial answer is not the page.
+    if (res.status === 206) throw new FetchError('the server answered 206 (only part of the page); nothing was kept', 'fetch_failed')
     const encoding = String(res.headers['content-encoding'] || 'identity').toLowerCase()
     if (encoding !== 'identity') throw new FetchError(`the server sent ${encoding}-encoded content; only plain responses are kept`, 'fetch_failed')
     const { type, charset } = contentType(res.headers['content-type'])
