@@ -895,21 +895,6 @@ test('excluded wording in a later message is found even when a chunk boundary sp
   assert.equal(captured, 0)
 })
 
-test('a retry of a URL ingest leaves the page title out of its receipt', { skip }, async () => {
-  const s = await server({ '/plan': (req, res) => { res.writeHead(200, { 'content-type': 'text/html' }); res.end(PAGE) } })
-  try {
-    const wd = world({ fetchOptions: { resolve: resolver(loop), allow: allowLoopback, ca: certs.cert } })
-    await openSession(wd)
-    await grantUrl(wd, s.url('/plan'), 'agent_readable')
-    const first = await wd.k.knowledge_ingest({ request_id: 'title-1', source: { kind: 'url', url: s.url('/plan') } })
-    assert.equal(first.title, 'Garden plan')
-    const again = await wd.k.knowledge_ingest({ request_id: 'title-1', source: { kind: 'url', url: s.url('/plan') } })
-    assert.equal(again.replayed, true)
-    assert.equal(again.source_id, first.source_id)
-    assert.equal(JSON.stringify(again).includes('Garden plan'), false)
-  } finally { await s.close() }
-})
-
 test('an HTTP 206 partial answer is refused', { skip }, async () => {
   const s = await server({ '/part': (req, res) => { res.writeHead(206, { 'content-type': 'text/plain', 'content-range': 'bytes 0-9/100' }); res.end('First part') } })
   try {
@@ -947,4 +932,92 @@ test('a cut source line is measured with its continuation fields', async () => {
     assert.ok(Buffer.byteLength(JSON.stringify(out, null, 2)) <= LIMITS.responseBytes)
     assert.ok(out.next_column > 0)
   }
+})
+
+// --- Review round 3 fixes ---------------------------------------------------------
+
+test('an exclusion made before PR-D gets its cited-line fences during the upgrade', async () => {
+  const wd = world()
+  await openSession(wd)
+  const src = await wd.k.knowledge_ingest({ request_id: 'up-a', source: { kind: 'text', title: 'Gate note', text: 'Keep the side gate locked at night.\nThe hose stays by the shed.\n' } })
+  const written = await wd.k.knowledge_write({ request_id: 'up-w', records: [{ kind: 'claim', claim_kind: 'decision', origin: 'source', title: 'Gate rule', body: 'The gate is locked after dark.', evidence: [{ source_id: src.source_id, start_line: 1, end_line: 1 }] }] })
+  const ctx = await db(wd)
+  try {
+    // The store as the previous version left it: excluded, with only the
+    // record's own wording fenced, and no PR-D tables.
+    const id = written.records[0].id
+    ctx.db.run("UPDATE records SET status = 'excluded', excluded = ? WHERE id = ?", JSON.stringify({ item: ITEM, event: 'old-event', at: new Date(wd.clock.t).toISOString() }), id)
+    ctx.db.run("INSERT INTO fences (text_key, kind, record_id) SELECT text_key, 'excluded', record_id FROM revisions WHERE record_id = ?", id)
+    ctx.db.exec(`CREATE TABLE sources_old (id TEXT PRIMARY KEY, provider TEXT NOT NULL, hash TEXT NOT NULL, bytes INTEGER NOT NULL, lines INTEGER NOT NULL, title TEXT NOT NULL, exposure TEXT NOT NULL CHECK (exposure IN ('agent_readable', 'local_only')), complete INTEGER NOT NULL, captured_at TEXT NOT NULL, session TEXT, UNIQUE (provider, hash)) STRICT`)
+    ctx.db.run('INSERT INTO sources_old SELECT id, provider, hash, bytes, lines, title, exposure, complete, captured_at, session FROM sources')
+    ctx.db.exec('DROP TABLE sources; ALTER TABLE sources_old RENAME TO sources; DROP TABLE grants; DROP TABLE captures')
+    ctx.db.run("DELETE FROM meta WHERE key = 'acquisition'")
+  } finally { ctx.db.close() }
+  const read = await wd.tools().knowledge_read({ id: src.source_id, section: 'source' })
+  assert.equal(read.text.includes('side gate'), false)
+  assert.match(read.text, /hose stays by the shed/)
+  assert.equal(read.withheld_lines, 1)
+})
+
+test('an exclusion finished after a missing revision file also fences that revision\'s lines too', async () => {
+  const wd = world()
+  await openSession(wd)
+  const src = await wd.k.knowledge_ingest({ request_id: 'rev-a', source: { kind: 'text', title: 'Bed note', text: 'The beds face south.\n' } })
+  const delta = { kind: 'claim', claim_kind: 'decision', origin: 'source', title: 'Bed rule', evidence: [{ source_id: src.source_id, start_line: 1, end_line: 1 }] }
+  const first = await wd.k.knowledge_write({ request_id: 'rev-w1', records: [{ ...delta, body: 'The beds face south.\nThe spare key sits under the blue pot.' }] })
+  const id = first.records[0].id
+  const next = await wd.k.knowledge_write({ request_id: 'rev-w2', records: [{ ...delta, body: 'The beds face south.', id, expected_revision: 1, expected_hash: first.records[0].hash }] })
+  const file = join(wd.w.home, 'mind/knowledge/records', `${first.records[0].hash}.md`)
+  renameSync(file, `${file}.away`)
+  const out = await approved(wd, () => wd.k.knowledge_control({ item: ITEM, operation: 'exclude', target: id, expected_hash: next.records[0].hash }))
+  assert.match(out.unresolved, /could not be read/)
+  renameSync(`${file}.away`, file)
+  await wd.k.knowledge_ingest({ request_id: 'rev-b', source: { kind: 'text', title: 'Other', text: 'An unrelated note.\n' } })
+  await assert.rejects(() => wd.k.knowledge_ingest({ request_id: 'rev-c', source: { kind: 'text', title: 'Again', text: 'The spare key sits under the blue pot.\n' } }), /excluded/)
+})
+
+test('a URL ingest result never holds a page title, also when the row is reused or an older receipt replays', { skip }, async () => {
+  let page = PAGE
+  const s = await server({ '/plan': (req, res) => { res.writeHead(200, { 'content-type': 'text/html' }); res.end(page) } })
+  try {
+    const wd = world({ fetchOptions: { resolve: resolver(loop), allow: allowLoopback, ca: certs.cert } })
+    await openSession(wd)
+    await grantUrl(wd, s.url('/plan'), 'agent_readable')
+    const first = await wd.k.knowledge_ingest({ request_id: 'tt-1', source: { kind: 'url', url: s.url('/plan') } })
+    assert.equal(JSON.stringify(first).includes('Garden plan'), false)
+    assert.equal((await wd.k.knowledge_read({ id: first.source_id, section: 'source' })).title, 'Garden plan')
+    // A record titled like the page is excluded; the site then changes only its title.
+    const note = await wd.k.knowledge_ingest({ request_id: 'tt-n', source: { kind: 'text', title: 'Beds', text: 'A note about beds.\n' } })
+    const written = await wd.k.knowledge_write({ request_id: 'tt-w', records: [{ kind: 'claim', claim_kind: 'decision', origin: 'source', title: 'Garden plan', body: 'Beds are planned.', evidence: [{ source_id: note.source_id, start_line: 1, end_line: 1 }] }] })
+    await approved(wd, () => wd.k.knowledge_control({ item: ITEM, operation: 'exclude', target: written.records[0].id, expected_hash: written.records[0].hash }))
+    page = PAGE.replace('<title>Garden plan</title>', '<title>Spring list</title>')
+    const again = await wd.k.knowledge_ingest({ request_id: 'tt-2', source: { kind: 'url', url: s.url('/plan') } })
+    assert.equal(again.reused, true)
+    assert.equal(JSON.stringify(again).includes('Garden plan'), false)
+    // A receipt stored by an older version, with the title, replays without it.
+    const ctx = await db(wd)
+    try { ctx.db.run("UPDATE requests SET result = json_set(result, '$.title', 'Garden plan') WHERE request_id = 'tt-1'") } finally { ctx.db.close() }
+    const replay = await wd.k.knowledge_ingest({ request_id: 'tt-1', source: { kind: 'url', url: s.url('/plan') } })
+    assert.equal(replay.replayed, true)
+    assert.equal(JSON.stringify(replay).includes('Garden plan'), false)
+  } finally { await s.close() }
+})
+
+test('a missing archive file of another chat does not stop the capture; a missing one of the granted chat fails it', async () => {
+  const wd = world()
+  await grantChat(wd)
+  const r = upkeepRun(wd, [{ id: GRANTED, title: 'Garden plans', messages: [GARDEN] }, { id: OTHER, title: 'Private other topic', messages: [SECRET_TOPIC] }])
+  const chunk = r.batch.chunks[0].id
+  r.read(chunk)
+  const archiveOf = chat => join(wd.w.home, 'mind/coverage/sources', `${Object.values(readState(wd.w.home, wd.env).coverage.sources).find(s => s.chat === chat).archive}.json`)
+  renameSync(archiveOf(OTHER), `${archiveOf(OTHER)}.away`)
+  const out = await capture(r, chunk)
+  assert.equal(out.status, 'captured')
+  assert.equal(out.ranges.not_granted, 1)
+  const r2 = upkeepRun(wd, [{ id: GRANTED, title: 'Garden plans', messages: ['A second garden note.'] }])
+  const c2 = r2.batch.chunks[0].id
+  r2.read(c2)
+  const granted = archiveOf(GRANTED)
+  renameSync(granted, `${granted}.away`)
+  await assert.rejects(() => capture(r2, c2))
 })

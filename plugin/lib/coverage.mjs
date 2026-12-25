@@ -639,13 +639,16 @@ export function coverageBatch(home, job, batchId, env = process.env) {
   return batch
 }
 // whole: also return each range's complete message text (Knowledge checks
-// exclusions on the whole message, not on a slice).
-export function readCoverageChunk(home, job, batchId, chunkId, env = process.env, { whole = false } = {}) {
+// exclusions on the whole message, not on a slice). only(range): a filter on
+// range metadata, applied before any archive text is opened; a range it
+// rejects comes back as metadata with dropped: true and no text.
+export function readCoverageChunk(home, job, batchId, chunkId, env = process.env, { whole = false, only = null } = {}) {
   const batch = coverageBatch(home, job, batchId, env)
   const chunk = batch.chunks.find(c => c.id === chunkId)
   if (!chunk) throw new Error('chunk is not in this job batch')
   const state = readState(home, env)
   const messages = ranges(chunk).map(range => {
+    if (only && !only(range)) return { ...range, dropped: true, text: '' }
     const source = sourceText(home, state.coverage.sources[range.source])
     return { ...range, title: source.title, eventAt: source.eventAt, activityAt: source.activityAt, archiveAt: source.archiveAt, text: collapseBlanks(source.text.slice(range.from, range.to), range.from, state.coverage.sources[range.source].blankPrefix), ...(whole ? { whole: source.text } : {}) }
   })

@@ -105,7 +105,7 @@ export const ACQUISITION = ['grants', 'captures']
 // A PR-B or PR-C store gains the PR-D tables and source columns in one
 // transaction, in place: the schema marker stays, so an earlier version
 // still opens it. Once marked, a missing table is damage.
-function migrate(db, tables) {
+function migrate(db, tables, io) {
   const marked = db.get("SELECT value FROM meta WHERE key = 'acquisition'")?.value === '1'
   const missing = ACQUISITION.filter(t => !tables.has(t))
   const columns = new Set(db.all('PRAGMA table_info(sources)').map(c => c.name))
@@ -120,7 +120,19 @@ function migrate(db, tables) {
     db.exec('ALTER TABLE sources_next RENAME TO sources')
   }
   db.exec(ACQUISITION_TABLES)
+  // Exclusions made before this version fenced only record wording. Source
+  // reads arrive with this version, so each excluded record gets its full
+  // fences now, in this transaction, or stays unfinished (and the sources it
+  // cites withheld) until settle can finish it.
+  const ctx = { db, io: io || { read: () => null } }
+  const excluded = db.all("SELECT * FROM records WHERE status = 'excluded'")
+  for (const row of excluded) {
+    let rec
+    try { rec = toRecord(db, row) } catch { throw new StoreError(`record ${row.id} was excluded but its row is damaged; the store was not upgraded`, 'state_unreadable') }
+    fenceExcluded(ctx, rec)
+  }
   db.run("INSERT INTO meta (key, value) VALUES ('acquisition', '1') ON CONFLICT (key) DO UPDATE SET value = '1'")
+  if (excluded.length) bump(db)
 }
 
 // Create the schema only in a genuinely empty database. An existing one must
@@ -151,7 +163,7 @@ export function prepare(db, io = null) {
     if (!row) throw new StoreError('Knowledge state is damaged (no schema marker); nothing was changed', 'state_unreadable')
     if (row.value !== STATE_SCHEMA) throw new StoreError(`Knowledge state has schema ${row.value}, not ${STATE_SCHEMA}; nothing was changed`, 'state_unreadable')
     if (!Number.isInteger(generation(db))) throw new StoreError('Knowledge state is damaged (generation); nothing was changed', 'state_unreadable')
-    migrate(db, tables)
+    migrate(db, tables, io)
   })
 }
 
@@ -206,7 +218,10 @@ function replay(db, ns, requestId, digest, now) {
   const seen = db.get('SELECT digest, result FROM requests WHERE ns = ? AND request_id = ?', ns, requestId)
   if (!seen) return null
   if (seen.digest !== digest) throw new StoreError(`request_id ${requestId} was already used with a different payload; use a new request_id`, 'request_conflict')
-  return { ...JSON.parse(seen.result), replayed: true }
+  // No result or receipt holds a page title (only a read returns one, after
+  // the fence check); a receipt an older version stored loses it here.
+  const { title: _title, ...result } = JSON.parse(seen.result)
+  return { ...result, replayed: true }
 }
 
 // Retry receipts are bounded: kept LIMITS.retryDays, at most
@@ -565,11 +580,8 @@ export function ingestUrl(ctx, { args, facts, grantId, page, now, secretCheck })
     // Everything below describes the source row, so a reused row and its
     // later reads agree; this fetch's own date is reported apart.
     const kept = JSON.parse(src.origin)
-    const result = { source_id: src.id, hash: src.hash, bytes: src.bytes, lines: src.lines, complete: Boolean(src.complete), truncated: Boolean(kept.truncated), reused, exposure: src.exposure, url: kept.url, final_url: kept.final_url, fetched_at: kept.fetched_at, ...(reused ? { checked_at: page.fetched_at } : {}), ...(local ? { note: 'local_only: the text stays on this computer and no model reads it' } : { title: src.title }) }
-    // The retry receipt leaves the page title out: wording the owner
-    // excludes later must not come back through a retry.
-    const { title: _title, ...receipt } = result
-    remember(db, ns, args.request_id, digest, receipt, now)
+    const result = { source_id: src.id, hash: src.hash, bytes: src.bytes, lines: src.lines, complete: Boolean(src.complete), truncated: Boolean(kept.truncated), reused, exposure: src.exposure, url: kept.url, final_url: kept.final_url, fetched_at: kept.fetched_at, ...(reused ? { checked_at: page.fetched_at } : {}), ...(local ? { note: 'local_only: the text stays on this computer and no model reads it' } : {}) }
+    remember(db, ns, args.request_id, digest, result, now)
     bump(db)
     return result
   })
@@ -806,7 +818,7 @@ export function write(ctx, { args, now, linkStatus, secretCheck, facts }) {
 
 function ownerTarget(ctx, target, expectedHash) {
   // Historical file checks protect against bot edits erasing owner work.
-  // Owner controls still work when old files are missing: revisionKeys uses
+  // Owner controls still work when old files are missing: recordKeys uses
   // the stored text keys to fence every unavailable revision's whole body.
   const { prior } = editable(ctx, target, 'target', { verifyHistory: false })
   if (prior.hash !== expectedHash) throw new StoreError(`record ${target} changed; it is at revision ${prior.revision} with hash ${prior.hash}`, 'conflict', { current: { id: target, revision: prior.revision, hash: prior.hash } })
@@ -823,16 +835,24 @@ export function checkControl(ctx, { operation, target, expected_hash, change, li
   return { id: rec.id, revision: rec.revision, hash: rec.hash, kind: rec.kind }
 }
 
-// Fence keys for every revision of a record: each revision's whole body and
-// its non-empty paragraphs and lines (read from the revision files), plus the
-// whole-body keys kept in the rows in case a file is unreadable.
-function revisionKeys(ctx, rec) {
+// What every revision of a record says, as fence keys: each revision's whole
+// body (kept in the rows, so known even when a file is unreadable), its
+// paragraphs and lines, plus each revision's title and the evidence it cites
+// (an exclusion fences those; a correction keeps the title). A revision file
+// that cannot be read leaves a pending marker.
+function recordKeys(ctx, rec) {
   const keys = new Set(rec.history.map(h => h.text_key))
+  const evidence = [...(rec.evidence || [])]
+  const titles = [rec.title]
+  const pending = new Set()
   for (const h of rec.history) {
     const f = inspect(ctx.io, recordPath(h.hash), { fresh: true })
-    if (f.ok && f.hash === h.hash) for (const k of captureKeys(bodyOf(f.text))) keys.add(k)
+    if (!f.ok || f.hash !== h.hash) { pending.add(`${PENDING}rev:${h.revision}:${rec.id}`); continue }
+    for (const k of captureKeys(bodyOf(f.text))) keys.add(k)
+    titles.push(f.meta?.title)
+    if (Array.isArray(f.meta?.evidence)) evidence.push(...f.meta.evidence)
   }
-  return keys
+  return { keys, titles, evidence, pending }
 }
 
 // An owner correction: a new revision that replaces the answer. Earlier
@@ -849,45 +869,36 @@ export function correct(ctx, { target, expected_hash, change, approval, now, lin
     if (retainedBytes(db) > LIMITS.botRetainedBytes && retainedBytes(db) > before) throw new StoreError('this correction would exceed the Knowledge byte limit for this bot; nothing was stored', 'capacity')
     publishStaged(ctx)
     const keep = captureKeys(change.body)
-    for (const k of revisionKeys(ctx, prior)) if (!keep.has(k)) db.run("INSERT INTO fences (text_key, kind, record_id) VALUES (?, 'corrected', ?) ON CONFLICT (text_key) DO NOTHING", k, target)
+    for (const k of recordKeys(ctx, prior).keys) if (!keep.has(k)) db.run("INSERT INTO fences (text_key, kind, record_id) VALUES (?, 'corrected', ?) ON CONFLICT (text_key) DO NOTHING", k, target)
     bump(db)
     return { id: target, revision: out.revision, hash: out.hash, corrected: correction }
   })
 }
 
-// The exact source lines every revision of a record cites, as fence keys:
-// each cited passage whole and line by line. A revision file or a cited
-// source that cannot be read is returned as a pending marker instead.
-function citedKeys(ctx, rec) {
-  const evidence = [...(rec.evidence || [])]
-  const pending = new Set()
-  for (const h of rec.history) {
-    const f = inspect(ctx.io, recordPath(h.hash), { fresh: true })
-    if (f.ok && f.hash === h.hash) evidence.push(...(Array.isArray(f.meta?.evidence) ? f.meta.evidence : []))
-    else pending.add(`${PENDING}rev:${h.revision}:${rec.id}`)
-  }
-  const keys = new Set()
+// An exclusion whose evidence could not be read stays unfinished: a marker
+// row per unreadable source (that source is withheld everywhere, see
+// checkSource) or revision file. Every later change first tries to finish
+// it, so restored evidence is fenced before anything can store or read it.
+const PENDING = 'pending:'
+const unsettled = (db, sourceId) => Boolean(db.get('SELECT 1 AS x FROM fences WHERE text_key > ? AND text_key < ? LIMIT 1', `${PENDING}${sourceId}:`, `${PENDING}${sourceId}:\uffff`))
+
+// Every fence of an excluded record, in one place: every revision's body
+// (whole, paragraphs, lines) and title, the current title, and each cited
+// passage whole and line by line. Exclusion, the finishing of an unfinished
+// exclusion (settle) and the store upgrade all run this. Returns the number
+// of pending markers left (unreadable revision files or cited sources).
+function fenceExcluded(ctx, rec) {
+  const { db } = ctx
+  const { keys, titles, evidence, pending } = recordKeys(ctx, rec)
+  for (const t of titles) for (const k of textKeys(t)) keys.add(k)
   const sources = new Map()
   for (const e of evidence) {
     if (!e || typeof e.source_id !== 'string' || !Number.isInteger(e.start_line) || !Number.isInteger(e.end_line)) continue
     if (!sources.has(e.source_id)) sources.set(e.source_id, checkSource(ctx, e.source_id, { fresh: true, pending: true }))
     const got = sources.get(e.source_id)
     if (got.ok) for (const k of passageKeys(got, e)) keys.add(k)
-    else if (getSource(ctx.db, e.source_id)) pending.add(`${PENDING}${e.source_id}:${rec.id}`)
+    else if (getSource(db, e.source_id)) pending.add(`${PENDING}${e.source_id}:${rec.id}`)
   }
-  return { keys, pending }
-}
-
-// An exclusion whose cited evidence could not be read stays unfinished: a
-// marker row per unreadable source (that source is withheld everywhere, see
-// checkSource) or revision file. Every later change first tries to finish
-// it, so restored evidence is fenced before anything can store or read it.
-const PENDING = 'pending:'
-const unsettled = (db, sourceId) => Boolean(db.get('SELECT 1 AS x FROM fences WHERE text_key > ? AND text_key < ? LIMIT 1', `${PENDING}${sourceId}:`, `${PENDING}${sourceId}:\uffff`))
-
-function fenceCited(ctx, rec) {
-  const { db } = ctx
-  const { keys, pending } = citedKeys(ctx, rec)
   for (const k of keys) db.run("INSERT INTO fences (text_key, kind, record_id) VALUES (?, 'excluded', ?) ON CONFLICT (text_key) DO UPDATE SET kind = 'excluded', record_id = excluded.record_id", k, rec.id)
   db.run('DELETE FROM fences WHERE record_id = ? AND text_key > ? AND text_key < ?', rec.id, PENDING, `${PENDING}\uffff`)
   for (const k of pending) db.run("INSERT INTO fences (text_key, kind, record_id) VALUES (?, 'excluded', ?)", k, rec.id)
@@ -900,7 +911,7 @@ function settle(ctx) {
     const row = db.get('SELECT * FROM records WHERE id = ?', id)
     let rec = null
     try { rec = row && toRecord(db, row) } catch {}
-    if (rec && fenceCited(ctx, rec) === 0) bump(db)
+    if (rec && fenceExcluded(ctx, rec) === 0) bump(db)
   }
 }
 
@@ -914,8 +925,7 @@ export function exclude(ctx, { target, expected_hash, approval }) {
   const { db } = ctx
   return db.immediate(() => {
     const rec = ownerTarget(ctx, target, expected_hash)
-    for (const k of [...revisionKeys(ctx, rec), ...textKeys(rec.title)]) db.run("INSERT INTO fences (text_key, kind, record_id) VALUES (?, 'excluded', ?) ON CONFLICT (text_key) DO UPDATE SET kind = 'excluded', record_id = excluded.record_id", k, target)
-    const open = fenceCited(ctx, rec)
+    const open = fenceExcluded(ctx, rec)
     db.run("UPDATE records SET status = 'excluded', excluded = ?, updated_at = ? WHERE id = ? AND revision = ?", JSON.stringify({ item: approval.item, event: approval.event, at: approval.at }), approval.at, target, rec.revision)
     bump(db)
     return { id: target, excluded: true, ...(open ? { unresolved: `${open} cited source(s) or revision file(s) could not be read, so the cited lines are not blocked yet; the sources it cites are withheld until they can be read and the exclusion is finished` } : {}) }

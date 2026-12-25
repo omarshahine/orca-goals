@@ -455,10 +455,14 @@ export function orcaGoalsHost({ bot, home, env = process.env, session = {}, orca
       const messages = []
       let other = 0
       let unattributed = 0
-      for (const m of readCoverageChunk(home, UPKEEP_JOB, batch, chunk, env, { whole: true }).messages) {
-        const chat = typeof m.chat === 'string' && m.chat && m.reference === `chat:${m.chat}` ? m.chat : null
+      const chatOf = m => (typeof m.chat === 'string' && m.chat && m.reference === `chat:${m.chat}` ? m.chat : null)
+      // Filtered on range metadata, so another chat's archive file is never
+      // opened (and a missing one cannot stop this capture).
+      const only = r => { const chat = chatOf(r); return Boolean(chat && keep(chat)) }
+      for (const m of readCoverageChunk(home, UPKEEP_JOB, batch, chunk, env, { whole: true, only }).messages) {
+        const chat = chatOf(m)
         if (!chat) { unattributed++; continue }
-        if (!keep(chat)) { other++; continue }
+        if (m.dropped) { other++; continue }
         messages.push({ chat, title: m.title, text: m.text, whole: m.whole, from: m.from, to: m.to, provenance: m.provenance, eventAt: m.eventAt, timeBasis: m.timeBasis })
       }
       return { messages, other, unattributed }
