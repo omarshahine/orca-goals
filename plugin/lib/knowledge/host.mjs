@@ -294,9 +294,11 @@ export const dbExists = home => existsSync(join(storePath(home), DB_FILE))
 // the store open, or a crash left them) it opens with readonly_shm: SQLite
 // reads the current WAL and maps the existing -shm without writing it. If
 // the last writer closes between the check and the open, SQLite removes both
-// sidecars, and that open can leave one empty -wal file behind (no content;
-// the open then fails and the review says busy). SQLite offers no open that
-// avoids this short race. Only one sidecar is busy. Both URI modes need Node
+// sidecars, and that open can leave one empty -wal file behind (the open then
+// fails and the review says busy). An empty -wal without -shm holds no
+// content, so it reads as no sidecars: immutable, and stillCurrent() also
+// asks that the -wal stayed the same or went away. A -wal with content and
+// no -shm, or a -shm alone, is busy. Both URI modes need Node
 // 22.15+: an older Node opens a store with both sidecars plainly read-only
 // (SQLite then also uses its read locks in the -shm) and refuses one
 // without them (review_node). Returns null when there is no store. Errors
@@ -305,14 +307,19 @@ export const REVIEW_URI_FLOOR = '22.15.0'
 export async function openStoreReadOnly(home, env = process.env, { busyMs = 2000, nodeVersion } = {}) {
   await loadSqlite(nodeVersion)
   const uri = await uriSupported(nodeVersion)
-  let io, path, before, wal
+  let io, path, before, wal, walBefore = null
   try {
     if (!existsSync(storePath(home))) return null
     io = readOnlyIo(storeIo(home, env))
     path = guardedDatabasePath(home, DB_FILE, env)
     before = io.stat(DB_FILE)
     wal = existsSync(`${path}-wal`)
-    if (wal !== existsSync(`${path}-shm`)) throw new StoreError('the Knowledge store is between writes', 'busy')
+    const shm = existsSync(`${path}-shm`)
+    if (wal && !shm) {
+      walBefore = sidecarStat(`${path}-wal`)
+      if (!walBefore || walBefore.size !== 0) throw new StoreError('the Knowledge store is between writes', 'busy')
+      wal = false
+    } else if (wal !== shm) throw new StoreError('the Knowledge store is between writes', 'busy')
     // With an open writer the main file can still be empty: its pages are
     // in the WAL until a checkpoint.
     if (!before || (before.size === 0 && !wal)) {
@@ -337,10 +344,14 @@ export async function openStoreReadOnly(home, env = process.env, { busyMs = 2000
   return {
     ctx: { db, io },
     immutable,
-    stillCurrent: () => !immutable || (same(before, statOf(DB_FILE)) && !existsSync(`${path}-wal`) && !existsSync(`${path}-shm`)),
+    stillCurrent: () => !immutable || (same(before, statOf(DB_FILE)) && sameWal(walBefore, sidecarStat(`${path}-wal`)) && !existsSync(`${path}-shm`)),
     close: () => { try { db.close() } catch {} },
   }
 }
+
+const sidecarStat = file => { try { return lstatSync(file) } catch { return null } }
+// A leftover empty -wal may stay as it was or go; any other -wal is a writer.
+const sameWal = (a, b) => !b || Boolean(a && a.isFile() && b.isFile() && b.size === 0 && a.ino === b.ino && a.dev === b.dev && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs)
 
 // File reads only: a review never writes, syncs or removes a vault file.
 function readOnlyIo(io) {

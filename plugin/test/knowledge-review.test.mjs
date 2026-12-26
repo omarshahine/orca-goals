@@ -222,15 +222,53 @@ test('a store busy with a write shows busy, and one sidecar alone is not opened'
     writer.exec('PRAGMA busy_timeout = 2000')
     writer.exec('PRAGMA locking_mode = EXCLUSIVE')
     writer.exec('BEGIN IMMEDIATE')
-    writer.exec("UPDATE meta SET value = value WHERE key = 'generation'")
+    // A real change, so the -wal holds content (an exclusive writer keeps
+    // its WAL index in memory: no -shm).
+    writer.exec("UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'generation'")
     writer.exec('COMMIT')
+    assert.ok(statSync(`${path}-wal`).size > 0)
     assert.deepEqual(await wd.review('records'), { state: 'busy' })
   } finally { writer.close() }
-  // A -wal without its -shm: opening would create a file.
-  writeFileSync(`${path}-wal`, '')
+  // A -wal with content and no -shm: a writer is between steps.
+  writeFileSync(`${path}-wal`, 'synthetic wal bytes')
   const before = listing(storeDir(wd))
   assert.deepEqual(await wd.review('records'), { state: 'busy' })
   assert.deepEqual(listing(storeDir(wd)), before)
+  // A -shm alone is busy too.
+  renameSync(`${path}-wal`, `${path}-shm`)
+  assert.deepEqual(await wd.review('records'), { state: 'busy' })
+  renameSync(`${path}-shm`, `${path}-wal.gone`)
+})
+
+test('an empty -wal left behind without -shm holds no content: the review reads, writes nothing, and a writer that appears makes it busy', async () => {
+  const wd = world()
+  await openSession(wd)
+  await remember(wd.k)
+  await wd.restart()
+  const path = join(storeDir(wd), 'state.sqlite')
+  writeFileSync(`${path}-wal`, '')
+  const before = listing(storeDir(wd))
+  const list = await wd.review('records', {}, { raw: true })
+  if (!URI) { assert.deepEqual(list, REVIEW_NODE); return }
+  assert.deepEqual([list.state, list.total], ['ready', 1])
+  assert.deepEqual(listing(storeDir(wd)), before)
+  // The -wal went away meanwhile (the bot opened and closed the store): fine.
+  const store = await openStoreReadOnly(wd.w.home, wd.env)
+  try {
+    assert.equal(store.immutable, true)
+    renameSync(`${path}-wal`, `${path}-wal.gone`)
+    assert.equal(store.stillCurrent(), true)
+    // A writer appeared: the -wal came back with content.
+    writeFileSync(`${path}-wal`, 'synthetic wal bytes')
+    assert.equal(store.stillCurrent(), false)
+  } finally { store.close() }
+  // Or a -shm appeared next to the empty -wal.
+  writeFileSync(`${path}-wal`, '')
+  const again = await openStoreReadOnly(wd.w.home, wd.env)
+  try {
+    writeFileSync(`${path}-shm`, '')
+    assert.equal(again.stillCurrent(), false)
+  } finally { again.close() }
 })
 
 test('an unfinished exclusion closes all source text in the review too', async () => {
@@ -534,4 +572,58 @@ test('no review response carries text that store.read withholds for the bot\'s p
   // An unknown provider: store.read withholds every passage, and so does the review.
   writeFileSync(join(wd.w.home, 'bot.json'), JSON.stringify({ id: BOT_ID, name: wd.w.bot }))
   await check(recs.map(r => r.line))
+})
+
+test('every ready answer carries one basis: it stays while nothing that decides visibility changes, and changes with the generation, the closed state and the provider', async () => {
+  const wd = world()
+  await openSession(wd)
+  const { id, src } = await remember(wd.k)
+  const views = await allViews(wd, id)
+  const basis = views[0].basis
+  assert.match(basis, /^[0-9a-f]{24}$/)
+  for (const v of views) assert.equal(v.basis, basis, v.view)
+  // The provider is hashed, never named.
+  assert.equal(JSON.stringify(views).includes('codex'), false)
+  // A new provider: another basis, with the same generation.
+  const setAgent = agent => writeFileSync(join(wd.w.home, 'bot.json'), JSON.stringify({ id: BOT_ID, name: wd.w.bot, ...(agent ? { agent } : {}) }))
+  setAgent('claude')
+  const claude = await wd.review('record', { id, section: 'evidence' })
+  assert.equal(claude.generation, views[0].generation)
+  assert.notEqual(claude.basis, basis)
+  // An unknown provider (no agent field): another basis again.
+  setAgent(null)
+  const unknown = await wd.review('record', { id, section: 'evidence', offset: 0 })
+  assert.notEqual(unknown.basis, basis)
+  assert.notEqual(unknown.basis, claude.basis)
+  setAgent('codex')
+  assert.equal((await wd.review('sources')).basis, basis)
+  // A new generation: another basis.
+  await wd.restart()
+  await openSession(wd)
+  await wd.k.knowledge_ingest({ request_id: 'later', source: { kind: 'text', title: 'Later', text: 'Synthetic later note.\n' } })
+  const later = await wd.review('records')
+  assert.notEqual(later.generation, views[0].generation)
+  assert.notEqual(later.basis, basis)
+  // The closed state: an unfinished exclusion, same generation.
+  // Direct marker rows (synthetic): the generation stays.
+  await edit(wd, db => db.run("INSERT INTO fences (text_key, kind, record_id) VALUES ('pending:synthetic-1', 'excluded', ?)", id))
+  const shut = await wd.review('records')
+  assert.deepEqual([shut.closed, shut.generation], [true, later.generation])
+  assert.notEqual(shut.basis, later.basis)
+  // Another unfinished exclusion while it is closed: another basis.
+  await edit(wd, db => db.run("INSERT INTO fences (text_key, kind, record_id) VALUES ('pending:synthetic-2', 'excluded', ?)", src.source_id))
+  const more = await wd.review('records')
+  assert.deepEqual([more.closed, more.generation], [true, later.generation])
+  assert.notEqual(more.basis, shut.basis)
+})
+
+test('a provider or flag that changes during one read answers busy', async () => {
+  const wd = world()
+  await openSession(wd)
+  const { id } = await remember(wd.k)
+  const write = (file, json) => () => writeFileSync(join(wd.w.home, file), JSON.stringify(json))
+  assert.deepEqual(await wd.review('record', { id, section: 'evidence' }, { duringRead: write('bot.json', { id: BOT_ID, name: wd.w.bot, agent: 'claude' }) }), { state: 'busy' })
+  // To unknown (no agent) is a change too.
+  assert.deepEqual(await wd.review('record', { id, section: 'evidence' }, { duringRead: write('bot.json', { id: BOT_ID, name: wd.w.bot }) }), { state: 'busy' })
+  assert.deepEqual(await wd.review('records', {}, { duringRead: write('mind/knowledge.json', { enabled: false }) }), { state: 'busy' })
 })

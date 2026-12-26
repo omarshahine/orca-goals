@@ -7,6 +7,7 @@
 // source shows no title, URL or chat, only its metadata.
 //
 // Pure domain code: no imports outside lib/knowledge and Node built-ins.
+import { createHash } from 'node:crypto'
 import { CLAIM_KINDS, LIMITS, RECORD_KINDS, UUID } from './policy.mjs'
 import { StoreError, closed, generation, grantView, list, originView, read, unfinished } from './store.mjs'
 
@@ -46,8 +47,22 @@ export function reviewArgs(view, input) {
 
 // The exact response the adapter sends: every view is measured in this
 // final shape, with its continuation offsets, when a page is chosen.
-export const reviewResponse = (body, view) => ({ ...body, state: 'ready', view })
+export const reviewResponse = (body, view, basis = BASIS_PLACEHOLDER) => ({ ...body, state: 'ready', view, basis })
 const fits = (out, view) => Buffer.byteLength(JSON.stringify(reviewResponse(out, view))) <= LIMITS.responseBytes
+
+// One opaque string for everything that decides what a review may show: the
+// store generation, its closed state with every unfinished exclusion, and
+// the bot's effective provider (hashed, never named). Read inside the same
+// snapshot as the content. The panel keeps text only while it stays equal.
+const BASIS_LENGTH = 24
+const BASIS_PLACEHOLDER = '0'.repeat(BASIS_LENGTH)
+export function reviewBasis(db, provider) {
+  return db.snapshot(() => {
+    const open = closed(db) ? unfinished(db).slice().sort() : []
+    const parts = [generation(db), open.length > 0, open, provider ?? null]
+    return createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, BASIS_LENGTH)
+  })
+}
 
 // The store-wide facts every view carries: the generation, and whether an
 // unfinished exclusion closes all source text (with the excluded record IDs

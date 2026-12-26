@@ -59,7 +59,9 @@ export type RemoteBot = { bot: string; agent: string | null; paused: boolean; en
 export type RemoteHost = { environment: string; name: string; bots: RemoteBot[]; at: number }
 // The read-only Knowledge review (PR-E1). Every reply has a state; only
 // 'ready' carries data. Text is untrusted and shown as plain text.
-export type KnowledgeStoreState = { generation: number; closed: boolean; unfinished?: string[]; unfinished_total?: number }
+// basis: opaque, the same for every answer read under the same store
+// generation, closed state, unfinished exclusions and bot provider.
+export type KnowledgeStoreState = { generation: number; closed: boolean; unfinished?: string[]; unfinished_total?: number; basis: string }
 export type KnowledgeNotReady =
   | { state: 'off'; flag?: 'unknown' }
   | { state: 'node_too_old'; floor: string; review?: boolean }
