@@ -275,7 +275,7 @@ orca plugin update omarshahine.goals
 
 A tag install moves to the newest release; a `--ref main` install moves to the newest commit. When the plugin starts, it refreshes each enrolled bot's runtime and templates. The panel flags any bot whose refresh did not finish. Press **Apply settings** in the panel to finish it.
 
-See the [1.2.28 release notes](docs/releases/1.2.28.md) for how Goals checks for existing work before proposing leads or recurring goals, and how it verifies approved changes.
+See the [1.2.29 release notes](docs/releases/1.2.29.md) for the read-only Knowledge review screen, web pages and chat capture that you approve, and how Goals masks Orca pairing links.
 
 What existing installs keep:
 
