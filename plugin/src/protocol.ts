@@ -59,8 +59,9 @@ export type RemoteBot = { bot: string; agent: string | null; paused: boolean; en
 export type RemoteHost = { environment: string; name: string; bots: RemoteBot[]; at: number }
 // The read-only Knowledge review (PR-E1). Every reply has a state; only
 // 'ready' carries data. Text is untrusted and shown as plain text.
-// basis: opaque, the same for every answer read under the same store
-// generation, closed state, unfinished exclusions and bot provider.
+// basis: opaque, the same for every answer read under the same inputs (the
+// vault and its committed contents, files, grants, the day, the bot's
+// provider, memory and relationships; lib/knowledge/review.mjs).
 export type KnowledgeStoreState = { generation: number; closed: boolean; unfinished?: string[]; unfinished_total?: number; basis: string }
 export type KnowledgeNotReady =
   | { state: 'off'; flag?: 'unknown' }
@@ -84,6 +85,10 @@ export type KnowledgeRecord = KnowledgeStoreState & {
   kind?: string
   claim_kind?: string
   title?: string
+  aliases?: string[]
+  origin?: string
+  memory_ids?: string[]
+  entity_ids?: string[]
   author?: string
   created_at?: string
   updated_at?: string
@@ -98,6 +103,8 @@ export type KnowledgeRecord = KnowledgeStoreState & {
   next_offset?: number | null
   passages?: KnowledgeEvidence[]
   history?: { revision: number; at?: string; author?: string; withheld?: boolean; reason?: string }[]
+  // Why a shown record deserves a second look (a linked claim superseded, a
+  // linked person merged).
   warnings?: string[]
 }
 export type KnowledgeSources = KnowledgeStoreState & {

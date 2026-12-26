@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { test } from 'node:test'
 import { knowledgeReview } from '../lib/knowledge-review.mjs'
@@ -12,6 +12,7 @@ import { knowledgeTools } from '../lib/knowledge/index.mjs'
 import { LIMITS } from '../lib/knowledge/policy.mjs'
 import { CLOSED, read as storeRead } from '../lib/knowledge/store.mjs'
 import { loadSqlite, openDatabase, uriSupported } from '../lib/knowledge/sqlite.mjs'
+import { updateState } from '../lib/state.mjs'
 import activate, { deactivate } from '../worker.mjs'
 import { BOT_ID, fakeHost, fakeOrca, fakeWorld } from './helpers.mjs'
 
@@ -626,4 +627,144 @@ test('a provider or flag that changes during one read answers busy', async () =>
   // To unknown (no agent) is a change too.
   assert.deepEqual(await wd.review('record', { id, section: 'evidence' }, { duringRead: write('bot.json', { id: BOT_ID, name: wd.w.bot }) }), { state: 'busy' })
   assert.deepEqual(await wd.review('records', {}, { duringRead: write('mind/knowledge.json', { enabled: false }) }), { state: 'busy' })
+})
+
+// Every input of the reads behind a review (review.mjs, above reviewBasis)
+// changes the basis on its own, with no Knowledge write.
+const CLAIM = { id: 'claim-review-day', bank: 'world', scope: 'owner-chat:home', text: 'Weekly review is on Friday', source: '[chat:chat-open-0001 2026-12-08]', date: '2026-12-08', speaker: 'owner', kind: 'observation', valid_until: null, supersedes: [], contradicts: [] }
+const PERSON = 'person-0123456789abcdef01234567'
+async function linked(wd) {
+  updateState(wd.w.home, s => ({ ...s, memoryBank: { schema: 1, revision: 1, claims: { [CLAIM.id]: CLAIM }, exclusions: {} }, relationships: { schema: 1, revision: 1, entities: { [PERSON]: { id: PERSON, kind: 'person', refs: ['chat:home'], claim_ids: [CLAIM.id] } } } }), wd.env)
+  const src = await wd.k.knowledge_ingest({ request_id: 'ls', source: { kind: 'text', title: 'Chat', text: DECISION } })
+  const { records: [{ id }] } = await wd.k.knowledge_write({ request_id: 'lw', records: [{ kind: 'claim', claim_kind: 'decision', origin: 'source', title: 'Review day', body: 'Friday.', evidence: [{ source_id: src.source_id, start_line: 2, end_line: 2 }], memory_ids: [CLAIM.id], entity_ids: [PERSON] }] })
+  return { id, src }
+}
+
+test('the basis covers the bot\'s memory and relationships: an excluded claim, a merged person, a removed archive file and an unreadable state each give another basis, with no Knowledge write', async () => {
+  const wd = world()
+  await openSession(wd)
+  const { id } = await linked(wd)
+  const views = await allViews(wd, id)
+  const base = views[0].basis
+  for (const v of views) assert.equal(v.basis, base, v.view)
+  assert.equal(views[2].body, 'Friday.')
+  const seen = new Set([base])
+  const next = async (what, check) => {
+    const all = await allViews(wd, id)
+    for (const v of all) assert.equal(v.basis, all[0].basis, `${what}: ${v.view}`)
+    assert.equal(seen.has(all[0].basis), false, `${what} keeps an old basis`)
+    seen.add(all[0].basis)
+    check?.(all)
+    return all
+  }
+  const gen = views[0].generation
+  // The owner excludes the memory claim: the record is withheld, and nothing
+  // in the Knowledge store changed.
+  updateState(wd.w.home, s => ({ ...s, memoryBank: { ...s.memoryBank, excludedIds: { [CLAIM.id]: true } } }), wd.env)
+  await next('excluded claim', all => {
+    assert.equal(all[0].generation, gen)
+    assert.equal(all[2].withheld, true)
+    assert.equal(JSON.stringify(all).includes('Friday.'), false)
+  })
+  updateState(wd.w.home, s => ({ ...s, memoryBank: { ...s.memoryBank, excludedIds: {} } }), wd.env)
+  await next('claim restored', all => assert.equal(all[2].body, 'Friday.'))
+  // A merged person: the record shows a warning.
+  updateState(wd.w.home, s => ({ ...s, relationships: { ...s.relationships, entities: { [PERSON]: { ...s.relationships.entities[PERSON], mergedInto: 'person-survivor0000000000000000' }, 'person-survivor0000000000000000': { id: 'person-survivor0000000000000000', kind: 'person', refs: [], claim_ids: [] } } } }), wd.env)
+  await next('merged person', all => assert.match(all[2].warnings[0], /is merged/))
+  // An archived claim slot, then its file removed.
+  const slot = { path: `mind/memory/archive/claims/claim-archived-${'a'.repeat(64)}.json`, hash: 'h' }
+  mkdirSync(join(wd.w.home, 'mind/memory/archive/claims'), { recursive: true })
+  writeFileSync(join(wd.w.home, slot.path), '{}')
+  updateState(wd.w.home, s => ({ ...s, relationships: { ...s.relationships, entities: { ...s.relationships.entities, 'person-survivor0000000000000000': { ...s.relationships.entities['person-survivor0000000000000000'], archived_claims: { 'claim-archived': slot } } } } }), wd.env)
+  await next('archive slot')
+  renameSync(join(wd.w.home, slot.path), join(wd.w.home, `${slot.path}.gone`))
+  await next('archive file removed')
+  // An unreadable state: every link check fails closed, with a basis of its own.
+  const dir = join(wd.w.home, 'mind/state')
+  const top = Math.max(...readdirSync(dir).filter(n => /^\d{12}\.json$/.test(n)).map(n => Number(n.slice(0, 12))))
+  writeFileSync(join(dir, `${String(top + 1).padStart(12, '0')}.json`), JSON.stringify({ state: { version: 99 } }))
+  await next('unreadable state', all => {
+    assert.equal(all[2].withheld, true)
+    assert.equal(all[0].withheld, 1)
+  })
+})
+
+test('the basis covers time, grants and files: the day, a grant passing its end, a source file changed in place and a stray file', async () => {
+  const wd = world()
+  await openSession(wd)
+  const { id, src } = await remember(wd.k)
+  const now = wd.clock.t
+  await edit(wd, db => db.run("INSERT INTO grants (id, version, kind, resource, exposure, provider, upkeep, bot_id, expires_at, item, event, approved_at, revoked) VALUES ('00000000-0000-4000-8000-00000000000a', 1, 'url', 'https://docs.example.test/a/', 'local_only', NULL, 0, ?, ?, ?, 'ev', ?, NULL)", BOT_ID, new Date(now + 3600000).toISOString(), ITEM, new Date(now - 1000).toISOString()))
+  const base = (await wd.review('sources')).basis
+  // A minute later nothing changed.
+  wd.clock.t += 60000
+  assert.equal((await wd.review('records')).basis, base)
+  // The grant passes its end: active turns to expired by time alone.
+  wd.clock.t = now + 3600000 + 1000
+  const expired = await wd.review('sources')
+  assert.equal(expired.grants[0].state, 'expired')
+  assert.notEqual(expired.basis, base)
+  // The next UTC day (valid_until and expired are by day).
+  wd.clock.t += 24 * 3600000
+  const tomorrow = await wd.review('records')
+  assert.notEqual(tomorrow.basis, expired.basis)
+  // A source file changed in place: the record is withheld.
+  const file = join(storeDir(wd), 'sources', `${src.hash}.txt`)
+  writeFileSync(file, DECISION.replace('Friday', 'Sunday'))
+  const damaged = await wd.review('records')
+  assert.equal(damaged.withheld, 1)
+  assert.notEqual(damaged.basis, tomorrow.basis)
+  writeFileSync(file, DECISION)
+  const repaired = await wd.review('record', { id })
+  assert.equal(repaired.record_state, 'current')
+  assert.notEqual(repaired.basis, damaged.basis)
+  // Any file added to the record folder.
+  writeFileSync(join(storeDir(wd), 'records', 'stray.txt'), 'x')
+  const stray = await wd.review('record', { id })
+  assert.notEqual(stray.basis, repaired.basis)
+  // A manifest row changed with the generation kept (a synthetic edit): the
+  // source turns local_only and its passage a locator.
+  await edit(wd, db => db.run("UPDATE sources SET exposure = 'local_only'"))
+  const local = await wd.review('record', { id, section: 'evidence' })
+  assert.equal(local.generation, stray.generation)
+  assert.match(local.passages[0].withheld, /local_only/)
+  assert.notEqual(local.basis, stray.basis)
+})
+
+test('two restored vaults with the same generation and different contents have different bases, and a copy of the same vault is another vault', async () => {
+  const make = async text => {
+    const wd = world()
+    await openSession(wd)
+    const { id } = await remember(wd.k, { text })
+    await wd.restart()
+    return { wd, id }
+  }
+  const a = await make(DECISION)
+  const b = await make(DECISION.replace('Friday', 'Thursday'))
+  const ra = await a.wd.review('records')
+  const rb = await b.wd.review('records')
+  assert.equal(ra.generation, rb.generation)
+  // Restore b's vault over a's state file in place (the same inode, so the
+  // vault identity stays): the contents decide.
+  a.wd.release()
+  const fileA = join(storeDir(a.wd), 'state.sqlite')
+  const before = statSync(fileA).ino
+  const snapshot = readFileSync(fileA)
+  writeFileSync(fileA, readFileSync(join(storeDir(b.wd), 'state.sqlite')))
+  for (const dir of ['records', 'sources']) cpSync(join(storeDir(b.wd), dir), join(storeDir(a.wd), dir), { recursive: true })
+  assert.equal(statSync(fileA).ino, before)
+  const restored = await a.wd.review('records')
+  assert.equal(restored.generation, ra.generation)
+  assert.notEqual(restored.basis, ra.basis)
+  // The same contents again, but another file: another vault.
+  a.wd.release()
+  writeFileSync(fileA, snapshot)
+  const again = await a.wd.review('records')
+  a.wd.release()
+  copyFileSync(fileA, `${fileA}.copy`)
+  renameSync(`${fileA}.copy`, fileA)
+  assert.notEqual(statSync(fileA).ino, before)
+  const copied = await a.wd.review('records')
+  assert.equal(copied.generation, again.generation)
+  assert.notEqual(copied.basis, again.basis)
 })

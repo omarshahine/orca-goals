@@ -215,17 +215,28 @@ A schema the code does not know is `outdated` (an older store the bot upgrades t
 
 **Consistency.** Each view runs inside one read snapshot and reports the store generation, and the record views also report the record revision and hash. `store.list` and `store.read` open their own snapshot inside it; the SQLite adapter counts nesting per connection, so the inner one joins the outer transaction on every Node (`DatabaseSync.isTransaction` exists only from Node 22.16; a test runs the views with it hidden). Each page is measured as the final response, with `state`, `view`, `basis` and every continuation offset, and ends one row earlier when that is over 32 KiB.
 
-Every `ready` answer carries one opaque `basis`, computed in the same snapshot as the content: a hash of the store generation, the closed state with the sorted set of unfinished exclusions, and the bot's effective provider (hashed, never named; an unknown provider is a value of its own). Anything that decides what the review may show changes it: a write, a correction or exclusion (both bump the generation), an exclusion that stays unfinished or finishes, and a new or unreadable `agent` in `bot.json`. If the provider or the Knowledge flag changes between the start and the end of one read, the answer is `busy`.
+Every `ready` answer carries one opaque `basis`, computed in the same snapshot as the content. It hashes every input of the reads behind a view (`store.verified`, `list`, `read`, the exclusion fences, `closed`, `originView`, `grantView` and the link check), listed above `reviewBasis` in `lib/knowledge/review.mjs`:
+
+- the vault identity (device and inode of `state.sqlite`), so a restored or copied vault is another vault even at the same generation;
+- the committed manifest through search's `stateFingerprint`: the generation and every record, revision, source and fence row, so also each exclusion, the closed state and its unfinished exclusions, and each source's exposure, provider and origin;
+- the grants rows and how many have passed their end at this moment;
+- the UTC day (`valid_until` and `expired`);
+- the record and source files: each folder and each file's size, times and inode, without reading any file;
+- the bot's effective provider (hashed, never named; an unknown provider is a value of its own);
+- a stamp of the bot's memory bank, relationships, retained archive claim files and local day. The link checks of `memory_ids` and `entity_ids` and this stamp come from one read of the bot's state, so they cannot differ; an unreadable state withholds every linked record and has a stamp of its own.
+
+If the provider, the Knowledge flag, the files or the bot's state change between the start and the end of one read, the answer is `busy`.
 
 The panel keeps all Knowledge text for a bot in one state object (`plugin/src/knowledge-state.ts`: basis, epoch, filter, wanted record, the list, the three record sections, the sources, and one error per part), and every answer and owner action goes through one pure function, `applyKnowledge`. One rule decides what is shown:
 
 - An answer from an earlier epoch is dropped.
 - A `ready` answer with the state's basis joins it: a first page replaces its part, a next page or window joins the one on screen only when it continues it, and withheld counts add up over the pages.
-- A `ready` answer with another basis, or an answer that is not ready while any part shows text, clears every part, starts a new epoch and reads again what is open (the list and sources while Knowledge is open, and the wanted record). A not-ready answer stays in its own part. After three such restarts in a row the panel shows `busy` and reads nothing until the owner refreshes.
+- A `ready` answer with another basis, or an answer that is not ready while any part shows text, clears every part, starts a new epoch and reads again what is open (the list and sources while Knowledge is open, and the wanted record). A not-ready answer stays in its own part. After three such restarts in a row the panel shows `busy` and reads nothing until the owner refreshes. The count starts again when every open part has a ready answer on one basis, so writes with settled reads between them never add up to `busy`.
+- Some inputs change with no Knowledge write and no owner action (a memory claim excluded, a grant that ends, a new day). While text is open, the panel checks every 30 seconds while it is visible and on each overview: it reads the first records page only to compare the basis. The same basis changes nothing; another basis, a state that is not ready or a failed check clears the text as above.
 - A failed request clears only its own part and sets only its own error; a success elsewhere never clears it, and a part with an error shows the error, not a spinner.
 - Collapse, close, a filter change, refresh, and a bot that is removed, not enrolled or has Knowledge off (seen in the next overview) clear the text through the same function.
 
-A record shows only when its three sections are ready under one basis; an unfinished exclusion that stays the same does not stop paging.
+A record shows only when its three sections are ready under one basis; an unfinished exclusion that stays the same does not stop paging. A shown record also shows its warnings (a linked claim superseded, a linked person merged), its origin, aliases and links, how much of a long body or history is shown, and for each passage its capture facts: the address and any redirect, the chat, the capture time, a partial or size-cut capture, damaged origin details and a withheld source title. An empty list says which case it is: nothing saved at all, nothing of the chosen kind, every match withheld, or nothing shown on the pages read so far (with the withheld count read so far); the excluded list says there are no excluded records.
 
 ### Campaign
 

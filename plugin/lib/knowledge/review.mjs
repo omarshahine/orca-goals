@@ -10,6 +10,7 @@
 import { createHash } from 'node:crypto'
 import { CLAIM_KINDS, LIMITS, RECORD_KINDS, UUID } from './policy.mjs'
 import { StoreError, closed, generation, grantView, list, originView, read, unfinished } from './store.mjs'
+import { stateFingerprint } from './search.mjs'
 
 export const REVIEW_PAGE = 25
 export const REVIEW_SECTIONS = ['record', 'evidence', 'history']
@@ -50,16 +51,38 @@ export function reviewArgs(view, input) {
 export const reviewResponse = (body, view, basis = BASIS_PLACEHOLDER) => ({ ...body, state: 'ready', view, basis })
 const fits = (out, view) => Buffer.byteLength(JSON.stringify(reviewResponse(out, view))) <= LIMITS.responseBytes
 
-// One opaque string for everything that decides what a review may show: the
-// store generation, its closed state with every unfinished exclusion, and
-// the bot's effective provider (hashed, never named). Read inside the same
-// snapshot as the content. The panel keeps text only while it stays equal.
+// One opaque string for everything that decides what a review may show.
+// The panel keeps text only while it stays equal, so it covers every input
+// of the reads the views make (store.verified, list, read, fenceExcluded,
+// closed, originView, grantView and the link check):
+//   - the vault identity (state.sqlite's device and inode): a restored or
+//     copied vault is another vault even at the same generation;
+//   - the committed manifest, through search's stateFingerprint: the
+//     generation and every records, revisions and sources row and every
+//     fence, so also each exclusion, the closed state and the set of
+//     unfinished exclusions, each source's exposure, provider and origin;
+//   - the grants rows, and how many have passed their expiry at this moment
+//     (a grant turns from active to expired by time alone);
+//   - the UTC day (store's valid_until and expired);
+//   - the record and source files: each folder and each file's size, times
+//     and inode (host's folder stamp; a damaged or replaced file withholds
+//     its record), without reading them;
+//   - the bot's effective provider (hashed, never named): its own provider's
+//     text is shown, any other is a locator;
+//   - the link stamp (host.reviewLinks): the memory bank, relationships,
+//     retained archive files and local day that every memory_ids and
+//     entity_ids check reads, from the same state read as those checks, and
+//     a stamp of its own when the state cannot be read.
+// Read inside the same snapshot as the content.
 const BASIS_LENGTH = 24
 const BASIS_PLACEHOLDER = '0'.repeat(BASIS_LENGTH)
-export function reviewBasis(db, provider) {
+export function reviewBasis(ctx, { provider, links, folders, now }) {
+  const { db } = ctx
   return db.snapshot(() => {
-    const open = closed(db) ? unfinished(db).slice().sort() : []
-    const parts = [generation(db), open.length > 0, open, provider ?? null]
+    const t = now.toISOString()
+    const grants = db.all('SELECT * FROM grants ORDER BY id')
+    const lapsed = grants.filter(g => !(g.expires_at > t)).length
+    const parts = [String(ctx.vault || ''), stateFingerprint(db), grants, lapsed, t.slice(0, 10), folders ?? null, provider ?? null, links ?? null]
     return createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, BASIS_LENGTH)
   })
 }

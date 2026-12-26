@@ -12,7 +12,7 @@
 // Errors name only their kind: no path, ID or text.
 import { LIMITS } from './knowledge/policy.mjs'
 import { NODE_FLOOR, nodeSupported } from './knowledge/sqlite.mjs'
-import { REVIEW_URI_FLOOR, knowledgeFlagState, linkStatusFor, openStoreReadOnly, providerOf } from './knowledge/host.mjs'
+import { REVIEW_URI_FLOOR, knowledgeFlagState, openStoreReadOnly, providerOf, reviewLinks } from './knowledge/host.mjs'
 import { reviewArgs, reviewBasis, reviewRecord, reviewRecords, reviewResponse, reviewSources } from './knowledge/review.mjs'
 
 const VIEWS = { records: reviewRecords, record: reviewRecord, sources: reviewSources }
@@ -41,18 +41,22 @@ export async function knowledgeReview(home, view, input, { env = process.env, no
   if (!store) return { state: 'empty' }
   try {
     const provider = providerOf(home)
+    // One read of the bot's state for both the link checks and their stamp.
+    const links = reviewLinks(home, env, now)
+    const folders = store.ctx.folders()
     // The content and its basis come from one snapshot.
     const { body, basis } = store.ctx.db.snapshot(() => ({
-      body: VIEWS[view](store.ctx, { ...args, facts: { provider }, now, linkStatus: linkStatusFor(home, env, () => now) }),
-      basis: reviewBasis(store.ctx.db, provider),
+      body: VIEWS[view](store.ctx, { ...args, facts: { provider }, now, linkStatus: links.linkStatus }),
+      basis: reviewBasis(store.ctx, { provider, links: links.stamp, folders, now }),
       _: duringRead?.(),
     }))
     // A writer that appeared while an immutable read ran: the read may be
     // stale (it could miss an exclusion), so it is discarded.
     if (!store.stillCurrent()) return { state: 'busy' }
-    // The provider or the flag changed during the read: its basis is not
-    // the one it was read under.
+    // The provider, the flag, the files or the bot's state changed during
+    // the read: its basis is not the one it was read under.
     if (knowledgeFlagState(home) !== 'on' || providerOf(home) !== provider) return { state: 'busy' }
+    if (JSON.stringify(store.ctx.folders()) !== JSON.stringify(folders) || reviewLinks(home, env, now).stamp !== links.stamp) return { state: 'busy' }
     const out = reviewResponse(body, view, basis)
     return fits(out) ? out : { state: 'error', kind: 'too_large' }
   } catch (err) {

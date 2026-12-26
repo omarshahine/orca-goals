@@ -1293,6 +1293,101 @@ test('Knowledge review: a provider change between evidence pages takes the earli
   assert.deepEqual(panel.errors, [])
 })
 
+test('Knowledge review: a memory claim excluded while its record is open leaves the screen when Sources is opened again', async () => {
+  // The server's basis covers the bot's memory (lib/knowledge/review.mjs):
+  // excluding a linked claim changes it with no Knowledge write.
+  let excluded = false
+  const base = (x: any) => ({ ...x, basis: `${x.basis}:memory-${excluded ? 'excluded' : 'active'}` })
+  const withheld = { withheld: true, reason: 'linked memory claim claim-review-day is excluded' }
+  panel = await mount(panelModule, { host: knowledgeHost([], {
+    records: () => base(excluded ? kRecords({ total: 1, withheld: 1, records: [] }) : kRecords()),
+    record: (i: any) => base(excluded ? kBasis({ state: 'ready', view: 'record', generation: 4, closed: false, section: i.section, id: K_ID, ...withheld }) : kRecord(i.section)),
+    sources: () => base(kSources()),
+  }) })
+  await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  await panel.press({ type: 'Button', text: 'Open Weekly review moves to Thursday' })
+  assert.ok(panel.find({ text: 'We moved the weekly review.' }))
+  await panel.toggle({ type: 'Collapsible', label: 'Sources and grants' })
+  await panel.toggle({ type: 'Collapsible', label: 'Sources and grants' })
+  excluded = true
+  await panel.toggle({ type: 'Collapsible', label: 'Sources and grants' })
+  await kTick()
+  for (const gone of ['We moved the weekly review.', 'See [this](https://example.test/x) <b>now</b>', 'Weekly review moves to Thursday']) assert.ok(!panel.find({ text: gone }), gone)
+  assert.ok(panel.find({ text: 'This record is withheld from this provider.' }))
+  assert.equal(panel.find({ type: 'EmptyState' })?.label, 'All records withheld')
+  assert.deepEqual(panel.errors, [])
+})
+
+test('Knowledge review: text whose basis changed with no owner action leaves at the next check', async () => {
+  let excluded = false
+  const calls: Calls = []
+  const base = (x: any) => ({ ...x, basis: `${x.basis}:memory-${excluded ? 'excluded' : 'active'}` })
+  panel = await mount(panelModule, { host: knowledgeHost(calls, {
+    records: () => base(excluded ? kRecords({ total: 1, withheld: 1, records: [] }) : kRecords()),
+    record: (i: any) => base(excluded ? kBasis({ state: 'ready', view: 'record', generation: 4, closed: false, section: i.section, id: K_ID, withheld: true, reason: 'linked memory claim is excluded' }) : kRecord(i.section)),
+    sources: () => base(kSources()),
+  }) })
+  await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  await panel.press({ type: 'Button', text: 'Open Weekly review moves to Thursday' })
+  // A check on the same basis changes nothing and keeps later pages.
+  const before = calls.length
+  await panel.post('mind.changed', { bot: '' })
+  await kTick()
+  assert.ok(panel.find({ text: 'We moved the weekly review.' }))
+  assert.deepEqual(calls.slice(before).map(c => c.name), ['records'])
+  excluded = true
+  await panel.post('mind.changed', { bot: '' })
+  await kTick()
+  await kTick()
+  assert.ok(!panel.find({ text: 'We moved the weekly review.' }))
+  assert.ok(!panel.find({ text: 'Weekly review moves to Thursday' }))
+  assert.ok(panel.find({ text: 'This record is withheld from this provider.' }))
+  assert.deepEqual(panel.errors, [])
+})
+
+test('Knowledge review: the warnings of a shown record, its passages and its history are shown once', async () => {
+  const warning = 'relationship person-0123 is merged into person-0456; check the link'
+  panel = await mount(panelModule, { host: knowledgeHost([], {
+    record: (i: any) => kRecord(i.section, i.section === 'history' ? {} : { warnings: [warning] }),
+  }) })
+  await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  await panel.press({ type: 'Button', text: 'Open Weekly review moves to Thursday' })
+  assert.ok(panel.find({ type: 'Callout', label: 'Check this record' }))
+  assert.equal(panel.findAll({ text: new RegExp(warning) }).length, 1)
+})
+
+test('Knowledge review: a passage shows its capture facts: partial, cut at the limit, redirected, chat, withheld title', async () => {
+  const passage = { index: 0, source_id: K_SRC, source_hash: 'a'.repeat(64), start_line: 1, end_line: 1, text: 'Synthetic captured line.', source_title_withheld: 'it repeats wording the owner excluded', complete: false, captured_at: '2026-12-08T12:00:00.000Z', origin: { kind: 'url', url: 'https://docs.example.test/a', final_url: 'https://docs.example.test/b', fetched_at: '2026-12-08T11:59:00.000Z', truncated: true } }
+  panel = await mount(panelModule, { host: knowledgeHost([], {
+    record: (i: any) => kRecord(i.section, i.section === 'evidence' ? { passages: [passage], total: 1 } : {}),
+  }) })
+  await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  await panel.press({ type: 'Button', text: 'Open Weekly review moves to Thursday' })
+  for (const want of ['Source title not shown: it repeats wording the owner excluded.', 'Address: https://docs.example.test/a', 'Redirected to: https://docs.example.test/b', 'Captured 2026-12-08T11:59:00.000Z', 'Partial source: the capture was cut at its size limit.']) assert.ok(panel.find({ text: want }), want)
+})
+
+test('Knowledge review: an empty list says which of four cases it is, and only what is known', async () => {
+  const cases: [Partial<KnowledgeRecords>, 'all' | 'page' | 'claim', string, RegExp][] = [
+    [{ total: 0, excluded_total: 0, records: [] }, 'all', 'Nothing saved yet', /has not saved anything/],
+    [{ total: 0, kind: 'page', records: [] }, 'page', 'No pages', /no current page records/],
+    [{ total: 2, withheld: 2, records: [] }, 'all', 'All records withheld', /Every matching record \(2 records\) is withheld/],
+    [{ total: 40, withheld: 3, records: [], next_offset: 25 }, 'all', 'Nothing shown yet', /3 records read so far are withheld.*More records follow/],
+  ]
+  for (const [over, kind, title, text] of cases) {
+    panel = await mount(panelModule, { host: knowledgeHost([], { records: () => kRecords(over) }) })
+    await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+    if (kind !== 'all') await panel.select({ type: 'Select', label: 'Kind' }, kind)
+    const empty = panel.find({ type: 'EmptyState' })
+    assert.equal(empty?.label, title)
+    assert.match(JSON.stringify(empty?.props), text)
+    if (title !== 'Nothing saved yet') assert.doesNotMatch(JSON.stringify(empty?.props), /has not saved anything/)
+  }
+  panel = await mount(panelModule, { host: knowledgeHost([], { records: (i: any) => (i.list === 'excluded' ? kRecords({ list: 'excluded', total: 0, excluded_total: 0, records: [] }) : kRecords()) }) })
+  await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  await panel.select({ type: 'Select', label: 'Records' }, 'excluded')
+  assert.equal(panel.find({ type: 'EmptyState' })?.label, 'No excluded records')
+})
+
 test('Knowledge review: a records error stays when sources succeed, without a spinner', async () => {
   panel = await mount(panelModule, { host: knowledgeHost([], {
     records: () => { throw new Error('synthetic records failure') },

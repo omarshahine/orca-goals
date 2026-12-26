@@ -18,14 +18,15 @@
 //   never verified here.
 // - receipts: owner receipts that knowledge_control issued through the
 //   existing item-ask approval (lib/approval.mjs gate), read from the store.
+import { createHash } from 'node:crypto'
 import { closeSync, constants, existsSync, fsyncSync, lstatSync, openSync, readFileSync, readdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { claudeSessionContext, defaultOrca, gate } from '../approval.mjs'
 import { parseBotList, sameBotName } from '../bot-names.mjs'
 import { botAgentOf, ensureDirIn, readJson, removeInHome, writeInHome } from '../files.mjs'
 import { resolveWritable } from '../guard.mjs'
-import { explainMemory } from '../memory.mjs'
-import { JOB_PREFIX, jobName, namesBot } from '../paths.mjs'
+import { explainMemoryIn, relationshipArchiveIndex } from '../memory.mjs'
+import { JOB_PREFIX, jobName, localDate, namesBot } from '../paths.mjs'
 import { redact } from '../privacy.mjs'
 import { readState } from '../state.mjs'
 import { readCoverageChunk } from '../coverage.mjs'
@@ -259,11 +260,7 @@ export async function openStore(home, env = process.env, { busyMs, nodeVersion }
   try { size = lstatSync(file).size } catch {}
   if ((size === null || size === 0) && vaultHasFiles(io)) throw new StoreError('Knowledge state is missing or empty while the vault holds files; nothing was changed. Restore state.sqlite (with its -wal file) from a backup.', 'state_unreadable')
   const db = await openDatabase(dbPath(home, env), { ...(busyMs === undefined ? {} : { busyMs }), nodeVersion })
-  // The vault's identity for the search index: this state.sqlite file's
-  // device and inode. A restored or copied vault is another file.
-  let vault = ''
-  try { const st = lstatSync(file); vault = `${st.dev}:${st.ino}` } catch {}
-  const ctx = { db, io, vault }
+  const ctx = { db, io, vault: vaultIdentity(file) }
   try {
     prepare(db, io)
     collectGarbage(ctx)
@@ -278,6 +275,11 @@ function dbPath(home, env) {
   ensureDirIn(home, STORE_REL, env)
   return guardedDatabasePath(home, DB_FILE, env)
 }
+
+// The vault's identity for the search index and the review: this
+// state.sqlite file's device and inode. A restored or copied vault is
+// another file.
+const vaultIdentity = file => { try { const st = lstatSync(file); return `${st.dev}:${st.ino}` } catch { return '' } }
 
 function guardedDatabasePath(home, name, env) {
   for (const suffix of ['-journal', '-wal', '-shm']) resolveWritable(home, `${STORE_REL}/${name}${suffix}`, env)
@@ -341,8 +343,23 @@ export async function openStoreReadOnly(home, env = process.env, { busyMs = 2000
     throw reviewError(err)
   }
   const same = (a, b) => Boolean(a && b) && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs && a.ino === b.ino && a.dev === b.dev
+  // A stamp of the record and source files for the review basis: each
+  // folder's identity and each file's size, times and inode. Adding,
+  // removing, replacing or editing a file in place changes it; no file is
+  // read, so it costs one stat per file, as a list already does.
+  const folders = () => ['records', 'sources'].map(dir => {
+    try {
+      const abs = resolveWritable(home, `${STORE_REL}/${dir}`, env)
+      const st = lstatSync(abs)
+      if (!st.isDirectory()) return 'other'
+      const files = readdirSync(abs).sort().map(name => {
+        try { const f = lstatSync(join(abs, name)); return [name, f.size, f.mtimeMs, f.ctimeMs, f.ino] } catch { return [name, null] }
+      })
+      return [st.mtimeMs, st.ctimeMs, st.ino, st.dev, files]
+    } catch { return null }
+  })
   return {
-    ctx: { db, io },
+    ctx: { db, io, vault: vaultIdentity(path), folders },
     immutable,
     stillCurrent: () => !immutable || (same(before, statOf(DB_FILE)) && sameWal(walBefore, sidecarStat(`${path}-wal`)) && !existsSync(`${path}-shm`)),
     close: () => { try { db.close() } catch {} },
@@ -428,16 +445,26 @@ export async function openIndex(home, env = process.env, { busyMs, nodeVersion }
 }
 
 // Status of linked memory-bank claims and relationship IDs, from the bot's
-// own state. active, superseded, merged, excluded, missing or unknown.
+// own state. active, superseded, merged, excluded, missing or unknown. Each
+// call reads the state once.
 export function linkStatusFor(home, env = process.env, clock = () => new Date()) {
-  return ({ memory_ids = [], entity_ids = [] }) => {
-    const out = { memory: {}, entity: {} }
-    if (!memory_ids.length && !entity_ids.length) return out
+  return links => {
+    if (!links.memory_ids?.length && !links.entity_ids?.length) return { memory: {}, entity: {} }
     let state = null
     try { state = readState(home, env) } catch {}
+    return linkStatusIn(home, env, state, clock())(links)
+  }
+}
+
+// The same statuses from one state already read (null: unreadable, so every
+// link is unknown and its record is withheld).
+function linkStatusIn(home, env, state, now) {
+  return ({ memory_ids = [], entity_ids = [] }) => {
+    const out = { memory: {}, entity: {} }
     for (const id of memory_ids) {
       try {
-        const m = explainMemory(home, id, env, clock())
+        if (!state) throw new Error('state unreadable')
+        const m = explainMemoryIn(home, state, id, env, now)
         out.memory[id] = m.excluded ? 'excluded' : !m.claim ? 'missing' : m.active ? 'active' : 'superseded'
       } catch { out.memory[id] = 'unknown' }
     }
@@ -445,6 +472,30 @@ export function linkStatusFor(home, env = process.env, clock = () => new Date())
     for (const id of entity_ids) out.entity[id] = !state ? 'unknown' : entityStatus(entities, id)
     return out
   }
+}
+
+// For the review: one read of the bot's state gives both the link checks of
+// every view and a stamp of everything those checks read: the memory bank,
+// the relationships, each retained archive file a claim may be read from,
+// and the local day (a claim's valid_until). The stamp changes whenever a
+// check could answer differently; an unreadable state has a stamp of its own.
+export function reviewLinks(home, env = process.env, now = new Date()) {
+  let state = null
+  try { state = readState(home, env) } catch {}
+  const h = createHash('sha256')
+  if (!state) h.update('unreadable')
+  else {
+    let archives
+    try {
+      archives = [...relationshipArchiveIndex(state, { includeDeleted: true })].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([id, slot]) => {
+        let st = null
+        try { const f = lstatSync(resolveWritable(home, String(slot?.path), env)); st = f.isFile() ? [f.size, f.mtimeMs, f.ctimeMs, f.ino, f.dev] : 'other' } catch {}
+        return [id, slot?.path ?? null, st]
+      })
+    } catch { archives = 'unreadable' }
+    h.update(JSON.stringify(['readable', state.memoryBank ?? null, state.relationships ?? null, archives, localDate(now)]))
+  }
+  return { linkStatus: linkStatusIn(home, env, state, now), stamp: h.digest('hex') }
 }
 
 // A relationship ID's status after following its merge chain to the

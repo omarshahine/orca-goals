@@ -122,16 +122,18 @@ test('applyKnowledge: a page that does not continue what is shown is dropped', (
 test('applyKnowledge: a basis that never settles shows busy after a bounded number of reads', () => {
   let run = loaded()
   let n = 0
+  let k = 0
   for (; n < 10 && !run.state.busy; n++) {
     const r: KnowledgeRead = run.reads[0] ?? { epoch: run.state.epoch, part: 'records' }
-    run = step(run, ok(r, pages[r.part](`moving-${n}`)))
-    if (!run.state.busy) {
-      // Every other read of this round answers at the first basis.
-      for (const other of run.reads.slice(1)) run = step(run, ok(other, pages[other.part](`moving-${n}`)))
+    run = step(run, ok(r, pages[r.part](`moving-${k++}`)))
+    // Every other read of this round sees yet another basis: nothing settles.
+    for (const other of run.reads.slice(1)) {
+      if (run.state.busy || other.epoch !== run.state.epoch) break
+      run = step(run, ok(other, pages[other.part](`moving-${k++}`)))
     }
   }
   assert.equal(run.state.busy, true)
-  assert.equal(n, MAX_RESTARTS + 1)
+  assert.ok(n <= MAX_RESTARTS + 1, `busy after ${n} rounds`)
   assert.deepEqual(run.reads, [])
   assert.deepEqual(texts(run.state), [])
   // Nothing is read until the owner asks again.
@@ -140,6 +142,43 @@ test('applyKnowledge: a basis that never settles shows busy after a bounded numb
   assert.equal(again.state.busy, false)
   assert.equal(again.state.restarts, 0)
   assert.ok(again.reads.length > 0)
+})
+
+test('applyKnowledge: writes with settled reads between them never add up to busy', () => {
+  let run = loaded('w0')
+  for (let w = 1; w <= MAX_RESTARTS + 2; w++) {
+    // A write: one part sees the new basis, everything is read again and
+    // every read answers on it.
+    const r: KnowledgeRead = { epoch: run.state.epoch, part: 'records' }
+    run = step(run, ok(r, pages.records(`w${w}`)))
+    assert.equal(run.state.busy, false, `write ${w}`)
+    assert.equal(run.state.restarts, 1, `write ${w}`)
+    for (const again of run.reads) run = step(run, ok(again, pages[again.part](`w${w}`)))
+    assert.deepEqual(texts(run.state), KNOWLEDGE_PARTS, `write ${w} settles`)
+    assert.equal(run.state.restarts, 0, `write ${w} settles`)
+  }
+})
+
+test('applyKnowledge: a check confirms the basis without merging, and clears the text on another basis, a not-ready answer or an error', () => {
+  const run = loaded()
+  const checked = step(run, { type: 'check' })
+  assert.deepEqual(checked.reads, [{ epoch: run.state.epoch, part: 'records', check: true }])
+  const r = checked.reads[0]
+  // Same basis: nothing changes, not even the records page.
+  assert.equal(step(checked, ok(r, pages.records('A', { records: [] }))).state, run.state)
+  for (const [name, event] of [
+    ['another basis', ok(r, pages.records('B'))],
+    ['not ready', ok(r, { state: 'busy' })],
+    ['an error', fail(r, 'synthetic failure')],
+  ] as const) {
+    const out = step(checked, event)
+    assert.deepEqual(texts(out.state), [], name)
+    assert.equal(out.state.epoch, run.state.epoch + 1, name)
+    assert.ok(out.reads.length > 0, name)
+  }
+  // Nothing open or no text: no read.
+  assert.deepEqual(step({ state: initialKnowledge(), reads: [] }, { type: 'check' }).reads, [])
+  assert.deepEqual(step(step(run, { type: 'collapse' }), { type: 'check' }).reads, [])
 })
 
 test('applyKnowledge: collapse, close, filter change, refresh and a bot turned off clear the text', () => {

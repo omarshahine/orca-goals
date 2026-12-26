@@ -2,13 +2,18 @@
 // function every answer and owner action goes through (PR-E1). Nothing else
 // in the panel holds Knowledge text.
 //
-// The rule: every ready answer carries the basis it was read under (store
-// generation, closed state with its unfinished exclusions, and the bot's
-// provider; see lib/knowledge/review.mjs). Text from one basis is never shown
+// The rule: every ready answer carries the basis it was read under (every
+// input that decides what a read may show: the vault and its committed
+// contents, exclusions and closed state, files, grants, the day, the bot's
+// provider and its memory and relationships; see lib/knowledge/review.mjs). Text from one basis is never shown
 // next to text from another. An answer from an old epoch is dropped. An
 // answer with another basis, or one that is not ready while text is on the
 // screen, clears every part, starts a new epoch and reads again what is
-// open. After MAX_RESTARTS such restarts in a row the review shows busy.
+// open. After MAX_RESTARTS such restarts in a row the review shows busy; the
+// count starts again once every open part has a ready answer on one basis,
+// so ordinary writes with settled reads between them never add up. While
+// text is open, a check (every half minute and on each overview) reads the
+// first records page again only to compare its basis.
 import type { KnowledgeNotReady, KnowledgeRecord, KnowledgeRecords, KnowledgeSources } from './protocol'
 
 export type KnowledgeFilter = { list: 'current' | 'excluded'; kind: 'all' | 'page' | 'claim' }
@@ -23,7 +28,8 @@ type Answer<T> = T | KnowledgeNotReady
 export type KnowledgeBotState = {
   basis: string | null
   epoch: number
-  // Restarts since the owner last acted; past MAX_RESTARTS the review is busy.
+  // Restarts since the owner last acted or the open parts last settled;
+  // past MAX_RESTARTS the review is busy.
   restarts: number
   busy: boolean
   open: boolean
@@ -37,7 +43,9 @@ export type KnowledgeBotState = {
   errors: Record<KnowledgePart, string | null>
 }
 
-export type KnowledgeRead = { epoch: number; part: KnowledgePart; id?: string; offset?: number; grants_offset?: number }
+// check: a read of the first records page only to learn whether the basis
+// still holds; its answer is never merged.
+export type KnowledgeRead = { epoch: number; part: KnowledgePart; id?: string; offset?: number; grants_offset?: number; check?: true }
 export type KnowledgeEvent =
   | { type: 'open' }
   | { type: 'collapse' }
@@ -48,6 +56,7 @@ export type KnowledgeEvent =
   | { type: 'readSources' }
   | { type: 'more'; part: KnowledgePart; offset?: number; grants_offset?: number }
   | { type: 'off' }
+  | { type: 'check' }
   | { type: 'answer'; request: KnowledgeRead; answer: { ok: true; value: unknown } | { ok: false; error: string } }
 export type KnowledgeStep = { state: KnowledgeBotState; reads: KnowledgeRead[] }
 
@@ -133,6 +142,13 @@ function answered(s: KnowledgeBotState, request: KnowledgeRead, answer: { ok: tr
   const part = request.part
   const section = part !== 'records' && part !== 'sources'
   if (section && request.id !== s.wanted) return same
+  if (request.check) {
+    // Text stays only while a new read confirms its basis; anything else
+    // (an error, another basis, a state that is not ready) clears it.
+    const v = answer.ok ? (answer.value as { state?: unknown; basis?: unknown } | null) : null
+    if (v && v.state === 'ready' && typeof v.basis === 'string' && v.basis === s.basis) return same
+    return hasText(s) ? restart(s) : same
+  }
   if (!answer.ok) {
     // The part leaves the screen with its error; other parts keep theirs.
     return { state: { ...s, [part]: null, errors: { ...s.errors, [part]: answer.error } } as KnowledgeBotState, reads: [] }
@@ -152,7 +168,10 @@ function answered(s: KnowledgeBotState, request: KnowledgeRead, answer: { ok: tr
   if (s.basis !== null && s.basis !== value.basis) return restart(s)
   const merged = merge({ ...s, basis: value.basis }, request, value as { state: 'ready'; basis: string })
   if (!merged) return same
-  return { state: { ...merged, errors: { ...merged.errors, [part]: null } }, reads: [] }
+  const next = { ...merged, errors: { ...merged.errors, [part]: null } }
+  // Settled: every open part is ready on this basis.
+  if (openReads(next).every(r => isReady(next[r.part]))) next.restarts = 0
+  return { state: next, reads: [] }
 }
 
 export function applyKnowledge(state: KnowledgeBotState | undefined, event: KnowledgeEvent): KnowledgeStep {
@@ -175,6 +194,12 @@ export function applyKnowledge(state: KnowledgeBotState | undefined, event: Know
       return { state: { ...cleared(s), open: false, restarts: 0 }, reads: [] }
     case 'off':
       return { state: initialKnowledge(s.epoch + 1), reads: [] }
+    // Time passes and the bot's other state changes without any Knowledge
+    // write (a memory claim excluded, a day that ends): text on the screen
+    // is checked again from time to time.
+    case 'check':
+      if (!s.open || s.busy || !hasText(s) || s.basis === null) return { state: s, reads: [] }
+      return { state: s, reads: [{ epoch: s.epoch, part: 'records', check: true }] }
     case 'openRecord': {
       if (s.busy) return { state: s, reads: [] }
       const next: KnowledgeBotState = { ...s, wanted: event.id, record: null, evidence: null, history: null, errors: { ...s.errors, record: null, evidence: null, history: null } }
