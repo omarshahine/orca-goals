@@ -19,7 +19,9 @@
 //
 // Files are immutable, so each is read once per version: redaction_files says
 // which hashes were read, whether they need cleaning and what they cite. A
-// scan that runs out of time goes on from there, and so does a later pass.
+// scan that runs out of time goes on from there, and so does a later pass. A
+// file whose size or time changed since, or that is missing, is read again
+// before the store counts as clean; one with wrong bytes is only reported.
 //
 // Pure domain code: the host passes mask(text), the length-preserving filter.
 import { StoreError, agrees, bodyOf, bump, digestOf, frontmatter, generation, lineCount, maskDeep, passage, publish, recordPath, removeUnreferenced, rescrubMark, sha256, sourcePath, textKey, toRecord } from './store.mjs'
@@ -29,13 +31,15 @@ const STEP_FILES = 100
 const STEP_MS = 500
 // A unit that had this long and did not fit is reported as too large.
 const FULL_MS = 30000
-const FILES = 'CREATE TABLE IF NOT EXISTS redaction_files (kind TEXT NOT NULL, hash TEXT NOT NULL, version INTEGER NOT NULL, dirty INTEGER NOT NULL, cites TEXT NOT NULL, PRIMARY KEY (kind, hash)) STRICT'
+const FILES = 'CREATE TABLE IF NOT EXISTS redaction_files (kind TEXT NOT NULL, hash TEXT NOT NULL, version INTEGER NOT NULL, dirty INTEGER NOT NULL, cites TEXT NOT NULL, seen TEXT, PRIMARY KEY (kind, hash)) STRICT'
 
 // A failed capture changes its receipt without a new generation, so the stamp
 // covers the receipts themselves.
 const stampOf = db => `${generation(db)}:${digestOf(db.all('SELECT batch, chunk, result, reason, attempts FROM captures ORDER BY batch, chunk'))}`
 const setMark = (db, mark) => db.run("INSERT INTO meta (key, value) VALUES ('redaction', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", JSON.stringify(mark))
-const setFile = (db, version, kind, hash, dirty, cites = []) => db.run('INSERT OR REPLACE INTO redaction_files (kind, hash, version, dirty, cites) VALUES (?, ?, ?, ?, ?)', kind, hash, version, dirty ? 1 : 0, JSON.stringify(cites))
+// A file's size and time, or null when it is missing.
+const seenOf = (io, kind, hash) => { const st = io.stat(kind === 'source' ? sourcePath(hash) : recordPath(hash)); return st && `${st.size}:${st.mtimeMs}` }
+const setFile = ({ db, io }, version, kind, hash, dirty, cites = []) => db.run('INSERT OR REPLACE INTO redaction_files (kind, hash, version, dirty, cites, seen) VALUES (?, ?, ?, ?, ?, ?)', kind, hash, version, dirty ? 1 : 0, JSON.stringify(cites), seenOf(io, kind, hash))
 
 const damaged = what => new StoreError(`Knowledge ${what} is missing or damaged; nothing was cleaned`, 'state_unreadable')
 
@@ -99,7 +103,7 @@ function otherRows(db, mask) {
   return out
 }
 
-// Read and verify the files not read at this version yet, in steps that each
+// Read and verify the files not read at this version yet, or changed since, in steps that each
 // keep what they learned. False when the time is up first. Each step holds the
 // write lock, so no other cleaner removes a file it is about to read.
 function readFiles(ctx, mask, version, deadline) {
@@ -117,15 +121,20 @@ function readFiles(ctx, mask, version, deadline) {
       if (kind === 'source') {
         const text = intact(io, sourcePath(row.hash), row)
         if (lineCount(text) !== row.lines) throw damaged('source row')
-        setFile(db, version, kind, row.hash, mask(text) !== text)
+        setFile(ctx, version, kind, row.hash, mask(text) !== text)
         continue
       }
       const { meta, body } = readRevision(io, row)
       const record = db.get('SELECT * FROM records WHERE id = ?', row.record_id)
       if (!record || (record.revision === row.revision && !agrees(meta, toRecord(db, record)))) throw damaged('record row')
-      setFile(db, version, kind, row.hash, mask(body) !== body || JSON.stringify(maskNames(meta, mask)) !== JSON.stringify(meta), [...new Set(meta.evidence.map(e => e.source_id))])
+      setFile(ctx, version, kind, row.hash, mask(body) !== body || JSON.stringify(maskNames(meta, mask)) !== JSON.stringify(meta), [...new Set(meta.evidence.map(e => e.source_id))])
     }
     return rows.length ? 'more' : 'all'
+  }
+  for (const { kind, hash, seen } of db.all('SELECT kind, hash, seen FROM redaction_files WHERE version = ?', version)) {
+    if (Date.now() > deadline) return false
+    const st = seenOf(io, kind, hash)
+    if (!st || st !== seen) db.run('DELETE FROM redaction_files WHERE kind = ? AND hash = ?', kind, hash)
   }
   for (;;) {
     if (Date.now() > deadline) return false
@@ -135,8 +144,8 @@ function readFiles(ctx, mask, version, deadline) {
 }
 
 // What needs cleaning, from the rows and the files read: units that each
-// keep the store consistent (a source text with all revisions citing it, one
-// revision, or the other rows). Smallest first, so one that is too large for a
+// keep the store consistent (a source text with all revisions citing it, a
+// source row, one revision, or the other rows). Smallest first, so one that is too large for a
 // job holds up nothing else. Null when a file is not read yet.
 function planOf({ db }, mask, version) {
   const files = kind => new Map(db.all('SELECT hash, dirty, cites FROM redaction_files WHERE kind = ? AND version = ?', kind, version).map(f => [f.hash, f]))
@@ -155,7 +164,7 @@ function planOf({ db }, mask, version) {
   for (const row of db.all('SELECT record_id AS id, revision, hash FROM revisions')) {
     const file = records.get(row.hash)
     if (!file) return null
-    const cited = new Set(JSON.parse(file.cites).map(id => byId.get(id)).filter(hash => dirty.has(hash)))
+    const cited = new Set(JSON.parse(file.cites).map(id => byId.get(id)).filter(hash => sources.get(hash)?.dirty))
     for (const hash of cited) dirty.get(hash).push(row)
     if (!cited.size && file.dirty) single.push(row)
   }
@@ -180,11 +189,13 @@ function carryFences(db, before, after) {
 // Clean one unit, inside the caller's transaction. Out of time, it rolls back,
 // but the files it published stay (nothing is collected before the pass ends),
 // so the next try is faster.
-function cleanUnit({ db, io }, unit, mask, version, deadline) {
+function cleanUnit(ctx, unit, mask, version, deadline) {
+  const { db, io } = ctx
   const moved = new Map()
   const last = {}
+  const checkTime = () => { if (Date.now() > deadline) throw Object.assign(new StoreError('the time for cleaning is up', 'busy'), { late: true }) }
   const put = (kind, rel, text, from, hash) => {
-    if (Date.now() > deadline) throw Object.assign(new StoreError('the time for cleaning is up', 'busy'), { late: true })
+    checkTime()
     publish(io, rel, text, { folder: false })
     last[kind] = rel
     moved.set(from, { hash, bytes: Buffer.byteLength(text) })
@@ -198,7 +209,7 @@ function cleanUnit({ db, io }, unit, mask, version, deadline) {
     if (lineCount(after) !== lineCount(before)) throw new StoreError('masking changed the lines of a source; nothing was cleaned')
     const to = sha256(after)
     if (to !== hash) put('source', sourcePath(to), after, hash, to)
-    setFile(db, version, 'source', to, false)
+    setFile(ctx, version, 'source', to, false)
     carryFences(db, before, after)
     for (const row of rows) {
       const next = sourceRow(row, mask)
@@ -212,12 +223,13 @@ function cleanUnit({ db, io }, unit, mask, version, deadline) {
   }
   const relink = evidence => evidence.map(e => cited.get(e.source_id)?.from === e.source_hash ? { ...e, source_hash: cited.get(e.source_id).to } : e)
   for (const { id, revision } of unit.revisions) {
+    checkTime()
     const row = db.get('SELECT * FROM revisions WHERE record_id = ? AND revision = ?', id, revision)
     const { meta, body } = readRevision(io, row)
     const cites = [...new Set(meta.evidence.map(e => e.source_id))]
     const next = { ...maskNames(meta, mask), evidence: relink(meta.evidence) }
     const nextBody = mask(body)
-    if (nextBody === body && JSON.stringify(next) === JSON.stringify(meta)) { setFile(db, version, 'record', row.hash, false, cites); continue }
+    if (nextBody === body && JSON.stringify(next) === JSON.stringify(meta)) { setFile(ctx, version, 'record', row.hash, false, cites); continue }
     carryFences(db, body, nextBody)
     carryFences(db, meta.title, next.title)
     for (const [i, alias] of (meta.aliases || []).entries()) carryFences(db, alias, next.aliases[i])
@@ -228,7 +240,7 @@ function cleanUnit({ db, io }, unit, mask, version, deadline) {
     const text = `---\n${JSON.stringify(next, null, 2)}\n---\n${nextBody}\n`
     const hash = sha256(text)
     put('record', recordPath(hash), text, row.hash, hash)
-    setFile(db, version, 'record', hash, false, cites)
+    setFile(ctx, version, 'record', hash, false, cites)
     db.run('UPDATE revisions SET hash = ?, bytes = ?, text_key = ? WHERE record_id = ? AND revision = ?', hash, Buffer.byteLength(text), nextBody === body ? row.text_key : textKey(nextBody), id, revision)
     const record = db.get('SELECT revision, data FROM records WHERE id = ?', id)
     if (record.revision !== revision) continue
@@ -243,7 +255,7 @@ function cleanUnit({ db, io }, unit, mask, version, deadline) {
 }
 
 // Clean the live rows and files. Returns { status }:
-//   clean    nothing changed since the last completed pass
+//   clean    nothing changed since the last completed pass, also no file
 //   sweep    rows and files are clean; the caller removes what SQLite kept of
 //            old ones (compact; the index only when not indexed), then calls
 //            finish with this stamp. Also when no live row needed a change: an
@@ -258,7 +270,7 @@ function cleanUnit({ db, io }, unit, mask, version, deadline) {
 export function rescrub(ctx, { mask, version, deadline = Infinity, unitDeadline = deadline }) {
   const { db } = ctx
   const mine = () => { const mark = rescrubMark(db); return mark?.version === version ? mark : null }
-  if (rescrubMark(db)?.version > version || (mine()?.phase === 'done' && mine().stamp === stampOf(db))) return { status: 'clean' }
+  if (rescrubMark(db)?.version > version) return { status: 'clean' }
   let changed = false
   let again = false
   let started = Infinity
@@ -268,9 +280,9 @@ export function rescrub(ctx, { mask, version, deadline = Infinity, unitDeadline 
     db.exec('PRAGMA secure_delete = ON')
     db.exec(FILES)
     for (;;) {
-      const at = db.snapshot(() => ({ mark: mine(), stamp: stampOf(db) }))
-      if (at.mark?.phase === 'sweep' && at.mark.stamp === at.stamp) return result('sweep', { stamp: at.stamp, indexed: Boolean(at.mark.indexed) })
       if (!readFiles(ctx, mask, version, deadline)) return result('pending')
+      const at = db.snapshot(() => ({ mark: mine(), stamp: stampOf(db) }))
+      if (at.mark?.stamp === at.stamp) return result(at.mark.phase === 'done' ? 'clean' : 'sweep', { stamp: at.stamp, indexed: Boolean(at.mark.indexed) })
       const plan = db.snapshot(() => planOf(ctx, mask, version))
       if (!plan) continue
       // The mark is read again with the write lock: another job may clean

@@ -392,6 +392,79 @@ test('a source that never fits undoes no other cleaning, also not of later text'
   } finally { old.db.close() }
 })
 
+test('cleaning only the title of a source reads none of the revisions that cite it', async () => {
+  const w = fakeWorld()
+  const ctx = await oldHost.openStore(w.home, w.env)
+  const src = ingest(ctx, 'src', 'Shared words.\n', `Shared ${link('title')}`)
+  for (let i = 0; i < 100; i++) write(ctx, `r${i}`, { kind: 'page', title: `Page ${i}`, body: `Body ${i}.`, evidence: cite(src) })
+  const dirty = write(ctx, 'dirty', { kind: 'page', title: 'Own', body: `Own ${link('body')}`, evidence: cite(src) })
+  ctx.db.close()
+  const c = await host.openStore(w.home, w.env)
+  try {
+    const { read } = c.io
+    const { immediate } = c.db
+    let cleaning = false
+    const reads = []
+    await slowDisk({}, async disk => {
+      // Every read after the scan takes 600 ms.
+      c.db.immediate = fn => { cleaning = store.rescrubMark(c.db)?.phase === 'sweep'; return immediate(fn) }
+      c.io.read = name => { if (cleaning) { reads.push(name); disk.now += 600 } return read(name) }
+      assert.equal(rescrub(c, { mask: c.mask, version: REDACT_VERSION, deadline: disk.now + 15000 }).status, 'sweep')
+    })
+    // The source, and the one record that needs cleaning itself: old, new file.
+    assert.deepEqual(reads.filter(n => /sources/.test(n)).length, 1)
+    assert.deepEqual(reads.filter(n => /records/.test(n)), [`records/${dirty.hash}.md`, `records/${c.db.get('SELECT hash FROM records WHERE id = ?', dirty.id).hash}.md`])
+    verifyStore(c)
+    assert.equal(c.db.get('SELECT title FROM sources').title, `Shared ${'*'.repeat(link('title').length)}`)
+  } finally { c.db.close() }
+  await job(w)
+  assert.deepEqual(leaks(vault(w.home)), [])
+})
+
+test('no record is read after the time of a source is up', async () => {
+  const { w } = await heavySource(10)
+  const c = await host.openStore(w.home, w.env)
+  const { read } = c.io
+  const { immediate } = c.db
+  try {
+    await slowDisk({}, async disk => {
+      const end = disk.now + 4500
+      let cleaning = false
+      let reads = 0
+      c.db.immediate = fn => { cleaning = store.rescrubMark(c.db)?.phase === 'sweep'; return immediate(fn) }
+      c.io.read = name => { if (cleaning) { assert.ok(disk.now <= end, name); reads++; disk.now += 600 } return read(name) }
+      assert.equal(rescrub(c, { mask: c.mask, version: REDACT_VERSION, deadline: end }).status, 'pending')
+      assert.ok(reads > 5, String(reads))
+    })
+  } finally { c.db.close() }
+})
+
+test('a vault file that is lost or replaced after the cleaning is reported, not repaired', async () => {
+  const { w, ctx, clean, src } = await oldVault()
+  ctx.db.close()
+  await job(w)
+  const c = await host.openStore(w.home, w.env)
+  const source = `sources/${c.db.get('SELECT hash FROM sources WHERE id = ?', src.source_id).hash}.txt`
+  c.db.close()
+  for (const name of [`records/${clean.hash}.md`, source]) {
+    const file = join(vault(w.home), name)
+    const good = fs.readFileSync(file)
+    const report = async () => assert.match((await job(w)).notes.join(), /Knowledge store is damaged/, name)
+    fs.unlinkSync(file)
+    await report()
+    await report()
+    assert.equal(fs.existsSync(file), false)
+    fs.writeFileSync(file, 'other text')
+    await report()
+    assert.equal(fs.readFileSync(file, 'utf8'), 'other text')
+    // Restored: read again, and clean without another sweep.
+    fs.writeFileSync(file, good)
+    const { exec } = DatabaseSync.prototype
+    DatabaseSync.prototype.exec = function (sql) { assert.notEqual(sql, 'VACUUM'); return exec.call(this, sql) }
+    try { assert.equal((await job(w)).notes, undefined) } finally { DatabaseSync.prototype.exec = exec }
+  }
+})
+
 test('a changed store is swept also when no live row needs a change', async () => {
   const { w, ctx } = await oldVault()
   await job(w)
