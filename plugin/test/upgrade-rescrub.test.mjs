@@ -167,6 +167,22 @@ test('a Node without SQLite reports the store and changes nothing', async () => 
   assert.deepEqual(bytes(vault(w.home)), before)
 })
 
+test('an index that cannot be opened is removed with its old terms', async t => {
+  const { DatabaseSync } = await import('node:sqlite')
+  if (!DatabaseSync.prototype.enableDefensive) return t.skip('this Node cannot edit a SQLite schema')
+  const { w, ctx } = await oldVault()
+  ctx.db.close()
+  // Another module's table, as FTS5 looks to a Node built without it.
+  const db = new DatabaseSync(join(vault(w.home), 'index.sqlite'))
+  db.enableDefensive(false)
+  db.exec('PRAGMA writable_schema = ON')
+  db.exec("UPDATE sqlite_master SET sql = replace(sql, 'fts5', 'nosuchmodule') WHERE sql LIKE '%fts5%'")
+  db.close()
+  assert.equal((await host.rescrubStore(w.home, w.env)).status, 'clean')
+  assert.equal(fs.existsSync(join(vault(w.home), 'index.sqlite')), false)
+  assert.deepEqual(leaks(vault(w.home)), [])
+})
+
 test('sources that differ only in the secret both stay, with their citations', async () => {
   const w = fakeWorld()
   const ctx = await oldHost.openStore(w.home, w.env)

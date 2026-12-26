@@ -474,22 +474,24 @@ export async function rescrubStore(home, env = process.env, { nodeVersion, busyM
 }
 
 // Empty the search index in place, so a process that has it open keeps a
-// valid file; the next search fills it from the cleaned vault.
+// valid file; the next search fills it from the cleaned vault. An index that
+// cannot be opened or rewritten (damaged, or a Node without FTS5) is removed:
+// it holds only derived data.
 async function sweepIndex(home, env, { busyMs, nodeVersion }) {
   if (!indexExists(home)) return true
-  const { db } = await openIndex(home, env, { busyMs, nodeVersion })
+  let db = null
   try {
+    db = (await openIndex(home, env, { busyMs, nodeVersion })).db
     prepareIndex(db, { empty: true })
     return compact(db)
   } catch (err) {
-    if (!damagedFile(err)) throw err
-    // Damaged derived data: remove it, as openIndex does.
-    try { db.close() } catch {}
+    if (err?.code === 'busy') throw err
+    try { db?.close() } catch {}
     const io = storeIo(home, env)
     for (const name of [INDEX_FILE, `${INDEX_FILE}-wal`, `${INDEX_FILE}-shm`]) io.remove(name)
     return true
   } finally {
-    try { db.close() } catch {}
+    try { db?.close() } catch {}
   }
 }
 
