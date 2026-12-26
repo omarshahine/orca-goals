@@ -27,13 +27,14 @@ import { botAgentOf, ensureDirIn, readJson, removeInHome, writeInHome } from '..
 import { resolveWritable } from '../guard.mjs'
 import { explainMemoryIn, relationshipArchiveIndex } from '../memory.mjs'
 import { JOB_PREFIX, jobName, localDate, namesBot } from '../paths.mjs'
-import { redact } from '../privacy.mjs'
+import { REDACT_VERSION, redact } from '../privacy.mjs'
 import { readCurrentStateFields } from '../state.mjs'
 import { readCoverageChunk } from '../coverage.mjs'
 import { fetchUrl } from './fetch.mjs'
 import { isLiveRun } from '../run-status.mjs'
 import { PolicyError, SESSION } from './policy.mjs'
 import { loadSqlite, openDatabase, uriSupported } from './sqlite.mjs'
+import { compact, finish, rescrub } from './rescrub.mjs'
 import { INDEX_FILE, prepareIndex } from './search.mjs'
 import { ACQUISITION, DB_FILE, REQUIRED_TABLES, STATE_SCHEMA, StoreError, collectGarbage, generation, prepare, receipts as storedReceipts, vaultHasFiles } from './store.mjs'
 import { validAutomations, validChats, validRunsPage } from './validate.mjs'
@@ -221,12 +222,12 @@ export function storeIo(home, env = process.env) {
       try { return readFileSync(path, 'utf8') } catch (err) { if (err.code === 'ENOENT') return null; throw err }
     },
     write: (name, text) => { writeInHome(home, rel(name), text, env) },
-    sync(name) {
+    sync(name, { folder = true } = {}) {
       const path = resolveWritable(home, rel(name), env)
       const fd = openSync(path, constants.O_RDWR | (constants.O_NOFOLLOW || 0))
       try { fsyncSync(fd) } finally { closeSync(fd) }
       // Directory handles cannot be opened this way on Windows.
-      if (process.platform !== 'win32') {
+      if (folder && process.platform !== 'win32') {
         // Persist both the file entry and a records/ or sources/ directory
         // that this first publication may have created in the store.
         for (const parent of new Set([dirname(path), resolveWritable(home, STORE_REL, env)])) {
@@ -439,6 +440,56 @@ export async function openIndex(home, env = process.env, { busyMs, nodeVersion }
       if (err && (err.code === 'busy' || err.code === 'storage_unavailable')) throw err
       throw new StoreError(`the Knowledge search index could not be opened (${err?.message || err}); the vault is unchanged`, 'index_unavailable')
     }
+  }
+}
+
+// Upkeep, for every bot with a store, also one whose Knowledge is off now:
+// clean text retained under an earlier redaction version (rescrub.mjs), once
+// per version. It never creates a store, turns Knowledge on or throws. A
+// damaged store stays as it is. Returns { status, older? }: none, clean,
+// pending (busy or out of time; the next job continues), damaged, unsupported
+// (this Node has no SQLite) or failed.
+export async function rescrubStore(home, env = process.env, { nodeVersion, busyMs = 2000, budgetMs = 15000 } = {}) {
+  let ctx = null
+  let older = false
+  try {
+    if (!existsSync(storePath(home))) return { status: 'none' }
+    let size = null
+    try { size = lstatSync(join(storePath(home), DB_FILE)).size } catch (err) { if (err.code !== 'ENOENT') throw err }
+    if (!size && !existsSync(join(storePath(home), `${DB_FILE}-wal`))) return { status: vaultHasFiles(storeIo(home, env)) || indexExists(home) ? 'damaged' : 'none' }
+    const deadline = Date.now() + budgetMs
+    ctx = await openStore(home, env, { busyMs, nodeVersion })
+    const out = rescrub(ctx, { mask: text => redact(text, [], true), version: REDACT_VERSION, deadline })
+    older = Boolean(out.older)
+    if (out.status !== 'sweep') return { status: out.status, ...(older ? { older } : {}) }
+    const swept = (await sweepIndex(home, env, { busyMs, nodeVersion })) && compact(ctx.db)
+    if (swept) finish(ctx, { version: REDACT_VERSION, generation: out.generation })
+    return { status: swept ? 'clean' : 'pending', ...(older ? { older } : {}) }
+  } catch (err) {
+    const status = err?.code === 'busy' ? 'pending' : err?.code === 'storage_unavailable' ? 'unsupported' : ['state_unreadable', 'damaged'].includes(err?.code) || damagedFile(err) ? 'damaged' : 'failed'
+    return { status, reason: brief(err), ...(older ? { older } : {}) }
+  } finally {
+    try { ctx?.db.close() } catch {}
+  }
+}
+
+// Empty the search index in place, so a process that has it open keeps a
+// valid file; the next search fills it from the cleaned vault.
+async function sweepIndex(home, env, { busyMs, nodeVersion }) {
+  if (!indexExists(home)) return true
+  const { db } = await openIndex(home, env, { busyMs, nodeVersion })
+  try {
+    prepareIndex(db, { empty: true })
+    return compact(db)
+  } catch (err) {
+    if (!damagedFile(err)) throw err
+    // Damaged derived data: remove it, as openIndex does.
+    try { db.close() } catch {}
+    const io = storeIo(home, env)
+    for (const name of [INDEX_FILE, `${INDEX_FILE}-wal`, `${INDEX_FILE}-shm`]) io.remove(name)
+    return true
+  } finally {
+    try { db.close() } catch {}
   }
 }
 

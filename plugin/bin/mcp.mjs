@@ -6,6 +6,7 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { parseArgs } from 'node:util'
 import { createServer } from '../lib/mcp-protocol.mjs'
+import { supersededBy } from '../lib/runtime-version.mjs'
 import { boundBotHome } from '../lib/paths.mjs'
 import { allTools } from '../lib/tools/index.mjs'
 import { readText } from '../lib/files.mjs'
@@ -28,7 +29,8 @@ if (!existsSync(join(home, 'bot.json')) || !existsSync(join(home, 'mind'))) {
   process.stderr.write(`orca-goals: ${values.bot} is not an enrolled bot home\n`)
   process.exit(2)
 }
-const version = (readText(join(home, 'mind', 'VERSION'), '0.0.0') || '0.0.0').trim()
+const installedVersion = () => (readText(join(home, 'mind', 'VERSION'), '0.0.0') || '0.0.0').trim()
+const version = installedVersion()
 // Knowledge guidance is added only for a bot with the Knowledge flag on.
 const instructions = readText(join(home, 'mind/GOAL-CAPTURE.md'), CAPTURE_INSTRUCTIONS) + (knowledgeFlag(home) ? `\n\n${KNOWLEDGE_GUIDANCE}\n` : '')
-createServer({ name: 'orca-goals', version, instructions, tools: allTools({ bot: values.bot, home, env: process.env }) }).listen()
+createServer({ name: 'orca-goals', version, instructions, tools: allTools({ bot: values.bot, home, env: process.env }), refuse: () => supersededBy(version, installedVersion()) }).listen()

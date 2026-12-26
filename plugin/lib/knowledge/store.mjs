@@ -44,8 +44,8 @@ const norm = text => text.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerC
 // excluded or corrected answer stays fenced under any title or capture.
 export const textKey = body => sha256(`body\u0000${norm(body)}`)
 
-const lineCount = text => (text.endsWith('\n') ? text.slice(0, -1) : text).split('\n').length
-const sourcePath = hash => `sources/${hash}.txt`
+export const lineCount = text => (text.endsWith('\n') ? text.slice(0, -1) : text).split('\n').length
+export const sourcePath = hash => `sources/${hash}.txt`
 export const recordPath = hash => `records/${hash}.md`
 const META_FIELDS = ['aliases', 'claim_kind', 'origin', 'entity_ids', 'memory_ids', 'event_date', 'valid_until']
 const today = now => now.toISOString().slice(0, 10)
@@ -191,7 +191,7 @@ export function collectGarbage(ctx) {
 }
 
 export const generation = db => Number(db.get("SELECT value FROM meta WHERE key = 'generation'")?.value ?? NaN)
-function bump(db) {
+export function bump(db) {
   const next = generation(db) + 1
   if (!Number.isInteger(next)) throw new StoreError('Knowledge state generation is damaged; nothing was changed', 'state_unreadable')
   db.run("UPDATE meta SET value = ? WHERE key = 'generation'", String(next))
@@ -239,18 +239,20 @@ function remember(db, ns, requestId, digest, result, now) {
 // Write-once, content-addressed publication: the name is the content's hash,
 // so a file already holding the right bytes is left alone and concurrent
 // writers write identical bytes. A damaged file under the name is replaced.
-function publish(io, rel, text) {
+// A caller that publishes many files passes folder: false and syncs the
+// folders once, through its last file in each.
+export function publish(io, rel, text, { folder = true } = {}) {
   let current = null
   try { current = io.read(rel) } catch {}
   if (current !== text) io.write(rel, text)
   // Publish durable bytes before committing the SQLite reference to them.
-  io.sync?.(rel)
+  io.sync?.(rel, { folder })
 }
 
 const fileCache = new Map()
 const FILE_CACHE_MAX = 10000
 
-function frontmatter(text) {
+export function frontmatter(text) {
   if (!text.startsWith('---\n')) return null
   const end = text.indexOf('\n---\n')
   if (end < 0) return null
@@ -312,6 +314,7 @@ function getRecord(db, id) {
 // The record as its file says it is, and as the rows say it is.
 const metaView = m => m && { id: m.id, revision: m.revision, kind: m.kind, title: m.title, ...Object.fromEntries(META_FIELDS.filter(f => m[f] !== undefined).map(f => [f, m[f]])), evidence: m.evidence, author: m.author, correction: m.correction || null }
 const recordView = r => ({ id: r.id, revision: r.revision, kind: r.kind, title: r.title, ...Object.fromEntries(META_FIELDS.filter(f => r[f] !== undefined).map(f => [f, r[f]])), evidence: r.evidence, author: r.author, correction: r.author === 'owner' ? r.corrected || null : null })
+export const agrees = (meta, rec) => digestOf(metaView(meta)) === digestOf(recordView(rec))
 
 // internal: the caller only derives fence keys from the text and never
 // returns it (record checks, the search index, finishing an exclusion), so
@@ -332,7 +335,7 @@ function fileAgrees(ctx, rec, { fresh }) {
   const f = inspect(ctx.io, recordPath(rec.hash), { fresh })
   if (!f.ok) return { ok: false, reason: 'record file is missing' }
   if (f.hash !== rec.hash) return { ok: false, reason: 'record file is damaged (hash mismatch)' }
-  if (f.bytes !== rec.bytes || digestOf(metaView(f.meta)) !== digestOf(recordView(rec))) return { ok: false, reason: 'the manifest does not match the record file' }
+  if (f.bytes !== rec.bytes || !agrees(f.meta, rec)) return { ok: false, reason: 'the manifest does not match the record file' }
   return { ok: true, file: f }
 }
 

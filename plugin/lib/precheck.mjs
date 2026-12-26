@@ -14,6 +14,7 @@ import { collectWork, observeWork } from './work.mjs'
 import { cadenceCompleted, cadenceOccurrence } from './cadence.mjs'
 import { collect, collectFromOrca, readBudget, readConcurrency, prune, automationOf, humanInRun } from './digest.mjs'
 import { appendInHome, botAgentOf, readJson, readText, writeInHome } from './files.mjs'
+import { maintainKnowledge, redactionNotes } from './redaction.mjs'
 import { hasPendingCoverage, maintainCoverage, writeCoverageDigest, cachedSession, acknowledgeStudyContext, coverageBatch, readCoverageChunk } from './coverage.mjs'
 import { writeMirrors } from './mirror.mjs'
 import { JOB_PREFIX, localDate } from './paths.mjs'
@@ -104,6 +105,8 @@ export async function runPrecheck(opts) {
   if (opts.backfill) return collectPrecheck(opts)
   return trackedPrecheck(opts, async () => {
     const result = await collectPrecheck(opts)
+    const notes = redactionNotes(readState(opts.home, opts.env))
+    if (notes.length) result.notes = notes
     if (opts.job === 'memory-upkeep' && result.run) {
       const native = await discoverNativeMemory(opts.orca)
       updateState(opts.home, s => ({ ...s, nativeMemory: native }), opts.env)
@@ -116,6 +119,10 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   const started = clock()
   const botId = botIdOf(home)
   if (!botId) throw new Error('bot.json has no id')
+  // Every job of every bot, before the pause and quiet checks: saved text is
+  // cleaned also when Knowledge is off now.
+  const knowledge = await maintainKnowledge(home, env)
+  if (knowledge.reason) log(home, `knowledge cleaning ${knowledge.status}: ${knowledge.reason}`)
   if (readState(home, env).coverage) maintainCoverage(home, env, { now: now.getTime() })
   maintainIdeas(home, env, now)
   pruneFeedInteractions(home, env, now)

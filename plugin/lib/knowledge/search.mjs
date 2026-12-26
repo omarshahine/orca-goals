@@ -128,11 +128,12 @@ const expression = (terms, how) => how === 'phrase' ? quote(terms.join(' ')) : t
 
 // Create the index schema, or replace one with another schema. The index is
 // disposable: anything unexpected is dropped and rebuilt, never trusted.
-export function prepareIndex(idx) {
+// empty drops a good one too, so the next search rebuilds it from the vault.
+export function prepareIndex(idx, { empty = false } = {}) {
   idx.immediate(() => {
     const tables = new Set(idx.all("SELECT name FROM sqlite_master WHERE type = 'table'").map(r => r.name))
     const schema = tables.has('meta') ? idx.get("SELECT value FROM meta WHERE key = 'schema'")?.value : null
-    if (schema === INDEX_SCHEMA && INDEX_NAMES.every(t => tables.has(t))) return
+    if (!empty && schema === INDEX_SCHEMA && INDEX_NAMES.every(t => tables.has(t))) return
     for (const t of INDEX_NAMES) if (tables.has(t)) idx.exec(`DROP TABLE ${t}`)
     idx.exec(INDEX_TABLES)
     idx.run("INSERT INTO meta (key, value) VALUES ('schema', ?)", INDEX_SCHEMA)
