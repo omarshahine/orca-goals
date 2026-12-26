@@ -121,8 +121,10 @@ function parse(text) {
 
 // Newest readable state, the newest number on disk, and that file's exact text.
 // With hydrate false the coverage ledger is left unread (coverageRef stays),
-// for callers that only need top-level fields.
-export function readVersioned(home, env = process.env, { hydrate = true } = {}) {
+// for callers that only need top-level fields. With current true only the
+// newest version counts: if it is unreadable this throws instead of falling
+// back to an older version.
+export function readVersioned(home, env = process.env, { hydrate = true, current = false } = {}) {
   for (let attempt = 0; attempt < MAX_TRIES; attempt++) {
     const vs = versions(home, env)
     if (vs.length === 0) return { state: emptyState(), version: 0, topText: null, id: null }
@@ -142,7 +144,9 @@ export function readVersioned(home, env = process.env, { hydrate = true } = {}) 
         found = f
         break
       }
+      if (current) break
     }
+    if (current && !found) throw new Error('the newest orca-goals state version is unreadable')
     const loaded = { ...emptyState(), ...(found ? found.state : {}) }
     loaded.version = 1
     let hydrated = null
@@ -242,6 +246,13 @@ export function readState(home, env = process.env) {
 // for a check that runs every minute. Never write this state back.
 export function readStateFields(home, env = process.env) {
   return readVersioned(home, env, { hydrate: false }).state
+}
+
+// The same, from the newest version only (throws when it is unreadable): for
+// checks that must not trust an older version, such as Knowledge links to
+// memory claims and people, where an older version may predate an exclusion.
+export function readCurrentStateFields(home, env = process.env) {
+  return readVersioned(home, env, { hydrate: false, current: true }).state
 }
 
 // Write text to a new temp file in the state folder. The temp file is removed

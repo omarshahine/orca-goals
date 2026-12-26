@@ -28,7 +28,7 @@ import { resolveWritable } from '../guard.mjs'
 import { explainMemoryIn, relationshipArchiveIndex } from '../memory.mjs'
 import { JOB_PREFIX, jobName, localDate, namesBot } from '../paths.mjs'
 import { redact } from '../privacy.mjs'
-import { readState } from '../state.mjs'
+import { readCurrentStateFields } from '../state.mjs'
 import { readCoverageChunk } from '../coverage.mjs'
 import { fetchUrl } from './fetch.mjs'
 import { isLiveRun } from '../run-status.mjs'
@@ -300,15 +300,14 @@ export const dbExists = home => existsSync(join(storePath(home), DB_FILE))
 // fails and the review says busy). An empty -wal without -shm holds no
 // content, so it reads as no sidecars: immutable, and stillCurrent() also
 // asks that the -wal stayed the same or went away. A -wal with content and
-// no -shm, or a -shm alone, is busy. Both URI modes need Node
-// 22.15+: an older Node opens a store with both sidecars plainly read-only
-// (SQLite then also uses its read locks in the -shm) and refuses one
-// without them (review_node). Returns null when there is no store. Errors
-// carry a code and no path.
+// no -shm, or a -shm alone, is busy. Both URI modes need Node 22.15+; an
+// older Node has no open that leaves the files unchanged, so the review
+// refuses every store there (review_node), even before looking for one.
+// Returns null when there is no store. Errors carry a code and no path.
 export const REVIEW_URI_FLOOR = '22.15.0'
 export async function openStoreReadOnly(home, env = process.env, { busyMs = 2000, nodeVersion } = {}) {
   await loadSqlite(nodeVersion)
-  const uri = await uriSupported(nodeVersion)
+  if (!(await uriSupported(nodeVersion))) throw new StoreError(`the review needs Node ${REVIEW_URI_FLOOR} to open this store without changing it`, 'review_node')
   let io, path, before, wal, walBefore = null
   try {
     if (!existsSync(storePath(home))) return null
@@ -328,13 +327,12 @@ export async function openStoreReadOnly(home, env = process.env, { busyMs = 2000
       if (vaultHasFiles(io)) throw new StoreError('Knowledge state is missing or empty', 'state_unreadable')
       return null
     }
-    if (!wal && !uri) throw new StoreError(`the review needs Node ${REVIEW_URI_FLOOR} to open this store without changing it`, 'review_node')
   } catch (err) { throw reviewError(err) }
   const statOf = name => io.stat(name)
   const immutable = !wal
   let db
   try {
-    db = await openDatabase(path, { busyMs, nodeVersion, readOnly: true, immutable, readonlyShm: wal && uri })
+    db = await openDatabase(path, { busyMs, nodeVersion, readOnly: true, immutable, readonlyShm: wal })
     checkSchema(db)
   } catch (err) {
     try { db?.close() } catch {}
@@ -451,7 +449,7 @@ export function linkStatusFor(home, env = process.env, clock = () => new Date())
   return links => {
     if (!links.memory_ids?.length && !links.entity_ids?.length) return { memory: {}, entity: {} }
     let state = null
-    try { state = readState(home, env) } catch {}
+    try { state = readCurrentStateFields(home, env) } catch {}
     return linkStatusIn(home, env, state, clock())(links)
   }
 }
@@ -481,7 +479,7 @@ function linkStatusIn(home, env, state, now) {
 // check could answer differently; an unreadable state has a stamp of its own.
 export function reviewLinks(home, env = process.env, now = new Date()) {
   let state = null
-  try { state = readState(home, env) } catch {}
+  try { state = readCurrentStateFields(home, env) } catch {}
   const h = createHash('sha256')
   if (!state) h.update('unreadable')
   else {

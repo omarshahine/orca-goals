@@ -5,7 +5,8 @@ import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
-import { test } from 'node:test'
+import { test as nodeTest } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { knowledgeReview } from '../lib/knowledge-review.mjs'
 import { REVIEW_URI_FLOOR, linkStatusFor, openStoreReadOnly, orcaGoalsHost, providerOf } from '../lib/knowledge/host.mjs'
 import { knowledgeTools } from '../lib/knowledge/index.mjs'
@@ -17,10 +18,11 @@ import activate, { deactivate } from '../worker.mjs'
 import { BOT_ID, fakeHost, fakeOrca, fakeWorld } from './helpers.mjs'
 
 const CHAT = 'chat-open-0001'
-// Node 22.13 and 22.14 take no URI file names: the review then opens a store
-// only while a writer holds both sidecars (see hold below).
+// Node 22.13 and 22.14 take no URI file names, and the review refuses every
+// store there: only the test of that runs (also in a child that hides them).
 const URI = await uriSupported()
 const REVIEW_NODE = { state: 'node_too_old', floor: REVIEW_URI_FLOOR, review: true }
+const test = (name, ...rest) => URI ? nodeTest(name, ...rest) : nodeTest(name, { skip: 'the review needs Node 22.15+' }, () => {})
 const ITEM = 7
 const DECISION = [
   'Planning notes from the owner chat.',
@@ -48,26 +50,11 @@ function world({ bot, enabled = true } = {}) {
     hosts.push(entry)
     return Object.fromEntries(knowledgeTools(host).map(t => [t.name, (...a) => { entry.used = true; return t.handler(...a) }]))
   }
-  const wd = { w, orca, clock, env, tools, k: tools(), holder: null }
-  // Without URI file names a store without sidecars is not opened, so on
-  // such a Node the tests hold a writer connection open first (as a bot
-  // session would). { raw: true } skips that.
-  const hold = async () => {
-    const path = join(w.home, 'mind/knowledge/state.sqlite')
-    if (URI || wd.holder || !existsSync(path) || existsSync(`${path}-wal`)) return
-    const { DatabaseSync } = await loadSqlite()
-    const db = new DatabaseSync(path)
-    try { db.prepare('SELECT COUNT(*) FROM meta').get(); wd.holder = db } catch { db.close() }
-  }
-  wd.release = () => { try { wd.holder?.close() } catch {} wd.holder = null }
-  wd.review = async (view, input = {}, { raw = false, ...opts } = {}) => {
-    if (!raw) await hold()
-    return knowledgeReview(w.home, view, { bot: w.bot, ...input }, { env, now: new Date(clock.t), ...opts })
-  }
+  const wd = { w, orca, clock, env, tools, k: tools() }
+  wd.review = (view, input = {}, opts = {}) => knowledgeReview(w.home, view, { bot: w.bot, ...input }, { env, now: new Date(clock.t), ...opts })
   // Restart: the bot session ends (its store connection closes) and a new
   // one starts over the same home.
   wd.restart = async () => {
-    wd.release()
     for (const h of hosts.splice(0)) if (h.used) { try { (await h.host.store()).db.close() } catch {} }
     wd.k = tools()
   }
@@ -105,14 +92,14 @@ async function edit(wd, fn) {
 }
 
 // Every file under the store folder with its bytes' hash and mtime.
-function listing(dir, { skip = [] } = {}) {
+function listing(dir) {
   const out = {}
   const walk = d => {
     for (const name of readdirSync(d).sort()) {
       const p = join(d, name)
       const st = statSync(p)
       const rel = relative(dir, p)
-      if (st.isDirectory()) { out[`${rel}/`] = st.mtimeMs; walk(p) } else out[rel] = skip.includes(rel) ? 'present' : `${createHash('sha256').update(readFileSync(p)).digest('hex')}:${st.size}:${st.mtimeMs}`
+      if (st.isDirectory()) { out[`${rel}/`] = st.mtimeMs; walk(p) } else out[rel] = `${createHash('sha256').update(readFileSync(p)).digest('hex')}:${st.size}:${st.mtimeMs}`
     }
   }
   walk(dir)
@@ -202,7 +189,7 @@ test('every state: off, Node too old, no store, damaged, outdated, busy', async 
   mkdirSync(storeDir(bad), { recursive: true })
   writeFileSync(join(storeDir(bad), 'state.sqlite'), 'this is not a database, only synthetic bytes '.repeat(200))
   const before = listing(storeDir(bad))
-  assert.deepEqual(await bad.review('records'), URI ? { state: 'damaged' } : REVIEW_NODE)
+  assert.deepEqual(await bad.review('records'), { state: 'damaged' })
   assert.deepEqual(listing(storeDir(bad)), before)
   // Vault files without a database are damage, never an empty store.
   const lost = world()
@@ -249,8 +236,7 @@ test('an empty -wal left behind without -shm holds no content: the review reads,
   const path = join(storeDir(wd), 'state.sqlite')
   writeFileSync(`${path}-wal`, '')
   const before = listing(storeDir(wd))
-  const list = await wd.review('records', {}, { raw: true })
-  if (!URI) { assert.deepEqual(list, REVIEW_NODE); return }
+  const list = await wd.review('records')
   assert.deepEqual([list.state, list.total], ['ready', 1])
   assert.deepEqual(listing(storeDir(wd)), before)
   // The -wal went away meanwhile (the bot opened and closed the store): fine.
@@ -386,25 +372,23 @@ test('a review changes no file in the store folder, with and without an open wri
   // Closed store: no sidecars, so the immutable open must leave none.
   for (const name of readdirSync(dir)) assert.ok(!/-wal$|-shm$/.test(name), name)
   const before = listing(dir)
-  const closedViews = await allViews(wd, id, { raw: true })
-  assert.deepEqual(closedViews.map(v => v.state === 'ready' ? 'ready' : v), Array(6).fill(URI ? 'ready' : REVIEW_NODE))
+  const closedViews = await allViews(wd, id)
+  assert.deepEqual(closedViews.map(v => v.state), Array(6).fill('ready'))
   assert.deepEqual(listing(dir), before)
-  // A bot session holds the store open: readonly_shm never writes the
-  // -shm; a Node without URI names takes its read locks there.
+  // A bot session holds the store open: readonly_shm never writes the -shm.
   const { DatabaseSync } = await loadSqlite()
   const writer = new DatabaseSync(join(dir, 'state.sqlite'))
   try {
     writer.exec("UPDATE meta SET value = value WHERE key = 'generation'")
-    const skip = URI ? [] : ['state.sqlite-shm']
-    const held = listing(dir, { skip })
+    const held = listing(dir)
     assert.ok(held['state.sqlite-wal'])
     const views = await allViews(wd, id)
     assert.ok(views.every(v => v.state === 'ready'), JSON.stringify(views.map(v => v.state)))
-    assert.deepEqual(listing(dir, { skip }), held)
+    assert.deepEqual(listing(dir), held)
   } finally { writer.close() }
 })
 
-test('a write during an immutable read discards the read', { skip: !URI && 'needs URI file names (Node 22.15+)' }, async () => {
+test('a write during an immutable read discards the read', async () => {
   const wd = world()
   await openSession(wd)
   await remember(wd.k)
@@ -470,7 +454,7 @@ test('the review nests its snapshots without DatabaseSync.isTransaction (Node 22
   // isTransaction is a fixed own property where it exists, so the other tests
   // run again in a child whose node:sqlite has none.
   const hook = new URL('./fixtures/no-is-transaction.mjs', import.meta.url)
-  const out = spawnSync(process.execPath, ['--no-warnings', '--import', hook.href, '--test', '--test-name-pattern', 'really has no|first user test|every state|local_only and other-provider|unfinished exclusion|grants show', new URL(import.meta.url).pathname], {
+  const out = spawnSync(process.execPath, ['--no-warnings', '--import', hook.href, '--test', '--test-name-pattern', 'really has no|first user test|every state|local_only and other-provider|unfinished exclusion|grants show', fileURLToPath(import.meta.url)], {
     encoding: 'utf8',
     env: { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'NODE_TEST_CONTEXT')), KNOWLEDGE_NO_IS_TRANSACTION: '1' },
   })
@@ -514,7 +498,7 @@ test('a page is cut by its final response size: just at the limit it is whole, o
   assert.deepEqual([rest.grants.map(g => g.id), rest.grants_next_offset], [[ids[24]], null])
 })
 
-test('stale empty sidecars with no writer: the review writes neither of them', { skip: !URI && 'needs URI file names (Node 22.15+)' }, async () => {
+test('stale empty sidecars with no writer: the review writes neither of them', async () => {
   const wd = world()
   await openSession(wd)
   const { id } = await remember(wd.k)
@@ -523,7 +507,7 @@ test('stale empty sidecars with no writer: the review writes neither of them', {
   writeFileSync(`${path}-wal`, '')
   writeFileSync(`${path}-shm`, '')
   const before = listing(storeDir(wd))
-  const views = await allViews(wd, id, { raw: true })
+  const views = await allViews(wd, id)
   for (const v of views) assert.ok(v.state === 'ready' || v.state === 'busy', JSON.stringify(v))
   assert.deepEqual(listing(storeDir(wd)), before)
   // The open itself: readonly_shm on a store without sidecars fails instead
@@ -746,7 +730,6 @@ test('two restored vaults with the same generation and different contents have d
   assert.equal(ra.generation, rb.generation)
   // Restore b's vault over a's state file in place (the same inode, so the
   // vault identity stays): the contents decide.
-  a.wd.release()
   const fileA = join(storeDir(a.wd), 'state.sqlite')
   const before = statSync(fileA).ino
   const snapshot = readFileSync(fileA)
@@ -757,14 +740,84 @@ test('two restored vaults with the same generation and different contents have d
   assert.equal(restored.generation, ra.generation)
   assert.notEqual(restored.basis, ra.basis)
   // The same contents again, but another file: another vault.
-  a.wd.release()
   writeFileSync(fileA, snapshot)
   const again = await a.wd.review('records')
-  a.wd.release()
   copyFileSync(fileA, `${fileA}.copy`)
   renameSync(`${fileA}.copy`, fileA)
   assert.notEqual(statSync(fileA).ino, before)
   const copied = await a.wd.review('records')
   assert.equal(copied.generation, again.generation)
   assert.notEqual(copied.basis, again.basis)
+})
+
+// The link checks read only the newest state version, and without the
+// coverage ledger: the review and the knowledge_* tools use the same read.
+test('a damaged newest state with an intact older version: the review and knowledge_read both withhold a record linked to an excluded claim', async () => {
+  const wd = world()
+  await openSession(wd)
+  const { id } = await linked(wd)
+  const shown = await wd.review('record', { id, section: 'record' })
+  assert.equal(shown.body, 'Friday.')
+  updateState(wd.w.home, s => ({ ...s, memoryBank: { ...s.memoryBank, excludedIds: { [CLAIM.id]: true } } }), wd.env)
+  const dir = join(wd.w.home, 'mind/state')
+  const top = readdirSync(dir).filter(n => /^\d{12}\.json$/.test(n)).sort().at(-1)
+  writeFileSync(join(dir, top), '{"state": {"memoryBank": ')
+  const views = await allViews(wd, id)
+  assert.equal(views[2].withheld, true)
+  assert.equal(JSON.stringify(views).includes('Friday.'), false)
+  assert.notEqual(views[0].basis, shown.basis)
+  const rec = await wd.k.knowledge_read({ id })
+  assert.equal(rec.withheld, true)
+  assert.equal(JSON.stringify(rec).includes('Friday'), false)
+})
+
+test('a review reads no coverage part of the bot state', async () => {
+  const wd = world()
+  await openSession(wd)
+  const { id } = await linked(wd)
+  updateState(wd.w.home, s => ({ ...s, coverage: { chats: { [CHAT]: { seen: 1 } } } }), wd.env)
+  const parts = join(wd.w.home, 'mind/coverage/state')
+  assert.ok(readdirSync(parts).length > 0)
+  const before = await allViews(wd, id)
+  assert.equal(before[2].body, 'Friday.')
+  // Without the coverage parts a full state read fails, so a review that
+  // read them would withhold the linked record and change its basis.
+  renameSync(parts, `${parts}.gone`)
+  const after = await allViews(wd, id)
+  assert.equal(after[2].body, 'Friday.')
+  assert.deepEqual(after.map(v => v.basis), before.map(v => v.basis))
+  renameSync(`${parts}.gone`, parts)
+})
+
+nodeTest('without URI file names (Node 22.13 and 22.14) the review answers node_too_old for every store and changes no file', { skip: process.env.KNOWLEDGE_NO_URI === '1' && 'runs the inner test' }, () => {
+  // The child's node:sqlite refuses URI file names, as on those Nodes.
+  const hook = new URL('./fixtures/no-is-transaction.mjs', import.meta.url)
+  const out = spawnSync(process.execPath, ['--no-warnings', '--import', hook.href, '--test', '--test-name-pattern', 'inner: no URI', fileURLToPath(import.meta.url)], {
+    encoding: 'utf8',
+    env: { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'NODE_TEST_CONTEXT')), KNOWLEDGE_NO_URI: '1' },
+  })
+  assert.equal(out.status, 0, out.stdout + out.stderr)
+  assert.match(out.stdout, /pass 1\b/)
+})
+
+nodeTest('inner: no URI file names', { skip: URI && 'needs a Node without URI file names' }, async () => {
+  const wd = world()
+  assert.deepEqual(await wd.review('records'), REVIEW_NODE)
+  await openSession(wd)
+  const { id } = await remember(wd.k)
+  await wd.restart()
+  const dir = storeDir(wd)
+  const closed = listing(dir)
+  assert.deepEqual(await allViews(wd, id), Array(6).fill(REVIEW_NODE))
+  assert.deepEqual(listing(dir), closed)
+  // A bot session holds the store open with both sidecars.
+  const { DatabaseSync } = await loadSqlite()
+  const writer = new DatabaseSync(join(dir, 'state.sqlite'))
+  try {
+    writer.exec("UPDATE meta SET value = value WHERE key = 'generation'")
+    const held = listing(dir)
+    assert.ok(held['state.sqlite-shm'])
+    assert.deepEqual(await allViews(wd, id), Array(6).fill(REVIEW_NODE))
+    assert.deepEqual(listing(dir), held)
+  } finally { writer.close() }
 })
