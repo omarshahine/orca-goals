@@ -31,9 +31,9 @@
 // Pure domain code: no imports outside lib/knowledge and Node built-ins.
 import { createHash } from 'node:crypto'
 import { LIMITS, PolicyError } from './policy.mjs'
-import { AUTHORITY, CLOSED, StoreError, bodyOf, captureKeys, checkSource, digestOf, excludedHit, generation, inspect, passage, passageKeys, recordPath, textKeys, toRecord, verified } from './store.mjs'
+import { AUTHORITY, CLOSED, StoreError, bodyOf, captureKeys, checkSource, digestOf, excludedHit, generation, inspect, passage, passageKeys, recordPath, textKeys, toRecord, verified, visible } from './store.mjs'
 
-export const INDEX_SCHEMA = 'orca-goals.knowledge.index/4'
+export const INDEX_SCHEMA = 'orca-goals.knowledge.index/5'
 export const INDEX_FILE = 'index.sqlite'
 // Title, aliases, body.
 export const WEIGHTS = [8, 6, 1]
@@ -128,18 +128,30 @@ const expression = (terms, how) => how === 'phrase' ? quote(terms.join(' ')) : t
 
 // Create the index schema, or replace one with another schema. The index is
 // disposable: anything unexpected is dropped and rebuilt, never trusted.
-export function prepareIndex(idx) {
+// empty drops a good one too, so the next search rebuilds it from the vault.
+// An index with unmasked wording is not good: a process of an earlier version
+// that has the file open fills the tables of this schema too, but the state it
+// says they were built from does not start with MASKED.
+const MASKED = 'masked|'
+const builtFrom = ctx => `${MASKED}${String(ctx.vault || '')}|${stateFingerprint(ctx.db)}`
+const unmasked = idx => { const built = metaValue(idx, 'built'); return Boolean(built) && !built.startsWith(MASKED) }
+export function prepareIndex(idx, { empty = false } = {}) {
   idx.immediate(() => {
     const tables = new Set(idx.all("SELECT name FROM sqlite_master WHERE type = 'table'").map(r => r.name))
     const schema = tables.has('meta') ? idx.get("SELECT value FROM meta WHERE key = 'schema'")?.value : null
-    if (schema === INDEX_SCHEMA && INDEX_NAMES.every(t => tables.has(t))) return
-    for (const t of INDEX_NAMES) if (tables.has(t)) idx.exec(`DROP TABLE ${t}`)
-    idx.exec(INDEX_TABLES)
-    idx.run("INSERT INTO meta (key, value) VALUES ('schema', ?)", INDEX_SCHEMA)
-    idx.run("INSERT INTO meta (key, value) VALUES ('generation', '-1')")
-    idx.run("INSERT INTO meta (key, value) VALUES ('built', '')")
-    idx.run("INSERT INTO meta (key, value) VALUES ('epoch', '')")
+    if (!empty && schema === INDEX_SCHEMA && INDEX_NAMES.every(t => tables.has(t)) && !unmasked(idx)) return
+    recreate(idx, tables)
   })
+}
+
+// New tables, not deleted rows: FTS5 keeps the terms of a deleted row.
+function recreate(idx, tables = new Set(INDEX_NAMES)) {
+  for (const t of INDEX_NAMES) if (tables.has(t)) idx.exec(`DROP TABLE ${t}`)
+  idx.exec(INDEX_TABLES)
+  idx.run("INSERT INTO meta (key, value) VALUES ('schema', ?)", INDEX_SCHEMA)
+  idx.run("INSERT INTO meta (key, value) VALUES ('generation', '-1')")
+  idx.run("INSERT INTO meta (key, value) VALUES ('built', '')")
+  idx.run("INSERT INTO meta (key, value) VALUES ('epoch', '')")
 }
 
 const metaValue = (idx, key) => idx.get('SELECT value FROM meta WHERE key = ?', key)?.value
@@ -186,7 +198,7 @@ function olderRevisions(ctx, rec, sources) {
     }
     if (unverified) { missing.push(h.revision); continue }
     if (excludedHit(ctx.db, keys)) continue
-    out.push({ title, aliases, body })
+    out.push(visible(ctx, { title, aliases, body }))
   }
   return { revisions: out, missing }
 }
@@ -196,23 +208,24 @@ function addDoc(ctx, idx, row) {
   try { rec = toRecord(ctx.db, row) } catch (err) { return { error: err.message } }
   const check = verified(ctx, rec, allLinksActive, { fresh: true })
   if (!check.ok) return /owner excluded/.test(check.reason) ? { fenced: true } : { error: check.reason }
-  const body = bodyOf(check.text)
+  // Only masked wording is indexed, as only masked wording is shown.
+  const { title, aliases, body } = visible(ctx, { title: rec.title, aliases: rec.aliases || [], body: bodyOf(check.text) })
   const info = idx.run('INSERT INTO docs (id, revision, hash, kind, valid_until) VALUES (?, ?, ?, ?, ?)', rec.id, rec.revision, rec.hash, rec.kind, rec.valid_until || null)
   const n = Number(info.lastInsertRowid)
   for (const link of rec.entity_ids || []) idx.run("INSERT OR IGNORE INTO links (n, kind, link) VALUES (?, 'entity', ?)", n, link)
   for (const link of rec.memory_ids || []) idx.run("INSERT OR IGNORE INTO links (n, kind, link) VALUES (?, 'memory', ?)", n, link)
   const name = (text, field, superseded) => { const key = nameKey(text); if (key) idx.run('INSERT OR IGNORE INTO names (key, n, field, superseded) VALUES (?, ?, ?, ?)', key, n, field, superseded) }
-  name(rec.title, 'title', 0)
-  for (const a of rec.aliases || []) name(a, 'alias', 0)
-  idx.run('INSERT INTO fts (rowid, title, aliases, body) VALUES (?, ?, ?, ?)', n, indexText(rec.title), joined(rec.aliases || []), indexText(body))
+  name(title, 'title', 0)
+  for (const a of aliases) name(a, 'alias', 0)
+  idx.run('INSERT INTO fts (rowid, title, aliases, body) VALUES (?, ?, ?, ?)', n, indexText(title), joined(aliases), indexText(body))
   // One full-text row per earlier revision, so a phrase never spans two.
   // Exact-name rows mark only titles and aliases that changed.
   const sources = new Set()
   const older = olderRevisions(ctx, rec, sources)
   setMeta(idx, `sources:${row.id}`, JSON.stringify([...sources]))
   for (const old of older.revisions) {
-    if (old.title && old.title !== rec.title) name(old.title, 'title', 1)
-    for (const a of old.aliases) if (!(rec.aliases || []).includes(a)) name(a, 'alias', 1)
+    if (old.title && old.title !== title) name(old.title, 'title', 1)
+    for (const a of old.aliases) if (!aliases.includes(a)) name(a, 'alias', 1)
     const p = Number(idx.run('INSERT INTO prior_docs (n) VALUES (?)', n).lastInsertRowid)
     idx.run('INSERT INTO prior (rowid, title, aliases, body) VALUES (?, ?, ?, ?)', p, indexText(old.title), joined(old.aliases), indexText(old.body))
   }
@@ -273,6 +286,7 @@ function fileFingerprint(ctx, sources) {
 // file that stays missing leaves cursors valid while the gap is reported;
 // the file coming back changes it and makes older cursors stale.
 export function sync(ctx, idx, { full = false } = {}) {
+  if (unmasked(idx)) recreate(idx)
   // A rebuild derives citation dependencies from the vault, never from a
   // possibly damaged cache. This runs inside the index transaction.
   if (full) idx.run("DELETE FROM meta WHERE key LIKE 'sources:%'")
@@ -289,7 +303,7 @@ export function sync(ctx, idx, { full = false } = {}) {
   } } }
   const g = generation(ctx.db)
   if (!Number.isInteger(g)) throw new StoreError('Knowledge state generation is damaged; nothing was indexed', 'state_unreadable')
-  const built = `${String(ctx.vault || '')}|${stateFingerprint(ctx.db)}`
+  const built = builtFrom(ctx)
   // An indexed document without its citation cache has unknown historical
   // dependencies. Rebuild it before certifying the source fingerprints.
   const missingSources = new Set(idx.all("SELECT d.id FROM docs d LEFT JOIN meta m ON m.key = 'sources:' || d.id WHERE m.key IS NULL").map(r => r.id))
@@ -404,7 +418,7 @@ export function indexSummary(ctx, idx) {
       if (schema !== INDEX_SCHEMA || !INDEX_NAMES.every(t => tables.has(t))) return { exists: true, readable: false, reason: 'the index has another schema or is incomplete; the next search rebuilds it' }
       const g = Number(metaValue(idx, 'generation'))
       const pending = Number(idx.get('SELECT COUNT(*) AS n FROM pending').n)
-      const built = metaValue(idx, 'built') === `${String(ctx.vault || '')}|${stateFingerprint(ctx.db)}` && metaValue(idx, 'files') === fileFingerprint(ctx, sourceInputs(ctx, idx))
+      const built = metaValue(idx, 'built') === builtFrom(ctx) && metaValue(idx, 'files') === fileFingerprint(ctx, sourceInputs(ctx, idx))
       return { exists: true, generation: g, current: built && pending === 0, complete: pending === 0, ...(pending ? { pending, note: 'Some records could not be indexed fully; each search retries them.' } : {}), ...(!built ? { note: 'The index was built from another state of the vault; the next search updates it.' } : {}), records: Number(idx.get('SELECT COUNT(*) AS n FROM docs').n) }
     }))
   } catch (err) { return { exists: true, readable: false, reason: `${String(err.message).slice(0, 200)}; the next search rebuilds it` } }
@@ -532,7 +546,7 @@ function firstPassage(ctx, rec, facts) {
     // A source title can repeat wording excluded after capture; it is then
     // left out while the checked passage stays.
     const titleFenced = excludedHit(ctx.db, textKeys(got.src.title))
-    return { passage: { ...locator, ...(titleFenced ? { source_title_withheld: 'it repeats wording the owner excluded' } : { source_title: got.src.title }), complete: Boolean(got.src.complete), text: passage(got.text, e.start_line, e.end_line) } }
+    return { passage: { ...locator, ...(titleFenced ? { source_title_withheld: 'it repeats wording the owner excluded' } : { source_title: visible(ctx, got.src.title) }), complete: Boolean(got.src.complete), text: passage(visible(ctx, got.text), e.start_line, e.end_line) } }
   }
   return { passage: null, passage_withheld: reason }
 }
@@ -596,12 +610,12 @@ export function search(ctx, idx, { args, facts, now, linkStatus }) {
       try { rec = toRecord(ctx.db, row) } catch { out.withheld++; continue }
       const check = verified(ctx, rec, linkStatus, { fresh: true })
       if (!check.ok) { out.withheld++; continue }
-      const body = bodyOf(check.text)
+      const body = visible(ctx, bodyOf(check.text))
       const snip = snippet(body, terms)
       const hit = {
-        id: rec.id, kind: rec.kind, title: rec.title, ...(rec.claim_kind ? { claim_kind: rec.claim_kind } : {}),
+        id: rec.id, kind: rec.kind, title: visible(ctx, rec.title), ...(rec.claim_kind ? { claim_kind: rec.claim_kind } : {}),
         revision: rec.revision, hash: rec.hash, updated_at: rec.updated_at,
-        ...(rec.aliases?.length ? { aliases: rec.aliases } : {}),
+        ...(rec.aliases?.length ? { aliases: visible(ctx, rec.aliases) } : {}),
         ...(rec.event_date ? { event_date: rec.event_date } : {}), ...(rec.valid_until ? { valid_until: rec.valid_until } : {}),
         ...(rec.valid_until && rec.valid_until < today ? { expired: true } : {}), ...(rec.corrected ? { corrected: true } : {}),
         match: cand.match, ...(cand.field ? { field: cand.field } : {}),

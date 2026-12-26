@@ -678,10 +678,12 @@ test('knowledge_status stays inside the response budget with 50 grants of 2,048-
   try {
     const row = ctx.db.get('SELECT * FROM grants')
     const cols = Object.keys(row)
+    // Another first character: no copy can get the ID of the first grant.
+    const base = `${row.id[0] === 'a' ? 'b' : 'a'}${row.id.slice(1, -4)}`
     for (let i = 0; i < 349; i++) {
       const tail = `/${i}`
       const resource = `https://docs.example.test/${'p'.repeat(2048 - 26 - tail.length)}${tail}`
-      const copy = { ...row, id: `${row.id.slice(0, -4)}${String(i).padStart(4, '0')}`, kind: 'url', resource, upkeep: 0, event: `${row.event}-${i}`, ...(i >= 49 ? { expires_at: new Date(wd.clock.t - 1000).toISOString() } : {}) }
+      const copy = { ...row, id: `${base}${String(i).padStart(4, '0')}`, kind: 'url', resource, upkeep: 0, event: `${row.event}-${i}`, ...(i >= 49 ? { expires_at: new Date(wd.clock.t - 1000).toISOString() } : {}) }
       assert.equal(resource.length, 2048)
       ctx.db.run(`INSERT INTO grants (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`, ...cols.map(c => copy[c]))
     }

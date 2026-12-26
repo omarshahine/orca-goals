@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import { createHash } from 'node:crypto'
 import { decide } from '../lib/knowledge/authority.mjs'
-import { openStore, orcaGoalsHost } from '../lib/knowledge/host.mjs'
+import { openStore, orcaGoalsHost, rescrubStore } from '../lib/knowledge/host.mjs'
 import { KNOWLEDGE_GUIDANCE, TOOL_NAMES, knowledgeTools } from '../lib/knowledge/index.mjs'
 import { LIMITS, PolicyError } from '../lib/knowledge/policy.mjs'
 import { DB_FILE, read as storeRead, write as storeWrite } from '../lib/knowledge/store.mjs'
@@ -846,7 +846,7 @@ test('a read is one snapshot: a concurrent exclusion cannot leak the record', as
   assert.deepEqual(storeRead(reader, { args: { id }, facts: { provider: 'codex' }, now: new Date(wd.clock.t), linkStatus: none }), { id, excluded: true, reason: 'the owner excluded this record' })
 })
 
-test('rejected batches publish no files, and unreferenced files are collected', async () => {
+test('rejected batches publish no files, and only a job removes unreferenced files', async () => {
   const wd = world()
   await openSession(wd)
   const src = await wd.k.knowledge_ingest({ request_id: 's', source: { kind: 'text', title: 'Chat', text: DECISION } })
@@ -865,12 +865,14 @@ test('rejected batches publish no files, and unreferenced files are collected', 
   assert.throws(() => storeWrite(ctx, { args: { request_id: 'quota', records: [good] }, now: new Date(wd.clock.t), linkStatus: none, secretCheck: noSecret, facts: CODEX }), { code: 'capacity' })
   assert.equal(files(), 0)
   ctx.db.run("DELETE FROM sources WHERE id = 'filler'")
-  // A file left by a crash between publish and commit is collected on open.
+  // A file left by a crash between publish and commit stays until a job.
   mkdirSync(dir, { recursive: true })
   writeFileSync(join(dir, `${'a'.repeat(64)}.md`), 'orphan')
   writeFileSync(join(dir, 'owner-notes.md'), 'not ours')
   await wd.k.knowledge_write({ request_id: 'ok', records: [good] })
   await openStore(wd.w.home, wd.env)
+  assert.equal(readdirSync(dir).includes(`${'a'.repeat(64)}.md`), true)
+  assert.equal((await rescrubStore(wd.w.home, wd.env)).status, 'clean')
   assert.deepEqual(readdirSync(dir).sort(), [...readdirSync(dir).filter(f => f !== `${'a'.repeat(64)}.md`)].sort())
   assert.equal(readdirSync(dir).includes(`${'a'.repeat(64)}.md`), false)
   assert.equal(readdirSync(dir).includes('owner-notes.md'), true)
@@ -1081,7 +1083,7 @@ test('(6) the database handle is closed when opening fails', async () => {
   assert.equal(closes.length, 1)
 })
 
-test('(7) a failed ingest removes its orphan source file right away', async () => {
+test('(7) a failed ingest stores nothing, and the next job removes its orphan source file', async () => {
   const wd = world()
   await openSession(wd)
   const ctx = await openStore(wd.w.home, wd.env)
@@ -1089,6 +1091,8 @@ test('(7) a failed ingest removes its orphan source file right away', async () =
   const failing = { ...ctx, io: { ...ctx.io, write(name, text) { ctx.io.write(name, text); throw new Error('disk full after write') } } }
   assert.throws(() => ingest(failing, { args: { request_id: 'x', source: { kind: 'text', title: 'T', text: 'Orphan text.\n' } }, facts: CODEX, now: new Date(wd.clock.t), secretCheck: noSecret }), /disk full/)
   const dir = join(wd.w.home, 'mind/knowledge/sources')
-  assert.deepEqual(existsSync(dir) ? readdirSync(dir) : [], [])
   assert.equal(count(ctx, 'sources'), 0)
+  assert.equal(readdirSync(dir).length, 1)
+  assert.equal((await rescrubStore(wd.w.home, wd.env)).status, 'clean')
+  assert.deepEqual(readdirSync(dir), [])
 })

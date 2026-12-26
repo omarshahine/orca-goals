@@ -45,7 +45,7 @@ try {
     : null
   const r = await runPrecheck({ bot: values.bot, job: values.job, goal: values.goal ?? null, home, orca, backfill, onProgress })
   log(home, `${values.job}${values.goal ? ` ${values.goal}` : ''}${backfill ? ' backfill' : ''} ${r.run ? 'run' : 'skip'}: ${r.reason}`)
-  if (!backfill) process.stdout.write(JSON.stringify({ run: r.run, reason: r.reason, precheck: r.precheck }) + '\n')
+  if (!backfill) process.stdout.write(JSON.stringify({ run: r.run, reason: r.reason, ...(r.notes ? { notes: r.notes } : {}), precheck: r.precheck }) + '\n')
   if (backfill) {
     process.stdout.write(JSON.stringify({ run: r.run, reason: r.reason, since: new Date(backfill.sinceMs).toISOString(), digest: r.digest ? r.digest.path : null, chats: r.sessions, pending: r.pending ?? null }, null, 2) + '\n')
   }

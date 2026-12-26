@@ -14,6 +14,7 @@ import { LIMITS } from './knowledge/policy.mjs'
 import { NODE_FLOOR, nodeSupported } from './knowledge/sqlite.mjs'
 import { REVIEW_URI_FLOOR, knowledgeFlagState, openStoreReadOnly, providerOf, reviewLinks } from './knowledge/host.mjs'
 import { reviewArgs, reviewBasis, reviewRecord, reviewRecords, reviewResponse, reviewSources } from './knowledge/review.mjs'
+import { visible } from './knowledge/store.mjs'
 
 const VIEWS = { records: reviewRecords, record: reviewRecord, sources: reviewSources }
 const STATES = { busy: 'busy', state_unreadable: 'damaged', damaged: 'damaged', outdated: 'outdated' }
@@ -46,7 +47,7 @@ export async function knowledgeReview(home, view, input, { env = process.env, no
     const folders = store.ctx.folders()
     // The content and its basis come from one snapshot.
     const { body, basis } = store.ctx.db.snapshot(() => ({
-      body: VIEWS[view](store.ctx, { ...args, facts: { provider }, now, linkStatus: links.linkStatus }),
+      body: visible(store.ctx, VIEWS[view](store.ctx, { ...args, facts: { provider }, now, linkStatus: links.linkStatus })),
       basis: reviewBasis(store.ctx, { provider, links: links.stamp, folders, now }),
       _: duringRead?.(),
     }))

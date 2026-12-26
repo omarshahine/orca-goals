@@ -14,6 +14,7 @@ import { collectWork, observeWork } from './work.mjs'
 import { cadenceCompleted, cadenceOccurrence } from './cadence.mjs'
 import { collect, collectFromOrca, readBudget, readConcurrency, prune, automationOf, humanInRun } from './digest.mjs'
 import { appendInHome, botAgentOf, readJson, readText, writeInHome } from './files.mjs'
+import { maintainKnowledge, redactionNotes } from './redaction.mjs'
 import { hasPendingCoverage, maintainCoverage, writeCoverageDigest, cachedSession, acknowledgeStudyContext, coverageBatch, readCoverageChunk } from './coverage.mjs'
 import { writeMirrors } from './mirror.mjs'
 import { JOB_PREFIX, localDate } from './paths.mjs'
@@ -30,6 +31,14 @@ import { seedDecisionInbox } from './tools/inbox.mjs'
 // Jobs gated on relevant activity, each with its own watermark and digest.
 export const ACTIVITY_JOBS = ['dream', 'study', 'skill-review', 'memory-upkeep', 'relationships', 'ideas']
 export const JOBS = [...ACTIVITY_JOBS, 'goal-checkin', 'inbox-delivery']
+
+// The cleaning of saved Knowledge text (redaction.mjs) starts no step in the
+// last 10 s before the 55 s guard in bin/precheck.mjs, because a step, such as
+// one SQLite statement, cannot be stopped. No step starts after CLEANING_MS; a
+// source that has started may use the time up to there.
+const CLEANING_MS = 15000
+const CLEANING_ENDS_MS = 45000
+const CLEANING_MIN_MS = 1000
 
 // The weekly job reads one week of chats at most, even on its first run.
 export const LOOKBACK_MS = { 'skill-review': 7 * 86400000, 'memory-upkeep': 2 * 86400000, relationships: 2 * 86400000, ideas: 2 * 86400000 }
@@ -102,12 +111,25 @@ export async function runPrecheck(opts) {
   if (!JOBS.includes(opts.job)) throw new Error(`unknown job: ${opts.job}`)
   // Backfill prepares input for a later run; it does not start a report contract.
   if (opts.backfill) return collectPrecheck(opts)
+  const clock = opts.clock || Date.now
+  const started = clock()
   return trackedPrecheck(opts, async () => {
     const result = await collectPrecheck(opts)
     if (opts.job === 'memory-upkeep' && result.run) {
       const native = await discoverNativeMemory(opts.orca)
       updateState(opts.home, s => ({ ...s, nativeMemory: native }), opts.env)
     }
+    // Last, with the time the job's own input left over, also after a skipped
+    // or quiet job and with Knowledge off now. Nothing here changes the result.
+    try {
+      const unitMs = started + CLEANING_ENDS_MS - clock()
+      if (!opts.detached && unitMs >= CLEANING_MIN_MS) {
+        const { status, reason } = await maintainKnowledge(opts.home, opts.env, { budgetMs: Math.min(CLEANING_MS, unitMs), unitMs })
+        if (reason) log(opts.home, `knowledge cleaning ${status}: ${reason}`)
+      }
+      const notes = redactionNotes(readState(opts.home, opts.env))
+      if (notes.length) result.notes = notes
+    } catch (err) { log(opts.home, `knowledge cleaning failed: ${err.message}`) }
     return result
   })
 }

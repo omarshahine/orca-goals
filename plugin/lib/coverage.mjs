@@ -12,6 +12,13 @@ const digest = text => createHash('sha256').update(text).digest('hex')
 export const COVERAGE_LIMITS = { maxSources: 2048, maxBytes: 32 * 1024 * 1024, maxBatches: 16, maxCollections: 4096, maxConsumed: 8192, consumedKeepMs: 90 * 86400000, keepMs: 14 * 86400000 }
 // 2: Orca's runtime envelope; 3: bot replies that end with NO_REPLY.
 export const CLASSIFIER_VERSION = 3
+// State versions that must follow a scrub before no retained version names a
+// replaced part (state.mjs keeps the newest three).
+const SCRUB_SWEEPS = 2
+// Every record this version writes or scrubs carries its redaction version. A
+// process of an earlier version writes records without it, and may do so
+// without lowering scrubVersion.
+const unscrubbed = coverage => coverage.scrubVersion !== REDACT_VERSION || Object.values(coverage.sources || {}).some(source => source.redactVersion !== REDACT_VERSION)
 const JOBS = new Set(['dream', 'study', 'skill-review', 'memory-upkeep', 'relationships', 'ideas'])
 function jobName(job) { if (!JOBS.has(job)) throw validationError('unknown coverage job'); return job }
 const ranges = chunk => chunk.ranges || [chunk]
@@ -176,7 +183,7 @@ function collectGarbage(home, env, previouslyReferenced = new Set()) {
 export function maintainCoverage(home, env = process.env, { now = Date.now(), limits = COVERAGE_LIMITS } = {}) {
   const current = readState(home, env).coverage
   if (current) {
-    const digestsOnly = current.scrubVersion === REDACT_VERSION && !Object.values(current.sources || {}).some(source => (source.classifierVersion ?? 0) < CLASSIFIER_VERSION)
+    const digestsOnly = !unscrubbed(current) && !Object.values(current.sources || {}).some(source => (source.classifierVersion ?? 0) < CLASSIFIER_VERSION)
     scrubCoverage(home, [], env, { digestsOnly })
   }
   const previouslyReferenced = new Set(Object.values(readState(home, env).coverage?.sources || {}).map(s => s.archive))
@@ -191,6 +198,10 @@ export function maintainCoverage(home, env = process.env, { now = Date.now(), li
     return { ...s, coverage: boundedCoverage({ ...coverage, sources }, now, limits) }
   }, env)
   collectGarbage(home, env, previouslyReferenced)
+  // Titles live in the state parts. Commit past the versions that still name
+  // the parts a scrub replaced, so those parts need only outlive the writer
+  // grace (collectCoverageParts) and the first run after it removes them.
+  for (let i = 0; i < SCRUB_SWEEPS; i++) updateState(home, s => s.coverage?.scrubSweep < SCRUB_SWEEPS ? { ...s, coverage: { ...s.coverage, scrubSweep: s.coverage.scrubSweep + 1 } } : s, env)
   // Prechecks run on every schedule, even quiet ones, so an idle bot's
   // unreferenced state parts are collected without waiting for a busy write.
   collectCoverageParts(home, env, { force: true })
@@ -241,7 +252,7 @@ export function archiveSources(home, sessions, env = process.env, job = null, { 
       const archive = digest(JSON.stringify(safeText))
       bodies.set(archive, body)
       const blankPrefix = previous.sources?.[id]?.length === safeText.length ? previous.sources[id].blankPrefix : undefined
-      entries[id] = { ...(blankPrefix ? { blankPrefix } : {}), id, title: typeof session.title === 'string' ? redactHashes(session.title, privacy.rules, false, privacy.fingerprint).slice(0, 240) : null, role: message.role, chat: session.kind === 'legacy-digest' ? null : session.id, reference: session.reference || `chat:${session.id}`, onlyJob, ...(session.sourceSignal ? { sourceSignal: true, signalBotId: session.signalBotId } : {}), capturedFor: job, at: eventAt ?? activityAt ?? archiveAt ?? 0, eventAt, activityAt, archiveAt, timeBasis, order: message.order ?? order, length: safeText.length, provenance: label, classifierVersion: CLASSIFIER_VERSION, provenanceExplicit: message.provenanceExplicit ?? Boolean(message.provenance && message.classifierVersion === undefined), hash: archive, hashEncoding: 'json-string', archive, bytes: Buffer.byteLength(body), retainedAt: now }
+      entries[id] = { ...(blankPrefix ? { blankPrefix } : {}), id, title: typeof session.title === 'string' ? redactHashes(session.title, privacy.rules, false, privacy.fingerprint).slice(0, 240) : null, role: message.role, chat: session.kind === 'legacy-digest' ? null : session.id, reference: session.reference || `chat:${session.id}`, onlyJob, ...(session.sourceSignal ? { sourceSignal: true, signalBotId: session.signalBotId } : {}), capturedFor: job, at: eventAt ?? activityAt ?? archiveAt ?? 0, eventAt, activityAt, archiveAt, timeBasis, order: message.order ?? order, length: safeText.length, provenance: label, classifierVersion: CLASSIFIER_VERSION, redactVersion: REDACT_VERSION, provenanceExplicit: message.provenanceExplicit ?? Boolean(message.provenance && message.classifierVersion === undefined), hash: archive, hashEncoding: 'json-string', archive, bytes: Buffer.byteLength(body), retainedAt: now }
     }
   }
   const collected = sessions.collected || sessions.map(s => ({ chat: s.id, activity: s.lastActivityAt || s.messages.reduce((at, m) => Math.max(at, m.at || 0), 0), limited: s.limited === true, gapReason: s.gapReason }))
@@ -421,7 +432,7 @@ export function scrubCoverage(home, values = [], env = process.env, { hashes: re
       }
       const safe = mask(blank(original, metadata.role))
       const title = metadata.title == null ? null : redactHashes(redact(metadata.title, values, true), allHashes, true, currentPrivacy.fingerprint)
-      sources[id] = { ...metadata, classifierVersion: CLASSIFIER_VERSION, provenance: classified.provenance, ...(blankPrefix ? { blankPrefix } : {}) }
+      sources[id] = { ...metadata, classifierVersion: CLASSIFIER_VERSION, redactVersion: REDACT_VERSION, provenance: classified.provenance, ...(blankPrefix ? { blankPrefix } : {}) }
       const nextBlob = typeof blob.text === 'string' ? { ...blob, ...(typeof blob.title === 'string' ? { title: mask(blob.title) } : {}), text: safe } : { ...blob, title: blob.title == null ? null : mask(blob.title), messages: blob.messages.map((m, i) => typeof m.text === 'string' ? { ...m, text: mask(blank(m.text, i === metadata.index ? metadata.role : m.role)) } : m) }
       if (JSON.stringify(nextBlob) === JSON.stringify(blob) && title === metadata.title) continue
       const body = JSON.stringify(nextBlob) + '\n'
@@ -452,7 +463,13 @@ export function scrubCoverage(home, values = [], env = process.env, { hashes: re
       for (const change of digestChanges) if (change.rel === batch.digest?.rel && change.beforeHash === hash) hash = change.hash
       if (hash !== batch.digest?.hash && scrubHash(readText(join(home, batch.digest.rel), '')) === hash) batches[id] = { ...batch, digest: { ...batch.digest, hash } }
     }
-    return { ...s, coverage: { ...coverage, sources, transport, batches, scrubVersion: skippedSources ? null : digestsOnly ? coverage.scrubVersion : REDACT_VERSION, scrubHashes: allHashes } }
+    const scrubVersion = skippedSources ? null : digestsOnly ? coverage.scrubVersion : REDACT_VERSION
+    // This store was already clean at this version, so only a process of an
+    // earlier version can have lowered the number or added unmarked records.
+    // An unreadable record (scrubVersion null) is not such a sign.
+    const older = coverage.scrubbedVersion === REDACT_VERSION && coverage.scrubVersion !== null && unscrubbed(coverage)
+    const replaced = JSON.stringify([coverage.sources || {}, coverage.transport || {}]) !== JSON.stringify([sources, transport])
+    return { ...s, coverage: { ...coverage, sources, transport, batches, scrubVersion, scrubHashes: allHashes, ...(scrubVersion === REDACT_VERSION ? { scrubbedVersion: REDACT_VERSION } : {}), ...(older ? { olderWriterAt: Date.now() } : {}), ...(replaced ? { scrubSweep: 0 } : {}) } }
   }, env)
   const committed = readState(home, env).coverage
   for (const rel of new Set(digestChanges.map(c => c.rel))) {

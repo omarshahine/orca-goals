@@ -26,6 +26,7 @@
 //                           index for status (never repairs); caller closes it
 //   storageReady()       -> Promise, rejects when the SQLite adapter cannot load
 //   linkStatus(ids)      -> status of linked memory claims and relationship IDs
+//   mask(text)           -> text with credentials hidden, at the same length
 //   secretCheck(text)    -> true when text looks like it holds a credential
 //   approve(request)     -> Promise, the owner item-ask approval (gate)
 //   findRun(runId)       -> Promise<{ state, id, automation, live, chatSessionId }>
@@ -410,7 +411,7 @@ const deltaSchema = {
 // and nothing touches the disk.
 export function knowledgeTools(host) {
   if (!host.enabled()) return []
-  return [{
+  const tools = [{
     name: 'knowledge_status',
     description: 'Knowledge for this bot: whether it is on, its local store counts, its limits, and which callers may read or write content (including active owner receipts). Returns no stored content.',
     inputSchema: STATUS_SCHEMA,
@@ -484,4 +485,13 @@ export function knowledgeTools(host) {
       return capped('knowledge_control', await run(host, args))
     },
   }]
+  // Whatever a tool returns: retained reasons, resources and receipts too, and
+  // the message of an error.
+  const handled = tool => async args => {
+    try { return store.visible(host, await tool.handler(args)) } catch (err) {
+      if (err instanceof Error) err.message = store.visible(host, err.message)
+      throw err
+    }
+  }
+  return tools.map(tool => ({ ...tool, handler: handled(tool) }))
 }
