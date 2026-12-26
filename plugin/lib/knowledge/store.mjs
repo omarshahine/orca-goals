@@ -44,8 +44,8 @@ const norm = text => text.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerC
 // excluded or corrected answer stays fenced under any title or capture.
 export const textKey = body => sha256(`body\u0000${norm(body)}`)
 
-const lineCount = text => (text.endsWith('\n') ? text.slice(0, -1) : text).split('\n').length
-const sourcePath = hash => `sources/${hash}.txt`
+export const lineCount = text => (text.endsWith('\n') ? text.slice(0, -1) : text).split('\n').length
+export const sourcePath = hash => `sources/${hash}.txt`
 export const recordPath = hash => `records/${hash}.md`
 const META_FIELDS = ['aliases', 'claim_kind', 'origin', 'entity_ids', 'memory_ids', 'event_date', 'valid_until']
 const today = now => now.toISOString().slice(0, 10)
@@ -167,31 +167,38 @@ export function prepare(db, io = null) {
   })
 }
 
-// Remove write-once files no row references (left by a crash or a rejected
-// write). It runs under BEGIN IMMEDIATE: every writer publishes its files
-// inside its own write transaction, so while this holds the write lock no
-// writer sits between publishing a file and committing the row for it.
-export function collectGarbage(ctx) {
-  const { db, io } = ctx
-  if (!io.list || !io.remove) return { removed: 0 }
-  return db.immediate(() => {
-    let removed = 0
-    const keep = { records: new Set(db.all('SELECT hash FROM revisions').map(r => r.hash)), sources: new Set(db.all('SELECT DISTINCT hash FROM sources').map(r => r.hash)) }
-    for (const [dir, ext] of [['records', '.md'], ['sources', '.txt']]) {
-      for (const name of io.list(dir)) {
-        const hash = name.endsWith(ext) ? name.slice(0, -ext.length) : null
-        if (hash && /^[0-9a-f]{64}$/.test(hash) && keep[dir].has(hash)) continue
-        // Only our own content-addressed names and their temp files.
-        if (!/^[0-9a-f]{64}\.(md|txt)(\.tmp-.*)?$/.test(name)) continue
-        try { io.remove(`${dir}/${name}`); removed++ } catch {}
-      }
-    }
-    return { removed }
-  })
+// The progress of the cleaning in rescrub.mjs, or null.
+export function rescrubMark(db) {
+  try {
+    const mark = JSON.parse(db.get("SELECT value FROM meta WHERE key = 'redaction'")?.value)
+    return Number.isInteger(mark?.version) ? mark : null
+  } catch { return null }
 }
 
+// Fields that hold an identifier by the schema of the rows and answers. A
+// complete UUID or SHA-256 digest in one of them stays, because the filter can
+// take a part of it for a credential. Every other value in them, and every
+// other field (reasons, titles, texts), passes the filter, whatever its shape.
+const ID_FIELDS = new Set(['id', 'source_id', 'record_id', 'bot_id', 'session_id', 'run_id', 'event', 'grant', 'chat', 'batch', 'chunk', 'hash', 'source_hash', 'entity_ids', 'memory_ids', 'unfinished', 'records'])
+const IDENTIFIER = /^(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{64})$/i
+// The resource of a chat grant is the chat ID, that of a URL grant is free text.
+const isId = (field, owner) => ID_FIELDS.has(field) || (field === 'resource' && owner?.kind === 'chat')
+// A value without a field is free text. The items of a list have its field.
+export function maskDeep(value, mask, field, owner) {
+  if (typeof value === 'string') return isId(field, owner) && IDENTIFIER.test(value) ? value : mask(value)
+  if (Array.isArray(value)) return value.map(v => maskDeep(v, mask, field, owner))
+  return value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([k, v]) => [k, maskDeep(v, mask, k, value)])) : value
+}
+
+// Retained text on its way out, in a read, list, search or review. A process
+// of an earlier version may have saved text that the current credential filter
+// hides; the next job cleans the stored copy. Whole texts pass here before
+// they are cut into windows, and after the fence checks, which need the stored
+// wording; every tool response and review passes once more as a whole. The mask (set by the host) keeps every length and line.
+export const visible = (ctx, value) => ctx.mask ? maskDeep(value, ctx.mask) : value
+
 export const generation = db => Number(db.get("SELECT value FROM meta WHERE key = 'generation'")?.value ?? NaN)
-function bump(db) {
+export function bump(db) {
   const next = generation(db) + 1
   if (!Number.isInteger(next)) throw new StoreError('Knowledge state generation is damaged; nothing was changed', 'state_unreadable')
   db.run("UPDATE meta SET value = ? WHERE key = 'generation'", String(next))
@@ -239,18 +246,20 @@ function remember(db, ns, requestId, digest, result, now) {
 // Write-once, content-addressed publication: the name is the content's hash,
 // so a file already holding the right bytes is left alone and concurrent
 // writers write identical bytes. A damaged file under the name is replaced.
-function publish(io, rel, text) {
+// A caller that publishes many files passes folder: false and syncs the
+// folders once, through its last file in each.
+export function publish(io, rel, text, { folder = true } = {}) {
   let current = null
   try { current = io.read(rel) } catch {}
   if (current !== text) io.write(rel, text)
   // Publish durable bytes before committing the SQLite reference to them.
-  io.sync?.(rel)
+  io.sync?.(rel, { folder })
 }
 
 const fileCache = new Map()
 const FILE_CACHE_MAX = 10000
 
-function frontmatter(text) {
+export function frontmatter(text) {
   if (!text.startsWith('---\n')) return null
   const end = text.indexOf('\n---\n')
   if (end < 0) return null
@@ -312,6 +321,7 @@ function getRecord(db, id) {
 // The record as its file says it is, and as the rows say it is.
 const metaView = m => m && { id: m.id, revision: m.revision, kind: m.kind, title: m.title, ...Object.fromEntries(META_FIELDS.filter(f => m[f] !== undefined).map(f => [f, m[f]])), evidence: m.evidence, author: m.author, correction: m.correction || null }
 const recordView = r => ({ id: r.id, revision: r.revision, kind: r.kind, title: r.title, ...Object.fromEntries(META_FIELDS.filter(f => r[f] !== undefined).map(f => [f, r[f]])), evidence: r.evidence, author: r.author, correction: r.author === 'owner' ? r.corrected || null : null })
+export const agrees = (meta, rec) => digestOf(metaView(meta)) === digestOf(recordView(rec))
 
 // internal: the caller only derives fence keys from the text and never
 // returns it (record checks, the search index, finishing an exclusion), so
@@ -332,7 +342,7 @@ function fileAgrees(ctx, rec, { fresh }) {
   const f = inspect(ctx.io, recordPath(rec.hash), { fresh })
   if (!f.ok) return { ok: false, reason: 'record file is missing' }
   if (f.hash !== rec.hash) return { ok: false, reason: 'record file is damaged (hash mismatch)' }
-  if (f.bytes !== rec.bytes || digestOf(metaView(f.meta)) !== digestOf(recordView(rec))) return { ok: false, reason: 'the manifest does not match the record file' }
+  if (f.bytes !== rec.bytes || !agrees(f.meta, rec)) return { ok: false, reason: 'the manifest does not match the record file' }
   return { ok: true, file: f }
 }
 
@@ -437,9 +447,8 @@ export function ingest(ctx, { args, facts, now, secretCheck }) {
     } else if (src.bytes !== bytes || src.lines !== lineCount(text)) throw new StoreError('the retained source row does not match this text; nothing was changed', 'damaged')
     // Publish, or restore, the content-addressed file and verify it before
     // reporting the capture as retained or reused.
-    // A failure from here on rolls back the row; mutate then removes the file
-    // right away if no row references it.
-    ctx.published = true
+    // A failure from here on rolls back the row; the file then stays until a
+    // job removes it (collectLeftovers in rescrub.mjs).
     publish(io, sourcePath(hash), text)
     const check = inspect(io, sourcePath(hash), { fresh: true })
     if (!check.ok || check.hash !== hash || check.bytes !== bytes) throw new StoreError('the source file could not be written intact; nothing was stored', 'store_error')
@@ -482,7 +491,7 @@ const getGrant = (db, id) => db.get('SELECT * FROM grants WHERE id = ?', id) || 
 
 export function grant(ctx, id) {
   const row = getGrant(ctx.db, id)
-  return row ? grantView(row) : null
+  return row ? visible(ctx, grantView(row)) : null
 }
 
 // The current grant for one exact source of this bot, or null: newest,
@@ -542,7 +551,6 @@ function retain(ctx, { text, title, provider, exposure, complete, originKey, ori
     db.run('INSERT INTO sources (id, provider, hash, bytes, lines, title, exposure, complete, captured_at, session, origin_key, origin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', id, provider, hash, bytes, lineCount(text), title, exposure, complete ? 1 : 0, now.toISOString(), session || null, originKey, JSON.stringify(origin))
     src = getSource(db, id)
   } else if (src.bytes !== bytes || src.lines !== lineCount(text)) throw new StoreError('the retained source row does not match this text; nothing was changed', 'damaged')
-  ctx.published = true
   publish(io, sourcePath(hash), text)
   const check = inspect(io, sourcePath(hash), { fresh: true })
   if (!check.ok || check.hash !== hash || check.bytes !== bytes) throw new StoreError('the source file could not be written intact; nothing was stored', 'store_error')
@@ -762,26 +770,20 @@ function editable(ctx, id, where, { verifyHistory = true } = {}) {
 
 // One mutation that stages record files: rows first, files published by
 // publishStaged only after every check passed, then commit. A failure rolls
-// back the rows and collects any file it already published.
+// back the rows; a file it already published stays until a job removes it.
 // Store calls are synchronous, so the staging list can live on ctx for the
 // length of one call.
 function mutate(ctx, fn) {
   ctx.staged = []
-  ctx.published = false
   try {
     settleNow(ctx)
     return ctx.db.immediate(fn)
-  } catch (err) {
-    if (ctx.published) { try { collectGarbage(ctx) } catch {} }
-    throw err
   } finally {
     ctx.staged = null
-    ctx.published = false
   }
 }
 
 function publishStaged(ctx) {
-  ctx.published = true
   for (const [rel, text] of ctx.staged) publish(ctx.io, rel, text)
 }
 
@@ -1000,7 +1002,7 @@ const fit = out => Buffer.byteLength(JSON.stringify(out, null, 2)) <= LIMITS.res
 // The whole response comes from one read snapshot: status, header, rows and
 // the content-addressed files they name all belong to the same commit.
 export function read(ctx, opts) {
-  return ctx.db.snapshot(() => readSnapshot(ctx, opts))
+  return ctx.db.snapshot(() => visible(ctx, readSnapshot(ctx, opts)))
 }
 
 // Where a source came from, for reads: the URL and fetch date of a page, or
@@ -1075,6 +1077,7 @@ function sourceSnapshot(ctx, { args, facts }) {
   if (excludedHit(db, [textKey(got.text)])) return { ...head, text: null, withheld: 'the whole text repeats wording the owner excluded' }
   const lines = (got.text.endsWith('\n') ? got.text.slice(0, -1) : got.text).split('\n')
   const withheld = withheldLines(db, lines, got.lineKeys)
+  const shown = visible(ctx, got.text).split('\n')
   const offset = Math.min(args.offset || 0, lines.length)
   const column = offset < lines.length && !withheld[offset] ? Math.min(args.column || 0, lines[offset].length) : 0
   const limit = args.limit || LIMITS.readWindowChars
@@ -1084,7 +1087,7 @@ function sourceSnapshot(ctx, { args, facts }) {
   let chars = 0
   for (let i = offset; i < lines.length; i++) {
     const start = i === offset ? column : 0
-    const rest = withheld[i] ? WITHHELD_LINE : lines[i].slice(start)
+    const rest = withheld[i] ? WITHHELD_LINE : shown[i].slice(start)
     const room = limit - chars - (parts.length ? 1 : 0)
     if (rest.length > room && (parts.length || withheld[i])) {
       if (!parts.length) throw new StoreError('limit is too small for one withheld line marker', 'too_large')
@@ -1160,7 +1163,7 @@ function readSnapshot(ctx, { args, facts, now, linkStatus }) {
   const offset = args.offset || 0
   let limit = args.limit || LIMITS.readWindowChars
   if (section === 'record') {
-    const body = bodyOf(check.text)
+    const body = visible(ctx, bodyOf(check.text))
     for (;;) {
       const end = Math.min(body.length, offset + limit)
       const out = {
@@ -1190,7 +1193,7 @@ function readSnapshot(ctx, { args, facts, now, linkStatus }) {
     else if (src.exposure !== 'agent_readable') item = { ...locator, text: null, withheld: 'this source is local_only; its text never reaches a model' }
     else if (src.provider !== facts.provider) item = { ...locator, text: null, withheld: 'this source was captured for another provider; its text is withheld' }
     else if (excludedHit(db, passageKeys(got, e))) item = { ...locator, text: null, withheld: 'this passage repeats wording the owner excluded' }
-    else item = { ...locator, ...(excludedHit(db, textKeys(src.title)) ? { source_title_withheld: 'it repeats wording the owner excluded' } : { source_title: src.title }), complete: Boolean(src.complete), captured_at: src.captured_at, ...(src.origin ? { origin: originView(src) } : {}), text: passage(got.text, e.start_line, e.end_line) }
+    else item = { ...locator, ...(excludedHit(db, textKeys(src.title)) ? { source_title_withheld: 'it repeats wording the owner excluded' } : { source_title: src.title }), complete: Boolean(src.complete), captured_at: src.captured_at, ...(src.origin ? { origin: originView(src) } : {}), text: passage(visible(ctx, got.text), e.start_line, e.end_line) }
     const size = item.text ? item.text.length : 0
     if (out.passages.length && chars + size > limit) { out.next_offset = i; break }
     out.passages.push(item)
@@ -1214,7 +1217,7 @@ export const LIST_SCAN_MAX = 500
 const LIST_CHUNK = 50
 
 export function list(ctx, opts) {
-  return ctx.db.snapshot(() => listSnapshot(ctx, opts))
+  return ctx.db.snapshot(() => visible(ctx, listSnapshot(ctx, opts)))
 }
 
 function listSnapshot(ctx, { args, now, linkStatus }) {

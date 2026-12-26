@@ -1,5 +1,6 @@
 import { researchProbeGaps } from './research.mjs'
 import { isLiveRun, RUN_TIMEOUT_MS } from './run-status.mjs'
+import { redactionNotes } from './redaction.mjs'
 import { signalWarning, signalFailure } from './source-signals.mjs'
 // Local run facts supplement Orca history; a report from yesterday is not
 // evidence that today's automation completed its contract.
@@ -140,6 +141,8 @@ export function jobHealth(home, key, run = null, env = process.env, now = Date.n
     if (warning) notes.push(warning)
   }
   if (state.reportRetentionWarning) notes.push(state.reportRetentionWarning)
+  // Added to a job's own result only: a job that never ran has not failed.
+  if (facts) notes.push(...redactionNotes(state, now))
   return notes.length ? { ...facts, status: probeGaps.length && (!facts || ['ok','no_change','quiet_skip'].includes(facts.status)) ? 'history_gap' : ['memory-upkeep','relationships','ideas'].includes(key) && signalFailure(state) && (!facts || ['ok','no_change','quiet_skip'].includes(facts.status)) ? 'source_failure' : sourceGap && (!facts || ['ok','no_change','quiet_skip'].includes(facts.status)) ? 'history_gap' : facts?.status || (backlog ? 'unread_backlog' : ['memory-upkeep','relationships','ideas'].includes(key) && signalWarning(state) && !signalFailure(state) ? 'history_gap' : 'source_failure'), reason: [facts?.reason, ...notes].filter(Boolean).join('; '), ...(backlog ? { unreadBacklog: true } : {}) } : facts
 }
 
