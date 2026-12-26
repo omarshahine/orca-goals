@@ -251,8 +251,9 @@ export function storeIo(home, env = process.env) {
 const mask = text => redact(text, [], true)
 
 // Open this bot's store: state.sqlite through the SQLite adapter (loaded only
-// here, so a bot without Knowledge never loads it), plus the file IO.
-export async function openStore(home, env = process.env, { busyMs, nodeVersion } = {}) {
+// here, so a bot without Knowledge never loads it), plus the file IO. Files that
+// no row names are collected, unless collect is false or the store is damaged.
+export async function openStore(home, env = process.env, { busyMs, nodeVersion, collect = true } = {}) {
   // Check the adapter before touching the disk, so an unsupported Node never
   // creates the store folder or database.
   await loadSqlite(nodeVersion)
@@ -267,7 +268,7 @@ export async function openStore(home, env = process.env, { busyMs, nodeVersion }
   const ctx = { db, io, mask, vault: vaultIdentity(file) }
   try {
     prepare(db, io)
-    collectGarbage(ctx)
+    if (collect) try { collectGarbage(ctx) } catch (err) { if (err?.code !== 'damaged') throw err }
   } catch (err) {
     try { db.close() } catch {}
     throw err
@@ -464,7 +465,7 @@ export async function rescrubStore(home, env = process.env, { nodeVersion, busyM
     let size = null
     try { size = lstatSync(join(storePath(home), DB_FILE)).size } catch (err) { if (err.code !== 'ENOENT') throw err }
     if (!size && !existsSync(join(storePath(home), `${DB_FILE}-wal`))) return { status: vaultHasFiles(storeIo(home, env)) || indexExists(home) ? 'damaged' : 'none' }
-    ctx = await openStore(home, env, { busyMs, nodeVersion })
+    ctx = await openStore(home, env, { busyMs, nodeVersion, collect: false })
     const out = rescrub(ctx, { mask, version: REDACT_VERSION, deadline, unitDeadline })
     older = Boolean(out.older)
     // A VACUUM cannot be stopped, so it starts only with time to spare.
@@ -479,6 +480,8 @@ export async function rescrubStore(home, env = process.env, { nodeVersion, busyM
       const swept = out.compacted ? await sweepIndex(home, env, { busyMs, nodeVersion, room, empty: !out.again }) : null
       out.status = swept && swept === indexSeen(home) && finish(ctx, { version: REDACT_VERSION, stamp: out.stamp }) ? 'clean' : 'pending'
     }
+    // Files a crash left since the last pass; a damaged store is reported.
+    else if (out.status === 'clean') collectGarbage(ctx)
     return { status: out.status === 'pending' && out.large ? 'large' : out.status, ...(older ? { older } : {}) }
   } catch (err) {
     const status = err?.code === 'busy' ? 'pending' : err?.code === 'storage_unavailable' ? 'unsupported' : ['state_unreadable', 'damaged'].includes(err?.code) || damagedFile(err) ? 'damaged' : 'failed'

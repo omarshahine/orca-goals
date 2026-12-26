@@ -6,7 +6,7 @@
 // valid. A changed text gets a new hash, so its file, its rows, and every
 // revision that cites it change together in one transaction. A stop at any
 // point leaves a consistent store: files are published before the commit, and
-// unreferenced ones are collected on the next open.
+// unreferenced ones are collected later, after a complete check of the rows.
 //
 // Progress is one meta row, 'redaction', which earlier versions ignore:
 //   { version, phase: 'sweep', again?, stamp?, compacted? }  not finished: replaced
@@ -26,7 +26,7 @@
 // 'redaction_check' says where the next job goes on with it.
 //
 // Pure domain code: the host passes mask(text), the length-preserving filter.
-import { StoreError, agrees, bodyOf, bump, digestOf, frontmatter, generation, lineCount, maskDeep, passage, publish, recordPath, removeUnreferenced, rescrubMark, sha256, sourcePath, textKey, toRecord } from './store.mjs'
+import { StoreError, agrees, bodyOf, bump, digestOf, frontmatter, generation, lineCount, maskDeep, maskValue, passage, publish, recordPath, removeUnreferenced, rescrubMark, sha256, sourcePath, textKey, toRecord } from './store.mjs'
 
 // A reading step (one write transaction) ends after the file that passes this.
 const STEP_FILES = 100
@@ -58,7 +58,12 @@ function maskJson(text, mask) {
   try { return JSON.stringify(maskDeep(JSON.parse(text), mask)) } catch { return mask(text) }
 }
 const maskNames = (names, mask) => ({ ...names, title: mask(names.title), ...(Array.isArray(names.aliases) ? { aliases: names.aliases.map(mask) } : {}) })
-const sourceRow = (row, mask) => ({ title: mask(row.title), origin: maskJson(row.origin, mask), origin_key: mask(row.origin_key) })
+// The key of a chat source starts with chat:<chat id> on a line of its own.
+function maskKey(key, mask) {
+  const [, chat, rest] = /^chat:(.*)([^]*)$/.exec(key) || []
+  return chat === undefined ? mask(key) : `chat:${maskValue(chat, mask)}${mask(rest)}`
+}
+const sourceRow = (row, mask) => ({ title: mask(row.title), origin: maskJson(row.origin, mask), origin_key: maskKey(row.origin_key, mask) })
 
 function readRevision(io, row) {
   const text = intact(io, recordPath(row.hash), row)
@@ -99,7 +104,7 @@ function otherRows(db, mask) {
     if (result !== r.result || reason !== r.reason) out.push(['UPDATE captures SET result = ?, reason = ? WHERE rowid = ?', result, reason, r.n])
   }
   for (const r of db.all('SELECT rowid AS n, resource FROM grants')) {
-    const resource = mask(r.resource)
+    const resource = maskValue(r.resource, mask)
     if (resource !== r.resource) out.push(['UPDATE grants SET resource = ?, revoked = COALESCE(revoked, ?) WHERE rowid = ?', resource, JSON.stringify({ masked: true, at: new Date().toISOString() }), r.n])
   }
   return out
@@ -142,6 +147,7 @@ function readFiles(ctx, mask, version, deadline) {
       const { meta, body } = readRevision(io, row)
       const record = db.get('SELECT * FROM records WHERE id = ?', row.record_id)
       if (!record || (record.revision === row.revision && !agrees(meta, toRecord(db, record)))) throw damaged('record row')
+      if (meta.evidence.some(e => db.get('SELECT hash FROM sources WHERE id = ?', e.source_id)?.hash !== e.source_hash)) throw damaged('source row')
       setFile(ctx, version, kind, row.hash, mask(body) !== body || JSON.stringify(maskNames(meta, mask)) !== JSON.stringify(meta), [...new Set(meta.evidence.map(e => e.source_id))])
     }
     return rows.length ? 'more' : 'all'
@@ -174,7 +180,9 @@ function planOf({ db }, mask, version) {
   for (const row of db.all('SELECT record_id AS id, revision, hash FROM revisions')) {
     const file = records.get(row.hash)
     if (!file) return null
-    const cited = new Set(JSON.parse(file.cites).map(id => byId.get(id)).filter(hash => sources.get(hash)?.dirty))
+    const cites = JSON.parse(file.cites).map(id => byId.get(id))
+    if (cites.includes(undefined)) throw damaged('source row')
+    const cited = new Set(cites.filter(hash => sources.get(hash).dirty))
     for (const hash of cited) dirty.get(hash).push(row)
     if (!cited.size && file.dirty) single.push(row)
   }
@@ -333,13 +341,15 @@ export function stateCompacted(db, stamp) {
 
 // The end of a pass, after compact: no reader holds a snapshot from before it,
 // so the replaced files can go. False when one of them cannot be removed, or
-// when the store changed since the sweep; the next job then goes on.
+// when the store changed since the sweep; the next job then goes on. In a damaged
+// store no file goes (removeUnreferenced throws).
 export function finish(ctx, { version, stamp }) {
   const { db } = ctx
   return db.immediate(() => {
     const mark = rescrubMark(db)
     if (mark?.version !== version || mark.stamp !== stamp || stampOf(db) !== stamp) return false
-    if (removeUnreferenced(ctx).left) return false
+    const cites = new Map(db.all("SELECT hash, cites FROM redaction_files WHERE kind = 'record' AND version = ?", version).map(f => [f.hash, JSON.parse(f.cites)]))
+    if (removeUnreferenced(ctx, cites).left) return false
     db.run("DELETE FROM redaction_files WHERE version <> ? OR (kind = 'source' AND hash NOT IN (SELECT hash FROM sources)) OR (kind = 'record' AND hash NOT IN (SELECT hash FROM revisions))", version)
     setMark(db, { version, phase: 'done', stamp })
     return true

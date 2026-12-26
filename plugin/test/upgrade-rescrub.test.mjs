@@ -3,6 +3,7 @@
 // code from git history. All data is synthetic.
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import { join } from 'node:path'
@@ -974,4 +975,127 @@ test('search finds cleaned records with the current version too', async () => {
   try {
     assert.equal(search.search(after, index.db, { args: { query: 'orchids light' }, facts, now, linkStatus: none }).results[0].id, first.id)
   } finally { index.db.close(); after.db.close() }
+})
+
+// The filter sees one of the grouped license codes in the digits of this
+// complete UUID, as it does in about one of 10,000 random ones.
+const CODED = 'abcd1234-1234-4678-9012-34567890abcd'
+const LICENSE = ['ABCD', '1234', 'EFGH', '5678'].join('-')
+
+test('a tool answer keeps every complete identifier and masks everything else', async () => {
+  const mask = text => redact(text, [], true)
+  assert.notEqual(mask(CODED), CODED)
+  assert.equal(store.maskDeep(CODED, mask), CODED)
+  for (let i = 0; i < 10000; i++) {
+    // Every second one has mostly digits, which the filter takes for a code often.
+    const id = i % 2 ? randomUUID() : randomUUID().replace(/[b-f]/g, '7')
+    const digest = createHash('sha256').update(id).digest('hex')
+    const value = { id, hash: digest, at: new Date(i * 1e8).toISOString(), list: [id, digest.slice(0, 24)], state: 'agent_readable' }
+    assert.deepEqual(store.maskDeep(value, mask), value)
+  }
+  // Text around an identifier, and a wrong value in its field, pass the filter.
+  for (const secret of [LICENSE, link(), `token=${CODED}`, `sk-${CODED}`, `Bearer ${CODED}`, `${LICENSE}-1234`, `note ${LICENSE} ${CODED}`]) {
+    const out = store.maskDeep({ id: secret, body: `See ${secret} now` }, mask)
+    assert.equal(out.id, mask(secret))
+    assert.notEqual(out.id, secret)
+    assert.equal(out.id.length, secret.length)
+    assert.ok(!out.body.includes(secret) && out.body.includes('*'))
+  }
+})
+
+test('a grant, source and chat whose ID looks like a license code keep it in every answer and after the cleaning', async () => {
+  const { w, ctx: opened } = await oldVault()
+  opened.db.close()
+  const ctx = await host.openStore(w.home, w.env)
+  const grant = { kind: 'chat', resource: CODED, exposure: 'agent_readable', provider: 'claude', upkeep: true, bot_id: BOT_ID, expires_at: '2027-01-10T00:00:00.000Z', item: 1, event: 'grant', approved_at: now.toISOString() }
+  const granted = store.addGrant(ctx, grant, now).grant
+  ctx.db.run('UPDATE grants SET id = ? WHERE id = ?', CODED, granted.id)
+  const wrong = store.addGrant(ctx, { ...grant, kind: 'url', resource: LICENSE, event: 'wrong' }, now).grant
+  const key = `chat:${CODED}\nagent_readable\npartial`
+  const source = ingest(ctx, 'chat', 'A chat text.\n')
+  ctx.db.run('UPDATE sources SET origin_key = ?, origin = ? WHERE id = ?', key, JSON.stringify({ kind: 'chat', grant: CODED, chat: CODED }), source.source_id)
+  ctx.db.run('UPDATE sources SET id = ? WHERE id = ?', CODED, source.source_id)
+  ctx.db.close()
+  fs.writeFileSync(join(w.home, 'mind/knowledge.json'), JSON.stringify({ enabled: true }))
+
+  const orca = fakeOrca()
+  const caller = { launch: { bot: w.bot, botId: BOT_ID }, provider: 'claude', session: { id: 'synthetic', chat: true }, run: { state: 'none' }, audience: { verified: true, kind: 'owner-private' }, receipts: [] }
+  const at = new Date(+now + 1000)
+  const real = host.orcaGoalsHost({ bot: w.bot, home: w.home, env: w.env, orca, session: {}, clock: () => at })
+  const asked = []
+  const approve = async ask => { asked.push(ask); return { approved: true, evidence: { item: 1, event: 'revoke', at: at.toISOString() } } }
+  const tools = Object.fromEntries(knowledgeTools({ ...real, facts: async () => caller, approve }).map(t => [t.name, t.handler]))
+  const check = async () => {
+    const listed = (await tools.knowledge_status()).store.grants.grants
+    assert.deepEqual(listed.filter(g => g.kind === 'chat').map(g => [g.id, g.resource]), [[CODED, CODED]])
+    assert.ok(!JSON.stringify(listed).includes(LICENSE))
+    const read = await tools.knowledge_read({ id: CODED, section: 'source' })
+    assert.deepEqual([read.source_id, read.origin.chat], [CODED, CODED])
+    const review = await knowledgeReview(w.home, 'sources', {}, { env: w.env, now: at })
+    assert.ok(review.sources.some(s => s.id === CODED))
+    assert.ok(review.grants.some(g => g.id === CODED && g.resource === CODED))
+    assert.ok(!JSON.stringify(review).includes(LICENSE))
+    return listed
+  }
+  await check()
+  await job(w)
+  const [chat] = await check()
+  const db = (await real.store()).db
+  assert.equal(db.get('SELECT origin_key FROM sources WHERE id = ?', CODED).origin_key, key)
+  assert.equal(db.get('SELECT resource FROM grants WHERE id = ?', wrong.id).resource, '*'.repeat(LICENSE.length))
+  // The returned ID is good for the next call.
+  const out = await tools.knowledge_control({ item: 1, operation: 'source_revoke', target: chat.id })
+  assert.deepEqual([out.grant.id, out.grant.revoked, asked[0].params.target], [CODED, true, CODED])
+  assert.ok(asked[0].describe.includes(CODED))
+  db.close()
+})
+
+for (const [what, damage, kept] of [
+  ['a past revision', (db, v) => db.run('DELETE FROM revisions WHERE record_id = ? AND revision = 1', v.first.id), v => `records/${v.first.hash}.md`],
+  ['the record of its revisions', (db, v) => db.run('DELETE FROM records WHERE id = ?', v.clean.id), () => null],
+  ['a cited source', (db, v) => db.run('DELETE FROM sources WHERE id = ?', v.plain.source_id), v => `sources/${v.plain.hash}.txt`],
+]) {
+  test(`a store that lost the row of ${what} keeps every file and is reported`, async () => {
+    const v = await oldVault()
+    const files = () => Object.fromEntries(Object.entries(bytes(vault(v.w.home))).filter(([f]) => /^(records|sources)\//.test(f)))
+    damage(v.ctx.db, v)
+    v.ctx.db.close()
+    // A file that a crash left, so that there is something to collect.
+    fs.writeFileSync(join(vault(v.w.home), 'records', `${'a'.repeat(64)}.md`), 'left')
+    const before = files()
+    if (kept(v)) assert.ok(before[kept(v)])
+    const report = async () => assert.match((await job(v.w)).notes.join(), /Knowledge store is damaged/)
+    await report()
+    assert.deepEqual(files(), before)
+    // A session or a tool opens it too, and a failed write collects.
+    const ctx = await host.openStore(v.w.home, v.w.env)
+    assert.deepEqual(files(), before)
+    assert.throws(() => store.collectGarbage(ctx), { code: 'damaged' })
+    ctx.db.close()
+    await report()
+    assert.deepEqual(files(), before)
+  })
+}
+
+test('a row lost after the cleaning was done keeps its file too, until the row is back', async () => {
+  const { w, ctx, first } = await oldVault()
+  ctx.db.close()
+  await job(w)
+  const c = await host.openStore(w.home, w.env)
+  const row = c.db.get('SELECT * FROM revisions WHERE record_id = ? AND revision = 1', first.id)
+  c.db.run('DELETE FROM revisions WHERE record_id = ? AND revision = 1', first.id)
+  c.db.close()
+  const file = join(vault(w.home), 'records', `${row.hash}.md`)
+  for (let i = 0; i < 2; i++) {
+    assert.match((await job(w)).notes.join(), /Knowledge store is damaged/)
+    ;(await host.openStore(w.home, w.env)).db.close()
+    assert.ok(fs.existsSync(file))
+  }
+  const back = await host.openStore(w.home, w.env)
+  back.db.run('INSERT INTO revisions (record_id, revision, hash, bytes, author, at, text_key) VALUES (?, ?, ?, ?, ?, ?, ?)', row.record_id, row.revision, row.hash, row.bytes, row.author, row.at, row.text_key)
+  back.db.close()
+  const left = join(vault(w.home), 'records', `${'a'.repeat(64)}.md`)
+  fs.writeFileSync(left, 'left')
+  assert.equal((await job(w)).notes, undefined)
+  assert.deepEqual([fs.existsSync(file), fs.existsSync(left)], [true, false])
 })

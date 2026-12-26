@@ -172,17 +172,21 @@ export function prepare(db, io = null) {
 // inside its own write transaction, so while this holds the write lock no
 // writer sits between publishing a file and committing the row for it.
 // While a cleaning is unfinished (rescrub.mjs) nothing is removed: a reader
-// may still hold a snapshot whose rows name the replaced files.
+// may still hold a snapshot whose rows name the replaced files. In a damaged
+// store an unreferenced file may be the only copy of what a lost row named, so
+// every file stays and this throws (code damaged).
 export function collectGarbage(ctx) {
   return ctx.db.immediate(() => rescrubMark(ctx.db)?.phase === 'sweep' ? { removed: 0, left: 0 } : removeUnreferenced(ctx))
 }
 
 // The same inside the caller's write transaction. left counts the files that
-// could not be removed.
-export function removeUnreferenced({ db, io }) {
+// could not be removed. cites: see checkManifest.
+export function removeUnreferenced(ctx, cites) {
+  const { db, io } = ctx
   let removed = 0
   let left = 0
   if (!io.list || !io.remove) return { removed, left }
+  const found = []
   const keep = { records: new Set(db.all('SELECT hash FROM revisions').map(r => r.hash)), sources: new Set(db.all('SELECT DISTINCT hash FROM sources').map(r => r.hash)) }
   for (const [dir, ext] of [['records', '.md'], ['sources', '.txt']]) {
     for (const name of io.list(dir)) {
@@ -190,10 +194,36 @@ export function removeUnreferenced({ db, io }) {
       if (hash && /^[0-9a-f]{64}$/.test(hash) && keep[dir].has(hash)) continue
       // Only our own content-addressed names and their temp files.
       if (!/^[0-9a-f]{64}\.(md|txt)(\.tmp-.*)?$/.test(name)) continue
-      try { io.remove(`${dir}/${name}`); removed++ } catch { left++ }
+      found.push(`${dir}/${name}`)
     }
   }
+  if (found.length) checkManifest(ctx, cites)
+  for (const rel of found) try { io.remove(rel); removed++ } catch { left++ }
   return { removed, left }
+}
+
+// Every record has its complete history, every revision its record and its own
+// file, and every citation its source row; throws otherwise. cites maps the
+// hash of a revision file that was already verified to the source IDs it
+// cites, so that it is not read again.
+function checkManifest({ db, io }, cites = new Map()) {
+  const damaged = what => new StoreError(`${what}; no file was removed`, 'damaged')
+  if (db.get('SELECT 1 AS x FROM revisions WHERE record_id NOT IN (SELECT id FROM records) LIMIT 1')) throw damaged('a Knowledge revision has lost its record')
+  const current = new Map(db.all('SELECT * FROM records').map(row => [row.id, toRecord(db, row)]))
+  const sources = new Map(db.all('SELECT id, hash FROM sources').map(row => [row.id, row.hash]))
+  for (const row of db.all('SELECT record_id, revision, hash FROM revisions')) {
+    const ids = cites.get(row.hash)
+    if (!ids) {
+      let text = null
+      try { text = io.read(recordPath(row.hash)) } catch {}
+      const meta = text !== null && sha256(text) === row.hash ? frontmatter(text) : null
+      const rec = current.get(row.record_id)
+      if (meta?.id !== row.record_id || meta.revision !== row.revision || !Array.isArray(meta.evidence) || (rec.revision === row.revision && !agrees(meta, rec))) throw damaged(`a revision file of record ${row.record_id} is missing or damaged`)
+      if (meta.evidence.some(e => sources.get(e.source_id) !== e.source_hash)) throw damaged(`record ${row.record_id} cites a source that is missing or changed`)
+      continue
+    }
+    if (ids.some(id => !sources.has(id))) throw damaged(`record ${row.record_id} cites a source that is missing`)
+  }
 }
 
 // The progress of the cleaning in rescrub.mjs, or null.
@@ -204,7 +234,13 @@ export function rescrubMark(db) {
   } catch { return null }
 }
 
-export const maskDeep = (value, mask) => typeof value === 'string' ? mask(value) : Array.isArray(value) ? value.map(v => maskDeep(v, mask)) : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([k, v]) => [k, maskDeep(v, mask)])) : value
+// A value that is a complete UUID or SHA-256 digest is an identifier, never a
+// credential, and the filter could take a part of it for one. Only the complete
+// value counts: the same characters inside a longer text pass the filter, and
+// so does any other value in a field for identifiers.
+const IDENTIFIER = /^(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{64})$/i
+export const maskValue = (text, mask) => IDENTIFIER.test(text) ? text : mask(text)
+export const maskDeep = (value, mask) => typeof value === 'string' ? maskValue(value, mask) : Array.isArray(value) ? value.map(v => maskDeep(v, mask)) : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([k, v]) => [k, maskDeep(v, mask)])) : value
 
 // Retained text on its way out, in a read, list, search or review. A process
 // of an earlier version may have saved text that the current credential filter
