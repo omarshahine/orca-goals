@@ -29,7 +29,9 @@ export function validRunsPage(raw, automationId) {
   return { ok: true, value: { runs, nextCursor: raw.nextCursor } }
 }
 
-// `orca automations list --json`: { automations: [...] }. Each row needs an id.
+// `orca automations list --json`: { automations: [...] }. Each row needs an id;
+// its name is kept when it is a string (null otherwise), to recognize this
+// bot's own orca-goals jobs.
 // bot is absent or null for an automation that belongs to no bot; when present
 // it must carry a botId, or ownership cannot be told and the list is invalid.
 // The value is this bot's automations.
@@ -41,7 +43,7 @@ export function validAutomations(raw, botId) {
     if (!plain(row) || !str(row.id)) return invalid('an automation row has no id')
     if (row.bot === undefined || row.bot === null) continue
     if (!plain(row.bot) || !str(row.bot.botId)) return invalid('an automation row has an unreadable bot')
-    if (row.bot.botId === botId) mine.push({ id: row.id })
+    if (row.bot.botId === botId) mine.push({ id: row.id, name: typeof row.name === 'string' ? row.name : null })
   }
   return { ok: true, value: mine }
 }

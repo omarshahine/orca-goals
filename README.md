@@ -237,11 +237,11 @@ An enabled bot gets these tools in new chats:
 | Tool | What it does |
 | --- | --- |
 | `knowledge_status` | Whether Knowledge is on, store counts, limits, and who may read or write. No content. |
-| `knowledge_control` | Asks you with item buttons to open Knowledge for this chat (or one exact automation run) for up to 7 days, or to correct or exclude a record. |
-| `knowledge_ingest` | Keeps an exact text passage, such as a decision you stated. Text that looks like a credential is refused. |
+| `knowledge_control` | Asks you with item buttons to open Knowledge for this chat (or one exact automation run) for up to 7 days, to grant or revoke one source (an exact web page, or a chat the hourly memory upkeep may save automatically) for up to 30 days, or to correct or exclude a record. |
+| `knowledge_ingest` | Keeps an exact text passage, such as a decision you stated, or the text of a web page you granted (HTTPS only, no sign-in, no private network, size and time limits, kept with its URL and fetch date). In memory upkeep it saves new messages of chats you granted and reports counts only. Text that looks like a credential is refused. |
 | `knowledge_write` | Writes cited records (pages or claims) that point at line ranges of kept passages, linked to memory-bank claims and people where they apply. |
 | `knowledge_search` | Finds records by wording: exact titles and aliases first, then ranked matches, each with a snippet and its cited passage. Older wording of a corrected record finds the corrected one. |
-| `knowledge_list`, `knowledge_read` | List records and read one, with the original cited passage and its revision history. |
+| `knowledge_list`, `knowledge_read` | List records and read one, with the original cited passage and its revision history, or read one kept source. |
 | `knowledge_reindex` | Rebuilds the search index from the kept records. Rarely needed: search keeps it current. |
 
 Content tools stay closed until you approve the bot's receipt question for that chat. Orca does not tell a plugin whether a chat is private, so the receipt is the only way in. A receipt is tied to the chat (or run), the bot's agent and the operations you approved; a new chat or a different agent needs a new one. A correction replaces a record's answer. An exclusion hides the record from reads and lists, and its wording cannot be stored again. Both need your approval. Everything stays under `mind/knowledge/` in the bot home, in a local SQLite file (`state.sqlite`) plus the kept passages and records. Knowledge needs **Node.js 22.13 or newer** on the host; with older Node the Knowledge tools refuse with a message, and everything else in the plugin keeps working on Node 20.6. Search uses a local index (`index.sqlite`) built from the records; deleting it is safe, and the next search rebuilds it. Excluded records never show up in search. There is no background job yet.

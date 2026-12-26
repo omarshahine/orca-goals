@@ -31,7 +31,7 @@
 // Pure domain code: no imports outside lib/knowledge and Node built-ins.
 import { createHash } from 'node:crypto'
 import { LIMITS, PolicyError } from './policy.mjs'
-import { AUTHORITY, StoreError, bodyOf, captureKeys, checkSource, digestOf, excludedHit, generation, inspect, passage, passageKeys, recordPath, textKeys, toRecord, verified } from './store.mjs'
+import { AUTHORITY, CLOSED, StoreError, bodyOf, captureKeys, checkSource, digestOf, excludedHit, generation, inspect, passage, passageKeys, recordPath, textKeys, toRecord, verified } from './store.mjs'
 
 export const INDEX_SCHEMA = 'orca-goals.knowledge.index/4'
 export const INDEX_FILE = 'index.sqlite'
@@ -180,7 +180,7 @@ function olderRevisions(ctx, rec, sources) {
     let unverified = false
     for (const e of Array.isArray(f.meta?.evidence) ? f.meta.evidence : []) {
       sources.add(e.source_id)
-      const got = checkSource(ctx, e.source_id, { fresh: true })
+      const got = checkSource(ctx, e.source_id, { fresh: true, internal: true })
       if (!got.ok || typeof got.text !== 'string' || got.src.hash !== e.source_hash) { unverified = true; break }
       for (const k of passageKeys(got, e)) keys.add(k)
     }
@@ -525,7 +525,7 @@ function firstPassage(ctx, rec, facts) {
   for (const [i, e] of rec.evidence.entries()) {
     const got = checkSource(ctx, e.source_id, { fresh: true })
     const locator = { index: i, source_id: e.source_id, start_line: e.start_line, end_line: e.end_line }
-    if (!got.ok) { reason = 'source unavailable'; continue }
+    if (!got.ok) { reason = got.reason === CLOSED ? CLOSED : 'source unavailable'; continue }
     if (got.src.exposure !== 'agent_readable') { reason = 'the cited source is local_only; its text never reaches a model'; continue }
     if (got.src.provider !== facts.provider) { reason = 'the cited source was captured for another provider; its text is withheld'; continue }
     if (excludedHit(ctx.db, passageKeys(got, e))) { reason = 'the cited passage repeats wording the owner excluded'; continue }

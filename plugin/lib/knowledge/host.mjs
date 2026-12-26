@@ -25,11 +25,13 @@ import { parseBotList, sameBotName } from '../bot-names.mjs'
 import { botAgentOf, ensureDirIn, readJson, removeInHome, writeInHome } from '../files.mjs'
 import { resolveWritable } from '../guard.mjs'
 import { explainMemory } from '../memory.mjs'
-import { JOB_PREFIX, namesBot } from '../paths.mjs'
+import { JOB_PREFIX, jobName, namesBot } from '../paths.mjs'
 import { redact } from '../privacy.mjs'
 import { readState } from '../state.mjs'
+import { readCoverageChunk } from '../coverage.mjs'
+import { fetchUrl } from './fetch.mjs'
 import { isLiveRun } from '../run-status.mjs'
-import { SESSION } from './policy.mjs'
+import { PolicyError, SESSION } from './policy.mjs'
 import { loadSqlite, openDatabase } from './sqlite.mjs'
 import { INDEX_FILE, prepareIndex } from './search.mjs'
 import { DB_FILE, StoreError, collectGarbage, prepare, receipts as storedReceipts, vaultHasFiles } from './store.mjs'
@@ -192,7 +194,7 @@ async function scanRuns(botId, orca, deadline, match) {
       if (deadline.expired()) return unknownRun(late)
       if (!valid.ok) { inconclusive ||= `automation history unreadable: ${valid.reason}`; break }
       const run = valid.value.runs.find(match)
-      if (run) return { state: 'bound', id: run.id, automationId: automation.id, trigger: run.trigger, live: isLiveRun(run), chatSessionId: run.chatSessionId }
+      if (run) return { state: 'bound', id: run.id, automationId: automation.id, automation: automation.name, trigger: run.trigger, live: isLiveRun(run), chatSessionId: run.chatSessionId }
       if (valid.value.nextCursor === null) break
       if (cursors.has(valid.value.nextCursor)) { inconclusive ||= 'automation history pagination repeated'; break }
       cursors.add(valid.value.nextCursor)
@@ -366,7 +368,15 @@ export function entityStatus(entities, id) {
 // True when the local credential filter would change the text.
 export const looksSecret = text => redact(text) !== text
 
-export function orcaGoalsHost({ bot, home, env = process.env, session = {}, orca = null, clock = () => new Date(), deadlineMs = SCAN_DEADLINE_MS, nodeVersion }) {
+// The memory-upkeep job's automation name; only its verified runs may
+// capture chat passages automatically.
+export const UPKEEP_JOB = 'memory-upkeep'
+export const UPKEEP_AUTOMATION = jobName(UPKEEP_JOB)
+
+// fetchOptions ({ resolve, allow, ca }) exists for tests with a local server;
+// production uses the system resolver, the public-address policy and the
+// system certificate store.
+export function orcaGoalsHost({ bot, home, env = process.env, session = {}, orca = null, clock = () => new Date(), deadlineMs = SCAN_DEADLINE_MS, nodeVersion, fetchOptions = {} }) {
   let cli = orca
   const getOrca = () => (cli ||= defaultOrca(env))
   let enabled
@@ -410,6 +420,52 @@ export function orcaGoalsHost({ bot, home, env = process.env, session = {}, orca
     enabled() {
       if (enabled === undefined) enabled = knowledgeFlag(home)
       return enabled
+    },
+    // The flag as it is now, for write-time checks: a disable after launch
+    // stops the next acquisition write.
+    enabledNow: () => knowledgeFlag(home),
+    upkeepAutomation: UPKEEP_AUTOMATION,
+    // One HTTPS page (fetch.mjs): DNS and every redirect checked, the
+    // connection pinned to the checked address, bytes and time bounded.
+    fetchPage: (url, { maxTextBytes } = {}) => fetchUrl(url, { secret: looksSecret, ...fetchOptions, now: clock, maxTextBytes }),
+    // One of this bot's chats by exact ID, or null. orca-goals job chats are
+    // never grantable sources.
+    async botChat(id) {
+      const launch = launchFacts(bot, home)
+      if (!launch.botId) throw new StoreError('launch bot identity unavailable', 'access_denied')
+      const deadline = deadlineFor(deadlineMs)
+      let raw
+      try { raw = await deadline.timed(getOrca().botChatsRaw(launch.botId)) } catch (err) { throw new StoreError(`could not read the bot's chats: ${err instanceof DeadlineError ? deadline.late : brief(err)}`, 'host_unavailable') }
+      const chats = validChats(raw)
+      if (!chats.ok) throw new StoreError(`chat list unreadable: ${chats.reason}`, 'host_unavailable')
+      const chat = chats.value.find(c => c.id === id)
+      if (!chat || chat.title.startsWith(JOB_PREFIX)) return null
+      return { id: chat.id, title: chat.title }
+    },
+    // Whether this session read a memory-upkeep digest chunk with digest_read.
+    upkeepChunkRead: (batch, chunk) => Boolean(session.readChunks?.has(`${UPKEEP_JOB}:${batch}:${chunk}`)),
+    // One memory-upkeep digest chunk this session already read, reduced at
+    // once to the ranges of chats keep(chatId) accepts. The archive stores
+    // chunks of many chats together; the ranges of every other chat are
+    // dropped here, before anything checks, counts, logs or returns them,
+    // and only their number leaves. Ranges tied to no exact chat leave as a
+    // count too.
+    upkeepChunk(batch, chunk, keep) {
+      if (!session.readChunks?.has(`${UPKEEP_JOB}:${batch}:${chunk}`)) throw new PolicyError('read this memory-upkeep chunk with digest_read in this session before capturing it')
+      const messages = []
+      let other = 0
+      let unattributed = 0
+      const chatOf = m => (typeof m.chat === 'string' && m.chat && m.reference === `chat:${m.chat}` ? m.chat : null)
+      // Filtered on range metadata, so another chat's archive file is never
+      // opened (and a missing one cannot stop this capture).
+      const only = r => { const chat = chatOf(r); return Boolean(chat && keep(chat)) }
+      for (const m of readCoverageChunk(home, UPKEEP_JOB, batch, chunk, env, { whole: true, only }).messages) {
+        const chat = chatOf(m)
+        if (!chat) { unattributed++; continue }
+        if (m.dropped) { other++; continue }
+        messages.push({ chat, title: m.title, text: m.text, whole: m.whole, from: m.from, to: m.to, provenance: m.provenance, eventAt: m.eventAt, timeBasis: m.timeBasis })
+      }
+      return { messages, other, unattributed }
     },
     // Relative to the bot home, so status never shows host paths.
     storePath: () => STORE_REL,

@@ -453,15 +453,17 @@ test('scope and lifecycle filters apply before rank', async () => {
 test('exclusions apply before rank: records and old lines repeating excluded wording are not indexed', async () => {
   const wd = world()
   await openSession(wd)
-  const src = await wd.k.knowledge_ingest({ request_id: 's', source: { kind: 'text', title: 'Chat', text: 'Keep this line.\nThe review is on Friday.\n' } })
+  const src = await wd.k.knowledge_ingest({ request_id: 's', source: { kind: 'text', title: 'Chat', text: 'Keep this line.\nThe review is on Friday.\nAnother kept line.\n' } })
   const ev1 = [{ source_id: src.source_id, start_line: 1, end_line: 1 }]
+  // Excluding A fences the lines A cites; D and E cite another line.
+  const ev3 = [{ source_id: src.source_id, start_line: 3, end_line: 3 }]
   const a = (await wd.k.knowledge_write({ request_id: 'a', records: [{ kind: 'page', title: 'A', body: 'The review is on Friday.', evidence: ev1 }] })).records[0]
   const b = (await wd.k.knowledge_write({ request_id: 'b', records: [{ kind: 'page', title: 'B', body: 'Context first.\nThe review is on Friday.', evidence: ev1 }] })).records[0]
   const c = (await wd.k.knowledge_write({ request_id: 'c', records: [{ kind: 'page', title: 'C', body: 'Separate note.', evidence: [{ source_id: src.source_id, start_line: 1, end_line: 2 }] }] })).records[0]
-  const d = (await wd.k.knowledge_write({ request_id: 'd', records: [{ kind: 'page', title: 'D', body: 'Unrelated note about apples.', evidence: ev1 }] })).records[0]
+  const d = (await wd.k.knowledge_write({ request_id: 'd', records: [{ kind: 'page', title: 'D', body: 'Unrelated note about apples.', evidence: ev3 }] })).records[0]
   // E said the excluded wording in an earlier revision, then was edited.
-  const e1 = (await wd.k.knowledge_write({ request_id: 'e1', records: [{ kind: 'page', title: 'E', body: 'Pears are ripe.\nThe review is on Friday.', evidence: ev1 }] })).records[0]
-  const e = (await wd.k.knowledge_write({ request_id: 'e2', records: [{ kind: 'page', title: 'E', body: 'Pears are ripe.', id: e1.id, expected_revision: 1, expected_hash: e1.hash, evidence: ev1 }] })).records[0]
+  const e1 = (await wd.k.knowledge_write({ request_id: 'e1', records: [{ kind: 'page', title: 'E', body: 'Pears are ripe.\nThe review is on Friday.', evidence: ev3 }] })).records[0]
+  const e = (await wd.k.knowledge_write({ request_id: 'e2', records: [{ kind: 'page', title: 'E', body: 'Pears are ripe.', id: e1.id, expected_revision: 1, expected_hash: e1.hash, evidence: ev3 }] })).records[0]
   assert.equal((await wd.k.knowledge_search({ query: 'review friday' })).total, 3)
   await approved(wd, () => wd.k.knowledge_control({ item: ITEM, operation: 'exclude', target: a.id, expected_hash: a.hash }))
   for (const [query, mode] of [['review friday', 'any'], ['review on friday', 'phrase'], ['context first', 'all'], ['separate note', 'all'], ['C', 'exact'], ['B', 'exact']]) {

@@ -676,9 +676,10 @@ test('fences key on the answer, not the title', async () => {
   const { src, id, written } = await remember(wd.k)
   await approved(wd, () => wd.k.knowledge_control({ item: ITEM, operation: 'exclude', target: id, expected_hash: written.records[0].hash }))
   const body = 'The owner decided to hold the weekly review on Friday mornings, because Mondays fill up with travel.'
-  await assert.rejects(() => wd.k.knowledge_write({ request_id: 'renamed', records: [{ kind: 'page', title: 'A completely different title', body: `  ${body.toUpperCase()}  `, evidence: [{ source_id: src.source_id, start_line: 2, end_line: 2 }] }] }), /owner excluded/)
-  // Same for a corrected answer recaptured under a new title.
-  const other = { src: await wd.k.knowledge_ingest({ request_id: 'second', source: { kind: 'text', title: 'Chat 2', text: DECISION + 'Second capture.\n' } }) }
+  await assert.rejects(() => wd.k.knowledge_write({ request_id: 'renamed', records: [{ kind: 'page', title: 'A completely different title', body: `  ${body.toUpperCase()}  `, evidence: [{ source_id: src.source_id, start_line: 1, end_line: 1 }] }] }), /owner excluded/)
+  // Same for a corrected answer recaptured under a new title. (The excluded
+  // record's cited lines are fenced too, so this capture leaves them out.)
+  const other = { src: await wd.k.knowledge_ingest({ request_id: 'second', source: { kind: 'text', title: 'Chat 2', text: 'Planning notes from the owner chat.\nA second chat.\nMore notes.\nRevisit after the spring trip.\nSecond capture.\n' } }) }
   const fresh = await wd.k.knowledge_write({ request_id: 'c1', records: [{ kind: 'page', title: 'Start time', body: 'Reviews start at nine.', evidence: [{ source_id: other.src.source_id, start_line: 5, end_line: 5 }] }] }).catch(e => e)
   assert.equal(fresh instanceof Error, false)
   const target = fresh.records[0]
@@ -1002,14 +1003,17 @@ test('(2) fences cover record titles, aliases and source titles', async () => {
 test('(3) an exclusion withholds records and passages already stored', async () => {
   const wd = world()
   await openSession(wd)
-  const src = await wd.k.knowledge_ingest({ request_id: 's', source: { kind: 'text', title: 'Chat', text: 'Keep this line.\nThe review is on Friday.\n' } })
+  const src = await wd.k.knowledge_ingest({ request_id: 's', source: { kind: 'text', title: 'Chat', text: 'Keep this line.\nThe review is on Friday.\nAnother kept line.\n' } })
   const ev1 = [{ source_id: src.source_id, start_line: 1, end_line: 1 }]
+  // Records that should stay visible cite a line A does not cite: excluding
+  // A fences the lines A cites, so a record citing them is withheld too.
+  const ev3 = [{ source_id: src.source_id, start_line: 3, end_line: 3 }]
   const a = (await wd.k.knowledge_write({ request_id: 'a', records: [{ kind: 'page', title: 'A', body: 'The review is on Friday.', evidence: ev1 }] })).records[0]
   // B was stored before the exclusion and repeats A's answer as one of its lines.
   const b = (await wd.k.knowledge_write({ request_id: 'b', records: [{ kind: 'page', title: 'B', body: 'Context first.\nThe review is on Friday.', evidence: ev1 }] })).records[0]
   // C cites the line that will be excluded.
   const c = (await wd.k.knowledge_write({ request_id: 'c', records: [{ kind: 'page', title: 'C', body: 'Separate note.', evidence: [{ source_id: src.source_id, start_line: 1, end_line: 2 }] }] })).records[0]
-  const d = (await wd.k.knowledge_write({ request_id: 'd', records: [{ kind: 'page', title: 'D', body: 'Unrelated.', evidence: ev1 }] })).records[0]
+  const d = (await wd.k.knowledge_write({ request_id: 'd', records: [{ kind: 'page', title: 'D', body: 'Unrelated.', evidence: ev3 }] })).records[0]
   await approved(wd, () => wd.k.knowledge_control({ item: ITEM, operation: 'exclude', target: a.id, expected_hash: a.hash }))
   for (const rec of [b, c]) {
     const out = await wd.k.knowledge_read({ id: rec.id })
@@ -1026,9 +1030,13 @@ test('(4) exclusions and corrections fence every paragraph and line of the body'
   const wd = world()
   await openSession(wd)
   const src = await wd.k.knowledge_ingest({ request_id: 's', source: { kind: 'text', title: 'Chat', text: 'A clean line.\n' } })
-  const ev = [{ source_id: src.source_id, start_line: 1, end_line: 1 }]
+  let ev = [{ source_id: src.source_id, start_line: 1, end_line: 1 }]
   const rec = (await wd.k.knowledge_write({ request_id: 'w', records: [{ kind: 'page', title: 'Plan', body: 'First private line.\nSecond private line.\n\nA private paragraph\nacross two lines.', evidence: ev }] })).records[0]
   await approved(wd, () => wd.k.knowledge_control({ item: ITEM, operation: 'exclude', target: rec.id, expected_hash: rec.hash }))
+  // The excluded record's cited line is fenced too, so later writes cite another source.
+  await assert.rejects(() => wd.k.knowledge_write({ request_id: 'cited', records: [{ kind: 'page', title: 'Cites it', body: 'Another note.', evidence: ev }] }), /owner excluded/)
+  const other = await wd.k.knowledge_ingest({ request_id: 's2', source: { kind: 'text', title: 'Chat 2', text: 'Another clean line.\n' } })
+  ev = [{ source_id: other.source_id, start_line: 1, end_line: 1 }]
   for (const text of ['Second private line.', 'Intro.\nfirst  private LINE.', 'A private paragraph\nacross two lines.']) {
     await assert.rejects(() => wd.k.knowledge_write({ request_id: `r-${text.length}`, records: [{ kind: 'page', title: 'New', body: text, evidence: ev }] }), /owner excluded/, text)
     await assert.rejects(() => wd.k.knowledge_ingest({ request_id: `i-${text.length}`, source: { kind: 'text', title: 'Recapture', text } }), /owner excluded/, text)
