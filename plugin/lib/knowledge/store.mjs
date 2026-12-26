@@ -456,7 +456,7 @@ export function ingest(ctx, { args, facts, now, secretCheck }) {
 // later with upkeep on: an older grant never gained it without a new approval.
 export const GRANT_VERSION = 1
 
-const grantView = row => ({ id: row.id, kind: row.kind, resource: row.resource, exposure: row.exposure, provider: row.provider, upkeep: Boolean(row.upkeep), expires_at: row.expires_at, approved_at: row.approved_at, item: row.item, revoked: Boolean(row.revoked) })
+export const grantView = row => ({ id: row.id, kind: row.kind, resource: row.resource, exposure: row.exposure, provider: row.provider, upkeep: Boolean(row.upkeep), expires_at: row.expires_at, approved_at: row.approved_at, item: row.item, revoked: Boolean(row.revoked) })
 
 // Store one owner-approved grant. The approval event makes it idempotent. A
 // newer grant for the same source replaces the older one, so one source never
@@ -1005,7 +1005,7 @@ export function read(ctx, opts) {
 
 // Where a source came from, for reads: the URL and fetch date of a page, or
 // the chat of an upkeep capture. A text capture has no origin.
-function originView(src) {
+export function originView(src) {
   if (!src.origin) return null
   let o
   try { o = JSON.parse(src.origin) } catch { return { damaged: true } }

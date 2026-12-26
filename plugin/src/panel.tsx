@@ -47,7 +47,8 @@ import {
   groupJobs,
   waitingText
 } from './format'
-import type { BotView, FeedCard, Goal, Hosts, Job, LastRunRef, Overview, RemoteBot, RemoteHost, TaskDetail } from './protocol'
+import { applyKnowledge, DEFAULT_KNOWLEDGE_FILTER, KNOWLEDGE_SECTIONS, type KnowledgeBotState, type KnowledgeEvent, type KnowledgeRead } from './knowledge-state'
+import type { BotView, FeedCard, Goal, Hosts, Job, KnowledgeEvidence, KnowledgeNotReady, KnowledgeRecord, KnowledgeRecordRow, KnowledgeRecords, KnowledgeStoreState, LastRunRef, Overview, RemoteBot, RemoteHost, TaskDetail } from './protocol'
 
 const view = atom<Overview | null>(null)
 const failure = atom<string | null>(null)
@@ -82,6 +83,9 @@ const remoteFailures = atom<Record<string, string>>({})
 const remoteLoading = atom<Record<string, boolean>>({})
 // The newest read per host: an older answer that arrives late is dropped.
 const remoteSeq = new Map<string, number>()
+// The read-only Knowledge review: one state object per bot, changed only
+// through applyKnowledge (knowledge-state.ts).
+const knowledge = atom<Record<string, KnowledgeBotState>>({})
 
 export function setClockForTest(fn: (() => number) | null): void {
   clockProvider = fn ?? (() => Date.now())
@@ -108,6 +112,12 @@ async function load(refreshMirrors: boolean): Promise<void> {
     if (seq !== overviewSeq) return
     set(view, nextView)
     set(failure, null)
+    // A bot that is gone, not enrolled or has Knowledge off keeps no text.
+    for (const bot of Object.keys(read(knowledge))) {
+      const b = nextView.bots.find(x => x.bot === bot)
+      if (!b || !b.ok || !b.enrolled || b.knowledge !== 'on') knowledgeEvent(bot, { type: 'off' })
+    }
+    checkKnowledge()
     set(clockNow, nowClock())
     // A newer overview supersedes every cached or in-flight task detail snapshot.
     taskEpoch++
@@ -253,6 +263,9 @@ async function loadRemote(environment: string): Promise<void> {
 }
 
 function chooseHost(value: string): void {
+  // The local review leaves the screen with its host: its text is cleared
+  // and its reads stop.
+  if (value !== read(hostChoice)) for (const [bot, k] of Object.entries(read(knowledge))) if (k.open) knowledgeEvent(bot, { type: 'collapse' })
   set(hostChoice, value)
   set(clockNow, nowClock())
   if (value !== LOCAL && !own(read(remoteViews), value)) void loadRemote(value)
@@ -262,7 +275,10 @@ export function setup(ctx: PanelContext): void {
   visibility = ctx.visible
   set(clockNow, nowClock())
   const timer = setInterval(() => {
-    if (visibility === null || read(visibility) === true) set(clockNow, nowClock())
+    if (visibility === null || read(visibility) === true) {
+      set(clockNow, nowClock())
+      checkKnowledge()
+    }
   }, CLOCK_TICK_MS)
   ctx.subscriptions.push({ dispose: () => { clearInterval(timer); overviewSeq++; taskEpoch++ } })
   ctx.subscriptions.push(plugin.on('mind.changed', () => void load(false)))
@@ -354,6 +370,353 @@ function Feed({ b }: { b: BotView }) {
           )
         })}
         {page.next_offset !== null ? <Button size="sm" variant="outline" onPress={() => void readFeed(b.bot, kind, page.next_offset!)}>Older cards</Button> : null}
+      </Stack>
+    </Collapsible>
+  )
+}
+
+// The one way Knowledge state changes: the event goes through
+// applyKnowledge, and the reads it asks for answer through it again.
+function knowledgeEvent(bot: string, event: KnowledgeEvent): void {
+  const step = applyKnowledge(own(read(knowledge), bot), event)
+  set(knowledge, { ...read(knowledge), [bot]: step.state })
+  for (const r of step.reads) void knowledgeRead(bot, r)
+}
+
+// Text on the screen is confirmed against a new read of its basis.
+function checkKnowledge(): void {
+  if (read(hostChoice) !== LOCAL) return
+  for (const bot of Object.keys(read(knowledge))) knowledgeEvent(bot, { type: 'check' })
+}
+
+async function knowledgeRead(bot: string, r: KnowledgeRead): Promise<void> {
+  const state = own(read(knowledge), bot)
+  if (!state) return
+  const paging = { ...(r.offset ? { offset: r.offset } : {}), ...(r.grants_offset ? { grants_offset: r.grants_offset } : {}) }
+  let answer: { ok: true; value: unknown } | { ok: false; error: string }
+  try {
+    const value = r.part === 'records'
+      ? await plugin.request('mind.knowledge.records', { bot, list: state.filter.list, ...(state.filter.list === 'current' && state.filter.kind !== 'all' ? { kind: state.filter.kind } : {}), ...paging })
+      : r.part === 'sources'
+        ? await plugin.request('mind.knowledge.sources', { bot, ...paging })
+        : await plugin.request('mind.knowledge.record', { bot, id: r.id!, section: r.part, ...paging })
+    answer = { ok: true, value }
+  } catch (err) {
+    answer = { ok: false, error: message(err) }
+  }
+  knowledgeEvent(bot, { type: 'answer', request: r, answer })
+}
+
+// Every state the review can answer with, in plain words. Errors name the
+// kind only.
+export function knowledgeStateText(r: KnowledgeNotReady): { title: string; text: string; tone: 'neutral' | 'warning' | 'danger' } {
+  switch (r.state) {
+    case 'off':
+      return r.flag === 'unknown'
+        ? { title: 'Knowledge flag unreadable', text: 'The Knowledge flag could not be read, so the store stays closed. Press Apply settings to write it again.', tone: 'warning' }
+        : { title: 'Knowledge is off', text: 'This bot has no Knowledge. Add it to the Knowledge bots setting to turn it on.', tone: 'neutral' }
+    case 'node_too_old':
+      return r.review
+        ? { title: 'Node too old for the review', text: `The review needs Node ${r.floor} or newer to open this store without changing it. Knowledge still works in chat.`, tone: 'warning' }
+        : { title: 'Node too old', text: `Knowledge needs Node ${r.floor} or newer. This Orca runs an older Node, so the store is not opened.`, tone: 'warning' }
+    case 'empty':
+      return { title: 'No Knowledge yet', text: 'This bot has no Knowledge store yet. It creates one the first time it saves something.', tone: 'neutral' }
+    case 'busy':
+      return { title: 'Store busy', text: 'The store is busy with a write. Try again in a moment.', tone: 'warning' }
+    case 'damaged':
+      return { title: 'Store damaged or unreadable', text: 'The review cannot read this store and does not repair it. Ask the bot for knowledge_status in chat.', tone: 'danger' }
+    case 'outdated':
+      return { title: 'Store needs an upgrade', text: 'This store is from an older version. The review never upgrades it; the bot does when it next opens Knowledge in chat.', tone: 'warning' }
+    default:
+      return { title: 'Not available', text: `The review could not read this (${r.state === 'error' ? r.kind : 'unknown'}).`, tone: 'warning' }
+  }
+}
+
+function KnowledgeState({ r }: { r: KnowledgeNotReady }) {
+  const s = knowledgeStateText(r)
+  return <Callout tone={s.tone} title={s.title}>{s.text}</Callout>
+}
+
+function KnowledgeClosed({ s }: { s: KnowledgeStoreState }) {
+  if (!s.closed) return null
+  const n = s.unfinished_total ?? s.unfinished?.length ?? 0
+  return (
+    <Callout tone="warning" title="Unfinished exclusion">
+      {`An exclusion did not finish${n ? ` (${n} record${n === 1 ? '' : 's'})` : ''}, so all source text is closed here until the bot finishes it. Ask the bot for knowledge_status in chat.${s.unfinished?.length ? ` Waiting on: ${s.unfinished.join(', ')}${n > s.unfinished.length ? `, and ${n - s.unfinished.length} more` : ''}.` : ''}`}
+    </Callout>
+  )
+}
+
+// What an empty records page can truthfully say. The total counts current
+// records of the chosen kind; withheld counts only the pages read so far.
+// Each text states only what its own response shows: a records page says
+// nothing about sources, and an empty excluded list nothing about history.
+export function knowledgeEmptyText(page: KnowledgeRecords): { title: string; description: string } | null {
+  if (page.records.length) return null
+  if (page.list === 'excluded') return { title: 'No excluded records', description: 'No record is excluded now.' }
+  const withheld = page.withheld ?? 0
+  const more = page.next_offset !== null
+  if (withheld) {
+    const n = `${withheld} record${withheld === 1 ? '' : 's'}`
+    return more
+      ? { title: 'Nothing shown yet', description: `${n} read so far ${withheld === 1 ? 'is' : 'are'} withheld from this provider. More records follow.` }
+      : { title: 'All records withheld', description: `Every matching record (${n}) is withheld from this provider, so none is listed.` }
+  }
+  if (more) return { title: 'Nothing shown yet', description: 'No record was listed on the pages read so far. More records follow.' }
+  if (page.total === 0 && page.kind) return { title: `No ${page.kind === 'page' ? 'pages' : 'claims'}`, description: `No current ${page.kind === 'page' ? 'page' : 'claim'} records are saved. Choose All kinds to see the others.` }
+  if (page.total === 0 && page.excluded_total) return { title: 'No current records', description: 'Every saved record is excluded.' }
+  if (page.total === 0) return { title: 'No records saved', description: 'No records have been saved.' }
+  return { title: 'No records shown', description: 'No record could be listed.' }
+}
+
+const RECORD_STATE_LABEL: Record<KnowledgeRecordRow['state'], string> = { current: 'Current', corrected: 'Corrected by you', excluded: 'Excluded' }
+const recordStateTone = (state: KnowledgeRecordRow['state']) => (state === 'corrected' ? 'accent' : state === 'excluded' ? 'warning' : 'success')
+const dateOf = (iso?: string | null) => (iso ? iso.slice(0, 10) : 'Undated')
+
+// The capture facts of one passage the owner needs to judge its text.
+function passageNotes(p: KnowledgeEvidence): string[] {
+  const o = p.origin
+  return [
+    ...(o?.url ? [`Address: ${o.url}`] : []),
+    ...(o?.final_url && o.final_url !== o.url ? [`Redirected to: ${o.final_url}`] : []),
+    ...(o?.chat ? [`Chat: ${o.chat}`] : []),
+    ...(o?.fetched_at || p.captured_at ? [`Captured ${o?.fetched_at ?? p.captured_at}`] : []),
+    ...(p.complete === false || o?.truncated ? [`Partial source: ${o?.truncated ? 'the capture was cut at its size limit' : 'only part of it was captured'}.`] : []),
+    ...(o?.damaged ? ['Its capture details are damaged.'] : []),
+  ]
+}
+
+// One record: shown only when its three sections are ready under the same
+// basis (applyKnowledge keeps no other mix).
+function KnowledgeRecordView({ bot, k }: { bot: string; k: KnowledgeBotState }) {
+  const close = () => knowledgeEvent(bot, { type: 'closeRecord' })
+  const more = (part: 'record' | 'evidence' | 'history', offset: number) => knowledgeEvent(bot, { type: 'more', part, offset })
+  const error = KNOWLEDGE_SECTIONS.map(p => k.errors[p]).find(Boolean)
+  const parts = KNOWLEDGE_SECTIONS.map(p => k[p])
+  const notReady = parts.find(p => p && p.state !== 'ready') as KnowledgeNotReady | undefined
+  if (error || notReady || parts.some(p => !p)) {
+    return (
+      <Stack gap="xs">
+        {error ? <Callout tone="warning" title="Record not loaded">{error}</Callout> : notReady ? <KnowledgeState r={notReady} /> : <Spinner label="Loading record" />}
+        <Button size="xs" variant="ghost" onPress={close}>Close record</Button>
+      </Stack>
+    )
+  }
+  const [record, evidence, history] = parts as KnowledgeRecord[]
+  if (record.excluded || record.withheld) {
+    return (
+      <Box padding="xs" radius="sm" border>
+        <Stack gap="xs">
+          <Text size="sm">{record.excluded ? 'This record is excluded. Its text is not shown.' : 'This record is withheld from this provider.'}</Text>
+          <Button size="xs" variant="ghost" onPress={close}>Close record</Button>
+        </Stack>
+      </Box>
+    )
+  }
+  const warnings = [...new Set(parts.flatMap(p => (p as KnowledgeRecord).warnings ?? []))]
+  const items = [
+    { label: 'Kind', value: record.claim_kind ? `${record.kind ?? ''}, ${record.claim_kind}` : (record.kind ?? '') },
+    { label: 'Revision', value: String(record.revision ?? '') },
+    { label: 'Author', value: record.author === 'owner' ? 'You (correction)' : 'Bot' },
+    ...(record.origin ? [{ label: 'Origin', value: record.origin }] : []),
+    ...(record.created_at ? [{ label: 'Created', value: record.created_at }] : []),
+    { label: 'Updated', value: record.updated_at ?? '' },
+    ...(record.aliases?.length ? [{ label: 'Also called', value: record.aliases.join(', ') }] : []),
+    ...(record.memory_ids?.length ? [{ label: 'Memory claims', value: record.memory_ids.join(', ') }] : []),
+    ...(record.entity_ids?.length ? [{ label: 'Relationships', value: record.entity_ids.join(', ') }] : []),
+    ...(record.event_date ? [{ label: 'Event date', value: record.event_date }] : []),
+    ...(record.valid_until ? [{ label: 'Valid until', value: `${record.valid_until}${record.expired ? ' (expired)' : ''}` }] : []),
+    ...(record.corrected ? [{ label: 'Corrected', value: `Item ${record.corrected.item}, ${record.corrected.at}` }] : []),
+  ]
+  return (
+    <Box padding="xs" radius="sm" border>
+      <Stack gap="sm">
+        <Row gap="xs" align="center" wrap>
+          <Text weight="semibold">{record.title ?? ''}</Text>
+          <Button size="xs" variant="ghost" onPress={close}>Close record</Button>
+        </Row>
+        <KnowledgeClosed s={record} />
+        {warnings.length ? <Callout tone="warning" title="Check this record">{warnings.join(' ')}</Callout> : null}
+        <KeyValue label="Record" items={items} />
+        <Text size="sm">{record.body ?? ''}</Text>
+        {record.next_offset != null ? (
+          <Row gap="xs" align="center" wrap>
+            <Text muted size="xs">{`Showing ${(record.body ?? '').length} of ${record.total_chars ?? 'more'} characters.`}</Text>
+            <Button size="xs" variant="outline" onPress={() => more('record', record.next_offset!)}>More text</Button>
+          </Row>
+        ) : null}
+        <Text weight="medium" size="sm">Cited passages</Text>
+        {evidence.excluded || evidence.withheld ? <Text muted size="sm">Not shown.</Text> : (
+          <Stack gap="xs">
+            {(evidence.passages ?? []).map(p => (
+              <Box key={`p:${p.index}`} padding="xs" radius="sm" border>
+                <Stack gap="xs">
+                  <Text muted size="xs">{`Source ${p.source_id}, lines ${p.start_line} to ${p.end_line}${p.source_title ? `: ${p.source_title}` : ''}${p.origin?.kind ? ` (${p.origin.kind})` : ''}`}</Text>
+                  {p.source_title_withheld ? <Text muted size="xs">{`Source title not shown: ${p.source_title_withheld}.`}</Text> : null}
+                  {passageNotes(p).map(note => <Text key={note} muted size="xs">{note}</Text>)}
+                  {p.text !== null ? <Text size="sm">{p.text}</Text> : <Text muted size="sm">{`Text not shown: ${p.withheld ?? 'withheld'}. Only its place is listed.`}</Text>}
+                </Stack>
+              </Box>
+            ))}
+            {!(evidence.passages ?? []).length ? <Text muted size="sm">No cited passages.</Text> : null}
+            {evidence.next_offset != null && evidence.total ? <Text muted size="xs">{`Showing ${(evidence.passages ?? []).length} of ${evidence.total} passages.`}</Text> : null}
+            {evidence.next_offset != null ? <Button size="xs" variant="outline" onPress={() => more('evidence', evidence.next_offset!)}>More passages</Button> : null}
+          </Stack>
+        )}
+        <Text weight="medium" size="sm">Revision history</Text>
+        {history.excluded || history.withheld ? <Text muted size="sm">Not shown.</Text> : (
+          <Stack gap="xs">
+            <Table
+              label="Revision history"
+              columns={[
+                { key: 'revision', label: 'Revision', width: 'xs' },
+                { key: 'author', label: 'Author', width: 'sm' },
+                { key: 'at', label: 'Time' },
+              ]}
+              rows={(history.history ?? []).map(h => ({
+                key: String(h.revision),
+                cells: { revision: h.revision, author: h.withheld ? 'Unreadable' : h.author === 'owner' ? 'You' : 'Bot', at: h.withheld ? (h.reason ?? '') : (h.at ?? '') },
+              }))}
+            />
+            {history.next_offset != null ? <Text muted size="xs">{`Showing ${(history.history ?? []).length} of ${history.total ?? 'more'} revisions.`}</Text> : null}
+            {history.next_offset != null ? <Button size="xs" variant="outline" onPress={() => more('history', history.next_offset!)}>More revisions</Button> : null}
+          </Stack>
+        )}
+      </Stack>
+    </Box>
+  )
+}
+
+function KnowledgeSourcesView({ bot, k }: { bot: string; k: KnowledgeBotState }) {
+  const page = k.sources
+  if (k.errors.sources) return <Callout tone="warning" title="Sources not loaded">{k.errors.sources}</Callout>
+  if (!page) return k.busy ? null : <Spinner label="Loading sources" />
+  if (page.state !== 'ready') return <KnowledgeState r={page} />
+  return (
+    <Stack gap="sm">
+      <KnowledgeClosed s={page} />
+      <Text muted size="xs">Sources are listed by their place only, never their text.</Text>
+      <Table
+        label={`Sources (${page.total})`}
+        emptyText="No sources."
+        columns={[
+          { key: 'kind', label: 'Kind', width: 'xs' },
+          { key: 'exposure', label: 'Exposure', width: 'sm' },
+          { key: 'captured', label: 'Captured', width: 'sm' },
+          { key: 'complete', label: 'Content', width: 'xs' },
+          { key: 'size', label: 'Lines', width: 'xs' },
+          { key: 'id', label: 'Source ID', hideBelow: 'md' },
+        ]}
+        rows={page.sources.map(s => ({
+          key: s.id,
+          cells: {
+            kind: s.kind,
+            exposure: `${s.exposure === 'local_only' ? 'Local only' : 'Agent readable'}${s.this_provider ? '' : ', other provider'}`,
+            captured: dateOf(s.captured_at),
+            complete: s.truncated ? 'Partial (cut at size limit)' : s.complete ? 'Complete' : 'Partial',
+            size: s.lines,
+            id: s.id,
+          },
+        }))}
+      />
+      {page.next_offset !== null ? <Button size="xs" variant="outline" onPress={() => knowledgeEvent(bot, { type: 'more', part: 'sources', offset: page.next_offset! })}>More sources</Button> : null}
+      <Table
+        label={`Your grants (${page.grants_total})`}
+        emptyText="No grants."
+        columns={[
+          { key: 'kind', label: 'Kind', width: 'xs' },
+          { key: 'resource', label: 'Address' },
+          { key: 'exposure', label: 'Exposure', width: 'sm' },
+          { key: 'ends', label: 'Ends', width: 'sm' },
+          { key: 'state', label: 'State', width: 'xs' },
+        ]}
+        rows={page.grants.map(g => ({
+          key: g.id,
+          cells: {
+            kind: g.kind,
+            resource: g.resource,
+            exposure: `${g.exposure === 'local_only' ? 'Local only' : 'Agent readable'}${g.this_provider ? '' : ', other provider'}`,
+            ends: g.state === 'revoked' ? `Revoked ${dateOf(g.revoked_at)}` : dateOf(g.expires_at),
+            state: g.state === 'active' ? (g.this_provider ? 'Active' : 'Needs your approval again') : g.state === 'expired' ? 'Expired' : 'Revoked',
+          },
+        }))}
+      />
+      {page.grants_next_offset !== null ? <Button size="xs" variant="outline" onPress={() => knowledgeEvent(bot, { type: 'more', part: 'sources', grants_offset: page.grants_next_offset! })}>More grants</Button> : null}
+    </Stack>
+  )
+}
+
+// The owner's read-only look at one bot's Knowledge (PR-E1). Text is shown
+// as plain text only; nothing here writes.
+function KnowledgeReview({ b }: { b: BotView }) {
+  if (b.knowledge !== 'on') {
+    const off = knowledgeStateText({ state: 'off', ...(b.knowledge === 'unknown' ? { flag: 'unknown' as const } : {}) })
+    return (
+      <Collapsible title="Knowledge" description={off.title} defaultOpen={false}>
+        <Text muted size="sm">{off.text}</Text>
+      </Collapsible>
+    )
+  }
+  const k = own(read(knowledge), b.bot)
+  const go = (event: KnowledgeEvent) => knowledgeEvent(b.bot, event)
+  const page = k?.records ?? null
+  const filter = k?.filter ?? DEFAULT_KNOWLEDGE_FILTER
+  const failed = k?.errors.records ?? null
+  const busyState = { state: 'busy' } as const
+  const description = k?.busy ? knowledgeStateText(busyState).title : !page ? 'Read only' : page.state === 'ready' ? `${page.total} ${page.list === 'excluded' ? 'excluded' : 'records'}` : knowledgeStateText(page).title
+  return (
+    <Collapsible title="Knowledge" description={description} defaultOpen={false} onChange={open => go({ type: open ? 'open' : 'collapse' })}>
+      <Stack gap="sm">
+        <Row gap="xs" align="center" justify="between">
+          <Text muted size="xs">This view only reads. To correct, exclude or revoke a grant, ask the bot in chat; it asks you to approve on an item.</Text>
+          <IconButton icon="refresh" size="sm" variant="ghost" label="Refresh Knowledge" tooltip="Read Knowledge again" onPress={() => go({ type: 'refresh' })} />
+        </Row>
+        {k?.busy ? <KnowledgeState r={busyState} /> : null}
+        {k?.wanted && !k.busy ? <KnowledgeRecordView bot={b.bot} k={k} /> : null}
+        <Row gap="xs" wrap align="end">
+          <Select
+            label="Records"
+            value={filter.list}
+            options={[{ value: 'current', label: 'Current' }, { value: 'excluded', label: 'Excluded' }]}
+            onChange={value => go({ type: 'filter', filter: { ...filter, list: value === 'excluded' ? 'excluded' : 'current' } })}
+          />
+          {filter.list === 'current' ? (
+            <Select
+              label="Kind"
+              value={filter.kind}
+              options={[{ value: 'all', label: 'All kinds' }, { value: 'page', label: 'Pages' }, { value: 'claim', label: 'Claims' }]}
+              onChange={value => go({ type: 'filter', filter: { ...filter, kind: value === 'page' || value === 'claim' ? value : 'all' } })}
+            />
+          ) : null}
+        </Row>
+        {failed ? <Callout tone="warning" title="Records not loaded">{failed}</Callout> : k?.busy ? null : !page ? (k?.open ? <Spinner label="Loading Knowledge" /> : <Text muted size="sm">Not read yet. Press refresh to read.</Text>) : page.state !== 'ready' ? <KnowledgeState r={page} /> : (
+          <Stack gap="xs">
+            <KnowledgeClosed s={page} />
+            {page.withheld ? <Text muted size="xs">{`${page.withheld} record${page.withheld === 1 ? ' is' : 's are'} withheld from this provider and not listed.`}</Text> : null}
+            {page.list === 'current' && page.excluded_total ? <Text muted size="xs">{`${page.excluded_total} excluded; their text is never shown.`}</Text> : null}
+            {!page.records.length ? (
+              <EmptyState {...knowledgeEmptyText(page)!} />
+            ) : page.records.map(r => (
+              <Box key={r.id} padding="xs" radius="sm" border>
+                <Stack gap="xs">
+                  <Text size="sm" weight="medium">{r.state === 'excluded' ? `Excluded record ${r.id}` : (r.title ?? '')}</Text>
+                  <Row gap="xs" wrap align="center">
+                    <Badge tone={recordStateTone(r.state)}>{RECORD_STATE_LABEL[r.state]}</Badge>
+                    {r.kind ? <Text muted size="xs">{r.claim_kind ? `${r.kind}, ${r.claim_kind}` : r.kind}</Text> : null}
+                    {r.revision ? <Text muted size="xs">{`Revision ${r.revision}`}</Text> : null}
+                    <Text muted size="xs">{r.state === 'excluded' ? `Excluded ${dateOf(r.excluded_at)}` : dateOf(r.event_date ?? r.updated_at)}</Text>
+                    {r.expired ? <Text muted size="xs">Expired</Text> : null}
+                  </Row>
+                  {r.state !== 'excluded' ? <Button size="xs" variant="ghost" onPress={() => go({ type: 'openRecord', id: r.id })}>{`Open ${r.title ?? 'record'}`}</Button> : null}
+                </Stack>
+              </Box>
+            ))}
+            {page.next_offset !== null ? <Button size="xs" variant="outline" onPress={() => go({ type: 'more', part: 'records', offset: page.next_offset! })}>More records</Button> : null}
+          </Stack>
+        )}
+        <Collapsible title="Sources and grants" defaultOpen={false} onChange={open => { if (open) go({ type: 'readSources' }) }}>
+          {k ? <KnowledgeSourcesView bot={b.bot} k={k} /> : null}
+        </Collapsible>
       </Stack>
     </Collapsible>
   )
@@ -836,6 +1199,7 @@ function BotSection({ b, open, nowMs }: { b: BotView; open: boolean; nowMs: numb
         <Goals b={b} />
         <Jobs b={b} nowMs={nowMs} />
         <Feed b={b} />
+        {b.enrolled ? <KnowledgeReview b={b} /> : null}
         {runtimeItems.length ? (
           <Collapsible
             title="Delivery & runtime"
@@ -944,6 +1308,7 @@ function RemoteBotSection({ b, host, open, nowMs }: { b: RemoteBot; host: string
         {!b.itemsError && (b.needsYouMore || total > b.needsYou.length) ? (
           <Text muted size="sm">{`Showing the newest ${b.needsYou.length} of ${count}. ${b.bot}'s chat has the rest.`}</Text>
         ) : null}
+        <Text muted size="xs">Knowledge review is not available for another computer. Ask the bot in its chat.</Text>
       </Stack>
     </Collapsible>
   )

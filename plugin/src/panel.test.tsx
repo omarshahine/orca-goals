@@ -1,6 +1,6 @@
 // `orca plugin test` runs this with Orca's test kit; the worker is faked.
 import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
-import type { RemoteHost, TaskDetail } from './protocol'
+import type { KnowledgeNotReady, KnowledgeRecord, KnowledgeRecords, KnowledgeSources, RemoteHost, TaskDetail } from './protocol'
 import { emptyBot, pairedHosts, pausedBot, pendingBot, remoteHost, unhealthyBot } from './fixtures'
 import * as panelModule from './panel'
 
@@ -1078,4 +1078,590 @@ test('expanding a report-only job keeps its report as the run evidence', async (
   assert.ok(dreamKv)
   assert.match(dreamKv.text, /ok \(2026-12-07, report only\)/)
   assert.deepEqual(panel.errors, [])
+})
+
+// --- Knowledge review (PR-E1): read-only, plain text, every state ---------
+
+const K_ID = '11111111-1111-4111-8111-111111111111'
+const K_SRC = '22222222-2222-4222-8222-222222222222'
+const kExcluded = (section: string) => kBasis({ state: 'ready', view: 'record', generation: 5, closed: false, section, id: K_ID, excluded: true, reason: 'excluded by the owner' })
+// The basis a server would send for these facts (the provider is fixed).
+const kBasis = <T extends { generation: number; closed: boolean; unfinished?: string[] }>(x: T): T & { basis: string } => ({ basis: `g${x.generation}:${x.closed ? 1 : 0}:${(x.unfinished ?? []).join(',')}`, ...x })
+const kRecords = (over: Partial<KnowledgeRecords> = {}): KnowledgeRecords => kBasis({
+  state: 'ready', view: 'records', generation: 4, closed: false, list: 'current', offset: 0, total: 1, excluded_total: 1, next_offset: null,
+  records: [{ id: K_ID, title: 'Weekly review moves to Thursday', kind: 'claim', claim_kind: 'decision', revision: 2, updated_at: '2026-12-08T12:05:00.000Z', event_date: '2026-12-08', state: 'corrected' }],
+  ...over,
+})
+const kRecord = (section: 'record' | 'evidence' | 'history', over: Partial<KnowledgeRecord> = {}): KnowledgeRecord => {
+  const head = { state: 'ready' as const, view: 'record' as const, generation: 4, closed: false, section, id: K_ID, revision: 2, hash: 'h2' }
+  return kBasis(kRecordRaw(section, head, over))
+}
+const kRecordRaw = (section: 'record' | 'evidence' | 'history', head: any, over: Partial<KnowledgeRecord>): any => {
+  if (section === 'record') return { ...head, kind: 'claim', claim_kind: 'decision', title: 'Weekly review moves to Thursday', author: 'owner', updated_at: '2026-12-08T12:05:00.000Z', corrected: { item: 7, event: 'e1', at: '2026-12-08T12:05:00.000Z' }, body: 'See [this](https://example.test/x) <b>now</b>', offset: 0, total_chars: 40, next_offset: null, ...over }
+  if (section === 'evidence') return { ...head, offset: 0, total: 2, next_offset: null, passages: [
+    { index: 0, source_id: K_SRC, source_hash: 'a'.repeat(64), start_line: 2, end_line: 2, text: 'We moved the weekly review.', source_title: 'Synthetic chat note' },
+    { index: 1, source_id: K_SRC, source_hash: 'b'.repeat(64), start_line: 1, end_line: 1, text: null, withheld: 'local_only source; text is not shown' },
+  ], ...over }
+  return { ...head, offset: 0, total: 2, next_offset: null, history: [{ revision: 1, at: '2026-12-08T12:00:00.000Z', author: 'bot' }, { revision: 2, at: '2026-12-08T12:05:00.000Z', author: 'owner' }], ...over }
+}
+const kSources = (over: Partial<KnowledgeSources> = {}): KnowledgeSources => kBasis({
+  state: 'ready', view: 'sources', generation: 4, closed: false, offset: 0, total: 2, next_offset: null,
+  sources: [
+    { id: K_SRC, kind: 'text', exposure: 'agent_readable', this_provider: true, complete: true, captured_at: '2026-12-08T12:00:00.000Z', lines: 4, bytes: 120 },
+    { id: '33333333-3333-4333-8333-333333333333', kind: 'url', exposure: 'local_only', this_provider: true, complete: false, truncated: true, captured_at: '2026-12-07T09:00:00.000Z', lines: 900, bytes: 50000 },
+  ],
+  grants_offset: 0, grants_total: 3, grants_next_offset: null,
+  grants: [
+    { id: 'g1', kind: 'url', resource: 'https://docs.example.test/a/', exposure: 'local_only', this_provider: true, upkeep: false, approved_at: '2026-12-01T00:00:00.000Z', expires_at: '2026-12-31T00:00:00.000Z', state: 'active' },
+    { id: 'g2', kind: 'chat', resource: 'chat-0002', exposure: 'agent_readable', this_provider: true, upkeep: true, approved_at: '2026-11-01T00:00:00.000Z', expires_at: '2026-11-30T00:00:00.000Z', state: 'expired' },
+    { id: 'g3', kind: 'url', resource: 'https://docs.example.test/c/', exposure: 'local_only', this_provider: true, upkeep: false, approved_at: '2026-12-01T00:00:00.000Z', expires_at: '2026-12-31T00:00:00.000Z', state: 'revoked', revoked_at: '2026-12-05T00:00:00.000Z' },
+  ],
+  ...over,
+})
+const knowledgeOn = () => { const v = structuredClone(pendingBot); v.bots[0].knowledge = 'on'; return v }
+type Calls = { name: string; input: any }[]
+function knowledgeHost(calls: Calls, answers: { records?: (i: any) => unknown; record?: (i: any) => unknown; sources?: (i: any) => unknown } = {}) {
+  return mockHost({ requests: knowledgeRequests(calls, answers) as any })
+}
+function knowledgeRequests(calls: Calls, answers: { records?: (i: any) => unknown; record?: (i: any) => unknown; sources?: (i: any) => unknown } = {}) {
+  const log = (name: string, fn: (i: any) => unknown) => (input: any) => { calls.push({ name, input }); return fn(input) }
+  return {
+    'mind.overview': () => knowledgeOn(),
+    'mind.knowledge.records': log('records', answers.records ?? ((i: any) => (i.list === 'excluded' ? kRecords({ list: 'excluded', total: 1, records: [{ id: '44444444-4444-4444-8444-444444444444', state: 'excluded', excluded_at: '2026-12-08T13:00:00.000Z' }] }) : kRecords()))),
+    'mind.knowledge.record': log('record', answers.record ?? ((i: any) => kRecord(i.section))),
+    'mind.knowledge.sources': log('sources', answers.sources ?? (() => kSources())),
+  }
+}
+
+test('Knowledge review: records, a corrected record with passages and history, sources and grants, read-only and plain text', async () => {
+  const calls: Calls = []
+  panel = await mount(panelModule, { host: knowledgeHost(calls) })
+  assert.ok(panel.find({ type: 'Collapsible', label: 'Knowledge' }))
+  assert.equal(calls.length, 0, 'nothing is read until the owner opens it')
+  await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  assert.deepEqual(calls.map(c => [c.name, c.input]), [['records', { bot: 'Testbot', list: 'current' }], ['sources', { bot: 'Testbot' }]])
+  assert.ok(panel.find({ text: 'Weekly review moves to Thursday' }))
+  assert.ok(panel.find({ type: 'Badge', text: 'Corrected by you' }))
+  assert.ok(panel.find({ text: 'claim, decision' }))
+  assert.ok(panel.find({ text: 'Revision 2' }))
+  assert.ok(panel.find({ text: '1 excluded; their text is never shown.' }))
+  assert.ok(panel.find({ text: /This view only reads/ }))
+  // No write control of any kind, and no purge.
+  for (const word of [/correct/i, /exclude/i, /revoke/i, /purge/i, /approve/i, /delete/i]) assert.ok(!panel.findAll({ type: 'Button' }).some(b => word.test(String(b.text ?? ''))), String(word))
+  assert.ok(!panel.find({ text: /purge/i }))
+  await panel.press({ type: 'Button', text: 'Open Weekly review moves to Thursday' })
+  assert.deepEqual(calls.filter(c => c.name === 'record').map(c => c.input.section).sort(), ['evidence', 'history', 'record'])
+  // Untrusted text is plain text: no Markdown, no link, no HTML.
+  assert.ok(panel.find({ type: 'Text', text: 'See [this](https://example.test/x) <b>now</b>' }))
+  assert.equal(panel.findAll({ type: 'Link' }).length, 0)
+  assert.ok(!panel.findAll({ type: 'Markdown' }).some(m => /example\.test/.test(JSON.stringify(m.props))))
+  assert.ok(panel.find({ text: 'We moved the weekly review.' }))
+  assert.ok(panel.find({ text: /Synthetic chat note/ }))
+  assert.ok(panel.find({ text: 'Text not shown: local_only source; text is not shown. Only its place is listed.' }))
+  assert.ok(panel.find({ type: 'Table', label: 'Revision history' }))
+  assert.deepEqual(panel.rowsOf({ type: 'Table', label: 'Revision history' }), ['1', '2'])
+  assert.ok(panel.find({ type: 'KeyValue', label: 'Record' }))
+  // Sources and grants: metadata only.
+  await panel.toggle({ type: 'Collapsible', label: 'Sources and grants' })
+  assert.deepEqual(panel.rowsOf({ type: 'Table', label: 'Sources (2)' }), [K_SRC, '33333333-3333-4333-8333-333333333333'])
+  assert.deepEqual(panel.rowsOf({ type: 'Table', label: 'Your grants (3)' }), ['g1', 'g2', 'g3'])
+  const grants = JSON.stringify(panel.find({ type: 'Table', label: 'Your grants (3)' })!.props)
+  for (const want of ['Active', 'Expired', 'Revoked 2026-12-05', 'Local only', 'Agent readable', '2026-12-31']) assert.ok(grants.includes(want), want)
+  const sources = JSON.stringify(panel.find({ type: 'Table', label: 'Sources (2)' })!.props)
+  for (const want of ['Partial', 'Complete', 'Local only', 'url', 'text']) assert.ok(sources.includes(want), want)
+  // The excluded list names only the ID and date.
+  await panel.select({ type: 'Select', label: 'Records' }, 'excluded')
+  assert.ok(panel.find({ text: 'Excluded record 44444444-4444-4444-8444-444444444444' }))
+  assert.ok(panel.find({ text: 'Excluded 2026-12-08' }))
+  assert.ok(!panel.find({ type: 'Button', text: /Open Excluded/ }))
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.refusals, [])
+})
+
+test('Knowledge review: every not-ready state reads in plain words', async () => {
+  const states: [KnowledgeNotReady, RegExp][] = [
+    [{ state: 'off' }, /This bot has no Knowledge/],
+    [{ state: 'off', flag: 'unknown' }, /flag could not be read/],
+    [{ state: 'node_too_old', floor: '22.13.0' }, /needs Node 22\.13\.0 or newer/],
+    [{ state: 'empty' }, /no Knowledge store yet/],
+    [{ state: 'busy' }, /busy with a write/],
+    [{ state: 'damaged' }, /does not repair it/],
+    [{ state: 'outdated' }, /never upgrades it/],
+    [{ state: 'error', kind: 'not_found' }, /could not read this \(not_found\)/],
+  ]
+  for (const [answer, text] of states) {
+    panel?.unmount()
+    panel = await mount(panelModule, { host: knowledgeHost([], { records: () => answer, sources: () => answer }) })
+    await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+    assert.ok(panel.find({ text }), JSON.stringify(answer))
+    assert.deepEqual(panel.errors, [])
+  }
+  // A bot with Knowledge off never calls the review.
+  panel.unmount()
+  const calls: Calls = []
+  const off = structuredClone(pendingBot)
+  off.bots[0].knowledge = 'off'
+  panel = await mount(panelModule, { host: mockHost({ requests: { 'mind.overview': () => off, 'mind.knowledge.records': () => { calls.push({ name: 'records', input: null }); return kRecords() } } as any }) })
+  await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  assert.ok(panel.find({ text: /Add it to the Knowledge bots setting/ }))
+  assert.equal(calls.length, 0)
+})
+
+test('Knowledge review: an unfinished exclusion is shown, and passages are locators only', async () => {
+  const closed = { closed: true, unfinished: [K_ID], unfinished_total: 1 }
+  panel = await mount(panelModule, { host: knowledgeHost([], {
+    records: () => kRecords(closed),
+    record: (i: any) => i.section === 'evidence'
+      ? kRecord('evidence', { ...closed, passages: [{ index: 0, source_id: K_SRC, source_hash: 'a'.repeat(64), start_line: 2, end_line: 2, text: null, withheld: 'an exclusion is unfinished; all source text is closed until it completes' }] })
+      : kRecord(i.section, closed),
+    sources: () => kSources(closed),
+  }) })
+  await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  assert.ok(panel.find({ type: 'Callout', label: 'Unfinished exclusion' }))
+  assert.ok(panel.find({ text: /\(1 record\), so all source text is closed here/ }))
+  await panel.press({ type: 'Button', text: 'Open Weekly review moves to Thursday' })
+  assert.ok(panel.find({ text: /Text not shown: an exclusion is unfinished/ }))
+  assert.ok(!panel.find({ text: 'We moved the weekly review.' }))
+})
+
+test('Knowledge review: a record excluded after the list loaded takes its title and Open button off the list too', async () => {
+  // The store moves to generation 5 (the exclusion) once the list is shown.
+  let excluded = false
+  const calls: Calls = []
+  panel = await mount(panelModule, { host: knowledgeHost(calls, {
+    records: () => (excluded ? kRecords({ generation: 5, total: 0, records: [], excluded_total: 2 }) : kRecords()),
+    record: (i: any) => kExcluded(i.section),
+    sources: () => kSources(excluded ? { generation: 5 } : {}),
+  }) })
+  await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  assert.ok(panel.find({ type: 'Button', text: 'Open Weekly review moves to Thursday' }))
+  excluded = true
+  await panel.press({ type: 'Button', text: 'Open Weekly review moves to Thursday' })
+  await kTick()
+  assert.ok(panel.find({ text: 'This record is excluded. Its text is not shown.' }))
+  assert.ok(!panel.find({ type: 'KeyValue', label: 'Record' }))
+  assert.ok(!panel.find({ text: /See \[this\]/ }))
+  assert.ok(!panel.find({ text: 'Weekly review moves to Thursday' }), 'the stale title left the list')
+  assert.ok(!panel.find({ type: 'Button', text: 'Open Weekly review moves to Thursday' }))
+  assert.ok(panel.find({ text: '2 excluded; their text is never shown.' }))
+  assert.deepEqual(panel.errors, [])
+})
+
+test('Knowledge review: Sources seeing a new unfinished exclusion takes the open record and its passages off the screen', async () => {
+  let shut = false
+  const closed = { closed: true, unfinished: [K_ID], unfinished_total: 1 }
+  const locator = [{ index: 0, source_id: K_SRC, source_hash: 'a'.repeat(64), start_line: 2, end_line: 2, text: null, withheld: 'an exclusion is unfinished; all source text is closed until it completes' }]
+  panel = await mount(panelModule, { host: knowledgeHost([], {
+    records: () => kRecords(shut ? closed : {}),
+    record: (i: any) => (shut ? kRecord(i.section, { ...closed, ...(i.section === 'evidence' ? { passages: locator } : {}) }) : kRecord(i.section)),
+    sources: () => kSources(shut ? closed : {}),
+  }) })
+  await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  await panel.press({ type: 'Button', text: 'Open Weekly review moves to Thursday' })
+  assert.ok(panel.find({ text: 'We moved the weekly review.' }))
+  shut = true
+  await panel.toggle({ type: 'Collapsible', label: 'Sources and grants' })
+  await kTick()
+  assert.ok(!panel.find({ text: 'We moved the weekly review.' }), 'the passage left with the old basis')
+  assert.ok(panel.find({ text: /Text not shown: an exclusion is unfinished/ }), 'the record is read again under the new basis')
+  assert.ok(panel.find({ type: 'Callout', label: 'Unfinished exclusion' }))
+  assert.deepEqual(panel.errors, [])
+})
+
+test('Knowledge review: a provider change between evidence pages takes the earlier passages off the screen', async () => {
+  let provider = 'codex'
+  const base = (x: any) => ({ ...x, basis: `g${x.generation}:${provider}` })
+  const passage = (index: number, text: string | null) => ({ index, source_id: K_SRC, source_hash: 'a'.repeat(64), start_line: index + 1, end_line: index + 1, text, ...(text === null ? { withheld: 'other provider; text is not shown' } : {}) })
+  panel = await mount(panelModule, { host: knowledgeHost([], {
+    records: () => base(kRecords()),
+    sources: () => base(kSources()),
+    record: (i: any) => {
+      if (i.section !== 'evidence') return base(kRecord(i.section))
+      const readable = provider === 'codex'
+      // Same generation, revision and hash: only the provider changed.
+      return base(i.offset
+        ? kRecord('evidence', { offset: 1, total: 2, next_offset: null, passages: [passage(1, readable ? 'Second synthetic passage.' : null)] })
+        : kRecord('evidence', { offset: 0, total: 2, next_offset: 1, passages: [passage(0, readable ? 'First synthetic passage.' : null)] }))
+    },
+  }) })
+  await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  await panel.press({ type: 'Button', text: 'Open Weekly review moves to Thursday' })
+  assert.ok(panel.find({ text: 'First synthetic passage.' }))
+  provider = 'unknown'
+  await panel.press({ type: 'Button', text: 'More passages' })
+  await kTick()
+  assert.ok(!panel.find({ text: 'First synthetic passage.' }), 'the earlier provider\'s passage left')
+  assert.ok(!panel.find({ text: 'Second synthetic passage.' }))
+  assert.ok(panel.find({ text: 'Text not shown: other provider; text is not shown. Only its place is listed.' }))
+  assert.deepEqual(panel.errors, [])
+})
+
+test('Knowledge review: a memory claim excluded while its record is open leaves the screen when Sources is opened again', async () => {
+  // The server's basis covers the bot's memory (lib/knowledge/review.mjs):
+  // excluding a linked claim changes it with no Knowledge write.
+  let excluded = false
+  const base = (x: any) => ({ ...x, basis: `${x.basis}:memory-${excluded ? 'excluded' : 'active'}` })
+  const withheld = { withheld: true, reason: 'linked memory claim claim-review-day is excluded' }
+  panel = await mount(panelModule, { host: knowledgeHost([], {
+    records: () => base(excluded ? kRecords({ total: 1, withheld: 1, records: [] }) : kRecords()),
+    record: (i: any) => base(excluded ? kBasis({ state: 'ready', view: 'record', generation: 4, closed: false, section: i.section, id: K_ID, ...withheld }) : kRecord(i.section)),
+    sources: () => base(kSources()),
+  }) })
+  await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  await panel.press({ type: 'Button', text: 'Open Weekly review moves to Thursday' })
+  assert.ok(panel.find({ text: 'We moved the weekly review.' }))
+  await panel.toggle({ type: 'Collapsible', label: 'Sources and grants' })
+  await panel.toggle({ type: 'Collapsible', label: 'Sources and grants' })
+  excluded = true
+  await panel.toggle({ type: 'Collapsible', label: 'Sources and grants' })
+  await kTick()
+  for (const gone of ['We moved the weekly review.', 'See [this](https://example.test/x) <b>now</b>', 'Weekly review moves to Thursday']) assert.ok(!panel.find({ text: gone }), gone)
+  assert.ok(panel.find({ text: 'This record is withheld from this provider.' }))
+  assert.equal(panel.find({ type: 'EmptyState' })?.label, 'All records withheld')
+  assert.deepEqual(panel.errors, [])
+})
+
+test('Knowledge review: switching the host clears the local review and stops its checks', async () => {
+  const calls: Calls = []
+  // The clock tick is the panel's own interval: run it by hand.
+  const ticks: Array<() => void> = []
+  const realInterval = globalThis.setInterval
+  globalThis.setInterval = ((fn: () => void) => { ticks.push(fn); return realInterval(() => {}, 1 << 30) }) as any
+  try {
+    panel = await mount(panelModule, { host: mockHost({ requests: { ...knowledgeRequests(calls), 'mind.hosts': () => pairedHosts, 'mind.remote': () => remoteHost } as any }) })
+  } finally { globalThis.setInterval = realInterval }
+  await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  await panel.press({ type: 'Button', text: 'Open Weekly review moves to Thursday' })
+  assert.ok(panel.find({ text: 'We moved the weekly review.' }))
+  ticks.forEach(f => f())
+  await kTick()
+  assert.equal(calls.at(-1)?.name, 'records', 'a local tick checks the open review')
+  await panel.select({ type: 'Select', label: 'Host' }, 'example-server')
+  const before = calls.length
+  ticks.forEach(f => f())
+  await panel.post('mind.changed', { bot: '' })
+  await kTick()
+  assert.equal(calls.length, before, 'no Knowledge read while a paired host is shown')
+  await panel.select({ type: 'Select', label: 'Host' }, 'local')
+  await kTick()
+  assert.equal(calls.length, before)
+  assert.ok(!panel.find({ text: 'We moved the weekly review.' }))
+  assert.ok(!panel.find({ text: 'Weekly review moves to Thursday' }))
+  assert.deepEqual(panel.errors, [])
+})
+
+test('Knowledge review: text whose basis changed with no owner action leaves at the next check', async () => {
+  let excluded = false
+  const calls: Calls = []
+  const base = (x: any) => ({ ...x, basis: `${x.basis}:memory-${excluded ? 'excluded' : 'active'}` })
+  panel = await mount(panelModule, { host: knowledgeHost(calls, {
+    records: () => base(excluded ? kRecords({ total: 1, withheld: 1, records: [] }) : kRecords()),
+    record: (i: any) => base(excluded ? kBasis({ state: 'ready', view: 'record', generation: 4, closed: false, section: i.section, id: K_ID, withheld: true, reason: 'linked memory claim is excluded' }) : kRecord(i.section)),
+    sources: () => base(kSources()),
+  }) })
+  await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  await panel.press({ type: 'Button', text: 'Open Weekly review moves to Thursday' })
+  // A check on the same basis changes nothing and keeps later pages.
+  const before = calls.length
+  await panel.post('mind.changed', { bot: '' })
+  await kTick()
+  assert.ok(panel.find({ text: 'We moved the weekly review.' }))
+  assert.deepEqual(calls.slice(before).map(c => c.name), ['records'])
+  excluded = true
+  await panel.post('mind.changed', { bot: '' })
+  await kTick()
+  await kTick()
+  assert.ok(!panel.find({ text: 'We moved the weekly review.' }))
+  assert.ok(!panel.find({ text: 'Weekly review moves to Thursday' }))
+  assert.ok(panel.find({ text: 'This record is withheld from this provider.' }))
+  assert.deepEqual(panel.errors, [])
+})
+
+test('Knowledge review: the warnings of a shown record, its passages and its history are shown once', async () => {
+  const warning = 'relationship person-0123 is merged into person-0456; check the link'
+  panel = await mount(panelModule, { host: knowledgeHost([], {
+    record: (i: any) => kRecord(i.section, i.section === 'history' ? {} : { warnings: [warning] }),
+  }) })
+  await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  await panel.press({ type: 'Button', text: 'Open Weekly review moves to Thursday' })
+  assert.ok(panel.find({ type: 'Callout', label: 'Check this record' }))
+  assert.equal(panel.findAll({ text: new RegExp(warning) }).length, 1)
+})
+
+test('Knowledge review: a passage shows its capture facts: partial, cut at the limit, redirected, chat, withheld title', async () => {
+  const passage = { index: 0, source_id: K_SRC, source_hash: 'a'.repeat(64), start_line: 1, end_line: 1, text: 'Synthetic captured line.', source_title_withheld: 'it repeats wording the owner excluded', complete: false, captured_at: '2026-12-08T12:00:00.000Z', origin: { kind: 'url', url: 'https://docs.example.test/a', final_url: 'https://docs.example.test/b', fetched_at: '2026-12-08T11:59:00.000Z', truncated: true } }
+  panel = await mount(panelModule, { host: knowledgeHost([], {
+    record: (i: any) => kRecord(i.section, i.section === 'evidence' ? { passages: [passage], total: 1 } : {}),
+  }) })
+  await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  await panel.press({ type: 'Button', text: 'Open Weekly review moves to Thursday' })
+  for (const want of ['Source title not shown: it repeats wording the owner excluded.', 'Address: https://docs.example.test/a', 'Redirected to: https://docs.example.test/b', 'Captured 2026-12-08T11:59:00.000Z', 'Partial source: the capture was cut at its size limit.']) assert.ok(panel.find({ text: want }), want)
+})
+
+test('Knowledge review: an empty list says which of four cases it is, and only what is known', async () => {
+  const cases: [Partial<KnowledgeRecords>, 'all' | 'page' | 'claim', string, RegExp][] = [
+    [{ total: 0, excluded_total: 0, records: [] }, 'all', 'No records saved', /"No records have been saved\."/],
+    [{ total: 0, excluded_total: 3, records: [] }, 'all', 'No current records', /"Every saved record is excluded\."/],
+    [{ total: 0, kind: 'page', records: [] }, 'page', 'No pages', /No current page records are saved/],
+    [{ total: 2, withheld: 2, records: [] }, 'all', 'All records withheld', /Every matching record \(2 records\) is withheld/],
+    [{ total: 40, withheld: 3, records: [], next_offset: 25 }, 'all', 'Nothing shown yet', /3 records read so far are withheld.*More records follow/],
+  ]
+  for (const [over, kind, title, text] of cases) {
+    panel = await mount(panelModule, { host: knowledgeHost([], { records: () => kRecords(over) }) })
+    await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+    if (kind !== 'all') await panel.select({ type: 'Select', label: 'Kind' }, kind)
+    const empty = panel.find({ type: 'EmptyState' })
+    assert.equal(empty?.label, title)
+    assert.match(JSON.stringify(empty?.props), text)
+    // A records page proves nothing about sources or what the bot did.
+    assert.doesNotMatch(JSON.stringify(empty?.props), /anything|the bot|has been excluded/i)
+  }
+  panel = await mount(panelModule, { host: knowledgeHost([], { records: (i: any) => (i.list === 'excluded' ? kRecords({ list: 'excluded', total: 0, excluded_total: 0, records: [] }) : kRecords()) }) })
+  await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  await panel.select({ type: 'Select', label: 'Records' }, 'excluded')
+  assert.equal(panel.find({ type: 'EmptyState' })?.label, 'No excluded records')
+  assert.match(JSON.stringify(panel.find({ type: 'EmptyState' })?.props), /"No record is excluded now\."/)
+})
+
+test('Knowledge review: a grant made for another provider says it needs your approval again, without naming the provider', async () => {
+  const sources = () => kSources({ grants: [
+    { id: 'g1', kind: 'url', resource: 'https://docs.example.test/a/', exposure: 'agent_readable', this_provider: false, upkeep: false, approved_at: '2026-12-01T00:00:00.000Z', expires_at: '2026-12-31T00:00:00.000Z', state: 'active' },
+    { id: 'g2', kind: 'chat', resource: 'chat-0002', exposure: 'agent_readable', this_provider: true, upkeep: true, approved_at: '2026-12-01T00:00:00.000Z', expires_at: '2026-12-31T00:00:00.000Z', state: 'active' },
+  ], grants_total: 2 })
+  panel = await mount(panelModule, { host: knowledgeHost([], { sources }) })
+  await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  await panel.toggle({ type: 'Collapsible', label: 'Sources and grants' })
+  const rows = (panel.find({ type: 'Table', label: 'Your grants (2)' })!.props as any).rows
+  assert.deepEqual(rows.map((r: any) => [r.cells.exposure, r.cells.state]), [['Agent readable, other provider', 'Needs your approval again'], ['Agent readable', 'Active']])
+})
+
+test('Knowledge review: a records error stays when sources succeed, without a spinner', async () => {
+  panel = await mount(panelModule, { host: knowledgeHost([], {
+    records: () => { throw new Error('synthetic records failure') },
+    sources: () => new Promise(resolve => setTimeout(() => resolve(kSources()), 5)),
+  }) })
+  await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  await panel.toggle({ type: 'Collapsible', label: 'Sources and grants' })
+  assert.ok(panel.find({ type: 'Table', label: 'Sources (2)' }))
+  assert.ok(panel.find({ type: 'Callout', label: 'Records not loaded' }))
+  assert.ok(panel.find({ text: /synthetic records failure/ }))
+  assert.ok(!panel.find({ type: 'Spinner', label: 'Loading Knowledge' }))
+})
+
+test('Knowledge review: withheld counts add up over pages', async () => {
+  const rows = (from: number, n: number) => Array.from({ length: n }, (_, i) => ({ id: `00000000-0000-4000-8000-${String(from + i).padStart(12, '0')}`, title: `Synthetic page ${from + i}`, kind: 'page', revision: 1, updated_at: '2026-12-08T12:00:00.000Z', state: 'current' as const }))
+  panel = await mount(panelModule, { host: knowledgeHost([], {
+    records: (i: any) => (i.offset ? kRecords({ offset: 25, total: 30, withheld: 0, records: rows(25, 5), next_offset: null }) : kRecords({ total: 30, withheld: 2, records: rows(0, 25), next_offset: 25 })),
+  }) })
+  await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  assert.ok(panel.find({ text: '2 records are withheld from this provider and not listed.' }))
+  await panel.press({ type: 'Button', text: 'More records' })
+  assert.ok(panel.find({ text: 'Synthetic page 29' }))
+  assert.ok(panel.find({ text: '2 records are withheld from this provider and not listed.' }))
+})
+
+test('Knowledge review: paging joins pages of one generation, and a change between pages reads again from the start', async () => {
+  const calls: Calls = []
+  let generation = 4
+  const rows = (from: number, n: number) => Array.from({ length: n }, (_, i) => ({ id: `00000000-0000-4000-8000-${String(from + i).padStart(12, '0')}`, title: `Synthetic page ${from + i}`, kind: 'page', revision: 1, updated_at: '2026-12-08T12:00:00.000Z', state: 'current' as const }))
+  panel = await mount(panelModule, { host: knowledgeHost(calls, {
+    records: (i: any) => {
+      const offset = i.offset ?? 0
+      return kRecords({ generation, offset, total: 30, records: rows(offset, offset ? 5 : 25), next_offset: offset ? null : 25 })
+    },
+    record: (i: any) => {
+      const offset = i.offset ?? 0
+      return kRecord(i.section, i.section === 'record' ? { generation, body: offset ? 'second half' : 'first half ', offset, next_offset: offset ? null : 11 } : { generation })
+    },
+    sources: () => kSources({ generation }),
+  }) })
+  await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  await panel.press({ type: 'Button', text: 'More records' })
+  assert.ok(panel.find({ text: 'Synthetic page 0' }))
+  assert.ok(panel.find({ text: 'Synthetic page 29' }))
+  // The store changes before the next page: the list starts again.
+  await panel.select({ type: 'Select', label: 'Kind' }, 'page')
+  assert.deepEqual(calls.filter(c => c.name === 'records').at(-1)!.input, { bot: 'Testbot', list: 'current', kind: 'page' })
+  generation = 5
+  await panel.press({ type: 'Button', text: 'More records' })
+  assert.deepEqual(calls.filter(c => c.name === 'records').slice(-2).map(c => c.input.offset ?? 0), [25, 0])
+  assert.ok(panel.find({ text: 'Synthetic page 0' }))
+  assert.ok(!panel.find({ text: 'Synthetic page 29' }))
+  // A record body joins its windows only within one generation.
+  await panel.press({ type: 'Button', text: 'Open Synthetic page 0' })
+  assert.ok(panel.find({ type: 'Text', text: 'first half ' }))
+  generation = 6
+  await panel.press({ type: 'Button', text: 'More text' })
+  assert.ok(!panel.find({ type: 'Text', text: 'first half second half' }))
+  assert.ok(panel.find({ type: 'Text', text: 'first half ' }), 'read again from the start')
+  generation = 6
+  await panel.press({ type: 'Button', text: 'More text' })
+  assert.ok(panel.find({ type: 'Text', text: 'first half second half' }))
+  assert.deepEqual(panel.errors, [])
+})
+
+const kTick = () => new Promise(resolve => setTimeout(resolve, 0))
+
+test('Knowledge review: a record excluded between open and reopen leaves the screen', async () => {
+  const calls: Calls = []
+  let excluded = false
+  panel = await mount(panelModule, { host: knowledgeHost(calls, {
+    records: () => (excluded ? kRecords({ generation: 5, total: 0, records: [], excluded_total: 2 }) : kRecords()),
+    record: (i: any) => (excluded ? kExcluded(i.section) : kRecord(i.section)),
+    sources: () => kSources(excluded ? { generation: 5 } : {}),
+  }) })
+  await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  await panel.press({ type: 'Button', text: 'Open Weekly review moves to Thursday' })
+  assert.ok(panel.find({ text: 'We moved the weekly review.' }))
+  await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  excluded = true
+  await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  await kTick()
+  assert.ok(!panel.find({ text: 'We moved the weekly review.' }))
+  assert.ok(!panel.find({ text: /See \[this\]/ }))
+  assert.ok(panel.find({ text: 'This record is excluded. Its text is not shown.' }), 'the open record is read again')
+  assert.equal(calls.filter(c => c.name === 'record').length, 6)
+  assert.deepEqual(panel.errors, [])
+})
+
+test('Knowledge review: a late record reply after a refresh is dropped', async () => {
+  const held: (() => void)[] = []
+  let excluded = false
+  panel = await mount(panelModule, { host: knowledgeHost([], {
+    records: () => (excluded ? kRecords({ generation: 5, total: 0, records: [], excluded_total: 2 }) : kRecords()),
+    record: (i: any) => {
+      if (excluded) return kExcluded(i.section)
+      return new Promise(resolve => held.push(() => resolve(kRecord(i.section))))
+    },
+    sources: () => kSources(excluded ? { generation: 5 } : {}),
+  }) })
+  await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  const opening = panel.press({ type: 'Button', text: 'Open Weekly review moves to Thursday' })
+  await kTick()
+  assert.equal(held.length, 3)
+  excluded = true
+  // The harness waits for open requests, so the toggles are not awaited
+  // until the held replies are released.
+  const closing = panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  await kTick()
+  const reopening = panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  await kTick()
+  for (const release of held) release()
+  await Promise.all([opening, closing, reopening])
+  await kTick()
+  assert.ok(!panel.find({ text: 'We moved the weekly review.' }))
+  assert.ok(!panel.find({ text: /See \[this\]/ }))
+  assert.ok(panel.find({ text: 'This record is excluded. Its text is not shown.' }))
+})
+
+test('Knowledge review: sections that disagree or are not ready show no text', async () => {
+  // The body was read before an exclusion, the passages after it, and the
+  // history was busy.
+  panel = await mount(panelModule, { host: knowledgeHost([], {
+    record: (i: any) => (i.section === 'record' ? kRecord('record') : i.section === 'evidence' ? kExcluded('evidence') : { state: 'busy' }),
+  }) })
+  await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  await panel.press({ type: 'Button', text: 'Open Weekly review moves to Thursday' })
+  assert.ok(!panel.find({ text: /See \[this\]/ }))
+  assert.ok(!panel.find({ type: 'KeyValue', label: 'Record' }))
+  assert.ok(panel.find({ text: /busy with a write/ }))
+  // All three ready, but one was read under another basis every time:
+  // still no text, and a bounded number of reads before busy.
+  panel.unmount()
+  const calls: Calls = []
+  panel = await mount(panelModule, { host: knowledgeHost(calls, {
+    record: (i: any) => (i.section === 'evidence' ? kExcluded('evidence') : kRecord(i.section)),
+  }) })
+  await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  await panel.press({ type: 'Button', text: 'Open Weekly review moves to Thursday' })
+  await kTick()
+  assert.ok(!panel.find({ text: /See \[this\]/ }))
+  assert.ok(!panel.find({ text: 'We moved the weekly review.' }))
+  assert.ok(!panel.find({ text: 'Weekly review moves to Thursday' }))
+  assert.ok(panel.find({ text: /busy with a write/ }))
+  assert.ok(!panel.find({ type: 'Spinner' }))
+  assert.equal(calls.filter(c => c.name === 'record').length, 12, 'the first open and three more')
+})
+
+test('Knowledge review: an unchanged unfinished exclusion does not stop paging', async () => {
+  const calls: Calls = []
+  const closed = { closed: true, unfinished: [K_ID], unfinished_total: 1 }
+  const rows = (from: number, n: number) => Array.from({ length: n }, (_, i) => ({ id: `00000000-0000-4000-8000-${String(from + i).padStart(12, '0')}`, title: `Synthetic page ${from + i}`, kind: 'page', revision: 1, updated_at: '2026-12-08T12:00:00.000Z', state: 'current' as const }))
+  panel = await mount(panelModule, { host: knowledgeHost(calls, {
+    records: (i: any) => {
+      const offset = i.offset ?? 0
+      return kRecords({ ...closed, offset, total: 30, records: rows(offset, offset ? 5 : 25), next_offset: offset ? null : 25 })
+    },
+    record: (i: any) => {
+      const offset = i.offset ?? 0
+      return kRecord(i.section, { ...closed, ...(i.section === 'record' ? { body: offset ? 'second half' : 'first half ', offset, next_offset: offset ? null : 11 } : {}) })
+    },
+    sources: () => kSources(closed),
+  }) })
+  await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  await panel.press({ type: 'Button', text: 'More records' })
+  assert.ok(panel.find({ text: 'Synthetic page 29' }))
+  assert.deepEqual(calls.filter(c => c.name === 'records').map(c => c.input.offset ?? 0), [0, 25])
+  await panel.press({ type: 'Button', text: 'Open Synthetic page 0' })
+  await panel.press({ type: 'Button', text: 'More text' })
+  assert.ok(panel.find({ type: 'Text', text: 'first half second half' }))
+  assert.deepEqual(panel.errors, [])
+})
+
+test('Knowledge review: a failed refresh leaves no old text on screen', async () => {
+  let fail = false
+  panel = await mount(panelModule, { host: knowledgeHost([], {
+    records: () => { if (fail) throw new Error('synthetic read failure'); return kRecords() },
+    record: (i: any) => { if (fail) throw new Error('synthetic read failure'); return kRecord(i.section) },
+    sources: () => { if (fail) throw new Error('synthetic read failure'); return kSources() },
+  }) })
+  await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  await panel.toggle({ type: 'Collapsible', label: 'Sources and grants' })
+  await panel.press({ type: 'Button', text: 'Open Weekly review moves to Thursday' })
+  assert.ok(panel.find({ text: 'We moved the weekly review.' }))
+  fail = true
+  await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  await kTick()
+  assert.ok(panel.find({ type: 'Callout', label: 'Records not loaded' }))
+  for (const old of ['We moved the weekly review.', 'Weekly review moves to Thursday', 'Open Weekly review moves to Thursday']) assert.ok(!panel.find({ text: old }), old)
+  assert.ok(!panel.find({ type: 'Table', label: 'Sources (2)' }))
+  assert.ok(!panel.find({ type: 'Table', label: 'Your grants (3)' }))
+  // The Refresh button reads again once the store answers.
+  fail = false
+  await panel.press({ type: 'IconButton', label: 'Refresh Knowledge' })
+  await kTick()
+  assert.ok(panel.find({ text: 'Weekly review moves to Thursday' }))
+  assert.ok(panel.find({ text: 'We moved the weekly review.' }), 'the open record is read again')
+  assert.ok(!panel.find({ type: 'Callout', label: 'Records not loaded' }))
+})
+
+test('Knowledge review: a bot with Knowledge turned off keeps no text, also after it is turned on again', async () => {
+  let on = true
+  const calls: Calls = []
+  panel = await mount(panelModule, { host: mockHost({ requests: {
+    'mind.overview': () => { const v = knowledgeOn(); if (!on) v.bots[0].knowledge = 'off'; return v },
+    'mind.knowledge.records': (input: any) => { calls.push({ name: 'records', input }); return kRecords() },
+    'mind.knowledge.record': (input: any) => kRecord(input.section),
+    'mind.knowledge.sources': () => kSources(),
+  } as any }) })
+  await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  await panel.press({ type: 'Button', text: 'Open Weekly review moves to Thursday' })
+  assert.ok(panel.find({ text: 'We moved the weekly review.' }))
+  on = false
+  await panel.press({ type: 'IconButton', label: 'Refresh' })
+  assert.ok(!panel.find({ text: 'We moved the weekly review.' }))
+  on = true
+  await panel.press({ type: 'IconButton', label: 'Refresh' })
+  for (const old of ['We moved the weekly review.', 'Weekly review moves to Thursday']) assert.ok(!panel.find({ text: old }), old)
+  assert.equal(calls.length, 1, 'nothing is read until the owner opens it again')
+})
+
+test('Knowledge review is not offered for a bot on another computer', async () => {
+  const host = mockHost({ requests: { 'mind.overview': () => pendingBot, 'mind.hosts': () => pairedHosts, 'mind.remote': () => remoteHost } as any })
+  panel = await mount(panelModule, { host })
+  await panel.select({ type: 'Select', label: 'Host' }, 'example-server')
+  assert.ok(panel.find({ text: /Knowledge review is not available for another computer/ }))
+  assert.ok(!panel.find({ type: 'Collapsible', label: 'Knowledge' }))
 })

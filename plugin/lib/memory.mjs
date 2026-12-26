@@ -104,7 +104,13 @@ const claimToken = (bank, id, archived = null, slot = null) => {
 }
 export function explainMemory(home, id, env = process.env, now = new Date()) {
   if (!validId(id)) throw new Error('invalid memory claim id')
-  const state = readState(home, env); const bank = checkedLedger(state)
+  return explainMemoryIn(home, readState(home, env), id, env, now)
+}
+// The same answer from a state the caller already read, so several claims
+// (and anything else derived from that state) come from one read.
+export function explainMemoryIn(home, state, id, env = process.env, now = new Date()) {
+  if (!validId(id)) throw new Error('invalid memory claim id')
+  const bank = checkedLedger(state)
   let archiveError = null
   const retained = Object.hasOwn(bank.claims, id) ? null : relationshipArchive(home, state, id, env, relationshipArchiveIndex(state), error => { archiveError = error })
   const c = Object.hasOwn(bank.claims, id) ? bank.claims[id] : retained

@@ -18,23 +18,24 @@
 //   never verified here.
 // - receipts: owner receipts that knowledge_control issued through the
 //   existing item-ask approval (lib/approval.mjs gate), read from the store.
+import { createHash } from 'node:crypto'
 import { closeSync, constants, existsSync, fsyncSync, lstatSync, openSync, readFileSync, readdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { claudeSessionContext, defaultOrca, gate } from '../approval.mjs'
 import { parseBotList, sameBotName } from '../bot-names.mjs'
 import { botAgentOf, ensureDirIn, readJson, removeInHome, writeInHome } from '../files.mjs'
 import { resolveWritable } from '../guard.mjs'
-import { explainMemory } from '../memory.mjs'
-import { JOB_PREFIX, jobName, namesBot } from '../paths.mjs'
+import { explainMemoryIn, relationshipArchiveIndex } from '../memory.mjs'
+import { JOB_PREFIX, jobName, localDate, namesBot } from '../paths.mjs'
 import { redact } from '../privacy.mjs'
-import { readState } from '../state.mjs'
+import { readCurrentStateFields } from '../state.mjs'
 import { readCoverageChunk } from '../coverage.mjs'
 import { fetchUrl } from './fetch.mjs'
 import { isLiveRun } from '../run-status.mjs'
 import { PolicyError, SESSION } from './policy.mjs'
-import { loadSqlite, openDatabase } from './sqlite.mjs'
+import { loadSqlite, openDatabase, uriSupported } from './sqlite.mjs'
 import { INDEX_FILE, prepareIndex } from './search.mjs'
-import { DB_FILE, StoreError, collectGarbage, prepare, receipts as storedReceipts, vaultHasFiles } from './store.mjs'
+import { ACQUISITION, DB_FILE, REQUIRED_TABLES, STATE_SCHEMA, StoreError, collectGarbage, generation, prepare, receipts as storedReceipts, vaultHasFiles } from './store.mjs'
 import { validAutomations, validChats, validRunsPage } from './validate.mjs'
 
 const MAX_AUTOMATIONS = 64
@@ -259,11 +260,7 @@ export async function openStore(home, env = process.env, { busyMs, nodeVersion }
   try { size = lstatSync(file).size } catch {}
   if ((size === null || size === 0) && vaultHasFiles(io)) throw new StoreError('Knowledge state is missing or empty while the vault holds files; nothing was changed. Restore state.sqlite (with its -wal file) from a backup.', 'state_unreadable')
   const db = await openDatabase(dbPath(home, env), { ...(busyMs === undefined ? {} : { busyMs }), nodeVersion })
-  // The vault's identity for the search index: this state.sqlite file's
-  // device and inode. A restored or copied vault is another file.
-  let vault = ''
-  try { const st = lstatSync(file); vault = `${st.dev}:${st.ino}` } catch {}
-  const ctx = { db, io, vault }
+  const ctx = { db, io, vault: vaultIdentity(file) }
   try {
     prepare(db, io)
     collectGarbage(ctx)
@@ -279,12 +276,130 @@ function dbPath(home, env) {
   return guardedDatabasePath(home, DB_FILE, env)
 }
 
+// The vault's identity for the search index and the review: this
+// state.sqlite file's device and inode. A restored or copied vault is
+// another file.
+const vaultIdentity = file => { try { const st = lstatSync(file); return `${st.dev}:${st.ino}` } catch { return '' } }
+
 function guardedDatabasePath(home, name, env) {
   for (const suffix of ['-journal', '-wal', '-shm']) resolveWritable(home, `${STORE_REL}/${name}${suffix}`, env)
   return resolveWritable(home, `${STORE_REL}/${name}`, env)
 }
 
 export const dbExists = home => existsSync(join(storePath(home), DB_FILE))
+
+// A review read of this bot's store (the owner's panel): nothing is migrated,
+// repaired, collected or indexed, and no file is written. Without sidecars
+// the database opens immutable (no locks, no -wal or -shm), and
+// stillCurrent() afterwards says whether a writer touched it meanwhile; the
+// caller discards the read if one did. With both sidecars (a bot session has
+// the store open, or a crash left them) it opens with readonly_shm: SQLite
+// reads the current WAL and maps the existing -shm without writing it. If
+// the last writer closes between the check and the open, SQLite removes both
+// sidecars, and that open can leave one empty -wal file behind (the open then
+// fails and the review says busy). An empty -wal without -shm holds no
+// content, so it reads as no sidecars: immutable, and stillCurrent() also
+// asks that the -wal stayed the same or went away. A -wal with content and
+// no -shm, or a -shm alone, is busy. Both URI modes need Node 22.15+; an
+// older Node has no open that leaves the files unchanged, so the review
+// refuses every store there (review_node), even before looking for one.
+// Returns null when there is no store. Errors carry a code and no path.
+export const REVIEW_URI_FLOOR = '22.15.0'
+export async function openStoreReadOnly(home, env = process.env, { busyMs = 2000, nodeVersion } = {}) {
+  await loadSqlite(nodeVersion)
+  if (!(await uriSupported(nodeVersion))) throw new StoreError(`the review needs Node ${REVIEW_URI_FLOOR} to open this store without changing it`, 'review_node')
+  let io, path, before, wal, walBefore = null
+  try {
+    if (!existsSync(storePath(home))) return null
+    io = readOnlyIo(storeIo(home, env))
+    path = guardedDatabasePath(home, DB_FILE, env)
+    before = io.stat(DB_FILE)
+    wal = existsSync(`${path}-wal`)
+    const shm = existsSync(`${path}-shm`)
+    if (wal && !shm) {
+      walBefore = sidecarStat(`${path}-wal`)
+      if (!walBefore || walBefore.size !== 0) throw new StoreError('the Knowledge store is between writes', 'busy')
+      wal = false
+    } else if (wal !== shm) throw new StoreError('the Knowledge store is between writes', 'busy')
+    // With an open writer the main file can still be empty: its pages are
+    // in the WAL until a checkpoint.
+    if (!before || (before.size === 0 && !wal)) {
+      if (vaultHasFiles(io)) throw new StoreError('Knowledge state is missing or empty', 'state_unreadable')
+      return null
+    }
+  } catch (err) { throw reviewError(err) }
+  const statOf = name => io.stat(name)
+  const immutable = !wal
+  let db
+  try {
+    db = await openDatabase(path, { busyMs, nodeVersion, readOnly: true, immutable, readonlyShm: wal })
+    checkSchema(db)
+  } catch (err) {
+    try { db?.close() } catch {}
+    // The sidecars went away during the open: the last writer closed.
+    if (wal && !(existsSync(`${path}-wal`) && existsSync(`${path}-shm`)) && !(err instanceof StoreError)) throw new StoreError('the Knowledge store is between writes', 'busy')
+    throw reviewError(err)
+  }
+  const same = (a, b) => Boolean(a && b) && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs && a.ino === b.ino && a.dev === b.dev
+  // A stamp of the record and source files for the review basis: each
+  // folder's identity and each file's size, times and inode. Adding,
+  // removing, replacing or editing a file in place changes it; no file is
+  // read, so it costs one stat per file, as a list already does.
+  const folders = () => ['records', 'sources'].map(dir => {
+    try {
+      const abs = resolveWritable(home, `${STORE_REL}/${dir}`, env)
+      const st = lstatSync(abs)
+      if (!st.isDirectory()) return 'other'
+      const files = readdirSync(abs).sort().map(name => {
+        try { const f = lstatSync(join(abs, name)); return [name, f.size, f.mtimeMs, f.ctimeMs, f.ino] } catch { return [name, null] }
+      })
+      return [st.mtimeMs, st.ctimeMs, st.ino, st.dev, files]
+    } catch { return null }
+  })
+  return {
+    ctx: { db, io, vault: vaultIdentity(path), folders },
+    immutable,
+    stillCurrent: () => !immutable || (same(before, statOf(DB_FILE)) && sameWal(walBefore, sidecarStat(`${path}-wal`)) && !existsSync(`${path}-shm`)),
+    close: () => { try { db.close() } catch {} },
+  }
+}
+
+const sidecarStat = file => { try { return lstatSync(file) } catch { return null } }
+// A leftover empty -wal may stay as it was or go; any other -wal is a writer.
+const sameWal = (a, b) => !b || Boolean(a && a.isFile() && b.isFile() && b.size === 0 && a.ino === b.ino && a.dev === b.dev && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs)
+
+// File reads only: a review never writes, syncs or removes a vault file.
+function readOnlyIo(io) {
+  const refuse = () => { throw new StoreError('a review never writes', 'read_only') }
+  return { read: io.read, list: io.list, stat: io.stat, write: refuse, sync: refuse, remove: refuse }
+}
+
+// What prepare() checks, read-only: a store this version would migrate or
+// refuse is reported, never changed.
+function checkSchema(db) {
+  const tables = new Set(db.all("SELECT name FROM sqlite_master WHERE type = 'table'").map(r => r.name))
+  if (!tables.size) throw new StoreError('Knowledge state is empty', 'state_unreadable')
+  if (REQUIRED_TABLES.some(t => !tables.has(t))) throw new StoreError('Knowledge state is damaged', 'state_unreadable')
+  const schema = db.get("SELECT value FROM meta WHERE key = 'schema'")?.value
+  if (schema !== STATE_SCHEMA) throw new StoreError('Knowledge state has another schema', 'state_unreadable')
+  if (!Number.isInteger(generation(db))) throw new StoreError('Knowledge state is damaged', 'state_unreadable')
+  const marked = db.get("SELECT value FROM meta WHERE key = 'acquisition'")?.value === '1'
+  const columns = new Set(db.all('PRAGMA table_info(sources)').map(c => c.name))
+  if (!marked || ACQUISITION.some(t => !tables.has(t)) || !columns.has('origin_key')) {
+    if (marked) throw new StoreError('Knowledge state is damaged', 'state_unreadable')
+    throw new StoreError('the Knowledge store needs its bot to upgrade it first', 'outdated')
+  }
+}
+
+function reviewError(err) {
+  if (err instanceof StoreError) return err
+  if (err && err.code === 'busy') return err
+  const code = err && typeof err.errcode === 'number' ? err.errcode & 0xff : null
+  // 5 busy, 6 locked, 8 read-only WAL that cannot start yet (readonly_shm).
+  if (code === 5 || code === 6 || code === 8) return new StoreError('the Knowledge store is busy', 'busy')
+  if (damagedFile(err)) return new StoreError('Knowledge state is damaged', 'state_unreadable')
+  return new StoreError('Knowledge state could not be opened', 'unavailable')
+}
 
 const indexFile = home => join(storePath(home), INDEX_FILE)
 const inodeOf = path => { try { const st = lstatSync(path); return st.isFile() ? st.ino : null } catch { return null } }
@@ -328,16 +443,26 @@ export async function openIndex(home, env = process.env, { busyMs, nodeVersion }
 }
 
 // Status of linked memory-bank claims and relationship IDs, from the bot's
-// own state. active, superseded, merged, excluded, missing or unknown.
+// own state. active, superseded, merged, excluded, missing or unknown. Each
+// call reads the state once.
 export function linkStatusFor(home, env = process.env, clock = () => new Date()) {
+  return links => {
+    if (!links.memory_ids?.length && !links.entity_ids?.length) return { memory: {}, entity: {} }
+    let state = null
+    try { state = readCurrentStateFields(home, env) } catch {}
+    return linkStatusIn(home, env, state, clock())(links)
+  }
+}
+
+// The same statuses from one state already read (null: unreadable, so every
+// link is unknown and its record is withheld).
+function linkStatusIn(home, env, state, now) {
   return ({ memory_ids = [], entity_ids = [] }) => {
     const out = { memory: {}, entity: {} }
-    if (!memory_ids.length && !entity_ids.length) return out
-    let state = null
-    try { state = readState(home, env) } catch {}
     for (const id of memory_ids) {
       try {
-        const m = explainMemory(home, id, env, clock())
+        if (!state) throw new Error('state unreadable')
+        const m = explainMemoryIn(home, state, id, env, now)
         out.memory[id] = m.excluded ? 'excluded' : !m.claim ? 'missing' : m.active ? 'active' : 'superseded'
       } catch { out.memory[id] = 'unknown' }
     }
@@ -345,6 +470,30 @@ export function linkStatusFor(home, env = process.env, clock = () => new Date())
     for (const id of entity_ids) out.entity[id] = !state ? 'unknown' : entityStatus(entities, id)
     return out
   }
+}
+
+// For the review: one read of the bot's state gives both the link checks of
+// every view and a stamp of everything those checks read: the memory bank,
+// the relationships, each retained archive file a claim may be read from,
+// and the local day (a claim's valid_until). The stamp changes whenever a
+// check could answer differently; an unreadable state has a stamp of its own.
+export function reviewLinks(home, env = process.env, now = new Date()) {
+  let state = null
+  try { state = readCurrentStateFields(home, env) } catch {}
+  const h = createHash('sha256')
+  if (!state) h.update('unreadable')
+  else {
+    let archives
+    try {
+      archives = [...relationshipArchiveIndex(state, { includeDeleted: true })].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([id, slot]) => {
+        let st = null
+        try { const f = lstatSync(resolveWritable(home, String(slot?.path), env)); st = f.isFile() ? [f.size, f.mtimeMs, f.ctimeMs, f.ino, f.dev] : 'other' } catch {}
+        return [id, slot?.path ?? null, st]
+      })
+    } catch { archives = 'unreadable' }
+    h.update(JSON.stringify(['readable', state.memoryBank ?? null, state.relationships ?? null, archives, localDate(now)]))
+  }
+  return { linkStatus: linkStatusIn(home, env, state, now), stamp: h.digest('hex') }
 }
 
 // A relationship ID's status after following its merge chain to the
