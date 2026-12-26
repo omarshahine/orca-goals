@@ -50,21 +50,39 @@ export async function loadSqlite(version = process.versions.node) {
 
 const SQLITE_BUSY = 5
 
-function immutableUrl(path) {
+function fileUrl(path, params) {
   const url = pathToFileURL(path)
-  url.searchParams.set('immutable', '1')
+  for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value)
   return url
 }
 
-// Open (creating if needed) one database file in WAL mode. readOnly opens an
-// existing file without creating, converting or writing anything, and makes
-// the connection query-only. immutable (read-only) also takes no locks and
-// opens no -wal or -shm file: only for a database without sidecars, whose
-// caller checks afterwards that no writer appeared.
-export async function openDatabase(path, { busyMs = 10000, nodeVersion, readOnly = false, immutable = false } = {}) {
+// Whether node:sqlite takes URI file names (Node 22.15+, not 22.13, 22.14 or
+// 23.0). A read-only open needs them for immutable and readonly_shm. The
+// probe is an in-memory database: it creates no file.
+let uriKnown = null
+export async function uriSupported(nodeVersion) {
+  if (uriKnown !== null) return uriKnown
   const { DatabaseSync } = await loadSqlite(nodeVersion)
-  if (immutable) readOnly = true
-  const target = immutable ? immutableUrl(path) : path
+  try {
+    new DatabaseSync(new URL('file:knowledge-uri-probe?mode=memory'), { readOnly: true }).close()
+    uriKnown = true
+  } catch {
+    uriKnown = false
+  }
+  return uriKnown
+}
+
+// Open (creating if needed) one database file in WAL mode. readOnly opens an
+// existing file without converting or writing it, and makes the connection
+// query-only. immutable (read-only, URI file names only) also takes no locks
+// and opens no -wal or -shm file: only for a database without sidecars, whose
+// caller checks afterwards that no writer appeared. readonlyShm (read-only,
+// URI file names only) maps an existing -shm read-only and never writes or
+// creates it; SQLite still reads the current WAL.
+export async function openDatabase(path, { busyMs = 10000, nodeVersion, readOnly = false, immutable = false, readonlyShm = false } = {}) {
+  const { DatabaseSync } = await loadSqlite(nodeVersion)
+  if (immutable || readonlyShm) readOnly = true
+  const target = immutable ? fileUrl(path, { immutable: '1' }) : readonlyShm ? fileUrl(path, { readonly_shm: '1' }) : path
   const db = readOnly ? new DatabaseSync(target, { readOnly: true }) : new DatabaseSync(path)
   const busy = err => err && (err.errcode === SQLITE_BUSY || (err.errcode & 0xff) === SQLITE_BUSY)
   const guard = fn => { try { return fn() } catch (err) { throw busy(err) ? new StorageBusy() : err } }
@@ -79,6 +97,7 @@ export async function openDatabase(path, { busyMs = 10000, nodeVersion, readOnly
     try { db.close() } catch {}
     throw err
   }
+  let depth = 0
   return {
     all: (sql, ...p) => guard(() => db.prepare(sql).all(...p)),
     get: (sql, ...p) => guard(() => db.prepare(sql).get(...p)),
@@ -86,6 +105,7 @@ export async function openDatabase(path, { busyMs = 10000, nodeVersion, readOnly
     exec: sql => guard(() => db.exec(sql)),
     immediate(fn) {
       guard(() => db.exec('BEGIN IMMEDIATE'))
+      depth++
       try {
         const out = fn()
         guard(() => db.exec('COMMIT'))
@@ -93,14 +113,22 @@ export async function openDatabase(path, { busyMs = 10000, nodeVersion, readOnly
       } catch (err) {
         try { db.exec('ROLLBACK') } catch {}
         throw err
+      } finally {
+        depth--
       }
     },
     // WAL readers see one consistent snapshot from their first read until
     // the transaction ends, so a concurrent commit cannot split a response.
+    // A nested call joins the open transaction. The depth is counted here:
+    // DatabaseSync.isTransaction only exists from Node 22.16.
     snapshot(fn) {
-      if (db.isTransaction) return fn()
+      if (depth > 0 || db.isTransaction === true) return fn()
       guard(() => db.exec('BEGIN DEFERRED'))
-      try { return fn() } finally { try { db.exec('COMMIT') } catch { try { db.exec('ROLLBACK') } catch {} } }
+      depth++
+      try { return fn() } finally {
+        depth--
+        try { db.exec('COMMIT') } catch { try { db.exec('ROLLBACK') } catch {} }
+      }
     },
     close: () => db.close(),
   }

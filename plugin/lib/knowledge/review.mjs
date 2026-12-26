@@ -44,7 +44,10 @@ export function reviewArgs(view, input) {
   return { offset: offsetOf(args.offset, 'offset'), grants_offset: offsetOf(args.grants_offset, 'grants_offset') }
 }
 
-const fits = out => Buffer.byteLength(JSON.stringify(out)) <= LIMITS.responseBytes
+// The exact response the adapter sends: every view is measured in this
+// final shape, with its continuation offsets, when a page is chosen.
+export const reviewResponse = (body, view) => ({ ...body, state: 'ready', view })
+const fits = (out, view) => Buffer.byteLength(JSON.stringify(reviewResponse(out, view))) <= LIMITS.responseBytes
 
 // The store-wide facts every view carries: the generation, and whether an
 // unfinished exclusion closes all source text (with the excluded record IDs
@@ -55,19 +58,23 @@ function storeState(db) {
 }
 
 // Fill out[key] from rows until the page or the response limit is reached.
-function fill(out, key, rows, offset, total, view) {
+// Each step is measured with the continuation offset it would send.
+function fill(out, key, nextKey, rows, offset, total, show, view) {
   out[key] = []
   let next = offset
+  out[nextKey] = next < total ? next : null
   for (const row of rows) {
-    out[key].push(view(row))
-    if (!fits(out)) {
+    out[key].push(show(row))
+    out[nextKey] = next + 1 < total ? next + 1 : null
+    if (!fits(out, view)) {
       out[key].pop()
+      out[nextKey] = next < total ? next : null
       if (!out[key].length) throw new StoreError('one entry does not fit in one response', 'too_large')
       break
     }
     next++
   }
-  return next < total ? next : null
+  return out[nextKey]
 }
 
 // Records: the current list through store.list (excluded and withheld
@@ -81,17 +88,19 @@ export function reviewRecords(ctx, { list: which = 'current', kind, offset = 0, 
     if (which === 'excluded') {
       const out = { ...head, list: 'excluded', offset, total: excludedTotal, excluded_total: excludedTotal, next_offset: null }
       const rows = db.all("SELECT id, excluded FROM records WHERE status = 'excluded' ORDER BY updated_at DESC, id LIMIT ? OFFSET ?", REVIEW_PAGE, offset)
-      out.next_offset = fill(out, 'records', rows, offset, excludedTotal, row => ({ id: row.id, state: 'excluded', excluded_at: atOf(row.excluded) }))
+      fill(out, 'records', 'next_offset', rows, offset, excludedTotal, row => ({ id: row.id, state: 'excluded', excluded_at: atOf(row.excluded) }), 'records')
       return out
     }
-    const page = list(ctx, { args: { offset, limit: REVIEW_PAGE, ...(kind ? { kind } : {}) }, now, linkStatus })
-    const out = { ...head, list: 'current', ...(kind ? { kind } : {}), offset, total: page.total, withheld: page.withheld, excluded_total: excludedTotal, next_offset: page.next_offset, records: [] }
-    for (const r of page.records) {
-      out.records.push({ id: r.id, title: r.title, kind: r.kind, ...(r.claim_kind && CLAIM_KINDS.includes(r.claim_kind) ? { claim_kind: r.claim_kind } : {}), revision: r.revision, updated_at: r.updated_at, ...(r.event_date ? { event_date: r.event_date } : {}), ...(r.expired ? { expired: true } : {}), state: r.corrected ? 'corrected' : 'current' })
-      // list() already fits its fuller page in one response.
-      if (!fits(out)) throw new StoreError('the page does not fit in one response', 'too_large')
+    // list() counts its offsets in rows examined, so a page that does not
+    // fit in this final shape is asked for again with one record fewer.
+    for (let limit = REVIEW_PAGE; limit > 0; limit--) {
+      const page = list(ctx, { args: { offset, limit, ...(kind ? { kind } : {}) }, now, linkStatus })
+      const out = { ...head, list: 'current', ...(kind ? { kind } : {}), offset, total: page.total, withheld: page.withheld, excluded_total: excludedTotal, next_offset: page.next_offset, records: [] }
+      for (const r of page.records) out.records.push({ id: r.id, title: r.title, kind: r.kind, ...(r.claim_kind && CLAIM_KINDS.includes(r.claim_kind) ? { claim_kind: r.claim_kind } : {}), revision: r.revision, updated_at: r.updated_at, ...(r.event_date ? { event_date: r.event_date } : {}), ...(r.expired ? { expired: true } : {}), state: r.corrected ? 'corrected' : 'current' })
+      if (fits(out, 'records')) return out
+      if (page.records.length < limit) limit = page.records.length
     }
-    return out
+    throw new StoreError('one entry does not fit in one response', 'too_large')
   })
 }
 
@@ -111,7 +120,7 @@ export function reviewRecord(ctx, { id, section = 'record', offset = 0, facts, n
       const { authority: _authority, ...got } = read(ctx, { args: { id, section, offset, limit }, facts, now, linkStatus })
       const state = got.excluded ? 'excluded' : got.withheld === true ? 'withheld' : section === 'evidence' ? null : got.corrected ? 'corrected' : 'current'
       const out = { ...head, section, ...got, ...(state ? { record_state: state } : {}) }
-      if (fits(out)) return out
+      if (fits(out, 'record')) return out
       if (limit <= 256 || section === 'history') throw new StoreError('the section does not fit in one response', 'too_large')
       limit = Math.floor(limit / 2)
     }
@@ -129,7 +138,7 @@ export function reviewSources(ctx, { offset = 0, grants_offset = 0, facts, now }
     const grantsTotal = Number(db.get('SELECT COUNT(*) AS n FROM grants').n)
     const out = { ...head, offset, total, next_offset: null, sources: [], grants_offset, grants_total: grantsTotal, grants_next_offset: null, grants: [] }
     const rows = db.all('SELECT id, provider, bytes, lines, exposure, complete, captured_at, origin FROM sources ORDER BY captured_at DESC, id LIMIT ? OFFSET ?', REVIEW_PAGE, offset)
-    out.next_offset = fill(out, 'sources', rows, offset, total, src => {
+    fill(out, 'sources', 'next_offset', rows, offset, total, src => {
       const origin = originView(src)
       return {
         id: src.id,
@@ -142,14 +151,14 @@ export function reviewSources(ctx, { offset = 0, grants_offset = 0, facts, now }
         lines: src.lines,
         bytes: src.bytes,
       }
-    })
+    }, 'sources')
     const t = now.toISOString()
     const grants = db.all('SELECT * FROM grants ORDER BY approved_at DESC, rowid DESC LIMIT ? OFFSET ?', REVIEW_PAGE, grants_offset)
-    out.grants_next_offset = fill(out, 'grants', grants, grants_offset, grantsTotal, row => {
+    fill(out, 'grants', 'grants_next_offset', grants, grants_offset, grantsTotal, row => {
       const g = grantView(row)
       const state = g.revoked ? 'revoked' : g.expires_at > t ? 'active' : 'expired'
       return { id: g.id, kind: g.kind, resource: g.resource, exposure: g.exposure, upkeep: g.upkeep, approved_at: g.approved_at, expires_at: g.expires_at, state, ...(g.revoked ? { revoked_at: atOf(row.revoked) } : {}) }
-    })
+    }, 'sources')
     return out
   })
 }

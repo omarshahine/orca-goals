@@ -32,7 +32,7 @@ import { readCoverageChunk } from '../coverage.mjs'
 import { fetchUrl } from './fetch.mjs'
 import { isLiveRun } from '../run-status.mjs'
 import { PolicyError, SESSION } from './policy.mjs'
-import { loadSqlite, openDatabase } from './sqlite.mjs'
+import { loadSqlite, openDatabase, uriSupported } from './sqlite.mjs'
 import { INDEX_FILE, prepareIndex } from './search.mjs'
 import { ACQUISITION, DB_FILE, REQUIRED_TABLES, STATE_SCHEMA, StoreError, collectGarbage, generation, prepare, receipts as storedReceipts, vaultHasFiles } from './store.mjs'
 import { validAutomations, validChats, validRunsPage } from './validate.mjs'
@@ -286,17 +286,25 @@ function guardedDatabasePath(home, name, env) {
 
 export const dbExists = home => existsSync(join(storePath(home), DB_FILE))
 
-// A review read of this bot's store (the owner's panel): nothing is created,
-// migrated, repaired, collected or indexed, and no file changes. Without
-// sidecars the database opens immutable (no locks, no -wal or -shm), and
+// A review read of this bot's store (the owner's panel): nothing is migrated,
+// repaired, collected or indexed, and no file is written. Without sidecars
+// the database opens immutable (no locks, no -wal or -shm), and
 // stillCurrent() afterwards says whether a writer touched it meanwhile; the
 // caller discards the read if one did. With both sidecars (a bot session has
-// the store open, or a crash left them) it opens read-only; SQLite then uses
-// only its read locks in the existing -shm. Only one sidecar, or a store that
-// needs an upgrade, is refused instead of opened. Returns null when there is
-// no store. Errors carry a code and no path.
+// the store open, or a crash left them) it opens with readonly_shm: SQLite
+// reads the current WAL and maps the existing -shm without writing it. If
+// the last writer closes between the check and the open, SQLite removes both
+// sidecars, and that open can leave one empty -wal file behind (no content;
+// the open then fails and the review says busy). SQLite offers no open that
+// avoids this short race. Only one sidecar is busy. Both URI modes need Node
+// 22.15+: an older Node opens a store with both sidecars plainly read-only
+// (SQLite then also uses its read locks in the -shm) and refuses one
+// without them (review_node). Returns null when there is no store. Errors
+// carry a code and no path.
+export const REVIEW_URI_FLOOR = '22.15.0'
 export async function openStoreReadOnly(home, env = process.env, { busyMs = 2000, nodeVersion } = {}) {
   await loadSqlite(nodeVersion)
+  const uri = await uriSupported(nodeVersion)
   let io, path, before, wal
   try {
     if (!existsSync(storePath(home))) return null
@@ -311,12 +319,20 @@ export async function openStoreReadOnly(home, env = process.env, { busyMs = 2000
       if (vaultHasFiles(io)) throw new StoreError('Knowledge state is missing or empty', 'state_unreadable')
       return null
     }
+    if (!wal && !uri) throw new StoreError(`the review needs Node ${REVIEW_URI_FLOOR} to open this store without changing it`, 'review_node')
   } catch (err) { throw reviewError(err) }
   const statOf = name => io.stat(name)
   const immutable = !wal
   let db
-  try { db = await openDatabase(path, { busyMs, nodeVersion, readOnly: true, immutable }) } catch (err) { throw reviewError(err) }
-  try { checkSchema(db) } catch (err) { try { db.close() } catch {} throw reviewError(err) }
+  try {
+    db = await openDatabase(path, { busyMs, nodeVersion, readOnly: true, immutable, readonlyShm: wal && uri })
+    checkSchema(db)
+  } catch (err) {
+    try { db?.close() } catch {}
+    // The sidecars went away during the open: the last writer closed.
+    if (wal && !(existsSync(`${path}-wal`) && existsSync(`${path}-shm`)) && !(err instanceof StoreError)) throw new StoreError('the Knowledge store is between writes', 'busy')
+    throw reviewError(err)
+  }
   const same = (a, b) => Boolean(a && b) && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs && a.ino === b.ino && a.dev === b.dev
   return {
     ctx: { db, io },
@@ -353,7 +369,8 @@ function reviewError(err) {
   if (err instanceof StoreError) return err
   if (err && err.code === 'busy') return err
   const code = err && typeof err.errcode === 'number' ? err.errcode & 0xff : null
-  if (code === 5 || code === 6) return new StoreError('the Knowledge store is busy', 'busy')
+  // 5 busy, 6 locked, 8 read-only WAL that cannot start yet (readonly_shm).
+  if (code === 5 || code === 6 || code === 8) return new StoreError('the Knowledge store is busy', 'busy')
   if (damagedFile(err)) return new StoreError('Knowledge state is damaged', 'state_unreadable')
   return new StoreError('Knowledge state could not be opened', 'unavailable')
 }

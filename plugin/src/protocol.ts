@@ -62,7 +62,7 @@ export type RemoteHost = { environment: string; name: string; bots: RemoteBot[];
 export type KnowledgeStoreState = { generation: number; closed: boolean; unfinished?: string[]; unfinished_total?: number }
 export type KnowledgeNotReady =
   | { state: 'off'; flag?: 'unknown' }
-  | { state: 'node_too_old'; floor: string }
+  | { state: 'node_too_old'; floor: string; review?: boolean }
   | { state: 'empty' | 'busy' | 'damaged' | 'outdated' }
   | { state: 'error'; kind: string }
 export type KnowledgeRecordRow = { id: string; title?: string; kind?: string; claim_kind?: string; revision?: number; updated_at?: string; event_date?: string; expired?: boolean; state: 'current' | 'corrected' | 'excluded'; excluded_at?: string | null }

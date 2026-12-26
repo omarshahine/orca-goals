@@ -91,6 +91,8 @@ const knowledgeOpen = atom<Record<string, KnowledgeOpen | null>>({})
 const knowledgeSources = atom<Record<string, KnowledgeSources | KnowledgeNotReady>>({})
 const knowledgeFailures = atom<Record<string, string | null>>({})
 const knowledgeSeq = new Map<string, number>()
+// The record the owner asked to see per bot, open or still loading.
+const knowledgeWanted = atom<Record<string, string | null>>({})
 
 export function setClockForTest(fn: (() => number) | null): void {
   clockProvider = fn ?? (() => Date.now())
@@ -381,57 +383,98 @@ function knowledgeTicket(key: string): () => boolean {
   return () => knowledgeSeq.get(key) === seq
 }
 
+function withoutKey<T>(record: Record<string, T>, key: string): Record<string, T> {
+  const { [key]: _drop, ...rest } = record
+  return rest
+}
+
+// Fail closed: the open record's text leaves the screen and every pending
+// detail read becomes stale. Returns the record to read again, if any.
+function dropKnowledgeRecord(bot: string): string | null {
+  knowledgeTicket(`${bot}:record`)
+  if (own(read(knowledgeOpen), bot)) set(knowledgeOpen, { ...read(knowledgeOpen), [bot]: null })
+  return own(read(knowledgeWanted), bot) ?? null
+}
+
+function closeKnowledgeRecord(bot: string): void {
+  dropKnowledgeRecord(bot)
+  set(knowledgeWanted, { ...read(knowledgeWanted), [bot]: null })
+}
+
+// Two answers belong together only when they saw the same store and record:
+// generation, revision, hash, and the same exclusion, withholding and closed
+// state.
+function knowledgeSame(a: KnowledgeRecord, b: KnowledgeRecord): boolean {
+  return a.generation === b.generation && a.revision === b.revision && a.hash === b.hash &&
+    Boolean(a.excluded) === Boolean(b.excluded) && Boolean(a.withheld) === Boolean(b.withheld) && Boolean(a.closed) === Boolean(b.closed)
+}
+
+// Offset 0 is an open, a refresh or a filter change: the list and the open
+// record leave the screen first and are read again, so a failed read leaves
+// no old text behind.
 async function readKnowledgeRecords(bot: string, filter: KnowledgeFilter, offset = 0): Promise<void> {
   const current = knowledgeTicket(`${bot}:records`)
   set(knowledgeFilters, { ...read(knowledgeFilters), [bot]: filter })
+  if (!offset) {
+    const reopen = dropKnowledgeRecord(bot)
+    set(knowledgeLists, withoutKey(read(knowledgeLists), bot))
+    set(knowledgeFailures, { ...read(knowledgeFailures), [bot]: null })
+    if (reopen) void openKnowledgeRecord(bot, reopen)
+  }
   try {
     const page = await plugin.request('mind.knowledge.records', { bot, list: filter.list, ...(filter.list === 'current' && filter.kind !== 'all' ? { kind: filter.kind } : {}), ...(offset ? { offset } : {}) })
     if (!current()) return
     const prev = own(read(knowledgeLists), bot)
     // A later page joins the earlier one only when the store did not change
-    // between them; otherwise the list is read again from the start.
-    if (offset && !(page.state === 'ready' && prev?.state === 'ready' && page.generation === prev.generation && !page.closed && !prev.closed)) {
+    // between them (same generation and closed state); otherwise the list is
+    // read again from the start.
+    if (offset && !(page.state === 'ready' && prev?.state === 'ready' && page.generation === prev.generation && Boolean(page.closed) === Boolean(prev.closed))) {
       set(knowledgeLists, { ...read(knowledgeLists), [bot]: page.state === 'ready' ? { ...page, records: [] } : page })
       if (page.state === 'ready') await readKnowledgeRecords(bot, filter)
+      else dropKnowledgeRecord(bot)
       return
     }
     const merged = offset && page.state === 'ready' && prev?.state === 'ready' ? { ...page, records: [...prev.records, ...page.records] } : page
     set(knowledgeLists, { ...read(knowledgeLists), [bot]: merged })
     set(knowledgeFailures, { ...read(knowledgeFailures), [bot]: null })
   } catch (err) {
-    if (current()) knowledgeFailed(bot, err)
+    if (!current()) return
+    set(knowledgeLists, withoutKey(read(knowledgeLists), bot))
+    knowledgeFailed(bot, err)
   }
 }
 
 async function openKnowledgeRecord(bot: string, id: string): Promise<void> {
+  set(knowledgeWanted, { ...read(knowledgeWanted), [bot]: id })
+  dropKnowledgeRecord(bot)
   const current = knowledgeTicket(`${bot}:record`)
+  const show = (open: KnowledgeOpen) => {
+    set(knowledgeOpen, { ...read(knowledgeOpen), [bot]: open })
+    set(knowledgeFailures, { ...read(knowledgeFailures), [bot]: null })
+  }
   try {
-    // The three sections are separate reads: they are shown together only
-    // when all three saw the same store generation and record revision.
+    // The three sections are separate reads. A record is shown only when all
+    // three are ready and agree (knowledgeSame); a section that is not ready
+    // shows its state for the whole record, without any text.
     for (let attempt = 0; attempt < 3; attempt++) {
       const [record, evidence, history] = await Promise.all((['record', 'evidence', 'history'] as const).map(section => plugin.request('mind.knowledge.record', { bot, id, section })))
       if (!current()) return
-      const parts = [record, evidence, history]
-      const ready = parts.filter(p => p.state === 'ready') as KnowledgeRecord[]
-      const agree = ready.length < 3 || ready.every(p => p.generation === ready[0].generation && p.revision === ready[0].revision && p.hash === ready[0].hash)
-      if (agree) {
-        set(knowledgeOpen, { ...read(knowledgeOpen), [bot]: { id, record, evidence, history } })
-        set(knowledgeFailures, { ...read(knowledgeFailures), [bot]: null })
-        return
-      }
+      const notReady = [record, evidence, history].find(p => p.state !== 'ready')
+      if (notReady && notReady.state !== 'ready') return show({ id, record: notReady, evidence: notReady, history: notReady })
+      const parts = [record, evidence, history] as KnowledgeRecord[]
+      if (parts.every(p => knowledgeSame(p, parts[0]))) return show({ id, record, evidence, history })
     }
     const busyState = { state: 'busy' } as const
-    set(knowledgeOpen, { ...read(knowledgeOpen), [bot]: { id, record: busyState, evidence: busyState, history: busyState } })
-    set(knowledgeFailures, { ...read(knowledgeFailures), [bot]: null })
+    show({ id, record: busyState, evidence: busyState, history: busyState })
   } catch (err) {
     if (current()) knowledgeFailed(bot, err)
   }
 }
 
 // The next window of one section of the open record. If anything changed
-// between the two reads (a new generation, revision or hash, an exclusion,
-// a withheld or closed answer), the text already on screen is dropped and
-// the record is read again from the start.
+// between the two reads (see knowledgeSame), or the answer is excluded or
+// withheld, the text already on screen is dropped and the record is read
+// again from the start.
 async function moreKnowledgeRecord(bot: string, part: 'record' | 'evidence' | 'history', offset: number): Promise<void> {
   const opened = own(read(knowledgeOpen), bot)
   if (!opened) return
@@ -440,10 +483,8 @@ async function moreKnowledgeRecord(bot: string, part: 'record' | 'evidence' | 'h
     const next = await plugin.request('mind.knowledge.record', { bot, id: opened.id, section: part, offset })
     if (!current()) return
     const prev = opened[part]
-    const same = prev.state === 'ready' && next.state === 'ready' && !next.excluded && !next.withheld && !next.closed && !prev.closed &&
-      next.generation === prev.generation && next.revision === prev.revision && next.hash === prev.hash
+    const same = prev.state === 'ready' && next.state === 'ready' && !next.excluded && !next.withheld && knowledgeSame(prev, next)
     if (!same) {
-      set(knowledgeOpen, { ...read(knowledgeOpen), [bot]: null })
       await openKnowledgeRecord(bot, opened.id)
       return
     }
@@ -455,12 +496,15 @@ async function moreKnowledgeRecord(bot: string, part: 'record' | 'evidence' | 'h
     }
     set(knowledgeOpen, { ...read(knowledgeOpen), [bot]: { ...opened, [part]: merged } })
   } catch (err) {
-    if (current()) knowledgeFailed(bot, err)
+    if (!current()) return
+    dropKnowledgeRecord(bot)
+    knowledgeFailed(bot, err)
   }
 }
 
 async function readKnowledgeSources(bot: string, offsets: { offset?: number; grants_offset?: number } = {}): Promise<void> {
   const current = knowledgeTicket(`${bot}:sources`)
+  if (!offsets.offset && !offsets.grants_offset) set(knowledgeSources, withoutKey(read(knowledgeSources), bot))
   try {
     const page = await plugin.request('mind.knowledge.sources', { bot, ...offsets })
     if (!current()) return
@@ -483,7 +527,9 @@ async function readKnowledgeSources(bot: string, offsets: { offset?: number; gra
     set(knowledgeSources, { ...read(knowledgeSources), [bot]: merged })
     set(knowledgeFailures, { ...read(knowledgeFailures), [bot]: null })
   } catch (err) {
-    if (current()) knowledgeFailed(bot, err)
+    if (!current()) return
+    set(knowledgeSources, withoutKey(read(knowledgeSources), bot))
+    knowledgeFailed(bot, err)
   }
 }
 
@@ -496,7 +542,9 @@ export function knowledgeStateText(r: KnowledgeNotReady): { title: string; text:
         ? { title: 'Knowledge flag unreadable', text: 'The Knowledge flag could not be read, so the store stays closed. Press Apply settings to write it again.', tone: 'warning' }
         : { title: 'Knowledge is off', text: 'This bot has no Knowledge. Add it to the Knowledge bots setting to turn it on.', tone: 'neutral' }
     case 'node_too_old':
-      return { title: 'Node too old', text: `Knowledge needs Node ${r.floor} or newer. This Orca runs an older Node, so the store is not opened.`, tone: 'warning' }
+      return r.review
+        ? { title: 'Node too old for the review', text: `The review needs Node ${r.floor} or newer to open this store without changing it. Knowledge still works in chat.`, tone: 'warning' }
+        : { title: 'Node too old', text: `Knowledge needs Node ${r.floor} or newer. This Orca runs an older Node, so the store is not opened.`, tone: 'warning' }
     case 'empty':
       return { title: 'No Knowledge yet', text: 'This bot has no Knowledge store yet. It creates one the first time it saves something.', tone: 'neutral' }
     case 'busy':
@@ -531,7 +579,7 @@ const dateOf = (iso?: string | null) => (iso ? iso.slice(0, 10) : 'Undated')
 
 function KnowledgeRecordView({ bot, opened }: { bot: string; opened: KnowledgeOpen }) {
   const { record, evidence, history } = opened
-  const close = () => set(knowledgeOpen, { ...read(knowledgeOpen), [bot]: null })
+  const close = () => closeKnowledgeRecord(bot)
   if (record.state !== 'ready') {
     return (
       <Stack gap="xs">
@@ -610,7 +658,7 @@ function KnowledgeRecordView({ bot, opened }: { bot: string; opened: KnowledgeOp
 
 function KnowledgeSourcesView({ bot }: { bot: string }) {
   const page = own(read(knowledgeSources), bot)
-  if (!page) return <Spinner label="Loading sources" />
+  if (!page) return own(read(knowledgeFailures), bot) ? <Text muted size="sm">Sources not loaded.</Text> : <Spinner label="Loading sources" />
   if (page.state !== 'ready') return <KnowledgeState r={page} />
   return (
     <Stack gap="sm">
@@ -685,7 +733,10 @@ function KnowledgeReview({ b }: { b: BotView }) {
   return (
     <Collapsible title="Knowledge" description={description} defaultOpen={false} onChange={open => { if (open) { void readKnowledgeRecords(b.bot, filter); void readKnowledgeSources(b.bot) } }}>
       <Stack gap="sm">
-        <Text muted size="xs">This view only reads. To correct, exclude or revoke a grant, ask the bot in chat; it asks you to approve on an item.</Text>
+        <Row gap="xs" align="center" justify="between">
+          <Text muted size="xs">This view only reads. To correct, exclude or revoke a grant, ask the bot in chat; it asks you to approve on an item.</Text>
+          <IconButton icon="refresh" size="sm" variant="ghost" label="Refresh Knowledge" tooltip="Read Knowledge again" onPress={() => { void readKnowledgeRecords(b.bot, filter); void readKnowledgeSources(b.bot) }} />
+        </Row>
         {failed ? <Callout tone="warning" title="Review unavailable">{failed}</Callout> : null}
         {opened ? <KnowledgeRecordView bot={b.bot} opened={opened} /> : null}
         <Row gap="xs" wrap align="end">
@@ -704,7 +755,7 @@ function KnowledgeReview({ b }: { b: BotView }) {
             />
           ) : null}
         </Row>
-        {!page ? <Spinner label="Loading Knowledge" /> : page.state !== 'ready' ? <KnowledgeState r={page} /> : (
+        {!page ? (failed ? <Text muted size="sm">Records not loaded.</Text> : <Spinner label="Loading Knowledge" />) : page.state !== 'ready' ? <KnowledgeState r={page} /> : (
           <Stack gap="xs">
             <KnowledgeClosed s={page} />
             {page.withheld ? <Text muted size="xs">{`${page.withheld} record${page.withheld === 1 ? ' is' : 's are'} withheld from this provider and not listed.`}</Text> : null}

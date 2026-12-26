@@ -12,8 +12,8 @@
 // Errors name only their kind: no path, ID or text.
 import { LIMITS } from './knowledge/policy.mjs'
 import { NODE_FLOOR, nodeSupported } from './knowledge/sqlite.mjs'
-import { knowledgeFlagState, linkStatusFor, openStoreReadOnly, providerOf } from './knowledge/host.mjs'
-import { reviewArgs, reviewRecord, reviewRecords, reviewSources } from './knowledge/review.mjs'
+import { REVIEW_URI_FLOOR, knowledgeFlagState, linkStatusFor, openStoreReadOnly, providerOf } from './knowledge/host.mjs'
+import { reviewArgs, reviewRecord, reviewRecords, reviewResponse, reviewSources } from './knowledge/review.mjs'
 
 const VIEWS = { records: reviewRecords, record: reviewRecord, sources: reviewSources }
 const STATES = { busy: 'busy', state_unreadable: 'damaged', damaged: 'damaged', outdated: 'outdated' }
@@ -21,6 +21,7 @@ const KINDS = new Set(['bad_request', 'not_found', 'too_large', 'unavailable', '
 
 function failed(err) {
   const code = err && typeof err.code === 'string' ? err.code : null
+  if (code === 'review_node') return { state: 'node_too_old', floor: REVIEW_URI_FLOOR, review: true }
   if (code && STATES[code]) return { state: STATES[code] }
   return { state: 'error', kind: code && KINDS.has(code) ? code : 'unavailable' }
 }
@@ -42,7 +43,7 @@ export async function knowledgeReview(home, view, input, { env = process.env, no
     // A writer that appeared while an immutable read ran: the read may be
     // stale (it could miss an exclusion), so it is discarded.
     if (!store.stillCurrent()) return { state: 'busy' }
-    const out = { ...body, state: 'ready', view }
+    const out = reviewResponse(body, view)
     return fits(out) ? out : { state: 'error', kind: 'too_large' }
   } catch (err) {
     return store.stillCurrent() ? failed(err) : { state: 'busy' }
