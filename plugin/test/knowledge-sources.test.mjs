@@ -702,6 +702,7 @@ test('knowledge_status stays inside the response budget with 50 grants of 2,048-
   assert.equal(status.store.grants.expired, 300)
   assert.ok(status.store.grants.more > 0)
   assert.equal(status.store.grants.grants.length + status.store.grants.more, 50)
+  assert.match(status.store.grants.more_note, /source_revoke with change \{kind, resource\}/)
   assert.ok(most <= 50, `status read ${most} grant rows`)
 })
 
@@ -1094,4 +1095,78 @@ test('a URL is checked for length after normalization, before any grant', () => 
   const url = `https://docs.example.test/${'\u00e9'.repeat(1000)}`
   assert.ok(url.length <= FETCH_LIMITS.urlChars)
   assert.throws(() => normalizeUrl(url), /once encoded/)
+})
+
+// --- Review round 5 fixes ---------------------------------------------------------
+
+test('an exclusion stays unfinished when a cited source row is missing or its bytes have another hash', async () => {
+  for (const damage of ['row', 'hash']) {
+    const wd = world()
+    await openSession(wd)
+    const src = await wd.k.knowledge_ingest({ request_id: 'r5-a', source: { kind: 'text', title: 'Gate note', text: 'The gate code is 7731.\n' } })
+    const spare = await wd.k.knowledge_ingest({ request_id: 'r5-b', source: { kind: 'text', title: 'Shed note', text: 'The shed roof is green.\n' } })
+    const w = await wd.k.knowledge_write({ request_id: 'r5-w', records: [{ kind: 'claim', claim_kind: 'decision', origin: 'source', title: 'Gate', body: 'A gate code was set.', evidence: [{ source_id: src.source_id, start_line: 1, end_line: 1 }] }] })
+    const ctx = await db(wd)
+    try {
+      if (damage === 'row') ctx.db.run('DELETE FROM sources WHERE id = ?', src.source_id)
+      else {
+        // The row now points to another valid file.
+        ctx.db.run('DELETE FROM sources WHERE id = ?', spare.source_id)
+        ctx.db.run('UPDATE sources SET hash = ?, bytes = ?, lines = ? WHERE id = ?', spare.hash, spare.bytes, spare.lines, src.source_id)
+      }
+    } finally { ctx.db.close() }
+    const out = await approved(wd, () => wd.k.knowledge_control({ item: ITEM, operation: 'exclude', target: w.records[0].id, expected_hash: w.records[0].hash }))
+    assert.match(out.unresolved || '', /not finished/, damage)
+    assert.equal((await wd.k.knowledge_status({})).store.unfinished_exclusions.count, 1, damage)
+  }
+})
+
+test('fetch errors name only the kind of a problem, never a value the server sent', { skip }, async () => {
+  const s = await server({
+    '/enc': (req, res) => { res.writeHead(200, { 'content-type': 'text/plain', 'content-encoding': 'x-private-7731' }); res.end('x') },
+    '/type': (req, res) => { res.writeHead(200, { 'content-type': 'application/x-private-7731' }); res.end('x') },
+    '/status': (req, res) => { res.writeHead(500, 'private 7731'); res.end() },
+    '/away': (req, res) => { res.writeHead(301, { location: 'https://private-7731.example.test/x' }); res.end() },
+  })
+  try {
+    const o = { resolve: resolver(loop), allow: allowLoopback, ca: certs.cert }
+    for (const path of ['/enc', '/type', '/status', '/away']) {
+      await assert.rejects(() => fetchUrl(s.url(path), o), err => err instanceof FetchError && !err.message.includes('7731'), path)
+    }
+  } finally { await s.close() }
+  // An unknown error becomes its kind (a Node error code), never its message.
+  const wd = world({ fetchOptions: { resolve: async () => { throw Object.assign(new Error('private 7731'), { code: 'ENOTFOUND' }) }, allow: allowLoopback } })
+  await openSession(wd)
+  await grantUrl(wd, 'https://docs.example.test/p', 'local_only')
+  await assert.rejects(() => wd.k.knowledge_ingest({ request_id: 'r5-e', source: { kind: 'url', url: 'https://docs.example.test/p' } }), err => /ENOTFOUND/.test(err.message) && !err.message.includes('7731'))
+})
+
+test('a URL ingest finishes a restored exclusion before its closed check', { skip }, async () => {
+  const s = await server({ '/plan': (req, res) => { res.writeHead(200, { 'content-type': 'text/html' }); res.end(PAGE) } })
+  try {
+    const wd = world({ fetchOptions: { resolve: resolver(loop), allow: allowLoopback, ca: certs.cert } })
+    await openSession(wd)
+    const src = await wd.k.knowledge_ingest({ request_id: 'r5-s', source: { kind: 'text', title: 'Gate note', text: 'Keep the side gate locked.\n' } })
+    const w = await wd.k.knowledge_write({ request_id: 'r5-w', records: [{ kind: 'claim', claim_kind: 'decision', origin: 'source', title: 'Gate', body: 'The gate is locked.', evidence: [{ source_id: src.source_id, start_line: 1, end_line: 1 }] }] })
+    const file = join(wd.w.home, 'mind/knowledge/sources', `${src.hash}.txt`)
+    renameSync(file, `${file}.away`)
+    await approved(wd, () => wd.k.knowledge_control({ item: ITEM, operation: 'exclude', target: w.records[0].id, expected_hash: w.records[0].hash }))
+    const url = s.url('/plan')
+    await grantUrl(wd, url, 'local_only')
+    renameSync(`${file}.away`, file)
+    const out = await wd.k.knowledge_ingest({ request_id: 'r5-u', source: { kind: 'url', url } })
+    assert.ok(out.source_id)
+  } finally { await s.close() }
+})
+
+test('source_revoke also takes the exact kind and resource, and status says so next to "more"', async () => {
+  const wd = world()
+  await openSession(wd)
+  const url = 'https://docs.example.test/old'
+  const granted = await grantUrl(wd, url, 'local_only')
+  await assert.rejects(() => wd.k.knowledge_control({ item: ITEM, operation: 'source_revoke', target: granted.grant.id, change: { kind: 'url', resource: url } }), /not both/)
+  const out = await approved(wd, () => wd.k.knowledge_control({ item: ITEM, operation: 'source_revoke', change: { kind: 'url', resource: url } }))
+  assert.equal(out.grant.id, granted.grant.id)
+  assert.equal(out.grant.revoked, true)
+  await assert.rejects(() => wd.k.knowledge_control({ item: ITEM, operation: 'source_revoke', change: { kind: 'url', resource: url } }), /no current url grant/)
 })

@@ -27,6 +27,11 @@ export const FETCH_LIMITS = Object.freeze({
   urlChars: 2048,
 })
 
+// Error messages name only the kind of a problem: a Node error code
+// (ECONNRESET, ERR_TLS_...), never a message, header, status text, address
+// or certificate text that the server could have chosen.
+export const errorKind = err => (typeof err?.code === 'string' && /^[A-Z][A-Z0-9_]{1,63}$/.test(err.code) ? err.code : 'unknown error')
+
 export class FetchError extends Error {
   constructor(message, code = 'fetch_refused') {
     super(message)
@@ -146,7 +151,7 @@ async function checkedAddress(hostname, { resolve, allow, deadline, totalMs }) {
     const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new FetchError(`the fetch exceeded its ${totalMs / 1000} s time limit; nothing was kept`, 'fetch_timeout')), Math.max(0, deadline - Date.now())) })
     try { answers = await Promise.race([resolve(host), late]) } catch (err) {
       if (err instanceof FetchError) throw err
-      throw new FetchError(`DNS lookup for ${host} failed: ${err?.code || err?.message || err}`, 'fetch_failed')
+      throw new FetchError(`DNS lookup for ${host} failed (${errorKind(err)})`, 'fetch_failed')
     } finally { clearTimeout(timer) }
     if (!Array.isArray(answers) || !answers.length) throw new FetchError(`DNS lookup for ${host} returned no address`, 'fetch_failed')
   }
@@ -342,11 +347,11 @@ function once(url, target, { ca, deadline, bodyBytes, totalMs }) {
         size += chunk.length
       })
       res.on('end', () => done(resolve, { status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks), truncated, address: target.address }))
-      res.on('error', err => done(reject, new FetchError(`the response failed: ${err.code || err.message}`, 'fetch_failed')))
+      res.on('error', err => done(reject, new FetchError(`the response failed (${errorKind(err)})`, 'fetch_failed')))
       res.on('aborted', () => done(reject, new FetchError('the response was cut off by the server', 'fetch_failed')))
     })
     const timer = setTimeout(() => { req.destroy(); done(reject, new FetchError(`the fetch exceeded its ${totalMs / 1000} s time limit; nothing was kept`, 'fetch_timeout')) }, Math.max(0, deadline - Date.now()))
-    req.on('error', err => done(reject, new FetchError(`the request failed: ${err.code || err.message}`, 'fetch_failed')))
+    req.on('error', err => done(reject, new FetchError(`the request failed (${errorKind(err)})`, 'fetch_failed')))
     req.end()
   })
 }
@@ -378,19 +383,19 @@ export async function fetchUrl(input, { resolve = defaultResolve, allow = addres
       next.hash = ''
       // Only the origin is ever named: a redirect's path and query can carry
       // a token, so they reach no message, log or result unless checked.
-      if (next.origin !== origin) throw new FetchError(`the page redirects to another site (${next.origin}); a grant covers one exact URL and its same-site redirects, so that site needs its own owner grant`)
+      if (next.origin !== origin) throw new FetchError(`the page redirects to another site; a grant covers one exact URL and its same-site redirects, so that site needs its own owner grant`)
       if (next.href.length > limits.urlChars) throw new FetchError(`a redirect points to a URL over ${limits.urlChars} characters; nothing was kept`, 'fetch_failed')
       if (secret(next.href)) throw new FetchError('a redirect points to an address that looks like it holds a credential or token; nothing was kept')
       url = next
       continue
     }
-    if (res.status < 200 || res.status > 299) throw new FetchError(`the server answered ${res.status}; nothing was kept`, 'fetch_failed')
+    if (res.status < 200 || res.status > 299) throw new FetchError('the server answered with an error status; nothing was kept', 'fetch_failed')
     // Knowledge never asks for a range, so a partial answer is not the page.
     if (res.status === 206) throw new FetchError('the server answered 206 (only part of the page); nothing was kept', 'fetch_failed')
     const encoding = String(res.headers['content-encoding'] || 'identity').toLowerCase()
-    if (encoding !== 'identity') throw new FetchError(`the server sent ${encoding}-encoded content; only plain responses are kept`, 'fetch_failed')
+    if (encoding !== 'identity') throw new FetchError('the server sent encoded content (Content-Encoding); only plain responses are kept', 'fetch_failed')
     const { type, charset } = contentType(res.headers['content-type'])
-    if (!TEXT_TYPES.has(type)) throw new FetchError(`the response is ${type || 'of no stated type'}; only HTML, plain text and Markdown are kept`, 'fetch_refused')
+    if (!TEXT_TYPES.has(type)) throw new FetchError(`the response is ${type ? 'of another type (Content-Type)' : 'of no stated type'}; only HTML, plain text and Markdown are kept`, 'fetch_refused')
     let raw
     try { raw = new TextDecoder(charset, { fatal: false }).decode(res.body) } catch { raw = new TextDecoder('utf-8').decode(res.body) }
     const page = type === 'text/html' || type === 'application/xhtml+xml' ? htmlText(raw) : { title: '', text: clean(raw) }

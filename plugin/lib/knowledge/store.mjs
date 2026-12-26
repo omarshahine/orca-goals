@@ -907,13 +907,17 @@ function fenceExcluded(ctx, rec) {
   const sources = new Map()
   for (const e of evidence) {
     if (!e || typeof e.source_id !== 'string' || !Number.isInteger(e.start_line) || !Number.isInteger(e.end_line)) continue
-    if (!sources.has(e.source_id)) {
+    // The cited bytes must be verified: a missing row or file, or bytes
+    // without the hash the citation holds, leave the exclusion unfinished.
+    const cite = `${e.source_id}\n${e.source_hash}`
+    if (!sources.has(cite)) {
       const got = checkSource(ctx, e.source_id, { fresh: true, internal: true })
-      sources.set(e.source_id, got)
-      if (!got.ok && getSource(db, e.source_id)) missing++
+      const ok = got.ok && got.src.hash === e.source_hash
+      sources.set(cite, ok && got)
+      if (!ok) missing++
     }
-    const got = sources.get(e.source_id)
-    if (got.ok) for (const k of passageKeys(got, e)) keys.add(k)
+    const got = sources.get(cite)
+    if (got) for (const k of passageKeys(got, e)) keys.add(k)
   }
   for (const k of keys) db.run("INSERT INTO fences (text_key, kind, record_id) VALUES (?, 'excluded', ?) ON CONFLICT (text_key) DO UPDATE SET kind = 'excluded', record_id = excluded.record_id", k, rec.id)
   db.run('DELETE FROM fences WHERE record_id = ? AND text_key > ? AND text_key < ?', rec.id, PENDING, `${PENDING}\uffff`)

@@ -39,7 +39,7 @@
 import { authoritySummary, decide } from './authority.mjs'
 import { KNOWLEDGE_SCHEMA, LIMITS, PolicyError, SEARCH_MODES, validateControl, validateIngest, validateList, validateRead, validateReceipt, validateSearch, validateWrite } from './policy.mjs'
 import { indexSummary, reindex, search } from './search.mjs'
-import { FETCH_LIMITS, FetchError, normalizeUrl } from './fetch.mjs'
+import { FETCH_LIMITS, FetchError, errorKind, normalizeUrl } from './fetch.mjs'
 
 // Run one index operation. When SQLite reports the index file damaged, the
 // host removes it and the operation runs once more on a fresh index (which
@@ -132,7 +132,8 @@ export async function knowledgeStatus(host) {
       listed.pop()
       out.store.grants.more = total - listed.length
     }
-    if (!out.store.grants.more) delete out.store.grants.more
+    if (out.store.grants.more) out.store.grants.more_note = 'grants not listed here can be revoked by their exact address: knowledge_control source_revoke with change {kind, resource} (the URL or chat ID)'
+    else delete out.store.grants.more
   }
   const bytes = Buffer.byteLength(JSON.stringify(out, null, 2))
   if (bytes > LIMITS.responseBytes) throw new Error(`knowledge_status response is ${bytes} bytes, over the ${LIMITS.responseBytes}-byte limit`)
@@ -300,10 +301,19 @@ async function issueGrant(host, args) {
 
 // knowledge_control source_revoke: the owner stops one grant.
 async function revokeSource(host, args) {
-  await ownerChat(host, 'revocation')
+  const facts = await ownerChat(host, 'revocation')
   const ctx = await host.store()
-  const g = store.grant(ctx, args.target)
-  if (!g) throw new store.StoreError(`grant ${args.target} is not in this bot's Knowledge`, 'not_found')
+  let g
+  if (args.change) {
+    const { kind, resource } = args.change
+    const exact = kind === 'url' ? normalizeUrl(resource) : resource
+    const row = store.currentGrant(ctx.db, { kind, resource: exact, botId: facts.launch.botId, now: host.clock() })
+    g = row && store.grant(ctx, row.id)
+    if (!g) throw new store.StoreError(`no current ${kind} grant for that resource in this bot's Knowledge`, 'not_found')
+  } else {
+    g = store.grant(ctx, args.target)
+    if (!g) throw new store.StoreError(`grant ${args.target} is not in this bot's Knowledge`, 'not_found')
+  }
   if (g.revoked) return { grant: g, replayed: true }
   const approval = await host.approve({ item: args.item, verb: 'knowledge', target: 'grant-revoke', params: { target: g.id }, describe: `revoke the Knowledge grant ${g.id} (${g.kind} ${g.resource}). Nothing new is saved from it${g.upkeep ? ' and the memory-upkeep job stops saving that chat' : ''}. Text that is already saved stays until the owner removes it.` })
   if (!approval.approved) return { needs_approval: true, ...approval }
@@ -321,7 +331,9 @@ async function ingestUrl(host, args) {
   const ctx = await host.store()
   const seen = store.ingestReplay(ctx, { args, facts, now: host.clock() })
   if (seen) return seen
-  // Closed: refused before any network fetch.
+  // Closed: a restored file finishes its exclusion first; still refused
+  // before any network fetch.
+  store.settleNow(ctx)
   store.refuseClosed(ctx.db)
   const g = store.currentGrant(ctx.db, { kind: 'url', resource: url, botId: facts.launch.botId, now: host.clock() })
   if (!g) throw new AccessDenied(`no current owner grant for ${url}; ask the owner with knowledge_control source_grant (kind "url")`)
@@ -329,7 +341,7 @@ async function ingestUrl(host, args) {
   let page
   try { page = await host.fetchPage(url, { maxTextBytes: LIMITS.sourceBytes }) } catch (err) {
     if (err instanceof FetchError) throw err
-    throw new FetchError(`the fetch failed: ${String(err?.message || err).slice(0, 200)}; nothing was kept`, 'fetch_failed')
+    throw new FetchError(`the fetch failed (${errorKind(err)}); nothing was kept`, 'fetch_failed')
   }
   if (!host.enabledNow()) throw new AccessDenied('Knowledge is off for this bot')
   return store.ingestUrl(ctx, { args, facts, grantId: g.id, page: { ...page, url }, now: host.clock(), secretCheck: host.secretCheck })
@@ -464,7 +476,7 @@ export function knowledgeTools(host) {
     },
   }, {
     name: 'knowledge_control',
-    description: 'Ask the owner, with item buttons, to: open Knowledge content for this chat session or one exact automation run (operation "receipt", change {kind, run_id?, operations, expires_at}, at most 7 days); grant one source (operation "source_grant", change {kind: "url"|"chat", resource: the https URL or the chat ID, exposure: "local_only"|"agent_readable", provider (this bot\'s provider, agent_readable only), upkeep: true (chat only: the memory-upkeep job saves new messages automatically), expires_at}, at most 30 days, owner chat only); revoke a grant (operation "source_revoke", target = grant id); correct a record (target, expected_hash, change = the complete corrected record); or exclude a record (target, expected_hash). Call again with the same arguments after the owner answers.',
+    description: 'Ask the owner, with item buttons, to: open Knowledge content for this chat session or one exact automation run (operation "receipt", change {kind, run_id?, operations, expires_at}, at most 7 days); grant one source (operation "source_grant", change {kind: "url"|"chat", resource: the https URL or the chat ID, exposure: "local_only"|"agent_readable", provider (this bot\'s provider, agent_readable only), upkeep: true (chat only: the memory-upkeep job saves new messages automatically), expires_at}, at most 30 days, owner chat only); revoke a grant (operation "source_revoke", target = grant id, or change {kind, resource} for the exact URL or chat ID); correct a record (target, expected_hash, change = the complete corrected record); or exclude a record (target, expected_hash). Call again with the same arguments after the owner answers.',
     inputSchema: { type: 'object', properties: { item: { type: 'integer', minimum: 1 }, operation: { type: 'string', enum: ['receipt', 'source_grant', 'source_revoke', 'correct', 'exclude'] }, target: { type: 'string' }, expected_hash: { type: 'string' }, change: { type: 'object' } }, required: ['item', 'operation'], additionalProperties: false },
     handler: async (args) => {
       validateControl(args)

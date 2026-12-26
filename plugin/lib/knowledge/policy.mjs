@@ -298,8 +298,11 @@ export function validateControl(args) {
     return args
   }
   if (args.operation === 'source_revoke') {
-    if (!args.target) throw new PolicyError('source_revoke needs target (the grant id)')
-    if (args.expected_hash !== undefined || args.change !== undefined) throw new PolicyError('source_revoke takes only target')
+    // The grant ID, or the exact kind and resource (for a grant that status
+    // does not list).
+    if (args.expected_hash !== undefined) throw new PolicyError('source_revoke takes no expected_hash')
+    if (Boolean(args.target) === (args.change !== undefined)) throw new PolicyError('source_revoke needs target (the grant id) or change {kind, resource}, not both')
+    if (args.change !== undefined) strictObject(args.change, { kind: { type: 'enum', values: GRANTABLE_KINDS, required: true }, resource: { type: 'string', max: 2048, required: true } }, 'change')
     return args
   }
   if (args.operation === 'receipt') {
