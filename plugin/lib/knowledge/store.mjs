@@ -210,7 +210,7 @@ export const maskDeep = (value, mask) => typeof value === 'string' ? mask(value)
 // of an earlier version may have saved text that the current credential filter
 // hides; the next job cleans the stored copy. Whole texts pass here before
 // they are cut into windows, and after the fence checks, which need the stored
-// wording. The mask (set by the host) keeps every length and line.
+// wording; every tool response and review passes once more as a whole. The mask (set by the host) keeps every length and line.
 export const visible = (ctx, value) => ctx.mask ? maskDeep(value, ctx.mask) : value
 
 export const generation = db => Number(db.get("SELECT value FROM meta WHERE key = 'generation'")?.value ?? NaN)
@@ -508,7 +508,7 @@ const getGrant = (db, id) => db.get('SELECT * FROM grants WHERE id = ?', id) || 
 
 export function grant(ctx, id) {
   const row = getGrant(ctx.db, id)
-  return row ? grantView(row) : null
+  return row ? visible(ctx, grantView(row)) : null
 }
 
 // The current grant for one exact source of this bot, or null: newest,

@@ -7,11 +7,13 @@ import fs from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
+import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import * as host from '../lib/knowledge/host.mjs'
-import { compact, finish, rescrub } from '../lib/knowledge/rescrub.mjs'
-import { reviewRecord } from '../lib/knowledge/review.mjs'
+import { compact, finish, rescrub, vacuumMs } from '../lib/knowledge/rescrub.mjs'
+import { knowledgeTools } from '../lib/knowledge/index.mjs'
+import { knowledgeReview } from '../lib/knowledge-review.mjs'
 import * as store from '../lib/knowledge/store.mjs'
 import * as search from '../lib/knowledge/search.mjs'
 import { archiveSources, maintainCoverage, prepareCoverage } from '../lib/coverage.mjs'
@@ -175,7 +177,6 @@ test('a Node without SQLite reports the store and changes nothing', async () => 
 })
 
 test('an index that cannot be opened is removed with its old terms', async t => {
-  const { DatabaseSync } = await import('node:sqlite')
   if (!DatabaseSync.prototype.enableDefensive) return t.skip('this Node cannot edit a SQLite schema')
   const { w, ctx } = await oldVault()
   ctx.db.close()
@@ -329,22 +330,66 @@ test('no time means no work, also before the first scan, a repeat and the compac
   assert.deepEqual(leaks(vault(w.home)), [])
 })
 
-test('one source with more citing revisions than fit in one job still gets done', async () => {
+// One source cited by n revisions, and one of its own, on a slow disk.
+async function heavySource(n) {
   const w = fakeWorld()
+  fs.mkdirSync(join(w.home, 'mind'), { recursive: true })
   const ctx = await oldHost.openStore(w.home, w.env)
   const src = ingest(ctx, 'src', `Shared ${link()}\n`)
-  for (let i = 0; i < 40; i++) write(ctx, `r${i}`, { kind: 'page', title: `Page ${i}`, body: `Body ${i}.`, evidence: cite(src) })
+  const other = ingest(ctx, 'other', `Other ${link('other')}\n`)
+  for (let i = 0; i < n; i++) write(ctx, `r${i}`, { kind: 'page', title: `Page ${i}`, body: `Body ${i}.`, evidence: cite(src) })
   ctx.db.close()
-  await slowDisk({ rename: 1000 }, async () => {
-    let jobs = 1
-    while ((await host.rescrubStore(w.home, w.env)).status !== 'clean') {
-      assert.ok(++jobs < 10)
-      const half = await host.openStore(w.home, w.env)
-      try { verifyStore(half) } finally { half.db.close() }
-    }
-    assert.ok(jobs > 1)
+  const hashOf = async id => { const c = await host.openStore(w.home, w.env); try { verifyStore(c); return c.io.read(`sources/${c.db.get('SELECT hash FROM sources WHERE id = ?', id).hash}.txt`) } finally { c.db.close() } }
+  return { w, src, other, text: hashOf }
+}
+
+test('a heavily cited source that did not fit gets the next job for itself', async () => {
+  const { w, src, text } = await heavySource(20)
+  await slowDisk({ read: 600, rename: 300 }, async disk => {
+    const run = async () => { const at = disk.now; const r = await job(w, 'dream', { clock: disk.clock }); assert.ok(disk.now - at < 46000, String(disk.now - at)); return r }
+    // Until the scan is done and the source was tried once.
+    let jobs = 0
+    const late = async () => { const c = await host.openStore(w.home, w.env); try { return Object.values(store.rescrubMark(c.db)?.late || {})[0] } finally { c.db.close() } }
+    do { assert.ok(++jobs < 6); await run() } while (!await late())
+    assert.match(await text(src.source_id), new RegExp(SECRET))
+    assert.doesNotMatch((await run()).notes?.join() || '', /very many records/)
+    assert.doesNotMatch(await text(src.source_id), new RegExp(SECRET))
+    for (jobs = 0; leaks(vault(w.home)).length; await run()) assert.ok(++jobs < 6)
   })
+})
+
+test('a source too large for a whole job is reported and holds up nothing else', async () => {
+  const { w, src, other, text } = await heavySource(60)
+  await slowDisk({ read: 600, rename: 300 }, async disk => {
+    let result
+    let jobs = 0
+    do { assert.ok(++jobs < 12); result = await job(w, 'dream', { clock: disk.clock }) } while (!/very many records/.test(result.notes?.join()))
+    assert.match(jobHealth(w.home, 'dream', null, w.env).reason, /very many records/)
+    await job(w, 'dream', { clock: disk.clock })
+    assert.doesNotMatch(await text(other.source_id), new RegExp(SECRET))
+    assert.match(await text(src.source_id), new RegExp(SECRET))
+  })
+  // On a faster disk it goes through, and the note ends.
+  assert.equal((await job(w)).notes, undefined)
   assert.deepEqual(leaks(vault(w.home)), [])
+})
+
+test('a VACUUM does not start without time to spare for the size of the file', async () => {
+  const { w, ctx } = await oldVault()
+  ctx.db.close()
+  const { exec } = DatabaseSync.prototype
+  let vacuums = 0
+  DatabaseSync.prototype.exec = function (sql) { if (sql === 'VACUUM') vacuums++; return exec.call(this, sql) }
+  try {
+    await slowDisk({}, async () => {
+      assert.equal((await host.rescrubStore(w.home, w.env, { budgetMs: 900 })).status, 'pending')
+      assert.equal(vacuums, 0)
+      assert.equal((await host.rescrubStore(w.home, w.env, { budgetMs: 2000 })).status, 'clean')
+      assert.equal(vacuums, 2)
+    })
+  } finally { DatabaseSync.prototype.exec = exec }
+  const size = 40 * 1024 * 1024
+  assert.equal(vacuumMs({ get: sql => ({ page_count: size / 4096, page_size: 4096 }) }), 1000 + size / 20000)
 })
 
 test('a replaced file that cannot be removed keeps the store pending', { skip: process.platform === 'win32' }, async () => {
@@ -388,10 +433,16 @@ test('two jobs at once: neither marks a store clean that the other still cleans'
 
 test('a capture receipt that changes without a new generation is cleaned too', async () => {
   const { w, ctx } = await oldVault()
+  // The clock does not matter: the same time, an earlier one, the same chunk.
   await job(w)
-  store.failCapture(ctx, { batch: 'b', chunk: 'c', reason: `Failed ${link('reason')}`, now: new Date(+now + 1000) })
+  store.failCapture(ctx, { batch: 'b', chunk: 'c', reason: 'Failed', now })
+  await job(w)
+  for (const [chunk, at] of [['d', +now], ['e', +now - 1000], ['c', +now]]) {
+    store.failCapture(ctx, { batch: 'b', chunk, reason: `Failed ${link('reason')}`, now: new Date(at) })
+    await job(w)
+    assert.equal(ctx.db.get('SELECT COUNT(*) AS n FROM captures WHERE instr(reason, ?)', SECRET).n, 0, chunk)
+  }
   ctx.db.close()
-  await job(w)
   assert.deepEqual(leaks(vault(w.home)), [])
 })
 
@@ -413,41 +464,89 @@ test('a retry of an old capture returns the size of the cleaned text', async () 
   } finally { after.db.close() }
 })
 
-test('text a v1.2.28 process saves is masked in every read before the next job', async () => {
+test('text a v1.2.28 process saves is masked in every response before the next job', async () => {
   const { w, ctx } = await oldVault()
   await job(w)
   fs.writeFileSync(join(w.home, 'mind/knowledge.json'), JSON.stringify({ enabled: true }))
-  // The old process saves a passage and a record with a pairing link. The
-  // link in the long body lies across the end of a read window.
-  const src = ingest(ctx, 'late', `Late words\nsource ${link('late')} end\n`, `Title ${link('title')}`)
-  const rec = write(ctx, 'late-rec', { kind: 'page', title: `Late ${link('name')}`, aliases: [`alias ${link('alias')}`], body: `Late body ${link('body')} end. ${'x'.repeat(400)}`, evidence: cite(src, 1, 2) })
-  const before = bytes(join(vault(w.home), 'records'))
+  // The old process saves a passage and a record with a pairing link, twice.
+  // The link in the long body lies across the end of a read window.
+  const sourceArgs = { request_id: 'late', source: { kind: 'text', title: `Title ${link('title')}`, text: `Late words\nsource ${link('late')} end\n` } }
+  const src = oldStore.ingest(ctx, { args: sourceArgs, facts, now, secretCheck: oldHost.looksSecret })
+  const fields = { kind: 'page', title: `Late ${link('name')}`, aliases: [`alias ${link('alias')}`], evidence: cite(src, 1, 2) }
+  const first = write(ctx, 'late-1', { ...fields, body: `Early ${link('early')}` })
+  const recordArgs = { ...fields, id: first.id, expected_revision: 1, expected_hash: first.hash, body: `Late body ${link('body')} end. ${'x'.repeat(400)}` }
+  const rec = write(ctx, 'late-2', recordArgs)
+  // Rows of later versions: a grant and capture receipts.
+  const grant = { kind: 'url', resource: `https://example.invalid/?next=${link('grant')}`, exposure: 'agent_readable', provider: 'claude', upkeep: false, bot_id: BOT_ID, expires_at: '2027-01-10T00:00:00.000Z', item: 1, event: 'grant', approved_at: now.toISOString() }
+  const granted = store.addGrant(ctx, grant, now).grant
+  store.failCapture(ctx, { batch: 'b', chunk: 'c', reason: `Failed ${link('reason')}`, now })
+  ctx.db.run('INSERT INTO requests (ns, request_id, digest, result, at) VALUES (?, ?, ?, ?, ?)', 'ingest:claude', 'page', store.digestOf({ tool: 'ingest', provider: 'claude', args: { request_id: 'page', source: { kind: 'text', title: 'T', text: 'Page.' } } }), JSON.stringify({ source_id: src.source_id, final_url: grant.resource }), now.toISOString())
+  ctx.db.close()
+  const before = bytes(vault(w.home))
   const now2 = new Date(+now + 1000)
-  const review = await host.openStoreReadOnly(w.home, w.env)
+
+  const out = {}
+  for (const [view, args] of [['records', {}], ['record', { id: rec.id }], ['record', { id: rec.id, section: 'evidence' }], ['record', { id: rec.id, section: 'history' }], ['sources', {}]]) {
+    const got = await knowledgeReview(w.home, view, args, { env: w.env, now: now2 })
+    assert.equal(got.state, 'ready')
+    out[`review ${args.section || view}`] = got
+  }
+  const real = host.orcaGoalsHost({ bot: w.bot, home: w.home, env: w.env, orca: fakeOrca(), session: {}, clock: () => now2 })
+  const caller = { launch: { bot: w.bot, botId: BOT_ID }, provider: 'claude', session: { id: 'synthetic', chat: true }, run: { state: 'none' }, audience: { verified: true, kind: 'owner-private' }, receipts: [] }
+  const tools = Object.fromEntries(knowledgeTools({ ...real, facts: async () => caller }).map(t => [t.name, t.handler]))
+  const read = args => tools.knowledge_read({ id: rec.id, ...args })
+  out.status = await tools.knowledge_status()
+  out.record = await read({})
+  out.window = await read({ offset: 0, limit: 30 })
+  out.rest = await read({ offset: 30, limit: 300 })
+  out.evidence = await read({ section: 'evidence' })
+  out.history = await read({ section: 'history' })
+  out.source = await read({ id: src.source_id, section: 'source' })
+  out.column = await read({ id: src.source_id, section: 'source', offset: 1, column: 20 })
+  out.list = await tools.knowledge_list({})
+  out.search = await tools.knowledge_search({ query: 'late body' })
+  out.reindex = await tools.knowledge_reindex()
+  out['ingest retry'] = await tools.knowledge_ingest({ request_id: 'page', source: { kind: 'text', title: 'T', text: 'Page.' } })
+  out['write retry'] = await tools.knowledge_write({ request_id: 'late-1', records: [{ ...fields, body: `Early ${link('early')}` }] })
+  out['revoke'] = await tools.knowledge_control({ item: 1, operation: 'source_revoke', target: granted.id }).catch(err => ({ error: err.message }))
+  for (const [name, value] of Object.entries(out)) assert.doesNotMatch(JSON.stringify(value), /zebra|fixture|orca:\/\/|value=/i, name)
+  const hidden = tail => '*'.repeat(link(tail).length)
+  assert.equal(out['review record'].body ?? out['review records'].body, `Late body ${hidden('body')} end. ${'x'.repeat(400)}`)
+  assert.equal(out['review evidence'].passages[0].text, `Late words\nsource ${hidden('late')} end`)
+  assert.equal(out['review sources'].grants[0].resource, `https://example.invalid/?next=${hidden('grant')}`)
+  assert.equal(out.status.store.captures.attention[0].reason, `Failed ${hidden('reason')}`)
+  assert.equal(out.status.store.grants.grants[0].resource, out['review sources'].grants[0].resource)
+  assert.equal(out['ingest retry'].replayed, true)
+  assert.equal(out['write retry'].replayed, true)
+  assert.equal(out.search.results[0].id, rec.id)
+
+  // The index holds masked wording only: no query finds a hidden part, in
+  // the current or an earlier revision, a title or an alias.
+  for (const query of [SECRET, ...['body', 'early', 'name', 'alias'].map(tail => SECRET + tail)]) assert.equal((await tools.knowledge_search({ query, mode: 'any' })).total, 0, query)
+  assert.equal((await tools.knowledge_search({ query: 'early' })).results[0].match, 'superseded')
+  assert.deepEqual(leaks(vault(w.home)).filter(f => f.startsWith('index')), [])
+
+  // Reading changed no saved text; the next job does.
+  const after = bytes(vault(w.home))
+  for (const f of Object.keys(before)) if (/^(records|sources)/.test(f)) assert.equal(after[f], before[f])
+  assert.match((await job(w)).notes.join(), /Restart the open sessions/)
+  const store2 = await real.store()
+  store2.db.close()
+  await job(w)
+  assert.deepEqual(leaks(vault(w.home)), [])
+})
+
+test('a search index made before the masking is rebuilt by the next search', async () => {
+  const { w, ctx, first } = await oldVault()
+  ctx.db.close()
+  assert.ok(leaks(vault(w.home)).includes('index.sqlite'))
   const chat = await host.openStore(w.home, w.env)
   const index = await host.openIndex(w.home, w.env)
+  const find = query => search.search(chat, index.db, { args: { query }, facts, now, linkStatus: none })
   try {
-    const out = {}
-    for (const section of ['record', 'evidence', 'history']) out[`review ${section}`] = reviewRecord(review.ctx, { id: rec.id, section, facts, now: now2, linkStatus: none })
-    const read = args => store.read(chat, { args, facts, now: now2, linkStatus: none })
-    out.record = read({ id: rec.id })
-    out.window = read({ id: rec.id, offset: 0, limit: 30 })
-    out.rest = read({ id: rec.id, offset: 30, limit: 300 })
-    out.evidence = read({ id: rec.id, section: 'evidence' })
-    out.source = read({ id: src.source_id, section: 'source' })
-    out.column = read({ id: src.source_id, section: 'source', offset: 1, column: 20 })
-    out.list = store.list(chat, { args: {}, now: now2, linkStatus: none })
-    out.search = search.search(chat, index.db, { args: { query: 'late body' }, facts, now: now2, linkStatus: none })
-    for (const [name, value] of Object.entries(out)) assert.doesNotMatch(JSON.stringify(value), /zebra|fixture|orca:\/\/|value=/i, name)
-    assert.equal(out['review record'].body, `Late body ${'*'.repeat(link('body').length)} end. ${'x'.repeat(400)}`)
-    assert.equal(out['review evidence'].passages[0].text, `Late words\nsource ${'*'.repeat(link('late').length)} end`)
-    assert.equal(out.search.results[0].id, rec.id)
-    assert.equal(out.search.results[0].passage.text, out.evidence.passages[0].text)
-  } finally { index.db.close(); chat.db.close(); review.close(); ctx.db.close() }
-  // Reading changed nothing that is stored; the next job does.
-  assert.deepEqual(bytes(join(vault(w.home), 'records')), before)
-  assert.match((await job(w)).notes.join(), /Restart the open sessions/)
-  assert.deepEqual(leaks(vault(w.home)), [])
+    assert.equal(find(`${SECRET}body`).total, 0)
+    assert.equal(find('first wording').results[0].id, first.id)
+  } finally { index.db.close(); chat.db.close() }
 })
 
 for (const [what, damage] of [

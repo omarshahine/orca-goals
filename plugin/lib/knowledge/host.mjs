@@ -34,7 +34,7 @@ import { fetchUrl } from './fetch.mjs'
 import { isLiveRun } from '../run-status.mjs'
 import { PolicyError, SESSION } from './policy.mjs'
 import { loadSqlite, openDatabase, uriSupported } from './sqlite.mjs'
-import { compact, finish, rescrub } from './rescrub.mjs'
+import { compact, finish, rescrub, vacuumMs } from './rescrub.mjs'
 import { INDEX_FILE, prepareIndex } from './search.mjs'
 import { ACQUISITION, DB_FILE, REQUIRED_TABLES, STATE_SCHEMA, StoreError, collectGarbage, generation, prepare, receipts as storedReceipts, vaultHasFiles } from './store.mjs'
 import { validAutomations, validChats, validRunsPage } from './validate.mjs'
@@ -449,11 +449,14 @@ export async function openIndex(home, env = process.env, { busyMs, nodeVersion }
 // Upkeep, for every bot with a store, also one whose Knowledge is off now:
 // clean text retained under an earlier redaction version (rescrub.mjs), once
 // per version. It never creates a store, turns Knowledge on or throws. A
-// damaged store stays as it is. Every step checks the time first. Returns
+// damaged store stays as it is. The time is checked between steps: budgetMs for
+// all of them, aloneMs for one large source and for the end of a VACUUM. Returns
 // { status, older? }: none, clean, pending (busy or out of time; the next job
-// continues), damaged, unsupported (this Node has no SQLite) or failed.
-export async function rescrubStore(home, env = process.env, { nodeVersion, busyMs = 1000, budgetMs = 15000 } = {}) {
+// continues), large (pending, and one source did not fit in a job of its own),
+// damaged, unsupported (this Node has no SQLite) or failed.
+export async function rescrubStore(home, env = process.env, { nodeVersion, busyMs = 1000, budgetMs = 15000, aloneMs = budgetMs } = {}) {
   const deadline = Date.now() + budgetMs
+  const aloneDeadline = Date.now() + aloneMs
   let ctx = null
   let older = false
   try {
@@ -462,11 +465,12 @@ export async function rescrubStore(home, env = process.env, { nodeVersion, busyM
     try { size = lstatSync(join(storePath(home), DB_FILE)).size } catch (err) { if (err.code !== 'ENOENT') throw err }
     if (!size && !existsSync(join(storePath(home), `${DB_FILE}-wal`))) return { status: vaultHasFiles(storeIo(home, env)) || indexExists(home) ? 'damaged' : 'none' }
     ctx = await openStore(home, env, { busyMs, nodeVersion })
-    const out = rescrub(ctx, { mask, version: REDACT_VERSION, deadline })
+    const out = rescrub(ctx, { mask, version: REDACT_VERSION, deadline, aloneDeadline })
     older = Boolean(out.older)
-    const late = () => Date.now() > deadline
-    if (out.status === 'sweep') out.status = !late() && (await sweepIndex(home, env, { busyMs, nodeVersion })) && !late() && compact(ctx.db) && !late() && finish(ctx, { version: REDACT_VERSION, stamp: out.stamp }) ? 'clean' : 'pending'
-    return { status: out.status, ...(older ? { older } : {}) }
+    // A VACUUM cannot be stopped, so it starts only with time to spare.
+    const room = db => Date.now() <= deadline && Date.now() + vacuumMs(db) <= aloneDeadline
+    if (out.status === 'sweep') out.status = (await sweepIndex(home, env, { busyMs, nodeVersion, room })) && room(ctx.db) && compact(ctx.db) && finish(ctx, { version: REDACT_VERSION, stamp: out.stamp }) ? 'clean' : 'pending'
+    return { status: out.status === 'pending' && out.large ? 'large' : out.status, ...(older ? { older } : {}) }
   } catch (err) {
     const status = err?.code === 'busy' ? 'pending' : err?.code === 'storage_unavailable' ? 'unsupported' : ['state_unreadable', 'damaged'].includes(err?.code) || damagedFile(err) ? 'damaged' : 'failed'
     return { status, reason: brief(err), ...(older ? { older } : {}) }
@@ -479,11 +483,12 @@ export async function rescrubStore(home, env = process.env, { nodeVersion, busyM
 // valid file; the next search fills it from the cleaned vault. An index that
 // cannot be opened or rewritten (damaged, or a Node without FTS5) is removed:
 // it holds only derived data.
-async function sweepIndex(home, env, { busyMs, nodeVersion }) {
+async function sweepIndex(home, env, { busyMs, nodeVersion, room }) {
   if (!indexExists(home)) return true
   let db = null
   try {
     db = (await openIndex(home, env, { busyMs, nodeVersion })).db
+    if (!room(db)) return false
     prepareIndex(db, { empty: true })
     return compact(db)
   } catch (err) {
@@ -685,6 +690,7 @@ export function orcaGoalsHost({ bot, home, env = process.env, session = {}, orca
     storageReady: () => loadSqlite(nodeVersion),
     linkStatus: linkStatusFor(home, env, clock),
     secretCheck: looksSecret,
+    mask,
     // The existing owner item-ask approval, bound to this chat session.
     approve: ({ item, verb, target, params, describe }) => gate({ home, env, clock, orca: getOrca(), item, verb, target, params, describe }),
     async findRun(runId) {

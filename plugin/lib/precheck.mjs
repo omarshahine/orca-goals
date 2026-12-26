@@ -32,8 +32,10 @@ import { seedDecisionInbox } from './tools/inbox.mjs'
 export const ACTIVITY_JOBS = ['dream', 'study', 'skill-review', 'memory-upkeep', 'relationships', 'ideas']
 export const JOBS = [...ACTIVITY_JOBS, 'goal-checkin', 'inbox-delivery']
 
-// The cleaning of saved Knowledge text (redaction.mjs) ends 10 s before the
-// 55 s guard in bin/precheck.mjs, because one SQLite step cannot be stopped.
+// The cleaning of saved Knowledge text (redaction.mjs) starts no step in the
+// last 10 s before the 55 s guard in bin/precheck.mjs, because a step, such as
+// one SQLite statement, cannot be stopped. One large source may use all the
+// time up to there; everything else stops after CLEANING_MS.
 const CLEANING_MS = 15000
 const CLEANING_ENDS_MS = 45000
 const CLEANING_MIN_MS = 1000
@@ -120,9 +122,9 @@ export async function runPrecheck(opts) {
     // Last, with the time the job's own input left over, also after a skipped
     // or quiet job and with Knowledge off now. Nothing here changes the result.
     try {
-      const budgetMs = Math.min(CLEANING_MS, started + CLEANING_ENDS_MS - clock())
-      if (!opts.detached && budgetMs >= CLEANING_MIN_MS) {
-        const { status, reason } = await maintainKnowledge(opts.home, opts.env, { budgetMs })
+      const aloneMs = started + CLEANING_ENDS_MS - clock()
+      if (!opts.detached && aloneMs >= CLEANING_MIN_MS) {
+        const { status, reason } = await maintainKnowledge(opts.home, opts.env, { budgetMs: Math.min(CLEANING_MS, aloneMs), aloneMs })
         if (reason) log(opts.home, `knowledge cleaning ${status}: ${reason}`)
       }
       const notes = redactionNotes(readState(opts.home, opts.env))

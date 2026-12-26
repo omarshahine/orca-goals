@@ -9,9 +9,10 @@
 // unreferenced ones are collected on the next open.
 //
 // Progress is one meta row, 'redaction', which earlier versions ignore:
-//   { version, phase: 'sweep', again?, stamp? }  not finished: replaced files
+//   { version, phase: 'sweep', again?, stamp?, late? }  not finished: replaced files
 //       and old bytes may remain. again: a pass had completed before. stamp:
 //       rows and files are clean at this stamp, only the old bytes remain.
+//       late: the sources that ran out of time, with how often (see rescrub).
 //   { version, phase: 'done', stamp }            clean at that stamp
 // Every write of text moves the stamp, also one from an older process that
 // still runs, so the next pass sees it and checks the store again.
@@ -21,15 +22,16 @@
 // scan that runs out of time goes on from there, and so does a later pass.
 //
 // Pure domain code: the host passes mask(text), the length-preserving filter.
-import { StoreError, agrees, bodyOf, bump, frontmatter, generation, lineCount, maskDeep, passage, publish, recordPath, removeUnreferenced, rescrubMark, sha256, sourcePath, textKey, toRecord } from './store.mjs'
+import { StoreError, agrees, bodyOf, bump, digestOf, frontmatter, generation, lineCount, maskDeep, passage, publish, recordPath, removeUnreferenced, rescrubMark, sha256, sourcePath, textKey, toRecord } from './store.mjs'
 
 const STEP_FILES = 100
 // A step (one write transaction) ends after the file or unit that passes this.
 const STEP_MS = 500
 const FILES = 'CREATE TABLE IF NOT EXISTS redaction_files (kind TEXT NOT NULL, hash TEXT NOT NULL, version INTEGER NOT NULL, dirty INTEGER NOT NULL, cites TEXT NOT NULL, PRIMARY KEY (kind, hash)) STRICT'
 
-// A failed capture changes its receipt without a new generation.
-const stampOf = db => `${generation(db)}:${db.get('SELECT MAX(at) AS at FROM captures').at ?? ''}`
+// A failed capture changes its receipt without a new generation, so the stamp
+// covers the receipts themselves.
+const stampOf = db => `${generation(db)}:${digestOf(db.all('SELECT batch, chunk, result, reason, attempts FROM captures ORDER BY batch, chunk'))}`
 const setMark = (db, mark) => db.run("INSERT INTO meta (key, value) VALUES ('redaction', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", JSON.stringify(mark))
 const setFile = (db, version, kind, hash, dirty, cites = []) => db.run('INSERT OR REPLACE INTO redaction_files (kind, hash, version, dirty, cites) VALUES (?, ?, ?, ?, ?)', kind, hash, version, dirty ? 1 : 0, JSON.stringify(cites))
 
@@ -165,19 +167,17 @@ function carryFences(db, before, after) {
   }
 }
 
-// Out of time inside one unit: its step rolls back, but the files it published
-// stay (nothing is collected before the pass ends), so the next try is faster.
-const LATE = new StoreError('the time for cleaning is up', 'busy')
-
 // One step, inside the caller's transaction: clean units from index at on.
-// Returns the index of the first unit left.
+// Returns the index of the first unit left. Out of time inside one unit, the
+// step rolls back, but the files it published stay (nothing is collected before
+// the pass ends), so the next try is faster.
 function clean(ctx, units, at, mask, version, deadline) {
   const { db, io } = ctx
   const until = Math.min(deadline, Date.now() + STEP_MS)
   const moved = new Map()
   const last = {}
   const put = (kind, rel, text) => {
-    if (Date.now() > deadline) throw LATE
+    if (Date.now() > deadline) throw Object.assign(new StoreError('the time for cleaning is up', 'busy'), { late: units[at - 1].hash })
     publish(io, rel, text, { folder: false })
     last[kind] = rel
   }
@@ -253,13 +253,17 @@ function cleanUnit(db, io, unit, mask, version, put, move) {
 //   pending  the time is up; the next call continues
 // older says that text needed cleaning after a completed pass of this version,
 // which only a process of an earlier version can have written.
-export function rescrub(ctx, { mask, version, deadline = Infinity }) {
+//
+// A source changes together with every revision that cites it. One that ran out
+// of time goes first in the next call, alone, until aloneDeadline. If that is
+// not enough either, large says so, and it goes last from then on.
+export function rescrub(ctx, { mask, version, deadline = Infinity, aloneDeadline = deadline }) {
   const { db } = ctx
   const mine = () => { const mark = rescrubMark(db); return mark?.version === version ? mark : null }
   if (rescrubMark(db)?.version > version || (mine()?.phase === 'done' && mine().stamp === stampOf(db))) return { status: 'clean' }
   let changed = false
   let again = false
-  const result = (status, stamp) => ({ status, stamp, older: again && changed })
+  const result = (status, stamp) => ({ status, stamp, older: again && changed, large: Object.values(mine()?.late || {}).some(n => n > 1) })
   try {
     if (Date.now() > deadline) return result('pending')
     db.exec('PRAGMA secure_delete = ON')
@@ -270,6 +274,10 @@ export function rescrub(ctx, { mask, version, deadline = Infinity }) {
       if (!readFiles(ctx, mask, version, deadline)) return result('pending')
       const plan = db.snapshot(() => planOf(ctx, mask, version))
       if (!plan) continue
+      const tries = mine()?.late || {}
+      const late = Object.fromEntries(plan.units.filter(u => tries[u.hash]).map(u => [u.hash, tries[u.hash]]))
+      const rank = unit => ({ 1: 0 })[late[unit.hash]] ?? (late[unit.hash] ? 2 : 1)
+      plan.units.sort((a, b) => rank(a) - rank(b))
       // The mark is read again with the write lock: another job may clean
       // the same store. Only an unchanged store takes the plan's result.
       const begun = db.immediate(() => {
@@ -277,7 +285,7 @@ export function rescrub(ctx, { mask, version, deadline = Infinity }) {
         const mark = mine()
         again = mark?.phase === 'done' || Boolean(mark?.again)
         if (mark?.phase === 'done' && !plan.units.length) { setMark(db, { ...mark, stamp: plan.stamp }); return 'clean' }
-        setMark(db, { version, phase: 'sweep', ...(again ? { again } : {}), ...(plan.units.length ? {} : { stamp: plan.stamp }) })
+        setMark(db, { version, phase: 'sweep', ...(again ? { again } : {}), ...(plan.units.length ? { late } : { stamp: plan.stamp }) })
         return 'sweep'
       })
       if (!begun) continue
@@ -285,16 +293,22 @@ export function rescrub(ctx, { mask, version, deadline = Infinity }) {
       let expected = plan.stamp
       for (let at = 0; at < plan.units.length;) {
         if (Date.now() > deadline) return result('pending')
+        const alone = late[plan.units[at].hash] === 1
+        const [units, until] = alone ? [plan.units.slice(0, at + 1), aloneDeadline] : [plan.units, deadline]
         // A write since the plan may cite a text a unit moves: plan again.
-        const next = db.immediate(() => stampOf(db) === expected ? { at: clean(ctx, plan.units, at, mask, version, deadline), stamp: stampOf(db) } : null)
+        const next = db.immediate(() => stampOf(db) === expected ? { at: clean(ctx, units, at, mask, version, until), stamp: stampOf(db) } : null)
         if (!next) break
         changed = true
         ;({ at, stamp: expected } = next)
       }
     }
   } catch (err) {
-    if (err?.code === 'busy') return result('pending')
-    throw err
+    if (err?.code !== 'busy') throw err
+    if (err.late) db.immediate(() => {
+      const mark = mine()
+      if (mark?.phase === 'sweep') setMark(db, { ...mark, late: { ...mark.late, [err.late]: (mark.late?.[err.late] || 0) + 1 } })
+    })
+    return result('pending')
   }
 }
 
@@ -320,3 +334,7 @@ export function compact(db) {
   db.exec('VACUUM')
   return Number(db.get('PRAGMA wal_checkpoint(TRUNCATE)').busy) === 0
 }
+
+// How long to allow for compact: a second, and 20 MB of database per second,
+// which a slow disk still reaches.
+export const vacuumMs = db => 1000 + Number(db.get('PRAGMA page_count').page_count) * Number(db.get('PRAGMA page_size').page_size) / 20000

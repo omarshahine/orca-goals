@@ -10,6 +10,7 @@ const NOTES = {
   damaged: 'The Knowledge store is damaged, so its saved text was not cleaned and nothing in it was changed. Restore mind/knowledge from a backup.',
   unsupported: 'Saved Knowledge text is not cleaned yet, because it needs a newer Node.js (22.13 or later).',
   failed: 'Saved Knowledge text could not be cleaned; the next job tries again.',
+  large: 'One saved Knowledge source with very many records that cite it could not be cleaned in the time of one job. Its hidden parts stay masked when it is read; the next jobs try again.',
   pending: 'Saved Knowledge text is not fully cleaned yet; the next job continues.',
 }
 export const OLDER_WRITER = 'A Goals process from before the update still wrote data; it was cleaned again. Restart the open sessions of this bot.'

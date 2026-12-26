@@ -33,7 +33,7 @@ import { createHash } from 'node:crypto'
 import { LIMITS, PolicyError } from './policy.mjs'
 import { AUTHORITY, CLOSED, StoreError, bodyOf, captureKeys, checkSource, digestOf, excludedHit, generation, inspect, passage, passageKeys, recordPath, textKeys, toRecord, verified, visible } from './store.mjs'
 
-export const INDEX_SCHEMA = 'orca-goals.knowledge.index/4'
+export const INDEX_SCHEMA = 'orca-goals.knowledge.index/5'
 export const INDEX_FILE = 'index.sqlite'
 // Title, aliases, body.
 export const WEIGHTS = [8, 6, 1]
@@ -187,7 +187,7 @@ function olderRevisions(ctx, rec, sources) {
     }
     if (unverified) { missing.push(h.revision); continue }
     if (excludedHit(ctx.db, keys)) continue
-    out.push({ title, aliases, body })
+    out.push(visible(ctx, { title, aliases, body }))
   }
   return { revisions: out, missing }
 }
@@ -197,23 +197,24 @@ function addDoc(ctx, idx, row) {
   try { rec = toRecord(ctx.db, row) } catch (err) { return { error: err.message } }
   const check = verified(ctx, rec, allLinksActive, { fresh: true })
   if (!check.ok) return /owner excluded/.test(check.reason) ? { fenced: true } : { error: check.reason }
-  const body = bodyOf(check.text)
+  // Only masked wording is indexed, as only masked wording is shown.
+  const { title, aliases, body } = visible(ctx, { title: rec.title, aliases: rec.aliases || [], body: bodyOf(check.text) })
   const info = idx.run('INSERT INTO docs (id, revision, hash, kind, valid_until) VALUES (?, ?, ?, ?, ?)', rec.id, rec.revision, rec.hash, rec.kind, rec.valid_until || null)
   const n = Number(info.lastInsertRowid)
   for (const link of rec.entity_ids || []) idx.run("INSERT OR IGNORE INTO links (n, kind, link) VALUES (?, 'entity', ?)", n, link)
   for (const link of rec.memory_ids || []) idx.run("INSERT OR IGNORE INTO links (n, kind, link) VALUES (?, 'memory', ?)", n, link)
   const name = (text, field, superseded) => { const key = nameKey(text); if (key) idx.run('INSERT OR IGNORE INTO names (key, n, field, superseded) VALUES (?, ?, ?, ?)', key, n, field, superseded) }
-  name(rec.title, 'title', 0)
-  for (const a of rec.aliases || []) name(a, 'alias', 0)
-  idx.run('INSERT INTO fts (rowid, title, aliases, body) VALUES (?, ?, ?, ?)', n, indexText(rec.title), joined(rec.aliases || []), indexText(body))
+  name(title, 'title', 0)
+  for (const a of aliases) name(a, 'alias', 0)
+  idx.run('INSERT INTO fts (rowid, title, aliases, body) VALUES (?, ?, ?, ?)', n, indexText(title), joined(aliases), indexText(body))
   // One full-text row per earlier revision, so a phrase never spans two.
   // Exact-name rows mark only titles and aliases that changed.
   const sources = new Set()
   const older = olderRevisions(ctx, rec, sources)
   setMeta(idx, `sources:${row.id}`, JSON.stringify([...sources]))
   for (const old of older.revisions) {
-    if (old.title && old.title !== rec.title) name(old.title, 'title', 1)
-    for (const a of old.aliases) if (!(rec.aliases || []).includes(a)) name(a, 'alias', 1)
+    if (old.title && old.title !== title) name(old.title, 'title', 1)
+    for (const a of old.aliases) if (!aliases.includes(a)) name(a, 'alias', 1)
     const p = Number(idx.run('INSERT INTO prior_docs (n) VALUES (?)', n).lastInsertRowid)
     idx.run('INSERT INTO prior (rowid, title, aliases, body) VALUES (?, ?, ?, ?)', p, indexText(old.title), joined(old.aliases), indexText(old.body))
   }
