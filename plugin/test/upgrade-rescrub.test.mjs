@@ -12,7 +12,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { test as run } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import * as host from '../lib/knowledge/host.mjs'
-import { compact, finish, rescrub, vacuumMs } from '../lib/knowledge/rescrub.mjs'
+import { collectLeftovers, compact, finish, rescrub, vacuumMs } from '../lib/knowledge/rescrub.mjs'
 import { knowledgeTools } from '../lib/knowledge/index.mjs'
 import { knowledgeReview } from '../lib/knowledge-review.mjs'
 import * as store from '../lib/knowledge/store.mjs'
@@ -982,16 +982,19 @@ test('search finds cleaned records with the current version too', async () => {
 const CODED = 'abcd1234-1234-4678-9012-34567890abcd'
 const LICENSE = ['ABCD', '1234', 'EFGH', '5678'].join('-')
 
-test('a tool answer keeps every complete identifier and masks everything else', async () => {
+test('a tool answer keeps complete identifiers in their fields and masks everything else', async () => {
   const mask = text => redact(text, [], true)
   assert.notEqual(mask(CODED), CODED)
-  assert.equal(store.maskDeep(CODED, mask), CODED)
   for (let i = 0; i < 10000; i++) {
     // Every second one has mostly digits, which the filter takes for a code often.
     const id = i % 2 ? randomUUID() : randomUUID().replace(/[b-f]/g, '7')
     const digest = createHash('sha256').update(id).digest('hex')
-    const value = { id, hash: digest, at: new Date(i * 1e8).toISOString(), list: [id, digest.slice(0, 24)], state: 'agent_readable' }
+    const value = { id, hash: digest, grant: { id, kind: 'chat', resource: id }, passages: [{ source_id: id, source_hash: digest }], memory_ids: [digest.slice(0, 24), id], at: new Date(i * 1e8).toISOString(), state: 'agent_readable' }
     assert.deepEqual(store.maskDeep(value, mask), value)
+    // The same characters as free text pass the filter.
+    const free = { reason: id, title: id, body: id, note: digest, aliases: [id], kind: 'url', resource: id }
+    assert.deepEqual(store.maskDeep(free, mask), { reason: mask(id), title: mask(id), body: mask(id), note: mask(digest), aliases: [mask(id)], kind: 'url', resource: mask(id) })
+    assert.equal(store.maskDeep(id, mask), mask(id))
   }
   // Text around an identifier, and a wrong value in its field, pass the filter.
   for (const secret of [LICENSE, link(), `token=${CODED}`, `sk-${CODED}`, `Bearer ${CODED}`, `${LICENSE}-1234`, `note ${LICENSE} ${CODED}`]) {
@@ -1067,10 +1070,9 @@ for (const [what, damage, kept] of [
     const report = async () => assert.match((await job(v.w)).notes.join(), /Knowledge store is damaged/)
     await report()
     assert.deepEqual(files(), before)
-    // A session or a tool opens it too, and a failed write collects.
+    // A session or a tool opens it too.
     const ctx = await host.openStore(v.w.home, v.w.env)
     assert.deepEqual(files(), before)
-    assert.throws(() => store.collectGarbage(ctx), { code: 'damaged' })
     ctx.db.close()
     await report()
     assert.deepEqual(files(), before)
@@ -1098,4 +1100,152 @@ test('a row lost after the cleaning was done keeps its file too, until the row i
   fs.writeFileSync(left, 'left')
   assert.equal((await job(w)).notes, undefined)
   assert.deepEqual([fs.existsSync(file), fs.existsSync(left)], [true, false])
+})
+
+const vaultFiles = w => Object.fromEntries(Object.entries(bytes(vault(w.home))).filter(([f]) => /^(records|sources)\//.test(f)))
+const leave = (w, text = 'left') => { fs.mkdirSync(join(vault(w.home), 'records'), { recursive: true }); const name = `records/${store.sha256(text)}.md`; fs.writeFileSync(join(vault(w.home), name), text); return name }
+
+test('a UUID as the reason of a failure and in an error passes the filter, its IDs stay', async () => {
+  const { w, ctx: opened } = await oldVault()
+  opened.db.close()
+  const ctx = await host.openStore(w.home, w.env)
+  store.failCapture(ctx, { batch: CODED, chunk: 'c', reason: CODED, now })
+  ctx.db.close()
+  fs.writeFileSync(join(w.home, 'mind/knowledge.json'), JSON.stringify({ enabled: true }))
+  const masked = redact(CODED, [], true)
+  const caller = { launch: { bot: w.bot, botId: BOT_ID }, provider: 'claude', session: { id: 'synthetic', chat: true }, run: { state: 'none' }, audience: { verified: true, kind: 'owner-private' }, receipts: [] }
+  const real = host.orcaGoalsHost({ bot: w.bot, home: w.home, env: w.env, orca: fakeOrca(), session: {}, clock: () => now })
+  const tools = Object.fromEntries(knowledgeTools({ ...real, facts: async () => caller }).map(t => [t.name, t.handler]))
+  const { attention } = (await tools.knowledge_status()).store.captures
+  assert.deepEqual([attention[0].batch, attention[0].reason], [CODED, masked])
+  await assert.rejects(() => tools.knowledge_read({ id: CODED }), err => err.code === 'not_found' && err.message.includes(masked) && !err.message.includes(CODED))
+  ;(await real.store()).db.close()
+})
+
+test('grant and revoke by the returned ID work in many random runs', async () => {
+  const { w, ctx } = await oldVault()
+  ctx.db.close()
+  fs.writeFileSync(join(w.home, 'mind/knowledge.json'), JSON.stringify({ enabled: true }))
+  const caller = { launch: { bot: w.bot, botId: BOT_ID }, provider: 'claude', session: { id: 'synthetic', chat: true }, run: { state: 'none' }, audience: { verified: true, kind: 'owner-private' }, receipts: [] }
+  let n = 0
+  const real = host.orcaGoalsHost({ bot: w.bot, home: w.home, env: w.env, orca: fakeOrca(), session: {}, clock: () => now })
+  const approve = async () => ({ approved: true, evidence: { item: 1, event: `event-${n++}`, at: now.toISOString() } })
+  const { knowledge_control: control } = Object.fromEntries(knowledgeTools({ ...real, facts: async () => caller, approve }).map(t => [t.name, t.handler]))
+  const { db } = await real.store()
+  for (let i = 0; i < 300; i++) {
+    const { grant } = await control({ item: 1, operation: 'source_grant', change: { kind: 'url', resource: `https://example.invalid/${i}`, exposure: 'local_only', expires_at: '2027-01-10T00:00:00.000Z' } })
+    // Every third ID is one that the filter would change.
+    const id = i % 3 ? grant.id : `${CODED.slice(0, 24)}${String(i).padStart(8, '1')}abcd`
+    if (id !== grant.id) { assert.notEqual(redact(id, [], true), id); db.run('UPDATE grants SET id = ? WHERE id = ?', id, grant.id) }
+    const out = await control({ item: 1, operation: 'source_revoke', target: id })
+    assert.deepEqual([out.grant.id, out.grant.revoked], [id, true])
+  }
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM grants WHERE revoked IS NULL').n, 0)
+  db.close()
+})
+
+for (const [what, harm] of [
+  ['a changed source file', file => fs.appendFileSync(file, 'x')],
+  ['a missing source file', file => fs.unlinkSync(file)],
+]) {
+  test(`a tool that opens a store with ${what} removes nothing, nor does a job`, async () => {
+    const { w, ctx, plain } = await oldVault()
+    ctx.db.close()
+    await job(w)
+    fs.writeFileSync(join(w.home, 'mind/knowledge.json'), JSON.stringify({ enabled: true }))
+    leave(w)
+    harm(join(vault(w.home), 'sources', `${plain.hash}.txt`))
+    const before = vaultFiles(w)
+    const status = () => {
+      const run = spawnSync(process.execPath, [join(pluginRoot, 'bin/mcp.mjs'), '--bot', w.bot], { env: { ...process.env, ...w.env }, encoding: 'utf8', input: `${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'knowledge_status', arguments: {} } })}\n` })
+      const { result } = JSON.parse(run.stdout.split('\n')[0])
+      assert.ok(result && !result.isError, run.stdout + run.stderr)
+    }
+    status()
+    assert.deepEqual(vaultFiles(w), before)
+    assert.match((await job(w)).notes.join(), /Knowledge store is damaged/)
+    status()
+    assert.deepEqual(vaultFiles(w), before)
+  })
+}
+
+test('a job whose look at the files ends early finds the damage before it removes a leftover', async () => {
+  const w = fakeWorld()
+  await manySources(w, 60)
+  assert.equal((await host.rescrubStore(w.home, w.env)).status, 'clean')
+  leave(w)
+  const c = await host.openStore(w.home, w.env)
+  // The look is sorted by kind and hash, so the last source is out of reach.
+  const last = `sources/${c.db.all('SELECT hash FROM sources ORDER BY hash').at(-1).hash}.txt`
+  fs.unlinkSync(join(vault(w.home), last))
+  const before = vaultFiles(w)
+  const { stat } = c.io
+  try {
+    await slowDisk({}, async disk => {
+      const looked = []
+      c.io.stat = name => { looked.push(name); disk.now += 1000; return stat(name) }
+      assert.equal(rescrub(c, { mask: c.mask, version: REDACT_VERSION, deadline: disk.now + 15000 }).status, 'clean')
+      assert.ok(!looked.includes(last))
+      assert.throws(() => collectLeftovers(c, { deadline: disk.now + 15000 }), /missing or damaged/)
+    })
+  } finally { c.db.close() }
+  assert.deepEqual(vaultFiles(w), before)
+})
+
+test('without time to check every file no leftover goes, and a later job removes it', async () => {
+  const w = fakeWorld()
+  await manySources(w, 60)
+  assert.equal((await host.rescrubStore(w.home, w.env)).status, 'clean')
+  const left = leave(w)
+  const c = await host.openStore(w.home, w.env)
+  const before = vaultFiles(w)
+  try {
+    await slowDisk({ read: 600 }, async disk => assert.equal(collectLeftovers(c, { deadline: disk.now + 15000 }), false))
+    assert.deepEqual(vaultFiles(w), before)
+    // A write during the check: nothing goes in this run.
+    const { read } = c.io
+    let wrote = false
+    c.io.read = name => { if (!wrote) { wrote = true; const other = new DatabaseSync(join(vault(w.home), 'state.sqlite')); other.exec("UPDATE meta SET value = value + 1 WHERE key = 'generation'"); other.close() } return read(name) }
+    assert.equal(collectLeftovers(c), false)
+    assert.deepEqual(vaultFiles(w), before)
+  } finally { c.db.close() }
+  await job(w)
+  const { [left]: _gone, ...rest } = before
+  assert.deepEqual(vaultFiles(w), rest)
+})
+
+test('the end of a masking removes exactly the files it replaced, also of an excluded record', async () => {
+  const { w, ctx, first } = await oldVault()
+  ctx.db.close()
+  let c = await host.openStore(w.home, w.env)
+  const hash = c.db.get('SELECT hash FROM records WHERE id = ?', first.id).hash
+  const kept = vaultFiles(w)
+  // An exclusion keeps the bytes, as its approval says.
+  store.exclude(c, { target: first.id, expected_hash: hash, approval })
+  assert.deepEqual(vaultFiles(w), kept)
+  const left = leave(w)
+  const out = rescrub(c, { mask: c.mask, version: REDACT_VERSION })
+  assert.equal(out.status, 'sweep')
+  assert.ok(leaks(join(vault(w.home), 'records')).length)
+  const replaced = c.db.all('SELECT kind, hash FROM redaction_replaced').map(r => r.kind === 'source' ? `sources/${r.hash}.txt` : `records/${r.hash}.md`)
+  assert.ok(replaced.length >= 3)
+  const before = vaultFiles(w)
+  assert.ok(compact(c.db))
+  // Not while a file that took the place of an old one is missing.
+  const next = c.db.get("SELECT next FROM redaction_replaced WHERE kind = 'source'").next
+  const file = join(vault(w.home), 'sources', `${next}.txt`)
+  fs.renameSync(file, `${file}.away`)
+  assert.equal(finish(c, { version: REDACT_VERSION, stamp: out.stamp }), false)
+  fs.renameSync(`${file}.away`, file)
+  assert.deepEqual(vaultFiles(w), before)
+  assert.equal(finish(c, { version: REDACT_VERSION, stamp: out.stamp }), true)
+  assert.deepEqual(Object.keys(before).filter(f => !(f in vaultFiles(w))).sort(), replaced.sort())
+  assert.ok(left in vaultFiles(w))
+  assert.equal(c.db.get('SELECT COUNT(*) AS n FROM redaction_replaced').n, 0)
+  // The complete check passes, so the leftover goes too, and nothing else.
+  const { [left]: _gone, ...rest } = vaultFiles(w)
+  assert.equal(collectLeftovers(c), true)
+  assert.deepEqual(vaultFiles(w), rest)
+  c.db.close()
+  for (const dir of ['records', 'sources']) assert.deepEqual(leaks(join(vault(w.home), dir)), [])
 })

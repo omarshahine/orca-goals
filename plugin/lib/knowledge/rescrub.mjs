@@ -5,8 +5,13 @@
 // Masking keeps each value's length and line breaks, so line locators stay
 // valid. A changed text gets a new hash, so its file, its rows, and every
 // revision that cites it change together in one transaction. A stop at any
-// point leaves a consistent store: files are published before the commit, and
-// unreferenced ones are collected later, after a complete check of the rows.
+// point leaves a consistent store: files are published before the commit.
+//
+// This module is the only one that removes vault files, in two places:
+//   finish            the exact files that the cleaning replaced, by name
+//                     (redaction_replaced, written with the new rows)
+//   collectLeftovers  files that no row names, after a crash or a failed write,
+//                     only in a run that checked the whole store
 //
 // Progress is one meta row, 'redaction', which earlier versions ignore:
 //   { version, phase: 'sweep', again?, stamp?, compacted? }  not finished: replaced
@@ -26,7 +31,7 @@
 // 'redaction_check' says where the next job goes on with it.
 //
 // Pure domain code: the host passes mask(text), the length-preserving filter.
-import { StoreError, agrees, bodyOf, bump, digestOf, frontmatter, generation, lineCount, maskDeep, maskValue, passage, publish, recordPath, removeUnreferenced, rescrubMark, sha256, sourcePath, textKey, toRecord } from './store.mjs'
+import { StoreError, agrees, bodyOf, bump, digestOf, frontmatter, generation, lineCount, maskDeep, passage, publish, recordPath, rescrubMark, sha256, sourcePath, textKey, toRecord } from './store.mjs'
 
 // A reading step (one write transaction) ends after the file that passes this.
 const STEP_FILES = 100
@@ -34,13 +39,15 @@ const STEP_MS = 500
 // A unit that had this long and did not fit is reported as too large.
 const FULL_MS = 30000
 const FILES = 'CREATE TABLE IF NOT EXISTS redaction_files (kind TEXT NOT NULL, hash TEXT NOT NULL, version INTEGER NOT NULL, dirty INTEGER NOT NULL, cites TEXT NOT NULL, seen TEXT, PRIMARY KEY (kind, hash)) STRICT'
+const REPLACED = 'CREATE TABLE IF NOT EXISTS redaction_replaced (kind TEXT NOT NULL, hash TEXT NOT NULL, next TEXT NOT NULL, PRIMARY KEY (kind, hash)) STRICT'
 
 // A failed capture changes its receipt without a new generation, so the stamp
 // covers the receipts themselves.
 const stampOf = db => `${generation(db)}:${digestOf(db.all('SELECT batch, chunk, result, reason, attempts FROM captures ORDER BY batch, chunk'))}`
 const setMark = (db, mark) => db.run("INSERT INTO meta (key, value) VALUES ('redaction', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", JSON.stringify(mark))
 // A file's size and time, or null when it is missing.
-const seenOf = (io, kind, hash) => { const st = io.stat(kind === 'source' ? sourcePath(hash) : recordPath(hash)); return st && `${st.size}:${st.mtimeMs}` }
+const pathOf = (kind, hash) => kind === 'source' ? sourcePath(hash) : recordPath(hash)
+const seenOf = (io, kind, hash) => { const st = io.stat(pathOf(kind, hash)); return st && `${st.size}:${st.mtimeMs}` }
 const setFile = ({ db, io }, version, kind, hash, dirty, cites = []) => db.run('INSERT OR REPLACE INTO redaction_files (kind, hash, version, dirty, cites, seen) VALUES (?, ?, ?, ?, ?, ?)', kind, hash, version, dirty ? 1 : 0, JSON.stringify(cites), seenOf(io, kind, hash))
 
 const damaged = what => new StoreError(`Knowledge ${what} is missing or damaged; nothing was cleaned`, 'state_unreadable')
@@ -61,7 +68,7 @@ const maskNames = (names, mask) => ({ ...names, title: mask(names.title), ...(Ar
 // The key of a chat source starts with chat:<chat id> on a line of its own.
 function maskKey(key, mask) {
   const [, chat, rest] = /^chat:(.*)([^]*)$/.exec(key) || []
-  return chat === undefined ? mask(key) : `chat:${maskValue(chat, mask)}${mask(rest)}`
+  return chat === undefined ? mask(key) : `chat:${maskDeep({ chat }, mask).chat}${mask(rest)}`
 }
 const sourceRow = (row, mask) => ({ title: mask(row.title), origin: maskJson(row.origin, mask), origin_key: maskKey(row.origin_key, mask) })
 
@@ -70,6 +77,26 @@ function readRevision(io, row) {
   const meta = frontmatter(text)
   if (!meta || meta.id !== row.record_id || meta.revision !== row.revision || typeof meta.title !== 'string' || !Array.isArray(meta.evidence)) throw damaged('record file')
   return { meta, body: bodyOf(text) }
+}
+
+// The complete check of one row with its file: the bytes, for a revision also
+// its record, and the source row of each citation. Returns the text.
+function checkSource(io, row) {
+  const text = intact(io, sourcePath(row.hash), row)
+  if (lineCount(text) !== row.lines) throw damaged('source row')
+  return text
+}
+function checkRevision({ db, io }, row) {
+  const { meta, body } = readRevision(io, row)
+  const record = db.get('SELECT * FROM records WHERE id = ?', row.record_id)
+  if (!record || (record.revision === row.revision && !agrees(meta, toRecord(db, record)))) throw damaged('record row')
+  if (meta.evidence.some(e => db.get('SELECT hash FROM sources WHERE id = ?', e.source_id)?.hash !== e.source_hash)) throw damaged('source row')
+  return { meta, body }
+}
+// Every record has its complete history, and every revision its record.
+function checkRecords(db) {
+  if (db.get('SELECT 1 AS x FROM revisions WHERE record_id NOT IN (SELECT id FROM records) LIMIT 1')) throw damaged('record row')
+  for (const row of db.all('SELECT * FROM records')) toRecord(db, row)
 }
 
 // A retry result that names a moved file: its new hash, and its new size too.
@@ -103,8 +130,8 @@ function otherRows(db, mask) {
     const reason = r.reason === null ? null : mask(r.reason)
     if (result !== r.result || reason !== r.reason) out.push(['UPDATE captures SET result = ?, reason = ? WHERE rowid = ?', result, reason, r.n])
   }
-  for (const r of db.all('SELECT rowid AS n, resource FROM grants')) {
-    const resource = maskValue(r.resource, mask)
+  for (const r of db.all('SELECT rowid AS n, kind, resource FROM grants')) {
+    const { resource } = maskDeep({ kind: r.kind, resource: r.resource }, mask)
     if (resource !== r.resource) out.push(['UPDATE grants SET resource = ?, revoked = COALESCE(revoked, ?) WHERE rowid = ?', resource, JSON.stringify({ masked: true, at: new Date().toISOString() }), r.n])
   }
   return out
@@ -139,15 +166,11 @@ function readFiles(ctx, mask, version, deadline) {
       if (Date.now() > deadline) return 'late'
       if (i && Date.now() > until) return 'more'
       if (kind === 'source') {
-        const text = intact(io, sourcePath(row.hash), row)
-        if (lineCount(text) !== row.lines) throw damaged('source row')
+        const text = checkSource(io, row)
         setFile(ctx, version, kind, row.hash, mask(text) !== text)
         continue
       }
-      const { meta, body } = readRevision(io, row)
-      const record = db.get('SELECT * FROM records WHERE id = ?', row.record_id)
-      if (!record || (record.revision === row.revision && !agrees(meta, toRecord(db, record)))) throw damaged('record row')
-      if (meta.evidence.some(e => db.get('SELECT hash FROM sources WHERE id = ?', e.source_id)?.hash !== e.source_hash)) throw damaged('source row')
+      const { meta, body } = checkRevision(ctx, row)
       setFile(ctx, version, kind, row.hash, mask(body) !== body || JSON.stringify(maskNames(meta, mask)) !== JSON.stringify(meta), [...new Set(meta.evidence.map(e => e.source_id))])
     }
     return rows.length ? 'more' : 'all'
@@ -174,8 +197,7 @@ function planOf({ db }, mask, version) {
     const next = sourceRow(row, mask)
     if (!dirty.has(row.hash) && (sources.get(row.hash).dirty || Object.keys(next).some(k => next[k] !== row[k]))) dirty.set(row.hash, [])
   }
-  if (db.get('SELECT 1 AS x FROM revisions WHERE record_id NOT IN (SELECT id FROM records) LIMIT 1')) throw damaged('record row')
-  for (const row of db.all('SELECT * FROM records')) toRecord(db, row)
+  checkRecords(db)
   const single = []
   for (const row of db.all('SELECT record_id AS id, revision, hash FROM revisions')) {
     const file = records.get(row.hash)
@@ -205,7 +227,7 @@ function carryFences(db, before, after) {
 }
 
 // Clean one unit, inside the caller's transaction. Out of time, it rolls back,
-// but the files it published stay (nothing is collected before the pass ends),
+// but the files it published stay (none is collected before the pass ends),
 // so the next try is faster.
 function cleanUnit(ctx, unit, mask, version, deadline) {
   const { db, io } = ctx
@@ -215,6 +237,7 @@ function cleanUnit(ctx, unit, mask, version, deadline) {
   const put = (kind, rel, text, from, hash) => {
     checkTime()
     publish(io, rel, text, { folder: false })
+    db.run('INSERT OR REPLACE INTO redaction_replaced (kind, hash, next) VALUES (?, ?, ?)', kind, from, hash)
     last[kind] = rel
     moved.set(from, { hash, bytes: Buffer.byteLength(text) })
   }
@@ -299,6 +322,7 @@ export function rescrub(ctx, { mask, version, deadline = Infinity, unitDeadline 
     if (Date.now() > deadline) return result('pending')
     db.exec('PRAGMA secure_delete = ON')
     db.exec(FILES)
+    db.exec(REPLACED)
     checkFiles(ctx, version, deadline)
     for (;;) {
       if (!readFiles(ctx, mask, version, deadline)) return result('pending')
@@ -340,19 +364,83 @@ export function stateCompacted(db, stamp) {
 }
 
 // The end of a pass, after compact: no reader holds a snapshot from before it,
-// so the replaced files can go. False when one of them cannot be removed, or
-// when the store changed since the sweep; the next job then goes on. In a damaged
-// store no file goes (removeUnreferenced throws).
+// so the replaced files can go. False when one of them cannot be removed yet,
+// or when the store changed since the sweep; the next job then goes on.
 export function finish(ctx, { version, stamp }) {
   const { db } = ctx
   return db.immediate(() => {
     const mark = rescrubMark(db)
     if (mark?.version !== version || mark.stamp !== stamp || stampOf(db) !== stamp) return false
-    const cites = new Map(db.all("SELECT hash, cites FROM redaction_files WHERE kind = 'record' AND version = ?", version).map(f => [f.hash, JSON.parse(f.cites)]))
-    if (removeUnreferenced(ctx, cites).left) return false
+    if (!removeReplaced(ctx)) return false
     db.run("DELETE FROM redaction_files WHERE version <> ? OR (kind = 'source' AND hash NOT IN (SELECT hash FROM sources)) OR (kind = 'record' AND hash NOT IN (SELECT hash FROM revisions))", version)
     setMark(db, { version, phase: 'done', stamp })
     return true
+  })
+}
+
+// The hashes that rows name now.
+const namedBy = db => ({ record: new Set(db.all('SELECT hash FROM revisions').map(r => r.hash)), source: new Set(db.all('SELECT hash FROM sources').map(r => r.hash)) })
+
+// Remove exactly the files that the cleaning replaced, whatever else the
+// folders hold. Nothing goes while a replacement is missing or changed since it
+// was written; a next job reads it. A file that a row names again stays.
+function removeReplaced({ db, io }) {
+  const rows = db.all('SELECT kind, hash, next FROM redaction_replaced')
+  if (!rows.length) return true
+  const named = namedBy(db)
+  const seen = new Map(db.all('SELECT kind, hash, seen FROM redaction_files').map(f => [f.kind + f.hash, f.seen]))
+  for (const { kind, next } of rows) if (named[kind].has(next) && (!seen.get(kind + next) || seenOf(io, kind, next) !== seen.get(kind + next))) return false
+  let all = true
+  for (const { kind, hash } of rows) {
+    try { if (!named[kind].has(hash)) io.remove(pathOf(kind, hash)) } catch { all = false; continue }
+    db.run('DELETE FROM redaction_replaced WHERE kind = ? AND hash = ?', kind, hash)
+  }
+  return all
+}
+
+// Vault files that no row names: left by a crash or a failed write. Only our
+// own content-addressed names and their temp files.
+function leftovers({ db, io }) {
+  const out = []
+  const named = namedBy(db)
+  for (const kind of ['record', 'source']) {
+    for (const name of io.list(`${kind}s`)) {
+      const [, hash, temp] = (kind === 'record' ? /^([0-9a-f]{64})\.md(\.tmp-.*)?$/ : /^([0-9a-f]{64})\.txt(\.tmp-.*)?$/).exec(name) || []
+      if (hash && (temp || !named[kind].has(hash))) out.push(`${kind}s/${name}`)
+    }
+  }
+  return out
+}
+
+// Remove the leftovers of a clean store, in one run that first reads and checks
+// every record, revision, citation and source file. Damage throws; without
+// time for all of it, or with a write meanwhile, nothing is removed, and the
+// result is false: a later run starts again. Writers publish inside their
+// transaction, so an unchanged stamp under the write lock means that no
+// leftover belongs to a write.
+export function collectLeftovers(ctx, { deadline = Infinity } = {}) {
+  const { db, io } = ctx
+  const idle = () => rescrubMark(db)?.phase === 'done'
+  if (!idle()) return true
+  const found = db.snapshot(() => {
+    const stamp = stampOf(db)
+    const files = leftovers(ctx)
+    if (!files.length) return { files }
+    checkRecords(db)
+    for (const [check, sql] of [[row => checkSource(io, row), 'SELECT * FROM sources'], [row => checkRevision(ctx, row), 'SELECT * FROM revisions']]) {
+      for (const row of db.all(sql)) {
+        if (Date.now() > deadline) return null
+        check(row)
+      }
+    }
+    return Date.now() > deadline ? null : { files, stamp }
+  })
+  if (!found?.files.length) return Boolean(found)
+  return db.immediate(() => {
+    if (!idle() || stampOf(db) !== found.stamp) return false
+    let all = true
+    for (const rel of found.files) try { io.remove(rel) } catch { all = false }
+    return all
   })
 }
 

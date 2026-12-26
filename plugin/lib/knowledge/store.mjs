@@ -167,65 +167,6 @@ export function prepare(db, io = null) {
   })
 }
 
-// Remove write-once files no row references (left by a crash or a rejected
-// write). It runs under BEGIN IMMEDIATE: every writer publishes its files
-// inside its own write transaction, so while this holds the write lock no
-// writer sits between publishing a file and committing the row for it.
-// While a cleaning is unfinished (rescrub.mjs) nothing is removed: a reader
-// may still hold a snapshot whose rows name the replaced files. In a damaged
-// store an unreferenced file may be the only copy of what a lost row named, so
-// every file stays and this throws (code damaged).
-export function collectGarbage(ctx) {
-  return ctx.db.immediate(() => rescrubMark(ctx.db)?.phase === 'sweep' ? { removed: 0, left: 0 } : removeUnreferenced(ctx))
-}
-
-// The same inside the caller's write transaction. left counts the files that
-// could not be removed. cites: see checkManifest.
-export function removeUnreferenced(ctx, cites) {
-  const { db, io } = ctx
-  let removed = 0
-  let left = 0
-  if (!io.list || !io.remove) return { removed, left }
-  const found = []
-  const keep = { records: new Set(db.all('SELECT hash FROM revisions').map(r => r.hash)), sources: new Set(db.all('SELECT DISTINCT hash FROM sources').map(r => r.hash)) }
-  for (const [dir, ext] of [['records', '.md'], ['sources', '.txt']]) {
-    for (const name of io.list(dir)) {
-      const hash = name.endsWith(ext) ? name.slice(0, -ext.length) : null
-      if (hash && /^[0-9a-f]{64}$/.test(hash) && keep[dir].has(hash)) continue
-      // Only our own content-addressed names and their temp files.
-      if (!/^[0-9a-f]{64}\.(md|txt)(\.tmp-.*)?$/.test(name)) continue
-      found.push(`${dir}/${name}`)
-    }
-  }
-  if (found.length) checkManifest(ctx, cites)
-  for (const rel of found) try { io.remove(rel); removed++ } catch { left++ }
-  return { removed, left }
-}
-
-// Every record has its complete history, every revision its record and its own
-// file, and every citation its source row; throws otherwise. cites maps the
-// hash of a revision file that was already verified to the source IDs it
-// cites, so that it is not read again.
-function checkManifest({ db, io }, cites = new Map()) {
-  const damaged = what => new StoreError(`${what}; no file was removed`, 'damaged')
-  if (db.get('SELECT 1 AS x FROM revisions WHERE record_id NOT IN (SELECT id FROM records) LIMIT 1')) throw damaged('a Knowledge revision has lost its record')
-  const current = new Map(db.all('SELECT * FROM records').map(row => [row.id, toRecord(db, row)]))
-  const sources = new Map(db.all('SELECT id, hash FROM sources').map(row => [row.id, row.hash]))
-  for (const row of db.all('SELECT record_id, revision, hash FROM revisions')) {
-    const ids = cites.get(row.hash)
-    if (!ids) {
-      let text = null
-      try { text = io.read(recordPath(row.hash)) } catch {}
-      const meta = text !== null && sha256(text) === row.hash ? frontmatter(text) : null
-      const rec = current.get(row.record_id)
-      if (meta?.id !== row.record_id || meta.revision !== row.revision || !Array.isArray(meta.evidence) || (rec.revision === row.revision && !agrees(meta, rec))) throw damaged(`a revision file of record ${row.record_id} is missing or damaged`)
-      if (meta.evidence.some(e => sources.get(e.source_id) !== e.source_hash)) throw damaged(`record ${row.record_id} cites a source that is missing or changed`)
-      continue
-    }
-    if (ids.some(id => !sources.has(id))) throw damaged(`record ${row.record_id} cites a source that is missing`)
-  }
-}
-
 // The progress of the cleaning in rescrub.mjs, or null.
 export function rescrubMark(db) {
   try {
@@ -234,13 +175,20 @@ export function rescrubMark(db) {
   } catch { return null }
 }
 
-// A value that is a complete UUID or SHA-256 digest is an identifier, never a
-// credential, and the filter could take a part of it for one. Only the complete
-// value counts: the same characters inside a longer text pass the filter, and
-// so does any other value in a field for identifiers.
+// Fields that hold an identifier by the schema of the rows and answers. A
+// complete UUID or SHA-256 digest in one of them stays, because the filter can
+// take a part of it for a credential. Every other value in them, and every
+// other field (reasons, titles, texts), passes the filter, whatever its shape.
+const ID_FIELDS = new Set(['id', 'source_id', 'record_id', 'bot_id', 'session_id', 'run_id', 'event', 'grant', 'chat', 'batch', 'chunk', 'hash', 'source_hash', 'entity_ids', 'memory_ids', 'unfinished', 'records'])
 const IDENTIFIER = /^(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{64})$/i
-export const maskValue = (text, mask) => IDENTIFIER.test(text) ? text : mask(text)
-export const maskDeep = (value, mask) => typeof value === 'string' ? maskValue(value, mask) : Array.isArray(value) ? value.map(v => maskDeep(v, mask)) : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([k, v]) => [k, maskDeep(v, mask)])) : value
+// The resource of a chat grant is the chat ID, that of a URL grant is free text.
+const isId = (field, owner) => ID_FIELDS.has(field) || (field === 'resource' && owner?.kind === 'chat')
+// A value without a field is free text. The items of a list have its field.
+export function maskDeep(value, mask, field, owner) {
+  if (typeof value === 'string') return isId(field, owner) && IDENTIFIER.test(value) ? value : mask(value)
+  if (Array.isArray(value)) return value.map(v => maskDeep(v, mask, field, owner))
+  return value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([k, v]) => [k, maskDeep(v, mask, k, value)])) : value
+}
 
 // Retained text on its way out, in a read, list, search or review. A process
 // of an earlier version may have saved text that the current credential filter
@@ -499,9 +447,8 @@ export function ingest(ctx, { args, facts, now, secretCheck }) {
     } else if (src.bytes !== bytes || src.lines !== lineCount(text)) throw new StoreError('the retained source row does not match this text; nothing was changed', 'damaged')
     // Publish, or restore, the content-addressed file and verify it before
     // reporting the capture as retained or reused.
-    // A failure from here on rolls back the row; mutate then removes the file
-    // right away if no row references it.
-    ctx.published = true
+    // A failure from here on rolls back the row; the file then stays until a
+    // job removes it (collectLeftovers in rescrub.mjs).
     publish(io, sourcePath(hash), text)
     const check = inspect(io, sourcePath(hash), { fresh: true })
     if (!check.ok || check.hash !== hash || check.bytes !== bytes) throw new StoreError('the source file could not be written intact; nothing was stored', 'store_error')
@@ -604,7 +551,6 @@ function retain(ctx, { text, title, provider, exposure, complete, originKey, ori
     db.run('INSERT INTO sources (id, provider, hash, bytes, lines, title, exposure, complete, captured_at, session, origin_key, origin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', id, provider, hash, bytes, lineCount(text), title, exposure, complete ? 1 : 0, now.toISOString(), session || null, originKey, JSON.stringify(origin))
     src = getSource(db, id)
   } else if (src.bytes !== bytes || src.lines !== lineCount(text)) throw new StoreError('the retained source row does not match this text; nothing was changed', 'damaged')
-  ctx.published = true
   publish(io, sourcePath(hash), text)
   const check = inspect(io, sourcePath(hash), { fresh: true })
   if (!check.ok || check.hash !== hash || check.bytes !== bytes) throw new StoreError('the source file could not be written intact; nothing was stored', 'store_error')
@@ -824,26 +770,20 @@ function editable(ctx, id, where, { verifyHistory = true } = {}) {
 
 // One mutation that stages record files: rows first, files published by
 // publishStaged only after every check passed, then commit. A failure rolls
-// back the rows and collects any file it already published.
+// back the rows; a file it already published stays until a job removes it.
 // Store calls are synchronous, so the staging list can live on ctx for the
 // length of one call.
 function mutate(ctx, fn) {
   ctx.staged = []
-  ctx.published = false
   try {
     settleNow(ctx)
     return ctx.db.immediate(fn)
-  } catch (err) {
-    if (ctx.published) { try { collectGarbage(ctx) } catch {} }
-    throw err
   } finally {
     ctx.staged = null
-    ctx.published = false
   }
 }
 
 function publishStaged(ctx) {
-  ctx.published = true
   for (const [rel, text] of ctx.staged) publish(ctx.io, rel, text)
 }
 

@@ -485,6 +485,13 @@ export function knowledgeTools(host) {
       return capped('knowledge_control', await run(host, args))
     },
   }]
-  // Whatever a tool returns: retained reasons, resources and receipts too.
-  return tools.map(tool => ({ ...tool, handler: async args => store.visible(host, await tool.handler(args)) }))
+  // Whatever a tool returns: retained reasons, resources and receipts too, and
+  // the message of an error.
+  const handled = tool => async args => {
+    try { return store.visible(host, await tool.handler(args)) } catch (err) {
+      if (err instanceof Error) err.message = store.visible(host, err.message)
+      throw err
+    }
+  }
+  return tools.map(tool => ({ ...tool, handler: handled(tool) }))
 }
