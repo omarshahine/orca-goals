@@ -8,7 +8,7 @@ import { syncBuiltinESMExports } from 'node:module'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { DatabaseSync } from 'node:sqlite'
-import { test } from 'node:test'
+import { test as run } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import * as host from '../lib/knowledge/host.mjs'
 import { compact, finish, rescrub, vacuumMs } from '../lib/knowledge/rescrub.mjs'
@@ -26,8 +26,12 @@ import { BOT_ID, fakeOrca, fakeWorld, testTempDir } from './helpers.mjs'
 const pluginRoot = fileURLToPath(new URL('..', import.meta.url))
 const V1228 = '9a1542e337684fcd26138c86b96655deae7f92c5'
 const oldRoot = testTempDir()
-execFileSync('tar', ['-x', '-C', oldRoot], { input: execFileSync('git', ['archive', V1228, 'plugin'], { cwd: join(pluginRoot, '..'), maxBuffer: 64 * 1024 * 1024 }) })
-const old = path => import(pathToFileURL(join(oldRoot, 'plugin', path)))
+// Without the full Git history there is no old side to run; CI has it and must.
+let history = true
+try { execFileSync('git', ['cat-file', '-e', `${V1228}^{commit}`], { cwd: join(pluginRoot, '..'), stdio: 'ignore' }) } catch { history = Boolean(process.env.CI) }
+const test = history ? run : name => run(name, { skip: 'The upgrade proof needs v1.2.28 from the full Git history.' }, () => {})
+if (history) execFileSync('tar', ['-x', '-C', oldRoot], { input: execFileSync('git', ['archive', V1228, 'plugin'], { cwd: join(pluginRoot, '..'), maxBuffer: 64 * 1024 * 1024 }) })
+const old = async path => history ? import(pathToFileURL(join(oldRoot, 'plugin', path))) : {}
 const oldHost = await old('lib/knowledge/host.mjs')
 const oldStore = await old('lib/knowledge/store.mjs')
 const oldSearch = await old('lib/knowledge/search.mjs')
@@ -465,6 +469,34 @@ test('a vault file that is lost or replaced after the cleaning is reported, not 
   }
 })
 
+test('a slow look at the files goes on in the next job and holds up no cleaning', async () => {
+  const w = fakeWorld()
+  await manySources(w, 60)
+  assert.equal((await host.rescrubStore(w.home, w.env)).status, 'clean')
+  const old = await oldHost.openStore(w.home, w.env)
+  const late = ingest(old, 'late', `Late ${link('late')}\n`)
+  old.db.close()
+  const c = await host.openStore(w.home, w.env)
+  const { stat } = c.io
+  const looked = []
+  try {
+    await slowDisk({}, async disk => {
+      c.io.stat = name => { looked.push(name); disk.now += 1000; return stat(name) }
+      const run = () => rescrub(c, { mask: c.mask, version: REDACT_VERSION, deadline: disk.now + 15000 }).status
+      // 61 files, 15 looks for each job: the new text does not wait for them.
+      assert.equal(run(), 'sweep')
+      assert.doesNotMatch(c.io.read(`sources/${c.db.get('SELECT hash FROM sources WHERE id = ?', late.source_id).hash}.txt`), new RegExp(SECRET))
+      // The look goes on where it stopped, so a lost file is found.
+      const first = looked[0]
+      fs.unlinkSync(join(vault(w.home), c.db.all('SELECT hash FROM sources ORDER BY hash').map(r => `sources/${r.hash}.txt`).findLast(name => !looked.includes(name))))
+      let jobs = 0
+      assert.throws(() => { while (++jobs < 14) run() }, /missing or damaged/)
+      assert.ok(jobs > 2, String(jobs))
+      assert.ok(looked.indexOf(first, 1) >= 60, String(looked.indexOf(first, 1)))
+    })
+  } finally { c.db.close() }
+})
+
 test('a changed store is swept also when no live row needs a change', async () => {
   const { w, ctx } = await oldVault()
   await job(w)
@@ -485,7 +517,7 @@ test('a changed store is swept also when no live row needs a change', async () =
   ctx.db.close()
 })
 
-test('a finished index compaction is not repeated when the time ends before the state database', async () => {
+test('a finished compaction of the state is not repeated when the time ends before the index', async () => {
   const { w, ctx } = await oldVault()
   ctx.db.close()
   const { exec } = DatabaseSync.prototype
@@ -579,34 +611,37 @@ test('a v1.2.28 session that keeps the index open cannot leave unmasked wording 
   assert.deepEqual(leaks(vault(w.home)), [])
 })
 
-test('an index that a v1.2.28 process writes from an old snapshot during the sweep does not stay', async () => {
-  const { w, ctx } = await oldVault()
-  // The old search began before the cleaning and writes its index after the
-  // sweep of the index: before or after the job reaches the state database.
-  const { exec } = DatabaseSync.prototype
-  for (const held of [true, false]) {
-    ingest(ctx, `again${held}`, `Again ${link('again')}\n`)
-    const rec = ctx.db.get('SELECT id FROM records LIMIT 1').id
-    const row = ctx.db.get('SELECT revision, hash FROM records WHERE id = ?', rec)
-    write(ctx, `raw${held}`, { id: rec, expected_revision: row.revision, expected_hash: row.hash, kind: 'page', title: 'Raw', body: `Raw ${held} ${link('raw')}`, evidence: cite({ source_id: ctx.db.get('SELECT id FROM sources LIMIT 1').id }) })
+for (const [what, at, held] of [['before the compaction of the state', 1, false], ['and stays open', 1, true], ['at the compaction of the index', 2, false]]) {
+  test(`an old search that writes the index during the sweep leaves nothing in a clean store: ${what}`, async () => {
+    const { w, ctx } = await oldVault()
+    await job(w)
+    // Raw text, and an old search that began before the job cleans it.
+    write(ctx, 'raw', { kind: 'page', title: 'Raw', body: `Raw ${link('raw')}`, evidence: cite(ingest(ctx, 'again', `Again ${link('again')}\n`)) })
     const index = await oldHost.openIndex(w.home, w.env)
-    ctx.db.exec('BEGIN')
-    ctx.db.get('SELECT COUNT(*) AS n FROM records')
+    if (at === 1) { ctx.db.exec('BEGIN'); ctx.db.get('SELECT COUNT(*) AS n FROM records') }
+    const { exec } = DatabaseSync.prototype
     let vacuums = 0
     DatabaseSync.prototype.exec = function (sql) {
-      if (sql === 'VACUUM' && ++vacuums === 2) { oldSearch.reindex(ctx, index.db); if (!held) ctx.db.exec('COMMIT') }
+      if (sql === 'VACUUM' && ++vacuums === at) { oldSearch.reindex(ctx, index.db); if (at === 1 && !held) ctx.db.exec('COMMIT') }
       return exec.call(this, sql)
     }
-    try { await host.rescrubStore(w.home, w.env, { busyMs: 50 }) } finally { DatabaseSync.prototype.exec = exec }
-    assert.ok(indexLeaks(w).length)
-    if (held) ctx.db.exec('COMMIT')
+    let status
+    try { ({ status } = await host.rescrubStore(w.home, w.env, { busyMs: 50 })) } finally { DatabaseSync.prototype.exec = exec }
+    assert.ok(vacuums >= at)
+    if (status === 'clean') assert.deepEqual(leaks(vault(w.home)), [])
+    if (held) {
+      assert.equal(status, 'pending')
+      assert.equal((await host.rescrubStore(w.home, w.env, { busyMs: 50 })).status, 'pending')
+      ctx.db.exec('COMMIT')
+    }
     index.db.close()
     await job(w)
-    await job(w)
-    assert.deepEqual(leaks(vault(w.home)), [], String(held))
-  }
-  ctx.db.close()
-})
+    assert.equal((await host.rescrubStore(w.home, w.env)).status, 'clean')
+    assert.deepEqual(leaks(vault(w.home)), [])
+    ctx.db.close()
+    assert.deepEqual(leaks(vault(w.home)), [])
+  })
+}
 
 test('a grant whose exact address changes is revoked and stays visible in its masked form', async () => {
   const { w, ctx } = await oldVault()

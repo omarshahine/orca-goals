@@ -9,10 +9,10 @@
 // unreferenced ones are collected on the next open.
 //
 // Progress is one meta row, 'redaction', which earlier versions ignore:
-//   { version, phase: 'sweep', again?, stamp?, indexed? }  not finished: replaced
+//   { version, phase: 'sweep', again?, stamp?, compacted? }  not finished: replaced
 //       files and old bytes may remain. again: a pass had completed before.
 //       stamp: rows and files are clean at this stamp, only the old bytes
-//       remain; indexed: the search index as it was after its sweep for it.
+//       remain; compacted: the state database holds none of them any more.
 //   { version, phase: 'done', stamp }            clean at that stamp
 // Every write of text moves the stamp, also one from an older process that
 // still runs, so the next pass sees it and checks the store again.
@@ -21,7 +21,9 @@
 // which hashes were read, whether they need cleaning and what they cite. A
 // scan that runs out of time goes on from there, and so does a later pass. A
 // file whose size or time changed since, or that is missing, is read again
-// before the store counts as clean; one with wrong bytes is only reported.
+// before the store counts as clean; one with wrong bytes is only reported. The
+// look at size and time gets a third of a job at most; the meta row
+// 'redaction_check' says where the next job goes on with it.
 //
 // Pure domain code: the host passes mask(text), the length-preserving filter.
 import { StoreError, agrees, bodyOf, bump, digestOf, frontmatter, generation, lineCount, maskDeep, passage, publish, recordPath, removeUnreferenced, rescrubMark, sha256, sourcePath, textKey, toRecord } from './store.mjs'
@@ -103,7 +105,20 @@ function otherRows(db, mask) {
   return out
 }
 
-// Read and verify the files not read at this version yet, or changed since, in steps that each
+// Files that are missing or changed since they were read count as unread.
+function checkFiles({ db, io }, version, deadline) {
+  const until = Date.now() + (deadline - Date.now()) / 3
+  const from = db.get("SELECT value FROM meta WHERE key = 'redaction_check'")?.value || ''
+  const rows = db.all("SELECT kind, hash, seen, kind || hash AS at FROM redaction_files WHERE version = ? ORDER BY kind || hash <= ?, kind, hash", version, from)
+  for (const { kind, hash, seen, at } of rows) {
+    const st = seenOf(io, kind, hash)
+    if (!st || st !== seen) db.run('DELETE FROM redaction_files WHERE kind = ? AND hash = ?', kind, hash)
+    if (Date.now() > until) return db.run("INSERT INTO meta (key, value) VALUES ('redaction_check', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", at)
+  }
+  if (from) db.run("DELETE FROM meta WHERE key = 'redaction_check'")
+}
+
+// Read and verify the files not read at this version yet, in steps that each
 // keep what they learned. False when the time is up first. Each step holds the
 // write lock, so no other cleaner removes a file it is about to read.
 function readFiles(ctx, mask, version, deadline) {
@@ -130,11 +145,6 @@ function readFiles(ctx, mask, version, deadline) {
       setFile(ctx, version, kind, row.hash, mask(body) !== body || JSON.stringify(maskNames(meta, mask)) !== JSON.stringify(meta), [...new Set(meta.evidence.map(e => e.source_id))])
     }
     return rows.length ? 'more' : 'all'
-  }
-  for (const { kind, hash, seen } of db.all('SELECT kind, hash, seen FROM redaction_files WHERE version = ?', version)) {
-    if (Date.now() > deadline) return false
-    const st = seenOf(io, kind, hash)
-    if (!st || st !== seen) db.run('DELETE FROM redaction_files WHERE kind = ? AND hash = ?', kind, hash)
   }
   for (;;) {
     if (Date.now() > deadline) return false
@@ -257,8 +267,10 @@ function cleanUnit(ctx, unit, mask, version, deadline) {
 // Clean the live rows and files. Returns { status }:
 //   clean    nothing changed since the last completed pass, also no file
 //   sweep    rows and files are clean; the caller removes what SQLite kept of
-//            old ones (compact; the index only when it is not as indexed), then calls
-//            finish with this stamp. Also when no live row needed a change: an
+//            old ones (compact), then calls finish with this stamp. First the
+//            state, when it is not compacted yet: that ends only when no reader
+//            has a snapshot from before the cleaning, so no process can write
+//            old text to the index after it. Then the index. Also when no live row needed a change: an
 //            old text may have been replaced since the last pass.
 //   pending  the time is up; the next call continues. large: a unit that had
 //            the full time did not fit.
@@ -279,10 +291,11 @@ export function rescrub(ctx, { mask, version, deadline = Infinity, unitDeadline 
     if (Date.now() > deadline) return result('pending')
     db.exec('PRAGMA secure_delete = ON')
     db.exec(FILES)
+    checkFiles(ctx, version, deadline)
     for (;;) {
       if (!readFiles(ctx, mask, version, deadline)) return result('pending')
       const at = db.snapshot(() => ({ mark: mine(), stamp: stampOf(db) }))
-      if (at.mark?.stamp === at.stamp) return result(at.mark.phase === 'done' ? 'clean' : 'sweep', { stamp: at.stamp, indexed: at.mark.indexed, again: Boolean(at.mark.again) })
+      if (at.mark?.stamp === at.stamp) return result(at.mark.phase === 'done' ? 'clean' : 'sweep', { stamp: at.stamp, compacted: Boolean(at.mark.compacted), again: Boolean(at.mark.again) })
       const plan = db.snapshot(() => planOf(ctx, mask, version))
       if (!plan) continue
       // The mark is read again with the write lock: another job may clean
@@ -310,11 +323,11 @@ export function rescrub(ctx, { mask, version, deadline = Infinity, unitDeadline 
   }
 }
 
-// The index was swept for this stamp: the next job starts with the state.
-export function indexSwept(db, stamp, indexed) {
+// The state was compacted for this stamp: the next job starts with the index.
+export function stateCompacted(db, stamp) {
   db.immediate(() => {
     const mark = rescrubMark(db)
-    if (mark?.phase === 'sweep' && mark.stamp === stamp) setMark(db, { ...mark, indexed })
+    if (mark?.phase === 'sweep' && mark.stamp === stamp) setMark(db, { ...mark, compacted: true })
   })
 }
 

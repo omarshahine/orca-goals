@@ -34,7 +34,7 @@ import { fetchUrl } from './fetch.mjs'
 import { isLiveRun } from '../run-status.mjs'
 import { PolicyError, SESSION } from './policy.mjs'
 import { loadSqlite, openDatabase, uriSupported } from './sqlite.mjs'
-import { compact, finish, indexSwept, rescrub, vacuumMs } from './rescrub.mjs'
+import { compact, finish, rescrub, stateCompacted, vacuumMs } from './rescrub.mjs'
 import { INDEX_FILE, prepareIndex } from './search.mjs'
 import { ACQUISITION, DB_FILE, REQUIRED_TABLES, STATE_SCHEMA, StoreError, collectGarbage, generation, prepare, receipts as storedReceipts, vaultHasFiles } from './store.mjs'
 import { validAutomations, validChats, validRunsPage } from './validate.mjs'
@@ -470,14 +470,14 @@ export async function rescrubStore(home, env = process.env, { nodeVersion, busyM
     // A VACUUM cannot be stopped, so it starts only with time to spare.
     const room = db => Date.now() <= deadline && Date.now() + vacuumMs(db) <= unitDeadline
     if (out.status === 'sweep') {
-      // An old process can still write the index from a snapshot from before the
-      // cleaning. After compact there is none left, so the last look decides.
-      const swept = () => Boolean(out.indexed) && out.indexed === indexSeen(home)
-      if (!swept() && await sweepIndex(home, env, { busyMs, nodeVersion, room, empty: !out.again })) {
-        out.indexed = indexSeen(home)
-        indexSwept(ctx.db, out.stamp, out.indexed)
+      // The state first: a search writes the index while it holds its snapshot
+      // of the state, so after this no index text can come from an old one.
+      if (!out.compacted && room(ctx.db) && compact(ctx.db)) {
+        stateCompacted(ctx.db, out.stamp)
+        out.compacted = true
       }
-      out.status = swept() && room(ctx.db) && compact(ctx.db) && swept() && finish(ctx, { version: REDACT_VERSION, stamp: out.stamp }) ? 'clean' : 'pending'
+      const swept = out.compacted ? await sweepIndex(home, env, { busyMs, nodeVersion, room, empty: !out.again }) : null
+      out.status = swept && swept === indexSeen(home) && finish(ctx, { version: REDACT_VERSION, stamp: out.stamp }) ? 'clean' : 'pending'
     }
     return { status: out.status === 'pending' && out.large ? 'large' : out.status, ...(older ? { older } : {}) }
   } catch (err) {
@@ -500,21 +500,21 @@ function indexSeen(home) {
 // and the next search fills it from the cleaned vault. Later the current schema
 // holds only masked wording and stays; opening drops any other. An index that
 // cannot be opened or rewritten (damaged, or a Node without FTS5) is removed:
-// it holds only derived data.
+// it holds only derived data. Returns the file as its sweep left it, or null.
 async function sweepIndex(home, env, { busyMs, nodeVersion, room, empty }) {
-  if (!indexExists(home)) return true
+  if (!indexExists(home)) return indexSeen(home)
   let db = null
   try {
     db = (await openIndex(home, env, { busyMs, nodeVersion })).db
-    if (!room(db)) return false
+    if (!room(db)) return null
     prepareIndex(db, { empty })
-    return compact(db)
+    return compact(db) ? indexSeen(home) : null
   } catch (err) {
     if (err?.code === 'busy') throw err
     try { db?.close() } catch {}
     const io = storeIo(home, env)
     for (const name of [INDEX_FILE, `${INDEX_FILE}-wal`, `${INDEX_FILE}-shm`]) io.remove(name)
-    return true
+    return indexSeen(home)
   } finally {
     try { db?.close() } catch {}
   }
