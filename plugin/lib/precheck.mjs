@@ -34,8 +34,8 @@ export const JOBS = [...ACTIVITY_JOBS, 'goal-checkin', 'inbox-delivery']
 
 // The cleaning of saved Knowledge text (redaction.mjs) starts no step in the
 // last 10 s before the 55 s guard in bin/precheck.mjs, because a step, such as
-// one SQLite statement, cannot be stopped. One large source may use all the
-// time up to there; everything else stops after CLEANING_MS.
+// one SQLite statement, cannot be stopped. No step starts after CLEANING_MS; a
+// source that has started may use the time up to there.
 const CLEANING_MS = 15000
 const CLEANING_ENDS_MS = 45000
 const CLEANING_MIN_MS = 1000
@@ -122,9 +122,9 @@ export async function runPrecheck(opts) {
     // Last, with the time the job's own input left over, also after a skipped
     // or quiet job and with Knowledge off now. Nothing here changes the result.
     try {
-      const aloneMs = started + CLEANING_ENDS_MS - clock()
-      if (!opts.detached && aloneMs >= CLEANING_MIN_MS) {
-        const { status, reason } = await maintainKnowledge(opts.home, opts.env, { budgetMs: Math.min(CLEANING_MS, aloneMs), aloneMs })
+      const unitMs = started + CLEANING_ENDS_MS - clock()
+      if (!opts.detached && unitMs >= CLEANING_MIN_MS) {
+        const { status, reason } = await maintainKnowledge(opts.home, opts.env, { budgetMs: Math.min(CLEANING_MS, unitMs), unitMs })
         if (reason) log(opts.home, `knowledge cleaning ${status}: ${reason}`)
       }
       const notes = redactionNotes(readState(opts.home, opts.env))

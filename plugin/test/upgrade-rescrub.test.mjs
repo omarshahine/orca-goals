@@ -227,14 +227,15 @@ test('wording the owner excluded stays withheld in its masked form', async () =>
 })
 
 // Time as a slow disk would spend it: every read of a retained file and every
-// rename takes that long on the clock, and nothing really waits.
-async function slowDisk({ read = 0, rename = 0 }, fn) {
+// rename takes that long on the clock (records: only the reads of record
+// files), and nothing really waits.
+async function slowDisk({ read = 0, rename = 0, records = 0 }, fn) {
   const disk = { now: Date.now(), reads: 0, clock: () => disk.now }
   const real = { now: Date.now, read: fs.readFileSync, rename: fs.renameSync }
   const { fsOps } = await import('../lib/platform.mjs')
   const move = fsOps.rename
   Date.now = disk.clock
-  fs.readFileSync = (path, ...rest) => { if (/knowledge.(records|sources)/.test(String(path))) { disk.reads++; disk.now += read } return real.read(path, ...rest) }
+  fs.readFileSync = (path, ...rest) => { if (/knowledge.(records|sources)/.test(String(path))) { disk.reads++; disk.now += read + (/knowledge.records/.test(String(path)) ? records : 0) } return real.read(path, ...rest) }
   fsOps.rename = (from, to) => { if (/knowledge.(records|sources)/.test(String(to))) disk.now += rename; return move(from, to) }
   syncBuiltinESMExports()
   try { return await fn(disk) } finally {
@@ -343,19 +344,119 @@ async function heavySource(n) {
   return { w, src, other, text: hashOf }
 }
 
-test('a heavily cited source that did not fit gets the next job for itself', async () => {
+test('a try cut short by the input of the job is no failure, and the next quiet job has the full time', async () => {
   const { w, src, text } = await heavySource(20)
+  fs.writeFileSync(join(w.home, 'bot.json'), JSON.stringify({ id: BOT_ID, name: w.bot, agent: 'codex' }))
   await slowDisk({ read: 600, rename: 300 }, async disk => {
-    const run = async () => { const at = disk.now; const r = await job(w, 'dream', { clock: disk.clock }); assert.ok(disk.now - at < 46000, String(disk.now - at)); return r }
-    // Until the scan is done and the source was tried once.
-    let jobs = 0
-    const late = async () => { const c = await host.openStore(w.home, w.env); try { return Object.values(store.rescrubMark(c.db)?.late || {})[0] } finally { c.db.close() } }
-    do { assert.ok(++jobs < 6); await run() } while (!await late())
-    assert.match(await text(src.source_id), new RegExp(SECRET))
-    assert.doesNotMatch((await run()).notes?.join() || '', /very many records/)
+    // 34 seconds of input leave 11 for the cleaning: enough to go on with the
+    // scan, never for the source with its 20 records.
+    for (let n = 1; n <= 6; n++) {
+      const orca = fakeOrca()
+      const chat = { id: chatId(n), title: 'Orchids', lastActivityAt: +now + n, lastAsked: 'hello' }
+      orca.state.chats = [chat]
+      orca.state.reads[chat.id] = { entries: [{ kind: 'message', role: 'user', text: `Orchid text ${n}.` }] }
+      const agentRead = orca.agentRead
+      let read = false
+      orca.agentRead = async (...args) => { if (!read) { read = true; disk.now += 34000 }; return agentRead(...args) }
+      const at = disk.now
+      const result = await job(w, 'dream', { orca, now: new Date(+now + n), clock: disk.clock })
+      assert.ok(read && disk.now - at < 47000, String(disk.now - at))
+      assert.match(result.notes.join(), /not fully cleaned yet/)
+      assert.doesNotMatch(result.notes.join(), /very many records/)
+      assert.match(await text(src.source_id), new RegExp(SECRET))
+    }
+    assert.doesNotMatch((await job(w, 'dream', { clock: disk.clock })).notes?.join() || '', /very many records/)
     assert.doesNotMatch(await text(src.source_id), new RegExp(SECRET))
-    for (jobs = 0; leaks(vault(w.home)).length; await run()) assert.ok(++jobs < 6)
+    await job(w, 'dream', { clock: disk.clock })
+    assert.deepEqual(leaks(vault(w.home)), [])
   })
+})
+
+test('a source that never fits undoes no other cleaning, also not of later text', async () => {
+  const { w, src, other, text } = await heavySource(60)
+  const old = await oldHost.openStore(w.home, w.env)
+  try {
+    await slowDisk({ records: 600 }, async disk => {
+      let result
+      let jobs = 0
+      do { assert.ok(++jobs < 12); result = await job(w, 'dream', { clock: disk.clock }) } while (!/very many records/.test(result.notes?.join()))
+      assert.doesNotMatch(await text(other.source_id), new RegExp(SECRET))
+      // Small items that take no time on this disk, one before each job.
+      for (let n = 0; n < 3; n++) {
+        const late = ingest(old, `late${n}`, `Late ${link(`late${n}`)}\n`)
+        await job(w, 'dream', { clock: disk.clock })
+        assert.doesNotMatch(await text(late.source_id), new RegExp(SECRET))
+        assert.match(await text(src.source_id), new RegExp(SECRET))
+      }
+    })
+  } finally { old.db.close() }
+})
+
+test('a changed store is swept also when no live row needs a change', async () => {
+  const { w, ctx } = await oldVault()
+  await job(w)
+  // The old text is replaced before the job; the WAL still holds it.
+  for (const reason of [`Failed ${link('reason')}`, 'Failed']) store.failCapture(ctx, { batch: 'b', chunk: 'c', reason, now })
+  assert.ok(leaks(vault(w.home)).length)
+  assert.equal(ctx.db.get('SELECT COUNT(*) AS n FROM captures WHERE instr(reason, ?)', SECRET).n, 0)
+  // While a reader needs the WAL, the store is not called clean.
+  const reader = await host.openStore(w.home, w.env)
+  try {
+    reader.db.exec('BEGIN')
+    reader.db.get('SELECT COUNT(*) AS n FROM captures')
+    assert.equal((await host.rescrubStore(w.home, w.env, { busyMs: 50 })).status, 'pending')
+    reader.db.exec('COMMIT')
+  } finally { reader.db.close() }
+  assert.equal((await job(w)).notes, undefined)
+  assert.deepEqual(leaks(vault(w.home)), [])
+  ctx.db.close()
+})
+
+test('a finished index compaction is not repeated when the time ends before the state database', async () => {
+  const { w, ctx } = await oldVault()
+  ctx.db.close()
+  const { exec } = DatabaseSync.prototype
+  let vacuums = 0
+  try {
+    await slowDisk({}, async disk => {
+      DatabaseSync.prototype.exec = function (sql) { if (sql === 'VACUUM') { vacuums++; disk.now += 2000 } return exec.call(this, sql) }
+      const run = async () => (await host.rescrubStore(w.home, w.env, { budgetMs: 2500 })).status
+      assert.deepEqual([await run(), vacuums], ['pending', 1])
+      assert.deepEqual([await run(), vacuums], ['clean', 2])
+      // Later text needs a sweep of both again.
+      const again = await oldHost.openStore(w.home, w.env)
+      ingest(again, 'late', `Late ${link('late')}\n`)
+      again.db.close()
+      assert.deepEqual([await run(), vacuums], ['pending', 3])
+      assert.deepEqual([await run(), vacuums], ['clean', 4])
+    })
+  } finally { DatabaseSync.prototype.exec = exec }
+  assert.deepEqual(leaks(vault(w.home)), [])
+})
+
+test('a grant whose exact address changes is revoked and stays visible in its masked form', async () => {
+  const { w, ctx } = await oldVault()
+  ctx.db.close()
+  const db = await host.openStore(w.home, w.env)
+  const grant = (event, resource) => store.addGrant(db, { kind: 'url', resource, exposure: 'agent_readable', provider: 'claude', upkeep: false, bot_id: BOT_ID, expires_at: '2027-01-10T00:00:00.000Z', item: 1, event, approved_at: now.toISOString() }, now).grant
+  const plain = grant('plain', 'https://example.invalid/orchids')
+  const secret = grant('secret', `https://example.invalid/?next=${link('grant')}`)
+  const gone = grant('gone', `https://example.invalid/?next=${link('gone')}`)
+  const revoked = JSON.stringify({ item: 2, event: 'owner', at: now.toISOString() })
+  db.db.run('UPDATE grants SET revoked = ? WHERE id = ?', revoked, gone.id)
+  fs.writeFileSync(join(w.home, 'mind/knowledge.json'), JSON.stringify({ enabled: true }))
+  await job(w)
+  const row = id => db.db.get('SELECT resource, revoked FROM grants WHERE id = ?', id)
+  try {
+    assert.deepEqual({ ...row(plain.id) }, { resource: plain.resource, revoked: null })
+    assert.equal(row(gone.id).revoked, revoked)
+    const { grants } = await knowledgeReview(w.home, 'sources', {}, { env: w.env, now })
+    const shown = grants.find(g => g.id === secret.id)
+    assert.deepEqual([shown.state, shown.resource], ['revoked', `https://example.invalid/?next=${'*'.repeat(link('grant').length)}`])
+    assert.ok(Date.parse(shown.revoked_at))
+    assert.equal(grants.find(g => g.id === plain.id).state, 'active')
+  } finally { db.db.close() }
+  assert.deepEqual(leaks(vault(w.home)), [])
 })
 
 test('a source too large for a whole job is reported and holds up nothing else', async () => {

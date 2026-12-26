@@ -9,10 +9,10 @@
 // unreferenced ones are collected on the next open.
 //
 // Progress is one meta row, 'redaction', which earlier versions ignore:
-//   { version, phase: 'sweep', again?, stamp?, late? }  not finished: replaced files
-//       and old bytes may remain. again: a pass had completed before. stamp:
-//       rows and files are clean at this stamp, only the old bytes remain.
-//       late: the sources that ran out of time, with how often (see rescrub).
+//   { version, phase: 'sweep', again?, stamp?, indexed? }  not finished: replaced
+//       files and old bytes may remain. again: a pass had completed before.
+//       stamp: rows and files are clean at this stamp, only the old bytes
+//       remain; indexed: the search index was swept for it.
 //   { version, phase: 'done', stamp }            clean at that stamp
 // Every write of text moves the stamp, also one from an older process that
 // still runs, so the next pass sees it and checks the store again.
@@ -24,9 +24,11 @@
 // Pure domain code: the host passes mask(text), the length-preserving filter.
 import { StoreError, agrees, bodyOf, bump, digestOf, frontmatter, generation, lineCount, maskDeep, passage, publish, recordPath, removeUnreferenced, rescrubMark, sha256, sourcePath, textKey, toRecord } from './store.mjs'
 
+// A reading step (one write transaction) ends after the file that passes this.
 const STEP_FILES = 100
-// A step (one write transaction) ends after the file or unit that passes this.
 const STEP_MS = 500
+// A unit that had this long and did not fit is reported as too large.
+const FULL_MS = 30000
 const FILES = 'CREATE TABLE IF NOT EXISTS redaction_files (kind TEXT NOT NULL, hash TEXT NOT NULL, version INTEGER NOT NULL, dirty INTEGER NOT NULL, cites TEXT NOT NULL, PRIMARY KEY (kind, hash)) STRICT'
 
 // A failed capture changes its receipt without a new generation, so the stamp
@@ -59,7 +61,7 @@ function readRevision(io, row) {
   return { meta, body: bodyOf(text) }
 }
 
-// A receipt that names a moved file: its new hash, and its new size too.
+// A retry result that names a moved file: its new hash, and its new size too.
 function follow(value, moved) {
   if (typeof value === 'string') return moved.get(value)?.hash ?? value
   if (Array.isArray(value)) return value.map(v => follow(v, moved))
@@ -69,14 +71,21 @@ function follow(value, moved) {
   return out
 }
 
-// Row text outside sources and records: retry results (they follow the moved
-// files), capture receipts and grants.
-function otherRows(db, mask, moved = new Map()) {
+function followResults(db, moved) {
+  for (const r of moved.size ? db.all('SELECT rowid AS n, result FROM requests') : []) {
+    if (!r.result.match(/[0-9a-f]{64}/g)?.some(hash => moved.has(hash))) continue
+    try { db.run('UPDATE requests SET result = ? WHERE rowid = ?', JSON.stringify(follow(JSON.parse(r.result), moved)), r.n) } catch (err) { if (!(err instanceof SyntaxError)) throw err }
+  }
+}
+
+// Row text outside sources and records, as the updates it needs: retry
+// results, capture receipts and grants. A grant is for one exact resource, so
+// one whose resource changes is revoked and keeps the masked text for display.
+function otherRows(db, mask) {
   const out = []
   for (const r of db.all('SELECT rowid AS n, result FROM requests')) {
-    let next = maskJson(r.result, mask)
-    if (moved.size) try { next = JSON.stringify(follow(JSON.parse(next), moved)) } catch {}
-    if (next !== r.result) out.push(['UPDATE requests SET result = ? WHERE rowid = ?', next, r.n])
+    const result = maskJson(r.result, mask)
+    if (result !== r.result) out.push(['UPDATE requests SET result = ? WHERE rowid = ?', result, r.n])
   }
   for (const r of db.all('SELECT rowid AS n, result, reason FROM captures')) {
     const result = maskJson(r.result, mask)
@@ -85,7 +94,7 @@ function otherRows(db, mask, moved = new Map()) {
   }
   for (const r of db.all('SELECT rowid AS n, resource FROM grants')) {
     const resource = mask(r.resource)
-    if (resource !== r.resource) out.push(['UPDATE grants SET resource = ? WHERE rowid = ?', resource, r.n])
+    if (resource !== r.resource) out.push(['UPDATE grants SET resource = ?, revoked = COALESCE(revoked, ?) WHERE rowid = ?', resource, JSON.stringify({ masked: true, at: new Date().toISOString() }), r.n])
   }
   return out
 }
@@ -126,8 +135,9 @@ function readFiles(ctx, mask, version, deadline) {
 }
 
 // What needs cleaning, from the rows and the files read: units that each
-// keep the store consistent (a source text with all revisions citing it).
-// Null when a file is not read yet.
+// keep the store consistent (a source text with all revisions citing it, one
+// revision, or the other rows). Smallest first, so one that is too large for a
+// job holds up nothing else. Null when a file is not read yet.
 function planOf({ db }, mask, version) {
   const files = kind => new Map(db.all('SELECT hash, dirty, cites FROM redaction_files WHERE kind = ? AND version = ?', kind, version).map(f => [f.hash, f]))
   const [sources, records] = [files('source'), files('record')]
@@ -150,8 +160,8 @@ function planOf({ db }, mask, version) {
     if (!cited.size && file.dirty) single.push(row)
   }
   const units = [...[...dirty].map(([hash, revisions]) => ({ hash, revisions })), ...single.map(row => ({ hash: null, revisions: [row] }))]
-  if (!units.length && otherRows(db, mask).length) units.push({ hash: null, revisions: [] })
-  return { stamp: stampOf(db), units }
+  if (otherRows(db, mask).length) units.push({ hash: null, revisions: [] })
+  return { stamp: stampOf(db), units: units.sort((a, b) => a.revisions.length - b.revisions.length) }
 }
 
 // Wording the owner excluded or corrected stays fenced in its masked form.
@@ -167,35 +177,18 @@ function carryFences(db, before, after) {
   }
 }
 
-// One step, inside the caller's transaction: clean units from index at on.
-// Returns the index of the first unit left. Out of time inside one unit, the
-// step rolls back, but the files it published stay (nothing is collected before
-// the pass ends), so the next try is faster.
-function clean(ctx, units, at, mask, version, deadline) {
-  const { db, io } = ctx
-  const until = Math.min(deadline, Date.now() + STEP_MS)
+// Clean one unit, inside the caller's transaction. Out of time, it rolls back,
+// but the files it published stay (nothing is collected before the pass ends),
+// so the next try is faster.
+function cleanUnit({ db, io }, unit, mask, version, deadline) {
   const moved = new Map()
   const last = {}
-  const put = (kind, rel, text) => {
-    if (Date.now() > deadline) throw Object.assign(new StoreError('the time for cleaning is up', 'busy'), { late: units[at - 1].hash })
+  const put = (kind, rel, text, from, hash) => {
+    if (Date.now() > deadline) throw Object.assign(new StoreError('the time for cleaning is up', 'busy'), { late: true })
     publish(io, rel, text, { folder: false })
     last[kind] = rel
+    moved.set(from, { hash, bytes: Buffer.byteLength(text) })
   }
-  // A file can move twice in one step, when two of its sources change.
-  const move = (from, hash, text) => {
-    const to = { hash, bytes: Buffer.byteLength(text) }
-    for (const [key, value] of moved) if (value.hash === from) moved.set(key, to)
-    moved.set(from, to)
-  }
-  do cleanUnit(db, io, units[at++], mask, version, put, move)
-  while (at < units.length && Date.now() <= until)
-  for (const [sql, ...params] of otherRows(db, mask, moved)) db.run(sql, ...params)
-  for (const rel of Object.values(last)) io.sync?.(rel)
-  bump(db)
-  return at
-}
-
-function cleanUnit(db, io, unit, mask, version, put, move) {
   const cited = new Map()
   if (unit.hash) {
     const hash = unit.hash
@@ -204,7 +197,7 @@ function cleanUnit(db, io, unit, mask, version, put, move) {
     const after = mask(before)
     if (lineCount(after) !== lineCount(before)) throw new StoreError('masking changed the lines of a source; nothing was cleaned')
     const to = sha256(after)
-    if (to !== hash) { put('source', sourcePath(to), after); move(hash, to, after) }
+    if (to !== hash) put('source', sourcePath(to), after, hash, to)
     setFile(db, version, 'source', to, false)
     carryFences(db, before, after)
     for (const row of rows) {
@@ -234,8 +227,7 @@ function cleanUnit(db, io, unit, mask, version, put, move) {
     }
     const text = `---\n${JSON.stringify(next, null, 2)}\n---\n${nextBody}\n`
     const hash = sha256(text)
-    put('record', recordPath(hash), text)
-    move(row.hash, hash, text)
+    put('record', recordPath(hash), text, row.hash, hash)
     setFile(db, version, 'record', hash, false, cites)
     db.run('UPDATE revisions SET hash = ?, bytes = ?, text_key = ? WHERE record_id = ? AND revision = ?', hash, Buffer.byteLength(text), nextBody === body ? row.text_key : textKey(nextBody), id, revision)
     const record = db.get('SELECT revision, data FROM records WHERE id = ?', id)
@@ -244,72 +236,74 @@ function cleanUnit(db, io, unit, mask, version, put, move) {
     db.run('UPDATE records SET hash = ?, data = ? WHERE id = ?', hash, JSON.stringify({ ...maskNames(data, mask), evidence: relink(data.evidence) }), id)
     if (!agrees(next, toRecord(db, db.get('SELECT * FROM records WHERE id = ?', id)))) throw damaged('record row')
   }
+  if (!unit.hash && !unit.revisions.length) for (const [sql, ...params] of otherRows(db, mask)) db.run(sql, ...params)
+  followResults(db, moved)
+  for (const rel of Object.values(last)) io.sync?.(rel)
+  return bump(db)
 }
 
 // Clean the live rows and files. Returns { status }:
-//   clean    nothing to do since the last completed pass
+//   clean    nothing changed since the last completed pass
 //   sweep    rows and files are clean; the caller removes what SQLite kept of
-//            the old ones (compact), then calls finish with this stamp
-//   pending  the time is up; the next call continues
+//            old ones (compact; the index only when not indexed), then calls
+//            finish with this stamp. Also when no live row needed a change: an
+//            old text may have been replaced since the last pass.
+//   pending  the time is up; the next call continues. large: a unit that had
+//            the full time did not fit.
 // older says that text needed cleaning after a completed pass of this version,
 // which only a process of an earlier version can have written.
 //
-// A source changes together with every revision that cites it. One that ran out
-// of time goes first in the next call, alone, until aloneDeadline. If that is
-// not enough either, large says so, and it goes last from then on.
-export function rescrub(ctx, { mask, version, deadline = Infinity, aloneDeadline = deadline }) {
+// Each unit is one transaction, so running out of time undoes only that unit.
+// None starts after deadline; one that started may go on until unitDeadline.
+export function rescrub(ctx, { mask, version, deadline = Infinity, unitDeadline = deadline }) {
   const { db } = ctx
   const mine = () => { const mark = rescrubMark(db); return mark?.version === version ? mark : null }
   if (rescrubMark(db)?.version > version || (mine()?.phase === 'done' && mine().stamp === stampOf(db))) return { status: 'clean' }
   let changed = false
   let again = false
-  const result = (status, stamp) => ({ status, stamp, older: again && changed, large: Object.values(mine()?.late || {}).some(n => n > 1) })
+  let started = Infinity
+  const result = (status, more) => ({ status, older: again && changed, ...more })
   try {
     if (Date.now() > deadline) return result('pending')
     db.exec('PRAGMA secure_delete = ON')
     db.exec(FILES)
     for (;;) {
       const at = db.snapshot(() => ({ mark: mine(), stamp: stampOf(db) }))
-      if (at.mark?.phase === 'sweep' && at.mark.stamp === at.stamp) return result('sweep', at.stamp)
+      if (at.mark?.phase === 'sweep' && at.mark.stamp === at.stamp) return result('sweep', { stamp: at.stamp, indexed: Boolean(at.mark.indexed) })
       if (!readFiles(ctx, mask, version, deadline)) return result('pending')
       const plan = db.snapshot(() => planOf(ctx, mask, version))
       if (!plan) continue
-      const tries = mine()?.late || {}
-      const late = Object.fromEntries(plan.units.filter(u => tries[u.hash]).map(u => [u.hash, tries[u.hash]]))
-      const rank = unit => ({ 1: 0 })[late[unit.hash]] ?? (late[unit.hash] ? 2 : 1)
-      plan.units.sort((a, b) => rank(a) - rank(b))
       // The mark is read again with the write lock: another job may clean
       // the same store. Only an unchanged store takes the plan's result.
-      const begun = db.immediate(() => {
+      let expected = db.immediate(() => {
         if (stampOf(db) !== plan.stamp) return null
         const mark = mine()
         again = mark?.phase === 'done' || Boolean(mark?.again)
-        if (mark?.phase === 'done' && !plan.units.length) { setMark(db, { ...mark, stamp: plan.stamp }); return 'clean' }
-        setMark(db, { version, phase: 'sweep', ...(again ? { again } : {}), ...(plan.units.length ? { late } : { stamp: plan.stamp }) })
-        return 'sweep'
+        setMark(db, { version, phase: 'sweep', ...(again ? { again } : {}), ...(plan.units.length ? {} : { stamp: plan.stamp }) })
+        return generation(db)
       })
-      if (!begun) continue
-      if (!plan.units.length) return result(begun, plan.stamp)
-      let expected = plan.stamp
-      for (let at = 0; at < plan.units.length;) {
-        if (Date.now() > deadline) return result('pending')
-        const alone = late[plan.units[at].hash] === 1
-        const [units, until] = alone ? [plan.units.slice(0, at + 1), aloneDeadline] : [plan.units, deadline]
+      if (expected === null) continue
+      for (const unit of plan.units) {
+        started = Date.now()
+        if (started > deadline) return result('pending')
         // A write since the plan may cite a text a unit moves: plan again.
-        const next = db.immediate(() => stampOf(db) === expected ? { at: clean(ctx, units, at, mask, version, until), stamp: stampOf(db) } : null)
-        if (!next) break
+        expected = db.immediate(() => generation(db) === expected ? cleanUnit(ctx, unit, mask, version, unitDeadline) : null)
+        if (expected === null) break
         changed = true
-        ;({ at, stamp: expected } = next)
       }
     }
   } catch (err) {
     if (err?.code !== 'busy') throw err
-    if (err.late) db.immediate(() => {
-      const mark = mine()
-      if (mark?.phase === 'sweep') setMark(db, { ...mark, late: { ...mark.late, [err.late]: (mark.late?.[err.late] || 0) + 1 } })
-    })
-    return result('pending')
+    return result('pending', { large: Boolean(err.late) && unitDeadline - started >= FULL_MS })
   }
+}
+
+// The index was swept for this stamp: the next job starts with the state.
+export function indexSwept(db, stamp) {
+  db.immediate(() => {
+    const mark = rescrubMark(db)
+    if (mark?.phase === 'sweep' && mark.stamp === stamp) setMark(db, { ...mark, indexed: true })
+  })
 }
 
 // The end of a pass, after compact: no reader holds a snapshot from before it,
