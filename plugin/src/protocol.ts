@@ -117,7 +117,7 @@ export type KnowledgeSources = KnowledgeStoreState & {
   grants_offset: number
   grants_total: number
   grants_next_offset: number | null
-  grants: { id: string; kind: string; resource: string; exposure: string; upkeep: boolean; approved_at: string; expires_at: string; state: 'active' | 'expired' | 'revoked'; revoked_at?: string | null }[]
+  grants: { id: string; kind: string; resource: string; exposure: string; this_provider: boolean; upkeep: boolean; approved_at: string; expires_at: string; state: 'active' | 'expired' | 'revoked'; revoked_at?: string | null }[]
 }
 
 declare module 'orca' {

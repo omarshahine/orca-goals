@@ -167,7 +167,9 @@ export function reviewRecord(ctx, { id, section = 'record', offset = 0, facts, n
 
 // Sources and the owner's grants: metadata only. A source shows its kind,
 // exposure, whether it was captured for this bot's provider, completeness,
-// capture date and size; never its title, URL, chat or text.
+// capture date and size; never its title, URL, chat or text. A grant shows
+// whether this provider may use it: an agent_readable grant made for another
+// provider needs the owner's approval again (never the provider's name).
 export function reviewSources(ctx, { offset = 0, grants_offset = 0, facts, now }) {
   const { db } = ctx
   return db.snapshot(() => {
@@ -195,7 +197,7 @@ export function reviewSources(ctx, { offset = 0, grants_offset = 0, facts, now }
     fill(out, 'grants', 'grants_next_offset', grants, grants_offset, grantsTotal, row => {
       const g = grantView(row)
       const state = g.revoked ? 'revoked' : g.expires_at > t ? 'active' : 'expired'
-      return { id: g.id, kind: g.kind, resource: g.resource, exposure: g.exposure, upkeep: g.upkeep, approved_at: g.approved_at, expires_at: g.expires_at, state, ...(g.revoked ? { revoked_at: atOf(row.revoked) } : {}) }
+      return { id: g.id, kind: g.kind, resource: g.resource, exposure: g.exposure, this_provider: g.exposure !== 'agent_readable' || g.provider === facts.provider, upkeep: g.upkeep, approved_at: g.approved_at, expires_at: g.expires_at, state, ...(g.revoked ? { revoked_at: atOf(row.revoked) } : {}) }
     }, 'sources')
     return out
   })

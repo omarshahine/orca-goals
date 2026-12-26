@@ -821,3 +821,48 @@ nodeTest('inner: no URI file names', { skip: URI && 'needs a Node without URI fi
     assert.deepEqual(listing(dir), held)
   } finally { writer.close() }
 })
+
+test('unreadable settings: the review refuses every view of an enrolled, unselected bot with a kind only', async () => {
+  const wd = world()
+  const settings = { bots: wd.w.bot, knowledgeBots: wd.w.bot }
+  const { host, handlers, requests } = fakeHost(settings)
+  activate(host, { cli: fakeOrca(), env: wd.env })
+  deactivate()
+  await handlers.reconcile()
+  await openSession(wd)
+  const { id } = await remember(wd.k)
+  assert.equal((await requests['mind.knowledge.records']({ bot: wd.w.bot })).state, 'ready')
+  // Still enrolled, with Knowledge and a vault, but no longer selected.
+  settings.bots = 'Otherbot'
+  await assert.rejects(requests['mind.knowledge.records']({ bot: wd.w.bot }), /Bots setting/)
+  // The selection cannot be read: no fallback to the enrolled bots.
+  const call = host.host.call
+  host.host.call = async (method, params) => { if (method === 'settings.get') throw new Error('synthetic settings failure'); return call(method, params) }
+  for (const [view, input] of [['records', {}], ['record', { id, section: 'record' }], ['sources', {}]]) {
+    assert.deepEqual(await requests[`mind.knowledge.${view}`]({ bot: wd.w.bot, ...input }), { state: 'error', kind: 'settings_unavailable' }, view)
+  }
+})
+
+test('a grant made for another provider says so and that it needs approval again, without the provider name', async () => {
+  const wd = world()
+  await openSession(wd)
+  await remember(wd.k)
+  const now = wd.clock.t
+  const iso = t => new Date(t).toISOString()
+  const mine = providerOf(wd.w.home)
+  await edit(wd, db => {
+    const add = (id, exposure, provider) => db.run("INSERT INTO grants (id, version, kind, resource, exposure, provider, upkeep, bot_id, expires_at, item, event, approved_at, revoked) VALUES (?, 1, 'url', ?, ?, ?, 0, ?, ?, ?, ?, ?, NULL)", id, `https://docs.example.test/${id.slice(-1)}/`, exposure, provider, BOT_ID, iso(now + 86400000), ITEM, `ev-${id}`, iso(now - 1000))
+    add('00000000-0000-4000-8000-00000000000a', 'agent_readable', mine)
+    add('00000000-0000-4000-8000-00000000000b', 'local_only', null)
+  })
+  const flags = async () => Object.fromEntries((await wd.review('sources')).grants.map(g => [g.resource.slice(-2, -1), g.this_provider]))
+  assert.deepEqual(await flags(), { a: true, b: true })
+  // The bot moves to another provider: the agent_readable grant needs the
+  // owner's approval again; a local_only grant does not depend on it.
+  writeFileSync(join(wd.w.home, 'bot.json'), JSON.stringify({ id: BOT_ID, name: wd.w.bot, agent: 'claude' }))
+  const other = providerOf(wd.w.home)
+  assert.notEqual(other, mine)
+  assert.deepEqual(await flags(), { a: false, b: true })
+  const text = JSON.stringify(await wd.review('sources'))
+  for (const name of [mine, other]) assert.equal(text.includes(`"${name}"`), false, name)
+})

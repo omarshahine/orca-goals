@@ -1112,22 +1112,25 @@ const kSources = (over: Partial<KnowledgeSources> = {}): KnowledgeSources => kBa
   ],
   grants_offset: 0, grants_total: 3, grants_next_offset: null,
   grants: [
-    { id: 'g1', kind: 'url', resource: 'https://docs.example.test/a/', exposure: 'local_only', upkeep: false, approved_at: '2026-12-01T00:00:00.000Z', expires_at: '2026-12-31T00:00:00.000Z', state: 'active' },
-    { id: 'g2', kind: 'chat', resource: 'chat-0002', exposure: 'agent_readable', upkeep: true, approved_at: '2026-11-01T00:00:00.000Z', expires_at: '2026-11-30T00:00:00.000Z', state: 'expired' },
-    { id: 'g3', kind: 'url', resource: 'https://docs.example.test/c/', exposure: 'local_only', upkeep: false, approved_at: '2026-12-01T00:00:00.000Z', expires_at: '2026-12-31T00:00:00.000Z', state: 'revoked', revoked_at: '2026-12-05T00:00:00.000Z' },
+    { id: 'g1', kind: 'url', resource: 'https://docs.example.test/a/', exposure: 'local_only', this_provider: true, upkeep: false, approved_at: '2026-12-01T00:00:00.000Z', expires_at: '2026-12-31T00:00:00.000Z', state: 'active' },
+    { id: 'g2', kind: 'chat', resource: 'chat-0002', exposure: 'agent_readable', this_provider: true, upkeep: true, approved_at: '2026-11-01T00:00:00.000Z', expires_at: '2026-11-30T00:00:00.000Z', state: 'expired' },
+    { id: 'g3', kind: 'url', resource: 'https://docs.example.test/c/', exposure: 'local_only', this_provider: true, upkeep: false, approved_at: '2026-12-01T00:00:00.000Z', expires_at: '2026-12-31T00:00:00.000Z', state: 'revoked', revoked_at: '2026-12-05T00:00:00.000Z' },
   ],
   ...over,
 })
 const knowledgeOn = () => { const v = structuredClone(pendingBot); v.bots[0].knowledge = 'on'; return v }
 type Calls = { name: string; input: any }[]
 function knowledgeHost(calls: Calls, answers: { records?: (i: any) => unknown; record?: (i: any) => unknown; sources?: (i: any) => unknown } = {}) {
+  return mockHost({ requests: knowledgeRequests(calls, answers) as any })
+}
+function knowledgeRequests(calls: Calls, answers: { records?: (i: any) => unknown; record?: (i: any) => unknown; sources?: (i: any) => unknown } = {}) {
   const log = (name: string, fn: (i: any) => unknown) => (input: any) => { calls.push({ name, input }); return fn(input) }
-  return mockHost({ requests: {
+  return {
     'mind.overview': () => knowledgeOn(),
     'mind.knowledge.records': log('records', answers.records ?? ((i: any) => (i.list === 'excluded' ? kRecords({ list: 'excluded', total: 1, records: [{ id: '44444444-4444-4444-8444-444444444444', state: 'excluded', excluded_at: '2026-12-08T13:00:00.000Z' }] }) : kRecords()))),
     'mind.knowledge.record': log('record', answers.record ?? ((i: any) => kRecord(i.section))),
     'mind.knowledge.sources': log('sources', answers.sources ?? (() => kSources())),
-  } as any })
+  }
 }
 
 test('Knowledge review: records, a corrected record with passages and history, sources and grants, read-only and plain text', async () => {
@@ -1318,6 +1321,35 @@ test('Knowledge review: a memory claim excluded while its record is open leaves 
   assert.deepEqual(panel.errors, [])
 })
 
+test('Knowledge review: switching the host clears the local review and stops its checks', async () => {
+  const calls: Calls = []
+  // The clock tick is the panel's own interval: run it by hand.
+  const ticks: Array<() => void> = []
+  const realInterval = globalThis.setInterval
+  globalThis.setInterval = ((fn: () => void) => { ticks.push(fn); return realInterval(() => {}, 1 << 30) }) as any
+  try {
+    panel = await mount(panelModule, { host: mockHost({ requests: { ...knowledgeRequests(calls), 'mind.hosts': () => pairedHosts, 'mind.remote': () => remoteHost } as any }) })
+  } finally { globalThis.setInterval = realInterval }
+  await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  await panel.press({ type: 'Button', text: 'Open Weekly review moves to Thursday' })
+  assert.ok(panel.find({ text: 'We moved the weekly review.' }))
+  ticks.forEach(f => f())
+  await kTick()
+  assert.equal(calls.at(-1)?.name, 'records', 'a local tick checks the open review')
+  await panel.select({ type: 'Select', label: 'Host' }, 'example-server')
+  const before = calls.length
+  ticks.forEach(f => f())
+  await panel.post('mind.changed', { bot: '' })
+  await kTick()
+  assert.equal(calls.length, before, 'no Knowledge read while a paired host is shown')
+  await panel.select({ type: 'Select', label: 'Host' }, 'local')
+  await kTick()
+  assert.equal(calls.length, before)
+  assert.ok(!panel.find({ text: 'We moved the weekly review.' }))
+  assert.ok(!panel.find({ text: 'Weekly review moves to Thursday' }))
+  assert.deepEqual(panel.errors, [])
+})
+
 test('Knowledge review: text whose basis changed with no owner action leaves at the next check', async () => {
   let excluded = false
   const calls: Calls = []
@@ -1368,8 +1400,9 @@ test('Knowledge review: a passage shows its capture facts: partial, cut at the l
 
 test('Knowledge review: an empty list says which of four cases it is, and only what is known', async () => {
   const cases: [Partial<KnowledgeRecords>, 'all' | 'page' | 'claim', string, RegExp][] = [
-    [{ total: 0, excluded_total: 0, records: [] }, 'all', 'Nothing saved yet', /has not saved anything/],
-    [{ total: 0, kind: 'page', records: [] }, 'page', 'No pages', /no current page records/],
+    [{ total: 0, excluded_total: 0, records: [] }, 'all', 'No records saved', /"No records have been saved\."/],
+    [{ total: 0, excluded_total: 3, records: [] }, 'all', 'No current records', /"Every saved record is excluded\."/],
+    [{ total: 0, kind: 'page', records: [] }, 'page', 'No pages', /No current page records are saved/],
     [{ total: 2, withheld: 2, records: [] }, 'all', 'All records withheld', /Every matching record \(2 records\) is withheld/],
     [{ total: 40, withheld: 3, records: [], next_offset: 25 }, 'all', 'Nothing shown yet', /3 records read so far are withheld.*More records follow/],
   ]
@@ -1380,12 +1413,26 @@ test('Knowledge review: an empty list says which of four cases it is, and only w
     const empty = panel.find({ type: 'EmptyState' })
     assert.equal(empty?.label, title)
     assert.match(JSON.stringify(empty?.props), text)
-    if (title !== 'Nothing saved yet') assert.doesNotMatch(JSON.stringify(empty?.props), /has not saved anything/)
+    // A records page proves nothing about sources or what the bot did.
+    assert.doesNotMatch(JSON.stringify(empty?.props), /anything|the bot|has been excluded/i)
   }
   panel = await mount(panelModule, { host: knowledgeHost([], { records: (i: any) => (i.list === 'excluded' ? kRecords({ list: 'excluded', total: 0, excluded_total: 0, records: [] }) : kRecords()) }) })
   await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
   await panel.select({ type: 'Select', label: 'Records' }, 'excluded')
   assert.equal(panel.find({ type: 'EmptyState' })?.label, 'No excluded records')
+  assert.match(JSON.stringify(panel.find({ type: 'EmptyState' })?.props), /"No record is excluded now\."/)
+})
+
+test('Knowledge review: a grant made for another provider says it needs your approval again, without naming the provider', async () => {
+  const sources = () => kSources({ grants: [
+    { id: 'g1', kind: 'url', resource: 'https://docs.example.test/a/', exposure: 'agent_readable', this_provider: false, upkeep: false, approved_at: '2026-12-01T00:00:00.000Z', expires_at: '2026-12-31T00:00:00.000Z', state: 'active' },
+    { id: 'g2', kind: 'chat', resource: 'chat-0002', exposure: 'agent_readable', this_provider: true, upkeep: true, approved_at: '2026-12-01T00:00:00.000Z', expires_at: '2026-12-31T00:00:00.000Z', state: 'active' },
+  ], grants_total: 2 })
+  panel = await mount(panelModule, { host: knowledgeHost([], { sources }) })
+  await panel.toggle({ type: 'Collapsible', label: 'Knowledge' })
+  await panel.toggle({ type: 'Collapsible', label: 'Sources and grants' })
+  const rows = (panel.find({ type: 'Table', label: 'Your grants (2)' })!.props as any).rows
+  assert.deepEqual(rows.map((r: any) => [r.cells.exposure, r.cells.state]), [['Agent readable, other provider', 'Needs your approval again'], ['Agent readable', 'Active']])
 })
 
 test('Knowledge review: a records error stays when sources succeed, without a spinner', async () => {

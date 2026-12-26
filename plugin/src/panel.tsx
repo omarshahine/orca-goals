@@ -263,6 +263,9 @@ async function loadRemote(environment: string): Promise<void> {
 }
 
 function chooseHost(value: string): void {
+  // The local review leaves the screen with its host: its text is cleared
+  // and its reads stop.
+  if (value !== read(hostChoice)) for (const [bot, k] of Object.entries(read(knowledge))) if (k.open) knowledgeEvent(bot, { type: 'collapse' })
   set(hostChoice, value)
   set(clockNow, nowClock())
   if (value !== LOCAL && !own(read(remoteViews), value)) void loadRemote(value)
@@ -382,6 +385,7 @@ function knowledgeEvent(bot: string, event: KnowledgeEvent): void {
 
 // Text on the screen is confirmed against a new read of its basis.
 function checkKnowledge(): void {
+  if (read(hostChoice) !== LOCAL) return
   for (const bot of Object.keys(read(knowledge))) knowledgeEvent(bot, { type: 'check' })
 }
 
@@ -445,9 +449,11 @@ function KnowledgeClosed({ s }: { s: KnowledgeStoreState }) {
 
 // What an empty records page can truthfully say. The total counts current
 // records of the chosen kind; withheld counts only the pages read so far.
+// Each text states only what its own response shows: a records page says
+// nothing about sources, and an empty excluded list nothing about history.
 export function knowledgeEmptyText(page: KnowledgeRecords): { title: string; description: string } | null {
   if (page.records.length) return null
-  if (page.list === 'excluded') return { title: 'No excluded records', description: 'Nothing has been excluded.' }
+  if (page.list === 'excluded') return { title: 'No excluded records', description: 'No record is excluded now.' }
   const withheld = page.withheld ?? 0
   const more = page.next_offset !== null
   if (withheld) {
@@ -457,9 +463,9 @@ export function knowledgeEmptyText(page: KnowledgeRecords): { title: string; des
       : { title: 'All records withheld', description: `Every matching record (${n}) is withheld from this provider, so none is listed.` }
   }
   if (more) return { title: 'Nothing shown yet', description: 'No record was listed on the pages read so far. More records follow.' }
-  if (page.total === 0 && page.kind) return { title: `No ${page.kind === 'page' ? 'pages' : 'claims'}`, description: `The bot has no current ${page.kind === 'page' ? 'page' : 'claim'} records. Choose All kinds to see the others.` }
-  if (page.total === 0 && page.excluded_total) return { title: 'No current records', description: 'Every record the bot saved is excluded.' }
-  if (page.total === 0) return { title: 'Nothing saved yet', description: 'The bot has not saved anything in Knowledge.' }
+  if (page.total === 0 && page.kind) return { title: `No ${page.kind === 'page' ? 'pages' : 'claims'}`, description: `No current ${page.kind === 'page' ? 'page' : 'claim'} records are saved. Choose All kinds to see the others.` }
+  if (page.total === 0 && page.excluded_total) return { title: 'No current records', description: 'Every saved record is excluded.' }
+  if (page.total === 0) return { title: 'No records saved', description: 'No records have been saved.' }
   return { title: 'No records shown', description: 'No record could be listed.' }
 }
 
@@ -629,9 +635,9 @@ function KnowledgeSourcesView({ bot, k }: { bot: string; k: KnowledgeBotState })
           cells: {
             kind: g.kind,
             resource: g.resource,
-            exposure: g.exposure === 'local_only' ? 'Local only' : 'Agent readable',
+            exposure: `${g.exposure === 'local_only' ? 'Local only' : 'Agent readable'}${g.this_provider ? '' : ', other provider'}`,
             ends: g.state === 'revoked' ? `Revoked ${dateOf(g.revoked_at)}` : dateOf(g.expires_at),
-            state: g.state === 'active' ? 'Active' : g.state === 'expired' ? 'Expired' : 'Revoked',
+            state: g.state === 'active' ? (g.this_provider ? 'Active' : 'Needs your approval again') : g.state === 'expired' ? 'Expired' : 'Revoked',
           },
         }))}
       />
