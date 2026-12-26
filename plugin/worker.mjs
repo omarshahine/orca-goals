@@ -12,6 +12,7 @@ import { DEFAULTS, apply, applyUnenroll, plan, planUnenroll, reconcileMemoryUpke
 import { writeMirrors } from './lib/mirror.mjs'
 import { createOrca } from './lib/orca.mjs'
 import { feedInteraction, feedPage } from './lib/feed.mjs'
+import { knowledgeReview } from './lib/knowledge-review.mjs'
 import { overview, statusFor } from './lib/overview.mjs'
 import { goalMirrorBindings } from './lib/tools/goals.mjs'
 import { botHome, botsRoot, isHomeEntry } from './lib/paths.mjs'
@@ -759,6 +760,17 @@ export default function activate(orca, deps = {}) {
   })
 
   orca.panels.handle('mind.feed.read', async input => { await runtimeReady; const bot = await settingsBot(orca, input?.bot, env, false); requireRuntime(bot); return feedPage(botHome(bot, env), input, env) })
+  // The read-only Knowledge review (PR-E1), one request per view. The bot is
+  // validated as for the feed; lib/knowledge-review.mjs opens nothing for a
+  // bot without Knowledge and never writes.
+  for (const view of ['records', 'record', 'sources']) {
+    orca.panels.handle(`mind.knowledge.${view}`, async input => {
+      await runtimeReady
+      const bot = await settingsBot(orca, input?.bot, env, false)
+      requireRuntime(bot)
+      return knowledgeReview(botHome(bot, env), view, input, { env })
+    })
+  }
   orca.panels.handle('mind.feed.interact', async input => {
     await whenReady()
     const bot = await settingsBot(orca, input?.bot, env)

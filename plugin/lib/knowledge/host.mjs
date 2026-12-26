@@ -34,7 +34,7 @@ import { isLiveRun } from '../run-status.mjs'
 import { PolicyError, SESSION } from './policy.mjs'
 import { loadSqlite, openDatabase } from './sqlite.mjs'
 import { INDEX_FILE, prepareIndex } from './search.mjs'
-import { DB_FILE, StoreError, collectGarbage, prepare, receipts as storedReceipts, vaultHasFiles } from './store.mjs'
+import { ACQUISITION, DB_FILE, REQUIRED_TABLES, STATE_SCHEMA, StoreError, collectGarbage, generation, prepare, receipts as storedReceipts, vaultHasFiles } from './store.mjs'
 import { validAutomations, validChats, validRunsPage } from './validate.mjs'
 
 const MAX_AUTOMATIONS = 64
@@ -285,6 +285,78 @@ function guardedDatabasePath(home, name, env) {
 }
 
 export const dbExists = home => existsSync(join(storePath(home), DB_FILE))
+
+// A review read of this bot's store (the owner's panel): nothing is created,
+// migrated, repaired, collected or indexed, and no file changes. Without
+// sidecars the database opens immutable (no locks, no -wal or -shm), and
+// stillCurrent() afterwards says whether a writer touched it meanwhile; the
+// caller discards the read if one did. With both sidecars (a bot session has
+// the store open, or a crash left them) it opens read-only; SQLite then uses
+// only its read locks in the existing -shm. Only one sidecar, or a store that
+// needs an upgrade, is refused instead of opened. Returns null when there is
+// no store. Errors carry a code and no path.
+export async function openStoreReadOnly(home, env = process.env, { busyMs = 2000, nodeVersion } = {}) {
+  await loadSqlite(nodeVersion)
+  let io, path, before, wal
+  try {
+    if (!existsSync(storePath(home))) return null
+    io = readOnlyIo(storeIo(home, env))
+    path = guardedDatabasePath(home, DB_FILE, env)
+    before = io.stat(DB_FILE)
+    wal = existsSync(`${path}-wal`)
+    if (wal !== existsSync(`${path}-shm`)) throw new StoreError('the Knowledge store is between writes', 'busy')
+    // With an open writer the main file can still be empty: its pages are
+    // in the WAL until a checkpoint.
+    if (!before || (before.size === 0 && !wal)) {
+      if (vaultHasFiles(io)) throw new StoreError('Knowledge state is missing or empty', 'state_unreadable')
+      return null
+    }
+  } catch (err) { throw reviewError(err) }
+  const statOf = name => io.stat(name)
+  const immutable = !wal
+  let db
+  try { db = await openDatabase(path, { busyMs, nodeVersion, readOnly: true, immutable }) } catch (err) { throw reviewError(err) }
+  try { checkSchema(db) } catch (err) { try { db.close() } catch {} throw reviewError(err) }
+  const same = (a, b) => Boolean(a && b) && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs && a.ino === b.ino && a.dev === b.dev
+  return {
+    ctx: { db, io },
+    immutable,
+    stillCurrent: () => !immutable || (same(before, statOf(DB_FILE)) && !existsSync(`${path}-wal`) && !existsSync(`${path}-shm`)),
+    close: () => { try { db.close() } catch {} },
+  }
+}
+
+// File reads only: a review never writes, syncs or removes a vault file.
+function readOnlyIo(io) {
+  const refuse = () => { throw new StoreError('a review never writes', 'read_only') }
+  return { read: io.read, list: io.list, stat: io.stat, write: refuse, sync: refuse, remove: refuse }
+}
+
+// What prepare() checks, read-only: a store this version would migrate or
+// refuse is reported, never changed.
+function checkSchema(db) {
+  const tables = new Set(db.all("SELECT name FROM sqlite_master WHERE type = 'table'").map(r => r.name))
+  if (!tables.size) throw new StoreError('Knowledge state is empty', 'state_unreadable')
+  if (REQUIRED_TABLES.some(t => !tables.has(t))) throw new StoreError('Knowledge state is damaged', 'state_unreadable')
+  const schema = db.get("SELECT value FROM meta WHERE key = 'schema'")?.value
+  if (schema !== STATE_SCHEMA) throw new StoreError('Knowledge state has another schema', 'state_unreadable')
+  if (!Number.isInteger(generation(db))) throw new StoreError('Knowledge state is damaged', 'state_unreadable')
+  const marked = db.get("SELECT value FROM meta WHERE key = 'acquisition'")?.value === '1'
+  const columns = new Set(db.all('PRAGMA table_info(sources)').map(c => c.name))
+  if (!marked || ACQUISITION.some(t => !tables.has(t)) || !columns.has('origin_key')) {
+    if (marked) throw new StoreError('Knowledge state is damaged', 'state_unreadable')
+    throw new StoreError('the Knowledge store needs its bot to upgrade it first', 'outdated')
+  }
+}
+
+function reviewError(err) {
+  if (err instanceof StoreError) return err
+  if (err && err.code === 'busy') return err
+  const code = err && typeof err.errcode === 'number' ? err.errcode & 0xff : null
+  if (code === 5 || code === 6) return new StoreError('the Knowledge store is busy', 'busy')
+  if (damagedFile(err)) return new StoreError('Knowledge state is damaged', 'state_unreadable')
+  return new StoreError('Knowledge state could not be opened', 'unavailable')
+}
 
 const indexFile = home => join(storePath(home), INDEX_FILE)
 const inodeOf = path => { try { const st = lstatSync(path); return st.isFile() ? st.ino : null } catch { return null } }

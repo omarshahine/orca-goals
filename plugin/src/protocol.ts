@@ -57,6 +57,59 @@ export type Hosts = { local: { name: string; bots: string[] }; paired: PairedHos
 export type RemoteJob = { id: string; name: string; enabled: boolean; nextRun: number | null; lastRun: { status: string; at: number | null; summary: string | null; error: string | null } | null; historyError?: string }
 export type RemoteBot = { bot: string; agent: string | null; paused: boolean; enrolled: boolean; jobs: RemoteJob[]; jobsError?: string; needsYou: { number: number; title: string }[]; needsYouTotal?: number; needsYouMore?: boolean; itemsError?: string }
 export type RemoteHost = { environment: string; name: string; bots: RemoteBot[]; at: number }
+// The read-only Knowledge review (PR-E1). Every reply has a state; only
+// 'ready' carries data. Text is untrusted and shown as plain text.
+export type KnowledgeStoreState = { generation: number; closed: boolean; unfinished?: string[]; unfinished_total?: number }
+export type KnowledgeNotReady =
+  | { state: 'off'; flag?: 'unknown' }
+  | { state: 'node_too_old'; floor: string }
+  | { state: 'empty' | 'busy' | 'damaged' | 'outdated' }
+  | { state: 'error'; kind: string }
+export type KnowledgeRecordRow = { id: string; title?: string; kind?: string; claim_kind?: string; revision?: number; updated_at?: string; event_date?: string; expired?: boolean; state: 'current' | 'corrected' | 'excluded'; excluded_at?: string | null }
+export type KnowledgeRecords = KnowledgeStoreState & { state: 'ready'; view: 'records'; list: 'current' | 'excluded'; kind?: string; offset: number; total: number; withheld?: number; excluded_total: number; next_offset: number | null; records: KnowledgeRecordRow[] }
+export type KnowledgeOwnerEvent = { item: number; event: string; at: string }
+export type KnowledgeEvidence = { index: number; source_id: string; source_hash: string; start_line: number; end_line: number; text: string | null; withheld?: string; source_title?: string; source_title_withheld?: string; complete?: boolean; captured_at?: string; origin?: { kind?: string; url?: string; final_url?: string; fetched_at?: string; truncated?: boolean; chat?: string; damaged?: boolean } | null }
+export type KnowledgeRecord = KnowledgeStoreState & {
+  state: 'ready'
+  view: 'record'
+  section: 'record' | 'evidence' | 'history'
+  id: string
+  hash?: string
+  revision?: number
+  excluded?: boolean
+  withheld?: boolean
+  reason?: string
+  kind?: string
+  claim_kind?: string
+  title?: string
+  author?: string
+  created_at?: string
+  updated_at?: string
+  event_date?: string
+  valid_until?: string
+  expired?: boolean
+  corrected?: KnowledgeOwnerEvent
+  body?: string
+  offset?: number
+  total_chars?: number
+  total?: number
+  next_offset?: number | null
+  passages?: KnowledgeEvidence[]
+  history?: { revision: number; at?: string; author?: string; withheld?: boolean; reason?: string }[]
+  warnings?: string[]
+}
+export type KnowledgeSources = KnowledgeStoreState & {
+  state: 'ready'
+  view: 'sources'
+  offset: number
+  total: number
+  next_offset: number | null
+  sources: { id: string; kind: string; exposure: string; this_provider: boolean; complete: boolean; truncated?: boolean; captured_at: string; lines: number; bytes: number }[]
+  grants_offset: number
+  grants_total: number
+  grants_next_offset: number | null
+  grants: { id: string; kind: string; resource: string; exposure: string; upkeep: boolean; approved_at: string; expires_at: string; state: 'active' | 'expired' | 'revoked'; revoked_at?: string | null }[]
+}
 
 declare module 'orca' {
   interface PluginRequests {
@@ -69,6 +122,10 @@ declare module 'orca' {
     'mind.remote': { input: { environment: string }; output: RemoteHost }
     /** Runs one system job now for one bot (Run now bypasses the precheck; the worker writes the digest first). */
     'mind.feed.interact': { input: { bot: string; id?: string; ids?: string[]; event: 'impression' | 'click' | 'helpful' | 'unhelpful'; visible?: boolean }; output: { recorded: boolean } }
+    /** Read-only Knowledge review of one local bot: records, one record section, or sources and grants. Never writes. */
+    'mind.knowledge.records': { input: { bot: string; list?: 'current' | 'excluded'; kind?: 'page' | 'claim'; offset?: number }; output: KnowledgeRecords | KnowledgeNotReady }
+    'mind.knowledge.record': { input: { bot: string; id: string; section?: 'record' | 'evidence' | 'history'; offset?: number }; output: KnowledgeRecord | KnowledgeNotReady }
+    'mind.knowledge.sources': { input: { bot: string; offset?: number; grants_offset?: number }; output: KnowledgeSources | KnowledgeNotReady }
     'mind.feed.read': { input: { bot: string; kind?: string; offset?: number }; output: { cards: FeedCard[]; next_offset: number | null; retained: number } }
     'mind.run': { input: { bot: string; job: 'dream' | 'study' | 'skill-review' }; output: { started: string; warnings?: string[] } }
     /** Applies the saved settings now: enrolls bots in Bots, writes Knowledge flags, updates jobs. */

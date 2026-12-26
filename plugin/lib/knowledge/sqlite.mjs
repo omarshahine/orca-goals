@@ -10,6 +10,8 @@
 //
 // Pure domain code: no imports outside lib/knowledge and Node built-ins.
 
+import { pathToFileURL } from 'node:url'
+
 export const NODE_FLOOR = '22.13.0'
 
 export class StorageUnavailable extends Error {
@@ -48,11 +50,22 @@ export async function loadSqlite(version = process.versions.node) {
 
 const SQLITE_BUSY = 5
 
+function immutableUrl(path) {
+  const url = pathToFileURL(path)
+  url.searchParams.set('immutable', '1')
+  return url
+}
+
 // Open (creating if needed) one database file in WAL mode. readOnly opens an
-// existing file without creating, converting or writing anything.
-export async function openDatabase(path, { busyMs = 10000, nodeVersion, readOnly = false } = {}) {
+// existing file without creating, converting or writing anything, and makes
+// the connection query-only. immutable (read-only) also takes no locks and
+// opens no -wal or -shm file: only for a database without sidecars, whose
+// caller checks afterwards that no writer appeared.
+export async function openDatabase(path, { busyMs = 10000, nodeVersion, readOnly = false, immutable = false } = {}) {
   const { DatabaseSync } = await loadSqlite(nodeVersion)
-  const db = readOnly ? new DatabaseSync(path, { readOnly: true }) : new DatabaseSync(path)
+  if (immutable) readOnly = true
+  const target = immutable ? immutableUrl(path) : path
+  const db = readOnly ? new DatabaseSync(target, { readOnly: true }) : new DatabaseSync(path)
   const busy = err => err && (err.errcode === SQLITE_BUSY || (err.errcode & 0xff) === SQLITE_BUSY)
   const guard = fn => { try { return fn() } catch (err) { throw busy(err) ? new StorageBusy() : err } }
   // Close the handle if any setup step fails, so nothing leaks.
@@ -61,7 +74,7 @@ export async function openDatabase(path, { busyMs = 10000, nodeVersion, readOnly
     if (!readOnly) {
       guard(() => db.exec('PRAGMA journal_mode = WAL'))
       guard(() => db.exec('PRAGMA synchronous = FULL'))
-    }
+    } else guard(() => db.exec('PRAGMA query_only = 1'))
   } catch (err) {
     try { db.close() } catch {}
     throw err

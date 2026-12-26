@@ -191,6 +191,25 @@ Other choices:
 - **Migration.** An existing store gains `grants` and `captures` and a source origin key in one transaction on open; sources are kept.
 - **Not built.** File roots, email, purge and the review surface. Chat capture runs only in the memory-upkeep job, not on request.
 
+### M3 review result (PR-E1)
+
+PR-E1 adds a read-only Knowledge view to the existing panel, for each enrolled bot on this computer. It lists records (title, kind, claim kind, revision, date, and state: current, corrected by the owner, or excluded), opens one record (body, cited passages with their source, revision history with author and time), and lists sources (kind, exposure, capture date, complete or partial, size) and the owner's grants (kind, address, exposure, end date, active, expired or revoked). Every part is paged under the 32 KiB response limit. The view writes nothing: to correct, exclude or revoke, the owner asks the bot in chat, which asks for approval on an item as before. Scoped email is not part of PR-E1 and is still open. Tests: [`plugin/test/knowledge-review.test.mjs`](../../plugin/test/knowledge-review.test.mjs) and the Knowledge cases in [`plugin/src/panel.test.tsx`](../../plugin/src/panel.test.tsx), with made-up records and sources only.
+
+**Trust boundary.** The panel is not an owner-only channel. `plugin.request` reaches only this plugin's worker (`PanelCaller` in `plugin/.orca/types/orca-worker/index.d.ts`, lines 39-45), but `orca plugin dev request` can call a development plugin's panel handlers from any terminal, and `orca plugin shot --act` renders and drives an installed panel to an image. A model with a shell can therefore read what the panel reads. So the view returns no more than the bot itself could read through `knowledge_read`: source text goes through the store's own read path with the bot's provider, `local_only` text and text captured for another provider are shown by their place only (source ID and line range), an unknown provider withholds all source text, and the sources list never shows text. Excluded records show only their ID and exclusion date. The remaining exposure is the record bodies and the `agent_readable` passages for the bot's own provider, which the bot can already read in chat.
+
+**Read-only open.** `host.mjs` `openStoreReadOnly` opens `state.sqlite` without creating, removing or growing any file, and without a checkpoint, migration or copy:
+
+- No store file (or an empty one) and no sidecars: the state is `empty`, or `damaged` when vault files exist without a manifest.
+- No `-wal` and no `-shm`: an `immutable=1` open, because a plain read-only open would create both sidecars.
+- Both sidecars present: a plain read-only open with `query_only`. Only the read locks in the existing `-shm` change. `immutable=1` is never used while a WAL may hold content, since it would read stale pages.
+- Only one sidecar: `busy`, since a read-only open would create the other one.
+
+A schema the code does not know is `outdated` (an older store the bot upgrades the next time it opens Knowledge in chat) or `damaged`; the review never upgrades or repairs. SQLite busy and locked errors are `busy`. The io handed to the store refuses writes, syncs and removals, and the review calls only `store.read` and `store.list`, never the paths that fence, settle or collect garbage. A test lists every file's bytes and hash under the vault before and after each view, with and without an open writer; only `-shm` bytes may differ.
+
+**States.** Each request answers `ready` or one plain state: `off` (also when the flag is unreadable), `node_too_old`, `empty`, `busy`, `damaged`, `outdated`, or `error` with a kind only, never host text. A store with an unfinished exclusion is `ready` but `closed`: the view shows that, and withholds all source text until the bot finishes the exclusion. Knowledge off loads no SQLite. Remote bots show a note that their Knowledge review is not available from another computer.
+
+**Consistency.** Each view runs inside one read snapshot and reports the store generation, and the record views also report the record revision and hash. The panel keeps the newest answer per bot and part. When it appends a next page, it drops what it shows and reads again from the start if the generation, revision or hash changed, or the new page says excluded, withheld or closed. Opening a record reads its three sections and retries until they agree, else shows `busy`.
+
 ### Campaign
 
 Copilot CLI workers implement these PRs in order. Each PR covers one review session and preserves prior interfaces. Exit tests use synthetic sources, then one enabled pilot bot. The campaign retains M0-M3.
@@ -203,7 +222,7 @@ Copilot CLI workers implement these PRs in order. Each PR covers one review sess
 
 4. **PR-D: HTTPS and upkeep acquisition (M2, remaining part).** Built; see the M2 acquisition result above. Depends on PR-C. Add HTTPS inputs and approved acquisition through upkeep adapters, without another hourly collector. Exit tests cover DNS/redirect/private-address denial, response budgets, source-specific provider exposure, passage retention beyond 14 days, and independent receipts. Partial/truncated inputs stay explicit. A successful memory-bank phase never acknowledges failed Knowledge capture.
 
-5. **PR-E: review surface and scoped email (M3).** Depends on PR-D. Add read-only records/source/history inspection and exact-scope email import through current connectors. Exit tests cover scope/account revocation, provider exposure denial, complete versus partial coverage, correction/exclusion display, backup/restore, and no email sends or permission expansion. Repeat the first user test through the review surface. Preserve native memory, skills, and prior tools.
+5. **PR-E: review surface and scoped email (M3).** The review surface is built (PR-E1, see the M3 review result above); scoped email is a later PR. Depends on PR-D. Add read-only records/source/history inspection and exact-scope email import through current connectors. Exit tests cover scope/account revocation, provider exposure denial, complete versus partial coverage, correction/exclusion display, backup/restore, and no email sends or permission expansion. Repeat the first user test through the review surface. Preserve native memory, skills, and prior tools.
 
 ### Later stage: tailnet-hosted shared store
 
