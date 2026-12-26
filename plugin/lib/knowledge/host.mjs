@@ -470,11 +470,14 @@ export async function rescrubStore(home, env = process.env, { nodeVersion, busyM
     // A VACUUM cannot be stopped, so it starts only with time to spare.
     const room = db => Date.now() <= deadline && Date.now() + vacuumMs(db) <= unitDeadline
     if (out.status === 'sweep') {
-      if (!out.indexed && await sweepIndex(home, env, { busyMs, nodeVersion, room })) {
-        indexSwept(ctx.db, out.stamp)
-        out.indexed = true
+      // An old process can still write the index from a snapshot from before the
+      // cleaning. After compact there is none left, so the last look decides.
+      const swept = () => Boolean(out.indexed) && out.indexed === indexSeen(home)
+      if (!swept() && await sweepIndex(home, env, { busyMs, nodeVersion, room, empty: !out.again })) {
+        out.indexed = indexSeen(home)
+        indexSwept(ctx.db, out.stamp, out.indexed)
       }
-      out.status = out.indexed && room(ctx.db) && compact(ctx.db) && finish(ctx, { version: REDACT_VERSION, stamp: out.stamp }) ? 'clean' : 'pending'
+      out.status = swept() && room(ctx.db) && compact(ctx.db) && swept() && finish(ctx, { version: REDACT_VERSION, stamp: out.stamp }) ? 'clean' : 'pending'
     }
     return { status: out.status === 'pending' && out.large ? 'large' : out.status, ...(older ? { older } : {}) }
   } catch (err) {
@@ -485,17 +488,26 @@ export async function rescrubStore(home, env = process.env, { nodeVersion, busyM
   }
 }
 
-// Empty the search index in place, so a process that has it open keeps a
-// valid file; the next search fills it from the cleaned vault. An index that
+// The index file as it is now; null while its WAL holds writes.
+function indexSeen(home) {
+  const of = name => { try { return lstatSync(join(storePath(home), name)) } catch { return null } }
+  const st = of(INDEX_FILE)
+  return of(`${INDEX_FILE}-wal`)?.size ? null : st ? `${st.size}:${st.mtimeMs}` : 'none'
+}
+
+// Remove old bytes from the search index in place, so a process that has it
+// open keeps a valid file. The first pass of a redaction version empties it,
+// and the next search fills it from the cleaned vault. Later the current schema
+// holds only masked wording and stays; opening drops any other. An index that
 // cannot be opened or rewritten (damaged, or a Node without FTS5) is removed:
 // it holds only derived data.
-async function sweepIndex(home, env, { busyMs, nodeVersion, room }) {
+async function sweepIndex(home, env, { busyMs, nodeVersion, room, empty }) {
   if (!indexExists(home)) return true
   let db = null
   try {
     db = (await openIndex(home, env, { busyMs, nodeVersion })).db
     if (!room(db)) return false
-    prepareIndex(db, { empty: true })
+    prepareIndex(db, { empty })
     return compact(db)
   } catch (err) {
     if (err?.code === 'busy') throw err

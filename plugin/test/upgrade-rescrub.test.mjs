@@ -507,6 +507,107 @@ test('a finished index compaction is not repeated when the time ends before the 
   assert.deepEqual(leaks(vault(w.home)), [])
 })
 
+// The index file alone, with its WAL, as an old or a new process leaves it.
+const indexLeaks = w => leaks(vault(w.home)).filter(f => f.startsWith('index'))
+const oldIndex = async (w, ctx) => { const index = await oldHost.openIndex(w.home, w.env); oldSearch.reindex(ctx, index.db); return index.db }
+const indexMeta = (w, key) => { const db = new DatabaseSync(join(vault(w.home), 'index.sqlite')); try { return db.prepare('SELECT value FROM meta WHERE key = ?').get(key)?.value } finally { db.close() } }
+
+test('a sweep after ordinary writes keeps the masked index, the first pass empties it', async () => {
+  const { w, ctx } = await oldVault()
+  await job(w)
+  assert.equal(indexMeta(w, 'built'), '')
+  const find = async query => {
+    const chat = await host.openStore(w.home, w.env)
+    const index = await host.openIndex(w.home, w.env)
+    try { return search.search(chat, index.db, { args: { query }, facts, now, linkStatus: none }) } finally { index.db.close(); chat.db.close() }
+  }
+  await find('orchids')
+  // A note, found once, then a job: it sweeps, and the next search has nothing to do.
+  const src = ingest(ctx, 'note', 'Mosses need water.\n')
+  const note = write(ctx, 'note-rec', { kind: 'page', title: 'Mosses', body: 'Mosses like water.', evidence: cite(src) })
+  assert.equal((await find('mosses')).index.synced, 'rebuilt')
+  const { exec } = DatabaseSync.prototype
+  let vacuums = 0
+  DatabaseSync.prototype.exec = function (sql) { if (sql === 'VACUUM') vacuums++; return exec.call(this, sql) }
+  try { await job(w) } finally { DatabaseSync.prototype.exec = exec }
+  assert.equal(vacuums, 2)
+  const found = await find('mosses')
+  assert.deepEqual([found.index.synced, found.results[0].id], ['none', note.id])
+  ctx.db.close()
+})
+
+for (const opened of [false, true]) {
+  test(`an index that a v1.2.28 process leaves after the first pass is purged${opened ? ', also when a new search opened it before the job' : ''}`, async () => {
+    const { w, ctx, plain } = await oldVault()
+    await job(w)
+    const late = ingest(ctx, 'late', `Late ${link('late')}\n`)
+    write(ctx, 'late-rec', { kind: 'page', title: `Late ${link('name')}`, body: `Late body ${link('late')}`, evidence: [...cite(late), ...cite(plain)] })
+    // The old process stays open, so its WAL is still there.
+    const index = await oldIndex(w, ctx)
+    assert.ok(indexLeaks(w).length)
+    assert.notEqual(indexMeta(w, 'schema'), search.INDEX_SCHEMA)
+    if (opened) (await host.openIndex(w.home, w.env)).db.close()
+    await job(w)
+    assert.deepEqual(leaks(vault(w.home)), [])
+    assert.equal(indexMeta(w, 'schema'), search.INDEX_SCHEMA)
+    index.close()
+    ctx.db.close()
+    assert.deepEqual(leaks(vault(w.home)), [])
+  })
+}
+
+test('a v1.2.28 session that keeps the index open cannot leave unmasked wording in it', async () => {
+  const { w, ctx, plain } = await oldVault()
+  // As its MCP server does: one handle, opened by a search before the update.
+  const index = await oldHost.openIndex(w.home, w.env)
+  await job(w)
+  const chat = await host.openStore(w.home, w.env)
+  const open = await host.openIndex(w.home, w.env)
+  const find = query => search.search(chat, open.db, { args: { query, mode: 'any' }, facts, now, linkStatus: none })
+  find('orchids')
+  for (const seen of [false, true]) {
+    write(ctx, `late${seen}`, { kind: 'page', title: `Late ${link('name')}`, body: `Late ${seen} ${link('late')}`, evidence: cite(plain) })
+    oldSearch.search(ctx, index.db, { args: { query: 'late' }, facts, now, linkStatus: none })
+    assert.ok(indexLeaks(w).length)
+    assert.equal(indexMeta(w, 'schema'), search.INDEX_SCHEMA)
+    // A new session that has the index open too finds no hidden word.
+    if (seen) assert.deepEqual([find(`${SECRET}late`).total, find('late').total], [0, 2])
+    await job(w)
+    assert.deepEqual(leaks(vault(w.home)), [], String(seen))
+  }
+  for (const db of [open.db, chat.db, index.db, ctx.db]) db.close()
+  assert.deepEqual(leaks(vault(w.home)), [])
+})
+
+test('an index that a v1.2.28 process writes from an old snapshot during the sweep does not stay', async () => {
+  const { w, ctx } = await oldVault()
+  // The old search began before the cleaning and writes its index after the
+  // sweep of the index: before or after the job reaches the state database.
+  const { exec } = DatabaseSync.prototype
+  for (const held of [true, false]) {
+    ingest(ctx, `again${held}`, `Again ${link('again')}\n`)
+    const rec = ctx.db.get('SELECT id FROM records LIMIT 1').id
+    const row = ctx.db.get('SELECT revision, hash FROM records WHERE id = ?', rec)
+    write(ctx, `raw${held}`, { id: rec, expected_revision: row.revision, expected_hash: row.hash, kind: 'page', title: 'Raw', body: `Raw ${held} ${link('raw')}`, evidence: cite({ source_id: ctx.db.get('SELECT id FROM sources LIMIT 1').id }) })
+    const index = await oldHost.openIndex(w.home, w.env)
+    ctx.db.exec('BEGIN')
+    ctx.db.get('SELECT COUNT(*) AS n FROM records')
+    let vacuums = 0
+    DatabaseSync.prototype.exec = function (sql) {
+      if (sql === 'VACUUM' && ++vacuums === 2) { oldSearch.reindex(ctx, index.db); if (!held) ctx.db.exec('COMMIT') }
+      return exec.call(this, sql)
+    }
+    try { await host.rescrubStore(w.home, w.env, { busyMs: 50 }) } finally { DatabaseSync.prototype.exec = exec }
+    assert.ok(indexLeaks(w).length)
+    if (held) ctx.db.exec('COMMIT')
+    index.db.close()
+    await job(w)
+    await job(w)
+    assert.deepEqual(leaks(vault(w.home)), [], String(held))
+  }
+  ctx.db.close()
+})
+
 test('a grant whose exact address changes is revoked and stays visible in its masked form', async () => {
   const { w, ctx } = await oldVault()
   ctx.db.close()

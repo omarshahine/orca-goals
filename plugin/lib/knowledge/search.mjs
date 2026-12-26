@@ -129,18 +129,29 @@ const expression = (terms, how) => how === 'phrase' ? quote(terms.join(' ')) : t
 // Create the index schema, or replace one with another schema. The index is
 // disposable: anything unexpected is dropped and rebuilt, never trusted.
 // empty drops a good one too, so the next search rebuilds it from the vault.
+// An index with unmasked wording is not good: a process of an earlier version
+// that has the file open fills the tables of this schema too, but the state it
+// says they were built from does not start with MASKED.
+const MASKED = 'masked|'
+const builtFrom = ctx => `${MASKED}${String(ctx.vault || '')}|${stateFingerprint(ctx.db)}`
+const unmasked = idx => { const built = metaValue(idx, 'built'); return Boolean(built) && !built.startsWith(MASKED) }
 export function prepareIndex(idx, { empty = false } = {}) {
   idx.immediate(() => {
     const tables = new Set(idx.all("SELECT name FROM sqlite_master WHERE type = 'table'").map(r => r.name))
     const schema = tables.has('meta') ? idx.get("SELECT value FROM meta WHERE key = 'schema'")?.value : null
-    if (!empty && schema === INDEX_SCHEMA && INDEX_NAMES.every(t => tables.has(t))) return
-    for (const t of INDEX_NAMES) if (tables.has(t)) idx.exec(`DROP TABLE ${t}`)
-    idx.exec(INDEX_TABLES)
-    idx.run("INSERT INTO meta (key, value) VALUES ('schema', ?)", INDEX_SCHEMA)
-    idx.run("INSERT INTO meta (key, value) VALUES ('generation', '-1')")
-    idx.run("INSERT INTO meta (key, value) VALUES ('built', '')")
-    idx.run("INSERT INTO meta (key, value) VALUES ('epoch', '')")
+    if (!empty && schema === INDEX_SCHEMA && INDEX_NAMES.every(t => tables.has(t)) && !unmasked(idx)) return
+    recreate(idx, tables)
   })
+}
+
+// New tables, not deleted rows: FTS5 keeps the terms of a deleted row.
+function recreate(idx, tables = new Set(INDEX_NAMES)) {
+  for (const t of INDEX_NAMES) if (tables.has(t)) idx.exec(`DROP TABLE ${t}`)
+  idx.exec(INDEX_TABLES)
+  idx.run("INSERT INTO meta (key, value) VALUES ('schema', ?)", INDEX_SCHEMA)
+  idx.run("INSERT INTO meta (key, value) VALUES ('generation', '-1')")
+  idx.run("INSERT INTO meta (key, value) VALUES ('built', '')")
+  idx.run("INSERT INTO meta (key, value) VALUES ('epoch', '')")
 }
 
 const metaValue = (idx, key) => idx.get('SELECT value FROM meta WHERE key = ?', key)?.value
@@ -275,6 +286,7 @@ function fileFingerprint(ctx, sources) {
 // file that stays missing leaves cursors valid while the gap is reported;
 // the file coming back changes it and makes older cursors stale.
 export function sync(ctx, idx, { full = false } = {}) {
+  if (unmasked(idx)) recreate(idx)
   // A rebuild derives citation dependencies from the vault, never from a
   // possibly damaged cache. This runs inside the index transaction.
   if (full) idx.run("DELETE FROM meta WHERE key LIKE 'sources:%'")
@@ -291,7 +303,7 @@ export function sync(ctx, idx, { full = false } = {}) {
   } } }
   const g = generation(ctx.db)
   if (!Number.isInteger(g)) throw new StoreError('Knowledge state generation is damaged; nothing was indexed', 'state_unreadable')
-  const built = `${String(ctx.vault || '')}|${stateFingerprint(ctx.db)}`
+  const built = builtFrom(ctx)
   // An indexed document without its citation cache has unknown historical
   // dependencies. Rebuild it before certifying the source fingerprints.
   const missingSources = new Set(idx.all("SELECT d.id FROM docs d LEFT JOIN meta m ON m.key = 'sources:' || d.id WHERE m.key IS NULL").map(r => r.id))
@@ -406,7 +418,7 @@ export function indexSummary(ctx, idx) {
       if (schema !== INDEX_SCHEMA || !INDEX_NAMES.every(t => tables.has(t))) return { exists: true, readable: false, reason: 'the index has another schema or is incomplete; the next search rebuilds it' }
       const g = Number(metaValue(idx, 'generation'))
       const pending = Number(idx.get('SELECT COUNT(*) AS n FROM pending').n)
-      const built = metaValue(idx, 'built') === `${String(ctx.vault || '')}|${stateFingerprint(ctx.db)}` && metaValue(idx, 'files') === fileFingerprint(ctx, sourceInputs(ctx, idx))
+      const built = metaValue(idx, 'built') === builtFrom(ctx) && metaValue(idx, 'files') === fileFingerprint(ctx, sourceInputs(ctx, idx))
       return { exists: true, generation: g, current: built && pending === 0, complete: pending === 0, ...(pending ? { pending, note: 'Some records could not be indexed fully; each search retries them.' } : {}), ...(!built ? { note: 'The index was built from another state of the vault; the next search updates it.' } : {}), records: Number(idx.get('SELECT COUNT(*) AS n FROM docs').n) }
     }))
   } catch (err) { return { exists: true, readable: false, reason: `${String(err.message).slice(0, 200)}; the next search rebuilds it` } }

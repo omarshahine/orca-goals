@@ -12,7 +12,7 @@
 //   { version, phase: 'sweep', again?, stamp?, indexed? }  not finished: replaced
 //       files and old bytes may remain. again: a pass had completed before.
 //       stamp: rows and files are clean at this stamp, only the old bytes
-//       remain; indexed: the search index was swept for it.
+//       remain; indexed: the search index as it was after its sweep for it.
 //   { version, phase: 'done', stamp }            clean at that stamp
 // Every write of text moves the stamp, also one from an older process that
 // still runs, so the next pass sees it and checks the store again.
@@ -257,7 +257,7 @@ function cleanUnit(ctx, unit, mask, version, deadline) {
 // Clean the live rows and files. Returns { status }:
 //   clean    nothing changed since the last completed pass, also no file
 //   sweep    rows and files are clean; the caller removes what SQLite kept of
-//            old ones (compact; the index only when not indexed), then calls
+//            old ones (compact; the index only when it is not as indexed), then calls
 //            finish with this stamp. Also when no live row needed a change: an
 //            old text may have been replaced since the last pass.
 //   pending  the time is up; the next call continues. large: a unit that had
@@ -282,7 +282,7 @@ export function rescrub(ctx, { mask, version, deadline = Infinity, unitDeadline 
     for (;;) {
       if (!readFiles(ctx, mask, version, deadline)) return result('pending')
       const at = db.snapshot(() => ({ mark: mine(), stamp: stampOf(db) }))
-      if (at.mark?.stamp === at.stamp) return result(at.mark.phase === 'done' ? 'clean' : 'sweep', { stamp: at.stamp, indexed: Boolean(at.mark.indexed) })
+      if (at.mark?.stamp === at.stamp) return result(at.mark.phase === 'done' ? 'clean' : 'sweep', { stamp: at.stamp, indexed: at.mark.indexed, again: Boolean(at.mark.again) })
       const plan = db.snapshot(() => planOf(ctx, mask, version))
       if (!plan) continue
       // The mark is read again with the write lock: another job may clean
@@ -311,10 +311,10 @@ export function rescrub(ctx, { mask, version, deadline = Infinity, unitDeadline 
 }
 
 // The index was swept for this stamp: the next job starts with the state.
-export function indexSwept(db, stamp) {
+export function indexSwept(db, stamp, indexed) {
   db.immediate(() => {
     const mark = rescrubMark(db)
-    if (mark?.phase === 'sweep' && mark.stamp === stamp) setMark(db, { ...mark, indexed: true })
+    if (mark?.phase === 'sweep' && mark.stamp === stamp) setMark(db, { ...mark, indexed })
   })
 }
 
