@@ -4,8 +4,7 @@ import { createInterface } from 'node:readline'
 export const PROTOCOL_VERSION = '2025-06-18'
 
 // tools: [{ name, description, inputSchema, handler(args) -> string | object }]
-// refuse() -> why no tool may run now, or null. It is asked before each call.
-export function createServer({ name, version, tools, instructions = null, refuse = () => null }) {
+export function createServer({ name, version, tools, instructions = null }) {
   const byName = new Map(tools.map((t) => [t.name, t]))
 
   async function handle(msg) {
@@ -34,8 +33,6 @@ export function createServer({ name, version, tools, instructions = null, refuse
     if (method === 'tools/call') {
       const tool = byName.get(params?.name)
       if (!tool) return { jsonrpc: '2.0', id, error: { code: -32602, message: `unknown tool: ${params?.name}` } }
-      const refused = refuse()
-      if (refused) return { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: refused }] } }
       try {
         const out = await tool.handler(params?.arguments || {})
         const text = typeof out === 'string' ? out : JSON.stringify(out, null, 2)

@@ -32,6 +32,12 @@ import { seedDecisionInbox } from './tools/inbox.mjs'
 export const ACTIVITY_JOBS = ['dream', 'study', 'skill-review', 'memory-upkeep', 'relationships', 'ideas']
 export const JOBS = [...ACTIVITY_JOBS, 'goal-checkin', 'inbox-delivery']
 
+// The cleaning of saved Knowledge text (redaction.mjs) ends 10 s before the
+// 55 s guard in bin/precheck.mjs, because one SQLite step cannot be stopped.
+const CLEANING_MS = 15000
+const CLEANING_ENDS_MS = 45000
+const CLEANING_MIN_MS = 1000
+
 // The weekly job reads one week of chats at most, even on its first run.
 export const LOOKBACK_MS = { 'skill-review': 7 * 86400000, 'memory-upkeep': 2 * 86400000, relationships: 2 * 86400000, ideas: 2 * 86400000 }
 // A bot read through Orca (Codex, Copilot) pays one `orca agent read` per
@@ -103,14 +109,25 @@ export async function runPrecheck(opts) {
   if (!JOBS.includes(opts.job)) throw new Error(`unknown job: ${opts.job}`)
   // Backfill prepares input for a later run; it does not start a report contract.
   if (opts.backfill) return collectPrecheck(opts)
+  const clock = opts.clock || Date.now
+  const started = clock()
   return trackedPrecheck(opts, async () => {
     const result = await collectPrecheck(opts)
-    const notes = redactionNotes(readState(opts.home, opts.env))
-    if (notes.length) result.notes = notes
     if (opts.job === 'memory-upkeep' && result.run) {
       const native = await discoverNativeMemory(opts.orca)
       updateState(opts.home, s => ({ ...s, nativeMemory: native }), opts.env)
     }
+    // Last, with the time the job's own input left over, also after a skipped
+    // or quiet job and with Knowledge off now. Nothing here changes the result.
+    try {
+      const budgetMs = Math.min(CLEANING_MS, started + CLEANING_ENDS_MS - clock())
+      if (!opts.detached && budgetMs >= CLEANING_MIN_MS) {
+        const { status, reason } = await maintainKnowledge(opts.home, opts.env, { budgetMs })
+        if (reason) log(opts.home, `knowledge cleaning ${status}: ${reason}`)
+      }
+      const notes = redactionNotes(readState(opts.home, opts.env))
+      if (notes.length) result.notes = notes
+    } catch (err) { log(opts.home, `knowledge cleaning failed: ${err.message}`) }
     return result
   })
 }
@@ -119,10 +136,6 @@ async function collectPrecheck({ bot, job, goal = null, home, orca, now = new Da
   const started = clock()
   const botId = botIdOf(home)
   if (!botId) throw new Error('bot.json has no id')
-  // Every job of every bot, before the pause and quiet checks: saved text is
-  // cleaned also when Knowledge is off now.
-  const knowledge = await maintainKnowledge(home, env)
-  if (knowledge.reason) log(home, `knowledge cleaning ${knowledge.status}: ${knowledge.reason}`)
   if (readState(home, env).coverage) maintainCoverage(home, env, { now: now.getTime() })
   maintainIdeas(home, env, now)
   pruneFeedInteractions(home, env, now)

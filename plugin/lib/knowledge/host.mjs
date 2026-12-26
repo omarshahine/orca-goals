@@ -247,6 +247,9 @@ export function storeIo(home, env = process.env) {
   }
 }
 
+// The credential filter for retained text: it keeps every length and line.
+const mask = text => redact(text, [], true)
+
 // Open this bot's store: state.sqlite through the SQLite adapter (loaded only
 // here, so a bot without Knowledge never loads it), plus the file IO.
 export async function openStore(home, env = process.env, { busyMs, nodeVersion } = {}) {
@@ -261,7 +264,7 @@ export async function openStore(home, env = process.env, { busyMs, nodeVersion }
   try { size = lstatSync(file).size } catch {}
   if ((size === null || size === 0) && vaultHasFiles(io)) throw new StoreError('Knowledge state is missing or empty while the vault holds files; nothing was changed. Restore state.sqlite (with its -wal file) from a backup.', 'state_unreadable')
   const db = await openDatabase(dbPath(home, env), { ...(busyMs === undefined ? {} : { busyMs }), nodeVersion })
-  const ctx = { db, io, vault: vaultIdentity(file) }
+  const ctx = { db, io, mask, vault: vaultIdentity(file) }
   try {
     prepare(db, io)
     collectGarbage(ctx)
@@ -358,7 +361,7 @@ export async function openStoreReadOnly(home, env = process.env, { busyMs = 2000
     } catch { return null }
   })
   return {
-    ctx: { db, io, vault: vaultIdentity(path), folders },
+    ctx: { db, io, mask, vault: vaultIdentity(path), folders },
     immutable,
     stillCurrent: () => !immutable || (same(before, statOf(DB_FILE)) && sameWal(walBefore, sidecarStat(`${path}-wal`)) && !existsSync(`${path}-shm`)),
     close: () => { try { db.close() } catch {} },
@@ -446,10 +449,11 @@ export async function openIndex(home, env = process.env, { busyMs, nodeVersion }
 // Upkeep, for every bot with a store, also one whose Knowledge is off now:
 // clean text retained under an earlier redaction version (rescrub.mjs), once
 // per version. It never creates a store, turns Knowledge on or throws. A
-// damaged store stays as it is. Returns { status, older? }: none, clean,
-// pending (busy or out of time; the next job continues), damaged, unsupported
-// (this Node has no SQLite) or failed.
-export async function rescrubStore(home, env = process.env, { nodeVersion, busyMs = 2000, budgetMs = 15000 } = {}) {
+// damaged store stays as it is. Every step checks the time first. Returns
+// { status, older? }: none, clean, pending (busy or out of time; the next job
+// continues), damaged, unsupported (this Node has no SQLite) or failed.
+export async function rescrubStore(home, env = process.env, { nodeVersion, busyMs = 1000, budgetMs = 15000 } = {}) {
+  const deadline = Date.now() + budgetMs
   let ctx = null
   let older = false
   try {
@@ -457,14 +461,12 @@ export async function rescrubStore(home, env = process.env, { nodeVersion, busyM
     let size = null
     try { size = lstatSync(join(storePath(home), DB_FILE)).size } catch (err) { if (err.code !== 'ENOENT') throw err }
     if (!size && !existsSync(join(storePath(home), `${DB_FILE}-wal`))) return { status: vaultHasFiles(storeIo(home, env)) || indexExists(home) ? 'damaged' : 'none' }
-    const deadline = Date.now() + budgetMs
     ctx = await openStore(home, env, { busyMs, nodeVersion })
-    const out = rescrub(ctx, { mask: text => redact(text, [], true), version: REDACT_VERSION, deadline })
+    const out = rescrub(ctx, { mask, version: REDACT_VERSION, deadline })
     older = Boolean(out.older)
-    if (out.status !== 'sweep') return { status: out.status, ...(older ? { older } : {}) }
-    const swept = (await sweepIndex(home, env, { busyMs, nodeVersion })) && compact(ctx.db)
-    if (swept) finish(ctx, { version: REDACT_VERSION, generation: out.generation })
-    return { status: swept ? 'clean' : 'pending', ...(older ? { older } : {}) }
+    const late = () => Date.now() > deadline
+    if (out.status === 'sweep') out.status = !late() && (await sweepIndex(home, env, { busyMs, nodeVersion })) && !late() && compact(ctx.db) && !late() && finish(ctx, { version: REDACT_VERSION, stamp: out.stamp }) ? 'clean' : 'pending'
+    return { status: out.status, ...(older ? { older } : {}) }
   } catch (err) {
     const status = err?.code === 'busy' ? 'pending' : err?.code === 'storage_unavailable' ? 'unsupported' : ['state_unreadable', 'damaged'].includes(err?.code) || damagedFile(err) ? 'damaged' : 'failed'
     return { status, reason: brief(err), ...(older ? { older } : {}) }

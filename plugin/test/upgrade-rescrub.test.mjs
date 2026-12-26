@@ -4,11 +4,14 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { test } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import * as host from '../lib/knowledge/host.mjs'
+import { compact, finish, rescrub } from '../lib/knowledge/rescrub.mjs'
+import { reviewRecord } from '../lib/knowledge/review.mjs'
 import * as store from '../lib/knowledge/store.mjs'
 import * as search from '../lib/knowledge/search.mjs'
 import { archiveSources, maintainCoverage, prepareCoverage } from '../lib/coverage.mjs'
@@ -16,7 +19,7 @@ import { jobHealth } from '../lib/health.mjs'
 import { runPrecheck } from '../lib/precheck.mjs'
 import { REDACT_VERSION, redact } from '../lib/privacy.mjs'
 import { readState, updateState } from '../lib/state.mjs'
-import { fakeOrca, fakeWorld, testTempDir } from './helpers.mjs'
+import { BOT_ID, fakeOrca, fakeWorld, testTempDir } from './helpers.mjs'
 
 const pluginRoot = fileURLToPath(new URL('..', import.meta.url))
 const V1228 = '9a1542e337684fcd26138c86b96655deae7f92c5'
@@ -151,6 +154,10 @@ test('a reader inside a snapshot keeps it, and a later job removes the old bytes
   const held = await host.rescrubStore(w.home, w.env, { busyMs: 50 })
   assert.equal(held.status, 'pending')
   assert.equal(ctx.db.get('SELECT hash FROM records WHERE id = ?', first.id).hash, hash)
+  // Another open of the store removes nothing the snapshot still names.
+  ;(await host.openStore(w.home, w.env)).db.close()
+  verifyStore(ctx, oldStore)
+  assert.match(ctx.io.read(`records/${hash}.md`), /Orchids like light/)
   ctx.db.exec('COMMIT')
   // The same open process reads the cleaned state now.
   verifyStore(ctx, oldStore)
@@ -218,17 +225,228 @@ test('wording the owner excluded stays withheld in its masked form', async () =>
   } finally { after.db.close() }
 })
 
-test('a large store is cleaned in steps within its time budget', async () => {
+// Time as a slow disk would spend it: every read of a retained file and every
+// rename takes that long on the clock, and nothing really waits.
+async function slowDisk({ read = 0, rename = 0 }, fn) {
+  const disk = { now: Date.now(), reads: 0, clock: () => disk.now }
+  const real = { now: Date.now, read: fs.readFileSync, rename: fs.renameSync }
+  const { fsOps } = await import('../lib/platform.mjs')
+  const move = fsOps.rename
+  Date.now = disk.clock
+  fs.readFileSync = (path, ...rest) => { if (/knowledge.(records|sources)/.test(String(path))) { disk.reads++; disk.now += read } return real.read(path, ...rest) }
+  fsOps.rename = (from, to) => { if (/knowledge.(records|sources)/.test(String(to))) disk.now += rename; return move(from, to) }
+  syncBuiltinESMExports()
+  try { return await fn(disk) } finally {
+    Date.now = real.now
+    fs.readFileSync = real.read
+    fsOps.rename = move
+    syncBuiltinESMExports()
+  }
+}
+
+const chatId = n => `dddddddd-0000-4000-8000-${String(n).padStart(12, '0')}`
+async function manySources(w, n) {
+  const ctx = await oldHost.openStore(w.home, w.env)
+  for (let i = 0; i < n; i++) ingest(ctx, `s${i}`, `Entry ${i} ${link(String(i))}\n`)
+  ctx.db.close()
+}
+
+test('a store too large for one job is cleaned over several, after the input of each', async () => {
+  const w = fakeWorld()
+  fs.writeFileSync(join(w.home, 'bot.json'), JSON.stringify({ id: BOT_ID, name: w.bot, agent: 'codex' }))
+  await manySources(w, 60)
+  await slowDisk({ read: 600, rename: 300 }, async disk => {
+    let jobs = 0
+    for (let left = 1; left; left = leaks(vault(w.home)).length) {
+      assert.ok(++jobs < 20)
+      const orca = fakeOrca()
+      const chat = { id: chatId(jobs), title: 'Orchids', lastActivityAt: +now + jobs, lastAsked: 'hello' }
+      orca.state.chats = [chat]
+      orca.state.reads[chat.id] = { entries: [{ kind: 'message', role: 'user', text: `Orchid text ${jobs}.` }] }
+      const started = disk.now
+      const agentRead = orca.agentRead
+      let readAt = null
+      orca.agentRead = async (...args) => { readAt ??= disk.now; return agentRead(...args) }
+      const result = await job(w, 'dream', { orca, now: new Date(+now + jobs), clock: disk.clock })
+      // The chat was read with the whole window left, then the vault.
+      assert.deepEqual([result.run, result.sessions.read, readAt - started], [true, 1, 0])
+      assert.ok(disk.now - started < 17000, String(disk.now - started))
+      const half = await host.openStore(w.home, w.env)
+      try { verifyStore(half) } finally { half.db.close() }
+    }
+    assert.ok(jobs > 2, String(jobs))
+  })
+  assert.equal((await host.rescrubStore(w.home, w.env)).status, 'clean')
+})
+
+test('cleaning waits when the job input used the time, and a backfill never cleans', async () => {
+  const w = fakeWorld()
+  fs.writeFileSync(join(w.home, 'bot.json'), JSON.stringify({ id: BOT_ID, name: w.bot, agent: 'codex' }))
+  await manySources(w, 3)
+  const orca = fakeOrca()
+  orca.state.chats = [{ id: chatId(1), title: 'Orchids', lastActivityAt: +now, lastAsked: 'hello' }]
+  orca.state.reads[chatId(1)] = { entries: [{ kind: 'message', role: 'user', text: 'Orchid text.' }] }
+  const before = bytes(join(vault(w.home), 'sources'))
+  await slowDisk({}, async disk => {
+    const agentRead = orca.agentRead
+    orca.agentRead = async (...args) => { disk.now += 44500; return agentRead(...args) }
+    assert.equal((await job(w, 'dream', { orca, clock: disk.clock })).run, true)
+    assert.equal((await job(w, 'dream', { orca, clock: disk.clock, backfill: { sinceMs: +now - 86400000 } })).run, true)
+    assert.equal(disk.reads, 0)
+  })
+  assert.deepEqual(bytes(join(vault(w.home), 'sources')), before)
+  await job(w)
+  assert.deepEqual(leaks(vault(w.home)), [])
+})
+
+test('no time means no work, also before the first scan, a repeat and the compaction', async () => {
+  const w = fakeWorld()
+  await manySources(w, 3)
+  await slowDisk({}, async disk => {
+    assert.equal((await host.rescrubStore(w.home, w.env, { budgetMs: -1 })).status, 'pending')
+    assert.equal(disk.reads, 0)
+  })
+  // Another process writes between every plan and its first batch.
+  const ctx = await host.openStore(w.home, w.env)
+  const other = await oldHost.openStore(w.home, w.env)
+  try {
+    const { immediate } = ctx.db
+    let n = 0
+    await slowDisk({}, async disk => {
+      ctx.db.immediate = fn => { ingest(other, `busy${n}`, `Busy ${n++}\n`); disk.now += 100; return immediate(fn) }
+      const out = rescrub(ctx, { mask: ctx.mask, version: REDACT_VERSION, deadline: disk.now + 2000 })
+      assert.equal(out.status, 'pending')
+      assert.ok(n > 5 && n < 30, String(n))
+    })
+    ctx.db.immediate = immediate
+    // The rows are clean at the end of the time: compaction waits for the next job.
+    const { exec } = ctx.db
+    ctx.db.exec = sql => { assert.notEqual(sql, 'VACUUM'); return exec(sql) }
+    assert.equal(rescrub(ctx, { mask: ctx.mask, version: REDACT_VERSION }).status, 'sweep')
+  } finally { other.db.close(); ctx.db.close() }
+  assert.ok(leaks(vault(w.home)).length)
+  assert.equal((await host.rescrubStore(w.home, w.env)).status, 'clean')
+  assert.deepEqual(leaks(vault(w.home)), [])
+})
+
+test('one source with more citing revisions than fit in one job still gets done', async () => {
   const w = fakeWorld()
   const ctx = await oldHost.openStore(w.home, w.env)
-  for (let i = 0; i < 150; i++) ingest(ctx, `s${i}`, `Entry ${i} ${link(String(i))}\n`)
+  const src = ingest(ctx, 'src', `Shared ${link()}\n`)
+  for (let i = 0; i < 40; i++) write(ctx, `r${i}`, { kind: 'page', title: `Page ${i}`, body: `Body ${i}.`, evidence: cite(src) })
   ctx.db.close()
-  assert.equal((await host.rescrubStore(w.home, w.env, { budgetMs: -1 })).status, 'pending')
-  const half = await host.openStore(w.home, w.env)
-  try { verifyStore(half) } finally { half.db.close() }
-  const left = leaks(join(vault(w.home), 'sources')).length
-  assert.ok(left > 0 && left < 150, String(left))
-  assert.equal((await host.rescrubStore(w.home, w.env)).status, 'clean')
+  await slowDisk({ rename: 1000 }, async () => {
+    let jobs = 1
+    while ((await host.rescrubStore(w.home, w.env)).status !== 'clean') {
+      assert.ok(++jobs < 10)
+      const half = await host.openStore(w.home, w.env)
+      try { verifyStore(half) } finally { half.db.close() }
+    }
+    assert.ok(jobs > 1)
+  })
+  assert.deepEqual(leaks(vault(w.home)), [])
+})
+
+test('a replaced file that cannot be removed keeps the store pending', { skip: process.platform === 'win32' }, async () => {
+  const w = fakeWorld()
+  await manySources(w, 2)
+  const real = fs.rmSync
+  fs.rmSync = (path, ...rest) => { if (/knowledge.sources/.test(String(path))) throw Object.assign(new Error('synthetic'), { code: 'EPERM' }); return real(path, ...rest) }
+  syncBuiltinESMExports()
+  try { assert.equal((await host.rescrubStore(w.home, w.env)).status, 'pending') } finally { fs.rmSync = real; syncBuiltinESMExports() }
+  assert.equal(leaks(join(vault(w.home), 'sources')).length, 2)
+  const result = await job(w)
+  assert.equal(result.notes, undefined)
+  assert.deepEqual(leaks(vault(w.home)), [])
+})
+
+test('two jobs at once: neither marks a store clean that the other still cleans', async () => {
+  const { w, ctx, plain } = await oldVault()
+  await job(w)
+  const late = ingest(ctx, 'late', `Late ${link('late')}\n`)
+  write(ctx, 'late-rec', { kind: 'page', title: 'Late', body: `Late ${link('body')}`, evidence: [...cite(late), ...cite(plain)] })
+  const a = await host.openStore(w.home, w.env)
+  const b = await host.openStore(w.home, w.env)
+  const opts = { mask: a.mask, version: REDACT_VERSION }
+  const phase = () => store.rescrubMark(a.db).phase
+  try {
+    // B replaces the rows after A looked at the mark, and stops there.
+    const { snapshot } = a.db
+    let ran = false
+    a.db.snapshot = fn => { const out = snapshot(fn); if (!ran) { ran = true; assert.equal(rescrub(b, opts).status, 'sweep') } return out }
+    const out = rescrub(a, opts)
+    assert.deepEqual([out.status, phase()], ['sweep', 'sweep'])
+    // A write after the sweep: this pass may not call the store clean.
+    assert.ok(compact(a.db))
+    ingest(ctx, 'later', `Later ${link('later')}\n`)
+    assert.equal(finish(a, { version: REDACT_VERSION, stamp: out.stamp }), false)
+    assert.equal(phase(), 'sweep')
+  } finally { a.db.close(); b.db.close(); ctx.db.close() }
+  await job(w)
+  assert.deepEqual(leaks(vault(w.home)), [])
+})
+
+test('a capture receipt that changes without a new generation is cleaned too', async () => {
+  const { w, ctx } = await oldVault()
+  await job(w)
+  store.failCapture(ctx, { batch: 'b', chunk: 'c', reason: `Failed ${link('reason')}`, now: new Date(+now + 1000) })
+  ctx.db.close()
+  await job(w)
+  assert.deepEqual(leaks(vault(w.home)), [])
+})
+
+test('a retry of an old capture returns the size of the cleaned text', async () => {
+  const w = fakeWorld()
+  const ctx = await oldHost.openStore(w.home, w.env)
+  const text = `Pair orca://pair/?value=${SECRET}éé日本\n`
+  const first = ingest(ctx, 'multi', text)
+  ctx.db.close()
+  await job(w)
+  const after = await host.openStore(w.home, w.env)
+  try {
+    const row = after.db.get('SELECT hash, bytes FROM sources WHERE id = ?', first.source_id)
+    const again = ingest(after, 'multi', text)
+    assert.equal(again.replayed, true)
+    assert.deepEqual([again.hash, again.bytes], [row.hash, row.bytes])
+    assert.equal(again.bytes, Buffer.byteLength(after.io.read(`sources/${again.hash}.txt`)))
+    assert.notEqual(again.bytes, first.bytes)
+  } finally { after.db.close() }
+})
+
+test('text a v1.2.28 process saves is masked in every read before the next job', async () => {
+  const { w, ctx } = await oldVault()
+  await job(w)
+  fs.writeFileSync(join(w.home, 'mind/knowledge.json'), JSON.stringify({ enabled: true }))
+  // The old process saves a passage and a record with a pairing link. The
+  // link in the long body lies across the end of a read window.
+  const src = ingest(ctx, 'late', `Late words\nsource ${link('late')} end\n`, `Title ${link('title')}`)
+  const rec = write(ctx, 'late-rec', { kind: 'page', title: `Late ${link('name')}`, aliases: [`alias ${link('alias')}`], body: `Late body ${link('body')} end. ${'x'.repeat(400)}`, evidence: cite(src, 1, 2) })
+  const before = bytes(join(vault(w.home), 'records'))
+  const now2 = new Date(+now + 1000)
+  const review = await host.openStoreReadOnly(w.home, w.env)
+  const chat = await host.openStore(w.home, w.env)
+  const index = await host.openIndex(w.home, w.env)
+  try {
+    const out = {}
+    for (const section of ['record', 'evidence', 'history']) out[`review ${section}`] = reviewRecord(review.ctx, { id: rec.id, section, facts, now: now2, linkStatus: none })
+    const read = args => store.read(chat, { args, facts, now: now2, linkStatus: none })
+    out.record = read({ id: rec.id })
+    out.window = read({ id: rec.id, offset: 0, limit: 30 })
+    out.rest = read({ id: rec.id, offset: 30, limit: 300 })
+    out.evidence = read({ id: rec.id, section: 'evidence' })
+    out.source = read({ id: src.source_id, section: 'source' })
+    out.column = read({ id: src.source_id, section: 'source', offset: 1, column: 20 })
+    out.list = store.list(chat, { args: {}, now: now2, linkStatus: none })
+    out.search = search.search(chat, index.db, { args: { query: 'late body' }, facts, now: now2, linkStatus: none })
+    for (const [name, value] of Object.entries(out)) assert.doesNotMatch(JSON.stringify(value), /zebra|fixture|orca:\/\/|value=/i, name)
+    assert.equal(out['review record'].body, `Late body ${'*'.repeat(link('body').length)} end. ${'x'.repeat(400)}`)
+    assert.equal(out['review evidence'].passages[0].text, `Late words\nsource ${'*'.repeat(link('late').length)} end`)
+    assert.equal(out.search.results[0].id, rec.id)
+    assert.equal(out.search.results[0].passage.text, out.evidence.passages[0].text)
+  } finally { index.db.close(); chat.db.close(); review.close(); ctx.db.close() }
+  // Reading changed nothing that is stored; the next job does.
+  assert.deepEqual(bytes(join(vault(w.home), 'records')), before)
+  assert.match((await job(w)).notes.join(), /Restart the open sessions/)
   assert.deepEqual(leaks(vault(w.home)), [])
 })
 
@@ -336,33 +554,6 @@ test('replaced coverage parts go with the first run after the writer grace', () 
   assert.deepEqual(leaks(join(w.home, 'mind')), [])
   assert.equal(readState(w.home, w.env).coverage.scrubVersion, REDACT_VERSION)
   assert.ok(prepareCoverage(w.home, 'dream', { env: w.env }))
-})
-
-test('an MCP server refuses every tool once a newer version is installed', async () => {
-  const w = fakeWorld()
-  fs.mkdirSync(join(w.home, 'mind'), { recursive: true })
-  const install = version => fs.writeFileSync(join(w.home, 'mind/VERSION'), `${version}\n`)
-  install('1.2.29+aaaa')
-  const child = spawn(process.execPath, [join(pluginRoot, 'bin/mcp.mjs'), '--bot', w.bot], { env: { PATH: '', HOME: w.root, ...w.env }, stdio: ['pipe', 'pipe', 'inherit'] })
-  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
-  const search = async () => {
-    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'goal_search', arguments: { query: 'orchids' } } }) + '\n')
-    return JSON.parse((await lines.next()).value).result
-  }
-  try {
-    assert.ok(!(await search()).isError)
-    // A rebuild, a rollback and an unreadable marker never block a session.
-    for (const version of ['1.2.29+bbbb', '1.2.28+cccc', 'garbage', '']) { install(version); assert.ok(!(await search()).isError, version) }
-    fs.unlinkSync(join(w.home, 'mind/VERSION'))
-    assert.ok(!(await search()).isError)
-    install('1.2.30+dddd')
-    const refused = await search()
-    assert.equal(refused.isError, true)
-    assert.match(refused.content[0].text, /^Restart this session/)
-  } finally {
-    child.stdin.end()
-    await new Promise(resolve => child.once('close', resolve))
-  }
 })
 
 test('search finds cleaned records with the current version too', async () => {

@@ -31,7 +31,7 @@
 // Pure domain code: no imports outside lib/knowledge and Node built-ins.
 import { createHash } from 'node:crypto'
 import { LIMITS, PolicyError } from './policy.mjs'
-import { AUTHORITY, CLOSED, StoreError, bodyOf, captureKeys, checkSource, digestOf, excludedHit, generation, inspect, passage, passageKeys, recordPath, textKeys, toRecord, verified } from './store.mjs'
+import { AUTHORITY, CLOSED, StoreError, bodyOf, captureKeys, checkSource, digestOf, excludedHit, generation, inspect, passage, passageKeys, recordPath, textKeys, toRecord, verified, visible } from './store.mjs'
 
 export const INDEX_SCHEMA = 'orca-goals.knowledge.index/4'
 export const INDEX_FILE = 'index.sqlite'
@@ -533,7 +533,7 @@ function firstPassage(ctx, rec, facts) {
     // A source title can repeat wording excluded after capture; it is then
     // left out while the checked passage stays.
     const titleFenced = excludedHit(ctx.db, textKeys(got.src.title))
-    return { passage: { ...locator, ...(titleFenced ? { source_title_withheld: 'it repeats wording the owner excluded' } : { source_title: got.src.title }), complete: Boolean(got.src.complete), text: passage(got.text, e.start_line, e.end_line) } }
+    return { passage: { ...locator, ...(titleFenced ? { source_title_withheld: 'it repeats wording the owner excluded' } : { source_title: visible(ctx, got.src.title) }), complete: Boolean(got.src.complete), text: passage(visible(ctx, got.text), e.start_line, e.end_line) } }
   }
   return { passage: null, passage_withheld: reason }
 }
@@ -597,12 +597,12 @@ export function search(ctx, idx, { args, facts, now, linkStatus }) {
       try { rec = toRecord(ctx.db, row) } catch { out.withheld++; continue }
       const check = verified(ctx, rec, linkStatus, { fresh: true })
       if (!check.ok) { out.withheld++; continue }
-      const body = bodyOf(check.text)
+      const body = visible(ctx, bodyOf(check.text))
       const snip = snippet(body, terms)
       const hit = {
-        id: rec.id, kind: rec.kind, title: rec.title, ...(rec.claim_kind ? { claim_kind: rec.claim_kind } : {}),
+        id: rec.id, kind: rec.kind, title: visible(ctx, rec.title), ...(rec.claim_kind ? { claim_kind: rec.claim_kind } : {}),
         revision: rec.revision, hash: rec.hash, updated_at: rec.updated_at,
-        ...(rec.aliases?.length ? { aliases: rec.aliases } : {}),
+        ...(rec.aliases?.length ? { aliases: visible(ctx, rec.aliases) } : {}),
         ...(rec.event_date ? { event_date: rec.event_date } : {}), ...(rec.valid_until ? { valid_until: rec.valid_until } : {}),
         ...(rec.valid_until && rec.valid_until < today ? { expired: true } : {}), ...(rec.corrected ? { corrected: true } : {}),
         match: cand.match, ...(cand.field ? { field: cand.field } : {}),

@@ -171,24 +171,47 @@ export function prepare(db, io = null) {
 // write). It runs under BEGIN IMMEDIATE: every writer publishes its files
 // inside its own write transaction, so while this holds the write lock no
 // writer sits between publishing a file and committing the row for it.
+// While a cleaning is unfinished (rescrub.mjs) nothing is removed: a reader
+// may still hold a snapshot whose rows name the replaced files.
 export function collectGarbage(ctx) {
-  const { db, io } = ctx
-  if (!io.list || !io.remove) return { removed: 0 }
-  return db.immediate(() => {
-    let removed = 0
-    const keep = { records: new Set(db.all('SELECT hash FROM revisions').map(r => r.hash)), sources: new Set(db.all('SELECT DISTINCT hash FROM sources').map(r => r.hash)) }
-    for (const [dir, ext] of [['records', '.md'], ['sources', '.txt']]) {
-      for (const name of io.list(dir)) {
-        const hash = name.endsWith(ext) ? name.slice(0, -ext.length) : null
-        if (hash && /^[0-9a-f]{64}$/.test(hash) && keep[dir].has(hash)) continue
-        // Only our own content-addressed names and their temp files.
-        if (!/^[0-9a-f]{64}\.(md|txt)(\.tmp-.*)?$/.test(name)) continue
-        try { io.remove(`${dir}/${name}`); removed++ } catch {}
-      }
-    }
-    return { removed }
-  })
+  return ctx.db.immediate(() => rescrubMark(ctx.db)?.phase === 'sweep' ? { removed: 0, left: 0 } : removeUnreferenced(ctx))
 }
+
+// The same inside the caller's write transaction. left counts the files that
+// could not be removed.
+export function removeUnreferenced({ db, io }) {
+  let removed = 0
+  let left = 0
+  if (!io.list || !io.remove) return { removed, left }
+  const keep = { records: new Set(db.all('SELECT hash FROM revisions').map(r => r.hash)), sources: new Set(db.all('SELECT DISTINCT hash FROM sources').map(r => r.hash)) }
+  for (const [dir, ext] of [['records', '.md'], ['sources', '.txt']]) {
+    for (const name of io.list(dir)) {
+      const hash = name.endsWith(ext) ? name.slice(0, -ext.length) : null
+      if (hash && /^[0-9a-f]{64}$/.test(hash) && keep[dir].has(hash)) continue
+      // Only our own content-addressed names and their temp files.
+      if (!/^[0-9a-f]{64}\.(md|txt)(\.tmp-.*)?$/.test(name)) continue
+      try { io.remove(`${dir}/${name}`); removed++ } catch { left++ }
+    }
+  }
+  return { removed, left }
+}
+
+// The progress of the cleaning in rescrub.mjs, or null.
+export function rescrubMark(db) {
+  try {
+    const mark = JSON.parse(db.get("SELECT value FROM meta WHERE key = 'redaction'")?.value)
+    return Number.isInteger(mark?.version) ? mark : null
+  } catch { return null }
+}
+
+export const maskDeep = (value, mask) => typeof value === 'string' ? mask(value) : Array.isArray(value) ? value.map(v => maskDeep(v, mask)) : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([k, v]) => [k, maskDeep(v, mask)])) : value
+
+// Retained text on its way out, in a read, list, search or review. A process
+// of an earlier version may have saved text that the current credential filter
+// hides; the next job cleans the stored copy. Whole texts pass here before
+// they are cut into windows, and after the fence checks, which need the stored
+// wording. The mask (set by the host) keeps every length and line.
+export const visible = (ctx, value) => ctx.mask ? maskDeep(value, ctx.mask) : value
 
 export const generation = db => Number(db.get("SELECT value FROM meta WHERE key = 'generation'")?.value ?? NaN)
 export function bump(db) {
@@ -1003,7 +1026,7 @@ const fit = out => Buffer.byteLength(JSON.stringify(out, null, 2)) <= LIMITS.res
 // The whole response comes from one read snapshot: status, header, rows and
 // the content-addressed files they name all belong to the same commit.
 export function read(ctx, opts) {
-  return ctx.db.snapshot(() => readSnapshot(ctx, opts))
+  return ctx.db.snapshot(() => visible(ctx, readSnapshot(ctx, opts)))
 }
 
 // Where a source came from, for reads: the URL and fetch date of a page, or
@@ -1078,6 +1101,7 @@ function sourceSnapshot(ctx, { args, facts }) {
   if (excludedHit(db, [textKey(got.text)])) return { ...head, text: null, withheld: 'the whole text repeats wording the owner excluded' }
   const lines = (got.text.endsWith('\n') ? got.text.slice(0, -1) : got.text).split('\n')
   const withheld = withheldLines(db, lines, got.lineKeys)
+  const shown = visible(ctx, got.text).split('\n')
   const offset = Math.min(args.offset || 0, lines.length)
   const column = offset < lines.length && !withheld[offset] ? Math.min(args.column || 0, lines[offset].length) : 0
   const limit = args.limit || LIMITS.readWindowChars
@@ -1087,7 +1111,7 @@ function sourceSnapshot(ctx, { args, facts }) {
   let chars = 0
   for (let i = offset; i < lines.length; i++) {
     const start = i === offset ? column : 0
-    const rest = withheld[i] ? WITHHELD_LINE : lines[i].slice(start)
+    const rest = withheld[i] ? WITHHELD_LINE : shown[i].slice(start)
     const room = limit - chars - (parts.length ? 1 : 0)
     if (rest.length > room && (parts.length || withheld[i])) {
       if (!parts.length) throw new StoreError('limit is too small for one withheld line marker', 'too_large')
@@ -1163,7 +1187,7 @@ function readSnapshot(ctx, { args, facts, now, linkStatus }) {
   const offset = args.offset || 0
   let limit = args.limit || LIMITS.readWindowChars
   if (section === 'record') {
-    const body = bodyOf(check.text)
+    const body = visible(ctx, bodyOf(check.text))
     for (;;) {
       const end = Math.min(body.length, offset + limit)
       const out = {
@@ -1193,7 +1217,7 @@ function readSnapshot(ctx, { args, facts, now, linkStatus }) {
     else if (src.exposure !== 'agent_readable') item = { ...locator, text: null, withheld: 'this source is local_only; its text never reaches a model' }
     else if (src.provider !== facts.provider) item = { ...locator, text: null, withheld: 'this source was captured for another provider; its text is withheld' }
     else if (excludedHit(db, passageKeys(got, e))) item = { ...locator, text: null, withheld: 'this passage repeats wording the owner excluded' }
-    else item = { ...locator, ...(excludedHit(db, textKeys(src.title)) ? { source_title_withheld: 'it repeats wording the owner excluded' } : { source_title: src.title }), complete: Boolean(src.complete), captured_at: src.captured_at, ...(src.origin ? { origin: originView(src) } : {}), text: passage(got.text, e.start_line, e.end_line) }
+    else item = { ...locator, ...(excludedHit(db, textKeys(src.title)) ? { source_title_withheld: 'it repeats wording the owner excluded' } : { source_title: src.title }), complete: Boolean(src.complete), captured_at: src.captured_at, ...(src.origin ? { origin: originView(src) } : {}), text: passage(visible(ctx, got.text), e.start_line, e.end_line) }
     const size = item.text ? item.text.length : 0
     if (out.passages.length && chars + size > limit) { out.next_offset = i; break }
     out.passages.push(item)
@@ -1217,7 +1241,7 @@ export const LIST_SCAN_MAX = 500
 const LIST_CHUNK = 50
 
 export function list(ctx, opts) {
-  return ctx.db.snapshot(() => listSnapshot(ctx, opts))
+  return ctx.db.snapshot(() => visible(ctx, listSnapshot(ctx, opts)))
 }
 
 function listSnapshot(ctx, { args, now, linkStatus }) {
